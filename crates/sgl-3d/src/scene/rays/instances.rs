@@ -47,7 +47,9 @@ pub(super) struct InstanceEntry {
     pub mesh_word: u32,
     /// Its model's BVH root, zero when it has no triangles.
     pub bvh_root: u32,
-    pub padding: [u32; 2],
+    /// The BLAS geometry-to-mesh table, zero for identity order.
+    pub geometry_map: u32,
+    pub padding: u32,
 }
 
 /// An instance BVH's leaf record: the index of the entry it names.
@@ -272,9 +274,19 @@ impl RayInstances {
             inverse_world: pose.inverse().to_cols_array_2d(),
             mesh_word: model.mesh_word,
             bvh_root: model.bvh_root,
-            padding: [0; 2],
+            geometry_map: 0,
+            padding: 0,
         };
         self.mark(index);
+    }
+
+    /// Hardware preparation sees every traced instance, including static
+    /// instances whose material edits changed the mapping without a pose edit.
+    pub fn set_geometry_map(&mut self, index: usize, word: u32) {
+        if self.entries[index].geometry_map != word {
+            self.entries[index].geometry_map = word;
+            self.mark(index);
+        }
     }
 
     /// Marks entry `index` for the next upload.

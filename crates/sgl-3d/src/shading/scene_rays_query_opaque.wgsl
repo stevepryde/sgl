@@ -33,5 +33,6 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
  if committed.kind!=RAY_QUERY_INTERSECTION_TRIANGLE {
   return RawSceneHit(vec4(0u),vec4(0.));
  }
- return RawSceneHit(vec4(SCENE_HARDWARE_COMMITTED,committed.instance_custom_data,committed.geometry_index,committed.primitive_index),vec4(committed.t,committed.barycentrics,0.));
+ let triangle=scene_hardware_triangle(committed.instance_custom_data,committed.geometry_index,committed.primitive_index);
+ return RawSceneHit(vec4(SCENE_HARDWARE_COMMITTED,triangle),vec4(committed.t,committed.barycentrics,0.));
 }

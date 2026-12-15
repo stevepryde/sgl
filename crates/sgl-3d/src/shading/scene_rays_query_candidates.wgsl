@@ -37,7 +37,7 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
  var query:ray_query;
  let flags=select(RAY_FLAG_NONE,RAY_FLAG_TERMINATE_ON_FIRST_HIT,first_hit);
  rayQueryInitialize(&query,scene_tlas,RayDesc(flags,mask,t_min,ray.direction.w,ray.origin.xyz,ray.direction.xyz));
- // The triangle (entry, geometry, primitive) last confirmed. The committed
+ // The triangle (entry, mesh, primitive) last confirmed. The committed
  // hit is one the predicate accepted where it is still that triangle: an
  // opaque triangle the hardware commits after it is never a candidate. No
  // entry's index reaches 2^24, so at first it names no triangle.
@@ -53,7 +53,7 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
   if candidate.kind!=RAY_QUERY_INTERSECTION_TRIANGLE {
    continue;
   }
-  let triangle=vec3(candidate.instance_custom_data,candidate.geometry_index,candidate.primitive_index);
+  let triangle=scene_hardware_triangle(candidate.instance_custom_data,candidate.geometry_index,candidate.primitive_index);
   let hit=RawSceneHit(vec4(SCENE_HARDWARE_COMMITTED,triangle),vec4(candidate.t,candidate.barycentrics,0.));
   if scene_hardware_accepts(ray,hit,receiver,sides,open_end,true) {
    rayQueryConfirmIntersection(&query);
@@ -64,7 +64,7 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
  if committed.kind!=RAY_QUERY_INTERSECTION_TRIANGLE {
   return miss;
  }
- let triangle=vec3(committed.instance_custom_data,committed.geometry_index,committed.primitive_index);
+ let triangle=scene_hardware_triangle(committed.instance_custom_data,committed.geometry_index,committed.primitive_index);
  let judged=select(SCENE_HARDWARE_COMMITTED,SCENE_HARDWARE_ACCEPTED,all(triangle==confirmed));
  return RawSceneHit(vec4(judged,triangle),vec4(committed.t,committed.barycentrics,0.));
 }

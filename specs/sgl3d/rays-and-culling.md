@@ -164,8 +164,8 @@ rejected, so an occluded shadow ray costs one query when the hardware's
 first hit is the exit face and three when it is the entry face, two on
 average, what nearest queries from the start would cost it; under
 `SCENE_SIDES_BOTH` and `SCENE_SIDES_DIRECTIONAL_BOTH` (dynamic GI visibility rays
-and directional ray-traced shadow rays) a rejection is rare (a hidden group, a
-blended mesh of a mixed model, or a material that casts no directional shadow),
+and directional ray-traced shadow rays) a rejection is rare (a hidden group
+or a material that casts no directional shadow),
 so those visibility rays are one any-hit query almost always, where an
 all-nearest form would make them a slower nearest
 query; hence the two steps. The two steps lose where an unoccluded ray
@@ -214,8 +214,7 @@ blended or transmissive meshes is in neither: rays pass through blended
 and transmissive surfaces. An instance its material override fades
 (Scene records) keeps its model's ray class and its place in the TLAS or
 the walk: the shared predicate rejects its opaque meshes' triangles by
-its record's flag, as it rejects a mixed model's blended mesh, so a
-fade's start and end move nothing between them.
+its record's flag. A fade never changes BLAS membership.
 *Candidate form.* Where the backend runs it (Metal; Vulkan and DX12
 once it is measured there), a masked mesh's
 geometry is built without `OPAQUE` and its instance joins the TLAS: the
@@ -237,16 +236,10 @@ candidate is a step, so a query's proceeds (on Metal, its
 steps by more than one. A triangle the hardware reports twice (SGL3D's
 BLAS geometries do not set `NO_DUPLICATE_ANY_HIT_INVOCATION`, so Metal
 may report duplicates) is judged the same twice and costs a step. The
-portable walk then
-covers the pending and left-out instances alone. A BLAS is built for
-its geometry and its geometries' opacity under the form in effect, so
-under this form a
-material edit that moves a mesh between masked and not re-pends every
-model using it, rebuilt outside the budget before the next traced frame,
-as Wicked rebuilds (4232–4247), and a deforming instance's BLAS is made
-again with its new flags. The form reaches a device only through error
-scopes (validation and internal) around its module and pipeline
-creation, popped on native by polling, a scope still pending counting as
+portable walk then covers the pending and left-out instances alone.
+The form reaches a device only through error scopes (validation and
+internal) around its module and pipeline creation, popped on native by
+polling, a scope still pending counting as
 a failure, sticky for the renderer's device (`DeviceRayForm`, which
 `TracePaths::pipeline` consults): a failure (a compile or validation
 error; not a wrong result or a driver fault) falls the device back to the
@@ -270,9 +263,19 @@ occluders), its reason beside it; the portable walk's visits are not
 that measure. The candidate form's were counted on Metal (#211), the
 worst 84 steps, through dense cut-out foliage; the cap stays 256, its
 evidence beside `SCENE_MOST_HARDWARE_STEPS`.
+*Geometry selection (#1121).* Both forms include only meshes with at
+least one whole triangle and an opaque or masked, non-transmissive
+material. When a mesh enters or leaves this set or changes opacity
+class, the material's use list identifies the affected models, even
+when their overall class stays the same. Rebuild a previously built
+model outside the budget before the next traced frame and recreate
+affected deforming BLASes even with an unchanged pose, as Wicked
+rebuilds on opacity changes (4232–4247). Retry previously excluded
+models against the device limits for the new set.
 *Structures.* A model that does not deform owns one BLAS, one geometry
-per mesh, over the packed vertices' `f32` positions and the mesh indices
-where they lie in the ray source, whose buffer gains `BLAS_INPUT`
+per eligible mesh in original order, over the packed vertices' `f32`
+positions and the mesh indices where they lie in the ray source,
+whose buffer gains `BLAS_INPUT`
 (`Float32x3`, which needs no extended format, at the 28-byte stride;
 `Uint32` indices), as Bevy builds one BLAS per mesh from its mesh
 allocator's slices (`scene/blas.rs` 55–102, 144–171) and Wicked one per
@@ -285,7 +288,7 @@ game changes a rigid model's geometry by replacement, never by refit. A
 deforming instance owns a BLAS of its own over its deformed positions
 (`DEFORMED_POSITION_WORDS`, a 12-byte stride, its range, which its
 position slots start, placed at a three-word boundary) and its model's
-indices, built whole again after
+indices, with the same selection and order, built whole again after
 the deform pass in every frame that deforms it, with `Build` and
 `PREFER_FAST_BUILD` (wgpu 30 builds `PreferUpdate` as a full build,
 `command/ray_tracing.rs` 1106, 1126, so `ALLOW_UPDATE` buys nothing until
@@ -333,11 +336,11 @@ allocation needs a build even when empty. Keep `PREFER_FAST_TRACE`
 as a full build). Only `finish_frame` commits an encoded build for reuse.
 Retry abandoned work on the next hardware-traced frame.
 A model's BLAS is not built at placement but pending until a
-hardware-traced frame, under a budget of vertices a frame (Bevy's
+hardware-traced frame, under a budget of eligible vertices a frame (Bevy's
 compaction budget of 400 000, `blas.rs` 19–21, serves the builds too),
 nearest the camera first, the first pending model always admitted
-whatever its size, so a game whose setting is off builds nothing and pays
-no memory, and one that turns it on, or installs a world, ramps the
+whatever its size, so a game whose setting is off allocates no BLAS,
+and one that turns it on, or installs a world, ramps the
 structures in over a few frames rather than one, as the dynamic GI
 volume starts its probes (an RD-2 improvement on Bevy, which builds every
 extracted mesh in the frame it arrives); the portable walk covers an
@@ -358,8 +361,9 @@ cross a BLAS still being written and meet nothing (#790); compaction stays, as B
 keeps it, its cost unmeasured until wgpu can timestamp acceleration-structure
 work: wgpu 30's `build_acceleration_structures` and `Queue::compact_blas`
 take no timestamp writes, and a compaction's copy runs in the queue's own
-submission ahead of the frame's, outside the frame's pass timings. What the device cannot hold
-is left out and counted, never reaching wgpu's validation: a model beyond
+submission ahead of the frame's, outside the frame's pass timings.
+What the device cannot hold is left out and counted, never reaching
+wgpu's validation: a model whose eligible meshes exceed
 `max_blas_primitive_count` or `max_blas_geometry_count`, or whose indices
 start 4 GiB or more into the ray source (wgpu 30 takes a geometry's index
 offset in `u32` bytes), an instance

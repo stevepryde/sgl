@@ -1,6 +1,6 @@
 //! BLASes (the architecture's Hardware ray tracing, *Structures*): one for
 //! each model that does not deform and whose class the form traces
-//! (`RayClass::traced`), one geometry per mesh over the packed vertices'
+//! (`RayClass::traced`), one geometry per eligible mesh over the packed vertices'
 //! positions and the mesh's indices where they lie in the ray source,
 //! every geometry opaque but, under the candidate form, a masked mesh's, as
 //! Bevy b56fc29 builds one per mesh from its mesh allocator's slices
@@ -15,11 +15,10 @@
 //! Bevy's queue under the same budget (`blas.rs` 104–142), and the TLAS
 //! keeps the built one until the GPU has finished the compacted copy
 //! (`compact`). A BLAS is built for its geometry and its geometries'
-//! opacity under the form in effect,
-//! so a material edit that moves a mesh between masked and not re-pends a
-//! model's under the candidate form, and a deforming instance's is made
-//! again for the opacity of the form in effect, as Wicked Engine rebuilds a
-//! BLAS whose materials' opacity changed (`wiScene.cpp` 4232–4247).
+//! opacity under the form in effect. Membership and opacity changes
+//! invalidate the build even if the overall model class stays the same,
+//! as Wicked Engine rebuilds a BLAS whose materials' opacity changed
+//! (`wiScene.cpp` 4232–4247).
 use super::{allocated, distance};
 use crate::content::identity::{Identity, InstanceId, ModelId};
 use crate::scene::instances::{Instance, Instances};
@@ -29,10 +28,7 @@ use crate::scene::static_edits::posed_bounds;
 use crate::shading::RayQueryForm;
 use crate::shading::deformation::DEFORMED_POSITION_WORDS;
 pub(super) use build::BlasBuild;
-use build::{
-    BuildLists, Built, GeometryStart, built_non_opaque, create, fits, model_build, non_opaque,
-    sizes,
-};
+use build::{BuildLists, Built, GeometryStart, create, fits, geometries, model_build, vertices};
 use glam::Vec3;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -45,15 +41,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// ray tracing on, or installs a world, ramps its structures in over a few
 /// frames, an RD-2 improvement on Bevy, which builds every mesh in the frame
 /// it arrives.
-pub(super) const MOST_VERTICES_PER_FRAME: u32 = 400_000;
+pub(in crate::scene::rays) const MOST_VERTICES_PER_FRAME: u32 = 400_000;
 
-/// A model's BLAS, for its geometry `geometry` (`Model::geometry`).
+/// A rigid BLAS for one revision of the model and its eligible meshes.
 enum ModelBlas {
-    /// Built with the geometries `non_opaque` names not opaque.
     Built {
         blas: wgpu::Blas,
         geometry: u64,
-        non_opaque: Vec<bool>,
         #[cfg(any(test, feature = "diagnostics"))]
         triangles: u64,
     },
@@ -62,17 +56,13 @@ enum ModelBlas {
 }
 
 impl ModelBlas {
-    /// Whether it is `model`'s as `form` builds it: of its geometry and,
-    /// built, its geometries' opacity. The device's limits do not depend on
-    /// the opacity.
-    fn current(&self, model: &Model, form: RayQueryForm) -> bool {
+    /// A rigid masked model is admitted only under the candidate form.
+    /// The two forms build every other rigid model identically.
+    fn current(&self, model: &Model) -> bool {
         match self {
-            Self::Built {
-                geometry,
-                non_opaque: built,
-                ..
-            } => *geometry == model.geometry && built.iter().copied().eq(non_opaque(model, form)),
-            Self::LeftOut { geometry } => *geometry == model.geometry,
+            Self::Built { geometry, .. } | Self::LeftOut { geometry } => {
+                *geometry == model.blas_revision
+            }
         }
     }
 }
@@ -122,13 +112,13 @@ impl ModelBlases {
 
 /// A deforming instance's BLAS, for its model's geometry `geometry`, as of
 /// its deformation `revision` (`InstanceDeformation::revision`), built with
-/// the geometries `non_opaque` names not opaque.
+/// masked meshes non-opaque under the candidate form only.
 enum DeformedBlas {
     Built {
         blas: wgpu::Blas,
         geometry: u64,
         revision: u64,
-        non_opaque: Vec<bool>,
+        candidate_masks: bool,
         #[cfg(any(test, feature = "diagnostics"))]
         triangles: u64,
     },
@@ -139,7 +129,7 @@ enum DeformedBlas {
 
 /// A built model BLAS waiting to be compacted (Bevy's queue entry): its
 /// model's current BLAS, since committing a model's BLAS drops the queue's
-/// older entries for it. A re-pend keeps the model's geometry, and wgpu
+/// older entries for it. Rebuilding keeps the model ID, and wgpu
 /// refuses to prepare one BLAS's compaction twice.
 struct Compaction {
     model: ModelId,
@@ -348,7 +338,7 @@ impl Blases {
                 .get(model_id)
                 .expect("an instance's model lives");
             let built = self.models.get(&model_id);
-            if built.is_some_and(|blas| blas.current(model, form)) {
+            if built.is_some_and(|blas| blas.current(model)) {
                 continue;
             }
             let nearest = distance(eye, posed_bounds(model.bounds, instance.state.pose));
@@ -358,7 +348,7 @@ impl Blases {
                 .or_insert(Pending {
                     id: model_id,
                     nearest,
-                    vertices: model.ray_meshes.iter().map(|mesh| mesh.vertex_count).sum(),
+                    vertices: vertices(model),
                     // A model left out goes back under the budget; a
                     // replaced or re-pended one is built outside it.
                     replaced: matches!(built, Some(ModelBlas::Built { .. })),
@@ -368,7 +358,7 @@ impl Blases {
         let mut held = Vec::with_capacity(pending.len());
         for pending in pending.into_values() {
             let model = models.slots.get(pending.id).expect("a pending model lives");
-            if fits(&model.ray_meshes, limits) {
+            if fits(geometries(model).map(|(_, mesh)| mesh), limits) {
                 held.push(pending);
             } else {
                 self.leave_out(pending.id, model);
@@ -392,14 +382,13 @@ impl Blases {
         self.models.insert(
             id,
             ModelBlas::LeftOut {
-                geometry: model.geometry,
+                geometry: model.blas_revision,
             },
         );
     }
 
-    /// The BLAS of model `id`'s current geometry as `form` builds it, built
-    /// or building this frame.
-    pub fn model(&self, models: &Models, id: ModelId, form: RayQueryForm) -> Option<&wgpu::Blas> {
+    /// The current BLAS of model `id`, built or building this frame.
+    pub fn model(&self, models: &Models, id: ModelId) -> Option<&wgpu::Blas> {
         // A frame that builds no model hashes nothing.
         if !self.building.is_empty()
             && let Some(blas) = self.building.get(&id)
@@ -408,14 +397,14 @@ impl Blases {
         }
         let model = models.slots.get(id).expect("a live model");
         match self.models.get(&id) {
-            Some(built @ ModelBlas::Built { blas, .. }) if built.current(model, form) => Some(blas),
+            Some(built @ ModelBlas::Built { blas, .. }) if built.current(model) => Some(blas),
             _ => None,
         }
     }
 
     /// Whether the device could not hold model `id`'s current geometry.
     pub fn left_out(&self, models: &Models, id: ModelId) -> bool {
-        let geometry = models.slots.get(id).expect("a live model").geometry;
+        let geometry = models.slots.get(id).expect("a live model").blas_revision;
         matches!(self.models.get(&id), Some(ModelBlas::LeftOut { geometry: g }) if *g == geometry)
     }
 
@@ -423,9 +412,8 @@ impl Blases {
     /// `form`, adding its build to `builds` when its deformation changed
     /// since it was built: whole, with `PREFER_FAST_BUILD`, outside the
     /// budget, as Wicked Engine rebuilds its skinned meshes' BLASes every
-    /// frame (`wiScene.cpp` 4246–4252); a new BLAS where its geometries'
-    /// opacity changed, which a BLAS's build cannot. None when the device
-    /// cannot hold it.
+    /// frame (`wiScene.cpp` 4246–4252). Changed membership or opacity
+    /// requires a new BLAS. None when the device cannot hold it.
     pub fn deformed(
         &mut self,
         device: &wgpu::Device,
@@ -439,60 +427,50 @@ impl Blases {
             .get(instance.state.model)
             .expect("an instance's model lives");
         let deformation = instance.deformation.as_ref().expect("a deforming instance");
-        let blas = match self.deformed.get(&id) {
-            Some(DeformedBlas::LeftOut { geometry }) if *geometry == model.geometry => {
+        let candidate_masks =
+            form == RayQueryForm::Candidates && model.ray_class == RayClass::Masked;
+        let reusable = match self.deformed.get(&id) {
+            Some(DeformedBlas::LeftOut { geometry }) if *geometry == model.blas_revision => {
                 return None;
             }
             Some(DeformedBlas::Built {
                 blas,
                 geometry,
                 revision,
-                non_opaque: built,
+                candidate_masks: previous,
                 ..
-            }) if *geometry == model.geometry
-                && built.iter().copied().eq(non_opaque(model, form)) =>
-            {
+            }) if *geometry == model.blas_revision && *previous == candidate_masks => {
                 if *revision == deformation.revision {
                     return Some(blas.clone());
                 }
-                let blas = blas.clone();
-                let mut lists = self.spare_lists.pop().unwrap_or_default();
-                lists
-                    .0
-                    .extend(sizes(&model.ray_meshes, non_opaque(model, form)));
-                (blas, lists)
+                Some(blas.clone())
             }
-            _ => {
-                let mut lists = self.spare_lists.pop().unwrap_or_default();
-                lists
-                    .0
-                    .extend(sizes(&model.ray_meshes, non_opaque(model, form)));
-                let created = fits(&model.ray_meshes, limits)
-                    .then(|| {
-                        create(
-                            device,
-                            "scene deformed BLAS",
-                            &lists.0,
-                            wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
-                        )
-                    })
-                    .flatten();
-                let Some(blas) = created else {
-                    self.recycle(lists);
-                    self.deformed.insert(
-                        id,
-                        DeformedBlas::LeftOut {
-                            geometry: model.geometry,
-                        },
-                    );
-                    return None;
-                };
-                (blas, lists)
-            }
+            _ => None,
         };
-        let (blas, (sizes, mut starts)) = blas;
+        let (mut sizes, mut starts) = self.spare_lists.pop().unwrap_or_default();
+        sizes.extend(build::sizes(model, form));
+        let Some(blas) = reusable.or_else(|| {
+            if !fits(geometries(model).map(|(_, mesh)| mesh), limits) {
+                return None;
+            }
+            create(
+                device,
+                "scene deformed BLAS",
+                &sizes,
+                wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+            )
+        }) else {
+            self.recycle((sizes, starts));
+            self.deformed.insert(
+                id,
+                DeformedBlas::LeftOut {
+                    geometry: model.blas_revision,
+                },
+            );
+            return None;
+        };
         let rig = model.deformation.as_ref().expect("a deforming model");
-        starts.extend(model.ray_meshes.iter().enumerate().map(|(mesh, words)| {
+        starts.extend(geometries(model).map(|(mesh, words)| {
             let positions = deformation.positions(rig, mesh);
             debug_assert_eq!(
                 positions % DEFORMED_POSITION_WORDS,
@@ -507,8 +485,9 @@ impl Blases {
         builds.push(BlasBuild {
             built: Built::Deformed {
                 id,
-                geometry: model.geometry,
+                geometry: model.blas_revision,
                 revision: deformation.revision,
+                candidate_masks,
             },
             blas: blas.clone(),
             sizes,
@@ -559,7 +538,6 @@ impl Blases {
                         ModelBlas::Built {
                             blas,
                             geometry,
-                            non_opaque: built_non_opaque(&sizes).collect(),
                             #[cfg(any(test, feature = "diagnostics"))]
                             triangles,
                         },
@@ -575,38 +553,19 @@ impl Blases {
                     id,
                     geometry,
                     revision,
+                    candidate_masks,
                 } => {
-                    // A rebuilt BLAS is updated in place, its opacity
-                    // list refilled.
-                    if let Some(DeformedBlas::Built {
-                        blas: held,
-                        geometry: held_geometry,
-                        revision: held_revision,
-                        non_opaque,
-                        #[cfg(any(test, feature = "diagnostics"))]
-                            triangles: held_triangles,
-                    }) = self.deformed.get_mut(&id)
-                    {
-                        (*held, *held_geometry, *held_revision) = (blas, geometry, revision);
-                        non_opaque.clear();
-                        non_opaque.extend(built_non_opaque(&sizes));
-                        #[cfg(any(test, feature = "diagnostics"))]
-                        {
-                            *held_triangles = triangles;
-                        }
-                    } else {
-                        self.deformed.insert(
-                            id,
-                            DeformedBlas::Built {
-                                blas,
-                                geometry,
-                                revision,
-                                non_opaque: built_non_opaque(&sizes).collect(),
-                                #[cfg(any(test, feature = "diagnostics"))]
-                                triangles,
-                            },
-                        );
-                    }
+                    self.deformed.insert(
+                        id,
+                        DeformedBlas::Built {
+                            blas,
+                            geometry,
+                            revision,
+                            candidate_masks,
+                            #[cfg(any(test, feature = "diagnostics"))]
+                            triangles,
+                        },
+                    );
                 }
             }
             self.recycle((sizes, starts));

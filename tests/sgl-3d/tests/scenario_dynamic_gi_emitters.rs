@@ -1265,8 +1265,28 @@ fn a_cold_stack_fills_a_shadowed_wall_without_a_late_step() {
 #[test]
 fn overlapping_area_and_sphere_samples_count_a_panel_once() {
     let Some(gpu) = gpu() else { return };
+    panel_integral(&gpu, false);
+}
+
+#[test]
+fn overlapping_area_and_sphere_samples_count_a_panel_once_in_a_mixed_blas() {
+    let Some(gpu) = scenario::rig::ray_gpu() else {
+        return;
+    };
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        eprintln!("unsupported: hardware ray queries");
+        return;
+    }
+    panel_integral(&gpu, true);
+}
+
+fn panel_integral(gpu: &Gpu, hardware: bool) {
     let mut rig = Rig::new(
-        &gpu,
+        gpu,
         View {
             size: [48, 48],
             fov_y: 0.5,
@@ -1277,6 +1297,7 @@ fn overlapping_area_and_sphere_samples_count_a_panel_once() {
     );
     rig.look(Pose::at(Vec3::ZERO));
     rig.views[0].settings.dynamic_gi = DynamicGiQuality::High;
+    rig.views[0].settings.hardware_ray_tracing = hardware;
     rig.views[0].input.hemisphere_light = HemisphereLight {
         sky_color: [0.; 3],
         ground_color: [0.; 3],
@@ -1298,18 +1319,28 @@ fn overlapping_area_and_sphere_samples_count_a_panel_once() {
         slab(Vec3::new(0., 0., -2.1), Vec3::new(4., 4., 0.2), WALL_ALBEDO),
     );
     let corners = [(-3., -3.), (-3., 3.), (3., 3.), (3., -3.)].map(|(x, y)| Vec3::new(x, y, 1.));
-    let panel = place(
-        &mut rig,
-        quad(
-            corners,
-            [[0.; 2]; 4],
-            Material {
-                emissive: EMISSIVE,
-                ..stone([0.; 3])
-            },
-            Vec::new(),
-        ),
+    let mut emitter = quad(
+        corners,
+        [[0.; 2]; 4],
+        Material {
+            emissive: EMISSIVE,
+            ..stone([0.; 3])
+        },
+        Vec::new(),
     );
+    // The panel is mesh 1 but hardware geometry 0. Its glass cover
+    // transmits GI rays and must never take the panel's emitter identity.
+    let mut cover = emitter.meshes[0].clone();
+    cover.material = 1;
+    for vertex in &mut cover.vertices {
+        vertex.position[2] -= 0.25;
+    }
+    emitter.materials.push(Material {
+        transmission: 1.,
+        ..stone([0.; 3])
+    });
+    emitter.meshes.insert(0, cover);
+    let panel = place(&mut rig, emitter);
     let expected = form_factor(point.as_dvec3(), DVec3::Z, &corners.map(|v| v.as_dvec3()));
     let sample = |rig: &mut Rig, from| {
         for frame in from..from + 160 {
@@ -1323,6 +1354,9 @@ fn overlapping_area_and_sphere_samples_count_a_panel_once() {
             / 16.
     };
     let lit = sample(&mut rig, 0);
+    if hardware {
+        assert_eq!(rig.renderer.ray_tracing_stats().hardware, 2);
+    }
     rig.scene
         .set_instance_material_override(
             &gpu.queue,

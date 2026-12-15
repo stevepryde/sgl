@@ -1,15 +1,10 @@
-//! Ray classes (the architecture's Hardware ray tracing, *Portable
-//! coverage*): what rays see of each model, from the alpha modes of its
-//! meshes that have triangles (a transmissive one is drawn blended), which decides whether a hardware query's
-//! committed hit can judge it, and which of its meshes are masked, whose
-//! BLAS geometries the candidate form builds without `OPAQUE`. The scene
-//! keeps both for each model and recomputes them for a material's users,
-//! through the material's use list, when its alpha mode or whether it is
-//! drawn blended changes, a cost proportional to its users.
+//! Material use lists keep each model's ray coverage and BLAS geometry
+//! order current, including edits that leave the overall class unchanged.
 use super::materials::Materials;
 use super::models::{Model, Models};
-use crate::content::identity::MaterialId;
-use crate::content::material::{AlphaMode, SurfaceMaterial};
+use super::rays::SceneRays;
+use crate::content::identity::ModelId;
+use crate::content::material::AlphaMode;
 use crate::shading::RayQueryForm;
 
 /// What rays see of a model.
@@ -24,8 +19,7 @@ pub(crate) enum RayClass {
     /// BLAS; under the candidate form it has one, whose masked meshes'
     /// geometries are not opaque, so the query's candidate loop judges them.
     Masked,
-    /// Any other: opaque meshes, and blended ones whose hits the predicate
-    /// rejects. Its BLAS holds every mesh.
+    /// Every mesh that stops rays is opaque.
     Opaque,
 }
 
@@ -39,67 +33,77 @@ impl RayClass {
             Self::Opaque => true,
         }
     }
-
-    /// The class of a model whose meshes with triangles have `materials`.
-    pub fn of<'a>(materials: impl Iterator<Item = &'a SurfaceMaterial>) -> Self {
-        let mut class = Self::None;
-        for values in materials.filter(|values| !values.blended()) {
-            if matches!(values.alpha, AlphaMode::Mask { .. }) {
-                return Self::Masked;
-            }
-            class = Self::Opaque;
-        }
-        class
-    }
-
-    /// The class of `model` under `materials`.
-    pub fn of_model(model: &Model, materials: &Materials) -> Self {
-        Self::of(
-            model
-                .meshes
-                .iter()
-                .zip(&model.ray_meshes)
-                .filter(|(_, words)| words.index_count >= 3)
-                .map(|(mesh, _)| {
-                    &materials
-                        .get(mesh.material)
-                        .expect("a mesh's material lives")
-                        .values
-                }),
-        )
-    }
 }
 
-/// Which of `model`'s meshes are masked under `materials`.
-fn masked_meshes(model: &Model, materials: &Materials) -> Vec<bool> {
-    model
-        .meshes
-        .iter()
-        .map(|mesh| {
-            let material = materials
+impl Model {
+    /// Keep original indices even when the first eligible mesh follows a gap.
+    /// Only the hardware path needs the list. Both paths need the model class.
+    pub(super) fn classify(
+        &mut self,
+        materials: &Materials,
+        rays: &SceneRays,
+        queue: &wgpu::Queue,
+    ) {
+        self.ray_class = RayClass::None;
+        self.blas_meshes.clear();
+        let hardware = rays
+            .source()
+            .usage()
+            .contains(wgpu::BufferUsages::BLAS_INPUT);
+        let mut changed = false;
+        for (index, mesh) in self.meshes.iter_mut().enumerate() {
+            let values = &materials
                 .get(mesh.material)
-                .expect("a mesh's material lives");
-            !material.values.blended() && matches!(material.values.alpha, AlphaMode::Mask { .. })
-        })
-        .collect()
-}
+                .expect("a mesh's material lives")
+                .values;
+            let class = if mesh.count < 3 || values.blended() {
+                RayClass::None
+            } else if matches!(values.alpha, AlphaMode::Mask { .. }) {
+                RayClass::Masked
+            } else {
+                RayClass::Opaque
+            };
+            changed |= mesh.ray_class != class;
+            mesh.ray_class = class;
+            if class != RayClass::None {
+                if self.ray_class != RayClass::Masked {
+                    self.ray_class = class;
+                }
+                if hardware {
+                    self.blas_meshes.push(index as u32);
+                }
+            }
+        }
+        if changed {
+            self.blas_revision = super::next_generation();
+            if self.geometry_map() != 0 {
+                rays.write(queue, self.ray.geometry_table, &self.blas_meshes);
+            }
+        }
+    }
 
-/// Sets `model`'s ray class and its masked meshes under `materials`.
-pub(crate) fn classify(model: &mut Model, materials: &Materials) {
-    model.ray_class = RayClass::of_model(model, materials);
-    model.ray_masked = masked_meshes(model, materials);
+    /// A sorted prefix of mesh indices is already in hardware order.
+    pub fn geometry_map(&self) -> u32 {
+        match self.blas_meshes.last() {
+            Some(&last) if last as usize + 1 != self.blas_meshes.len() => self.ray.geometry_table,
+            _ => 0,
+        }
+    }
 }
 
 impl Models {
-    /// Recomputes the ray class and the masked meshes of every model that
-    /// uses `material`, whose alpha mode or population changed.
-    pub fn classify_users(&mut self, material: MaterialId, materials: &Materials) {
-        let users = &materials.get(material).expect("a live material").users;
-        for &id in users.keys() {
-            classify(
-                self.slots.get_mut(id).expect("a material's user lives"),
-                materials,
-            );
+    pub fn classify_users(
+        &mut self,
+        users: &[ModelId],
+        materials: &Materials,
+        rays: &SceneRays,
+        queue: &wgpu::Queue,
+    ) {
+        for &id in users {
+            self.slots
+                .get_mut(id)
+                .expect("a material's user lives")
+                .classify(materials, rays, queue);
         }
     }
 }

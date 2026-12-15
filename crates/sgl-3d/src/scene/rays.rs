@@ -48,6 +48,8 @@ pub(crate) struct RayModel {
     pub mesh_word: u32,
     /// Its BVH root node, zero when it has no triangles.
     pub bvh_root: u32,
+    /// Reserved geometry-to-mesh table, zero without hardware or for a single mesh.
+    pub geometry_table: u32,
 }
 
 /// A model's words in the source: what rays read, its range, and where each
@@ -729,8 +731,20 @@ impl SceneRays {
             RayData::Enabled => VERTEX_WORDS * bvh::NODE_WORDS as u32,
             RayData::Disabled => VERTEX_WORDS,
         };
-        let range = self.allocate_aligned(device, queue, model.len(), align)?;
-        let (ray, meshes) = model.rebase(range.start, materials);
+        // Material edits can introduce gaps in any multi-mesh model. Reserve
+        // the table after its prepared words, keeping all geometry aligned.
+        let table = if materials.len() > 1
+            && self.source.usage().contains(wgpu::BufferUsages::BLAS_INPUT)
+        {
+            materials.len()
+        } else {
+            0
+        };
+        let range = self.allocate_aligned(device, queue, model.len() + table, align)?;
+        let (mut ray, meshes) = model.rebase(range.start, materials);
+        if table != 0 {
+            ray.geometry_table = range.end - table as u32;
+        }
         Ok(RayModelWords { ray, range, meshes })
     }
 

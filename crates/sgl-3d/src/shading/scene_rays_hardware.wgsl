@@ -21,7 +21,7 @@ enable wgpu_ray_query;
 // predicate rejects, and, under the candidate form, every candidate its
 // queries examine. A ray re-traces past every rejected triangle in front
 // of the one it stops at: a back face of a single-sided closed mesh the
-// ray starts inside, a blended mesh of a mixed model, a hidden group's
+// ray starts inside, a hidden group's
 // triangle, a triangle of a material that casts no directional shadow
 // (a directional light's shadow ray), its receiver's own triangle, the
 // interval's open end and,
@@ -77,6 +77,17 @@ fn scene_hardware_exhausted(steps:u32)->bool {
 // accepted (a confirmed candidate). Zero is a miss.
 const SCENE_HARDWARE_COMMITTED:u32=1u;
 const SCENE_HARDWARE_ACCEPTED:u32=2u;
+
+// Compact BLAS geometries keep the mesh's primitive order. Restore the
+// original mesh before confirmation, receiver exclusion and hit decoding.
+fn scene_hardware_triangle(index:u32,geometry:u32,primitive:u32)->vec3<u32> {
+ let table=scene_instances[index].geometry_map;
+ var mesh=geometry;
+ if table!=0u {
+  mesh=scene_source[table+geometry];
+ }
+ return vec3(index,mesh,primitive);
+}
 
 // Whether the shared predicate accepts a candidate or committed hit of a ray
 // leaving `receiver`, accepting `sides`, over its whole interval, whose end

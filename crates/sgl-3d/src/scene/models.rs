@@ -28,6 +28,7 @@ pub(crate) struct Mesh {
     pub indices: GeometryRange,
     pub count: u32,
     pub material: MaterialId,
+    pub ray_class: RayClass,
     pub ranges: MeshRanges,
     pub lods: Vec<MeshLod>,
     /// Every vertex has an authored tangent frame.
@@ -63,8 +64,10 @@ pub(crate) struct Model {
     /// What rays see of it, from its meshes' alpha modes, kept through its
     /// materials' use lists (`Models::classify_users`).
     pub ray_class: RayClass,
-    /// Which of its meshes are masked, kept with `ray_class`.
-    pub ray_masked: Vec<bool>,
+    /// Original mesh indices in BLAS geometry order.
+    pub blas_meshes: Vec<u32>,
+    /// Changes on replacement and when any mesh changes ray class.
+    pub blas_revision: u64,
     /// What deforms it; none when it is rigid.
     pub deformation: Option<ModelDeformation>,
     /// Instances showing it.
@@ -322,6 +325,7 @@ impl Models {
                 indices: placed.indices,
                 count: mesh.indices.len() as u32,
                 material: mesh.material,
+                ray_class: RayClass::None,
                 ranges: mesh.ranges,
                 pairs: mesh.pairs,
                 lods: Vec::new(),
@@ -344,12 +348,13 @@ impl Models {
             ray_range: words.range,
             ray_meshes: words.meshes,
             ray_class: RayClass::None,
-            ray_masked: Vec::new(),
+            blas_meshes: Vec::new(),
+            blas_revision: 0,
             deformation: deformation.map(|(deformation, _)| deformation),
             instances: 0,
             lod_uses: 0,
         };
-        super::ray_class::classify(&mut built, materials);
+        built.classify(materials, rays, queue);
         Ok(built)
     }
 
@@ -510,7 +515,8 @@ impl Scene {
         model.ray = built.ray;
         model.ray_meshes = built.ray_meshes;
         model.ray_class = built.ray_class;
-        model.ray_masked = built.ray_masked;
+        model.blas_meshes = built.blas_meshes;
+        model.blas_revision = built.blas_revision;
         let previous_range = std::mem::replace(&mut model.ray_range, built.ray_range);
         let previous_deformation = std::mem::replace(&mut model.deformation, built.deformation);
         self.models.release(&mut self.materials, id, &previous);

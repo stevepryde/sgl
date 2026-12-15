@@ -3,12 +3,13 @@
 // An instance's entry, at its index, as its object record is
 // (scene::rays::instances): what the record lacks for a ray, the inverse of
 // its pose, which takes a world ray into its model's space, and its model's
-// first mesh record and BVH root (zero when it has no triangles). A hit
-// reads its pose and flags from its object record.
+// first mesh record, BVH root and optional hardware geometry map. A zero
+// map keeps geometry indices unchanged. The object record gives pose and flags.
 struct SceneRayInstance {
  inverse_world:mat4x4<f32>,
  mesh_word:u32,
  bvh_root:u32,
+ geometry_map:u32,
 }
 @group(1) @binding(1) var<storage,read> scene_source:array<u32>;
 @group(1) @binding(2) var<storage,read> scene_instances:array<SceneRayInstance>;

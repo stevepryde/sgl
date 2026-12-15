@@ -136,7 +136,7 @@ impl Instance {
     /// `model` has a masked mesh, the override itself, whose alpha that
     /// mesh's cut-out takes and all of which its material's shader may read.
     pub fn cast_override(&self, model: &Model) -> (bool, Option<MaterialOverride>) {
-        let masked = model.ray_masked.contains(&true);
+        let masked = model.ray_class == super::ray_class::RayClass::Masked;
         (self.fades(), self.material_override.filter(|_| masked))
     }
 

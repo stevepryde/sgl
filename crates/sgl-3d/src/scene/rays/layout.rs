@@ -371,6 +371,6 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
         "world_reflections",
         "SceneRayInstance",
         InstanceEntry,
-        [inverse_world, mesh_word, bvh_root]
+        [inverse_world, mesh_word, bvh_root, geometry_map]
     )]
 }

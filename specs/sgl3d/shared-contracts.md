@@ -818,8 +818,9 @@ source is two-level, as DXR and Vulkan acceleration structures, Bevy's ray-trace
 Wicked Engine's hardware path are (Wald et al. 2003; Meister et al. 2021, §5.3.3). Each
 instance has one entry in the instance list at its identity's index, holding what its object
 record lacks (its model's ray words and its inverse pose), written when what it holds
-changes (its pose, its model or that model's geometry); a deforming instance's is written as
-any other's though only the hardware path reads it, whose predicate and hit decode take its
+changes (its pose, its model, that model's geometry or its hardware mesh mapping).
+The scene writes a deforming instance's entry the same way. Only the hardware
+path reads it, and its predicate and hit decode take its
 positions, normals and tangents through the object record's deformed slot. The list is never
 rebuilt for a frame, and a hit names the index raster names, whose object record holds its
 pose, flags and material override. Two instance BVHs, static and moving, bound the
@@ -854,9 +855,18 @@ TLAS over the same entries. A rigid instance names its model's BLAS and a
 deforming instance names its own. The entry index is the instance's custom
 index and its kind is its mask bit, selected by the ray's cull mask. The same
 predicate judges hardware hits, so both paths share one list and one hit:
-the instance index, mesh (the BLAS's geometry index), triangle (its
-primitive index), distance and barycentrics. A consumer may decode only the geometry
-of an accepted hit. `shading::scene_rays` resolves distance, triangle identity,
+the instance index, original mesh index, triangle (its primitive index),
+distance and barycentrics. Hardware geometries omit blended, transmissive
+and empty meshes. Before testing a candidate or returning a committed
+hit, the hardware query translates its compact geometry index through
+the model's table of original mesh indices. An instance entry uses one
+padding word for the table address, zero for identity order. Reserve one
+word per mesh at the end of a multi-mesh model's range only on a device
+with hardware ray data. Material edits update the table and the next
+traced frame uses the matching BLAS. The portable BVH, receiver exclusion,
+hit decoding and dynamic GI emitters keep the original mesh order.
+A consumer may decode only the geometry of an accepted hit.
+`shading::scene_rays` resolves distance, triangle identity,
 material address and geometric facing once for both partial and full decodes.
 Facing uses the current triangle positions, including deformation, and the
 inverse-transpose of the instance pose to preserve authored sides under mirroring.

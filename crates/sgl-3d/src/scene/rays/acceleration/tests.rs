@@ -220,18 +220,19 @@ fn held(scene: &Scene) -> Vec<(u32, u8)> {
 }
 
 // Plausible defects: a model past the device's BLAS limits, an instance
-// past its TLAS capacity, a mesh's dangling index or a mesh without a whole
-// triangle reaching wgpu (whose validation refuses the frame), the nearest instances left out rather than the farthest, a
+// past its TLAS capacity, a dangling index reaching wgpu, a glass or
+// empty mesh spending a geometry slot, nearest instances left out first, a
 // predicate instance (a masked mesh) or one rays pass through (blended
 // only) given to the TLAS, one not capture-visible counted, or a material's
 // alpha mode edited without its users' ray class following. The oracles
 // are wgpu's validation and the architecture's rules over the test's
-// content, on a device whose limits the test lowered: four primitives a
+// content, on a device limited to one geometry and four primitives a
 // BLAS, two instances a TLAS.
 #[test]
 fn what_the_device_cannot_hold_is_left_out_and_counted() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
         max_blas_primitive_count: 4,
+        max_blas_geometry_count: 1,
         max_tlas_instance_count: 2,
         ..limits
     }) else {
@@ -241,15 +242,19 @@ fn what_the_device_cannot_hold_is_left_out_and_counted() {
     let mut scene = Scene::new(&device, &queue);
     // One triangle and an index past it, which the scene accepts and the
     // BLAS must not take (wgpu refuses a count of indices not a multiple of
-    // three), and a mesh with no whole triangle, whose geometry holds none
-    // and keeps the next mesh's geometry index its own.
+    // three). Neither the empty mesh nor the glass may use the only slot.
     let mut dangling = triangles(Vec3::ZERO, 1);
     dangling.indices.push(0);
     let mut empty = triangles(Vec3::X, 1);
     empty.indices.truncate(2);
-    let small = scene
-        .add_asset(&device, &queue, asset(vec![dangling, empty]))
-        .unwrap();
+    let mut glass = triangles(Vec3::Z, 1);
+    glass.material = 1;
+    let mut mixed = asset(vec![dangling, empty, glass]);
+    mixed.materials.push(crate::asset::Material {
+        transmission: 1.,
+        ..Default::default()
+    });
+    let small = scene.add_asset(&device, &queue, mixed).unwrap();
     // Five triangles: one more than a BLAS holds.
     let large = scene
         .add_asset(&device, &queue, asset(vec![triangles(Vec3::ZERO, 5)]))
@@ -320,6 +325,24 @@ fn what_the_device_cannot_hold_is_left_out_and_counted() {
         ]
     );
     bind_tlas(gpu, &scene);
+    // Both geometries need slots now. Restoring transmission must retry
+    // the previously oversized model even though its class stays opaque.
+    let glass = scene.material(small.materials[1]).unwrap();
+    scene
+        .set_material(
+            &queue,
+            small.materials[1],
+            crate::SurfaceMaterial {
+                transmission: 0.,
+                ..glass
+            },
+        )
+        .unwrap();
+    assert_eq!(build(gpu, &mut scene, eye).hardware, 0);
+    scene
+        .set_material(&queue, small.materials[1], glass)
+        .unwrap();
+    assert_eq!(build(gpu, &mut scene, eye), stats);
     // Masked, the small model's instances are predicate instances: the
     // portable BVHs cover all three and its BLAS is dropped.
     let opaque = scene.material(small.materials[0]).unwrap();

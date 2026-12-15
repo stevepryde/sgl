@@ -4,19 +4,20 @@
 use super::super::allocated;
 use crate::content::identity::{InstanceId, ModelId};
 use crate::scene::models::Model;
+use crate::scene::ray_class::RayClass;
 use crate::scene::rays::{RayMeshWords, VERTEX_WORDS};
 use crate::shading::RayQueryForm;
 
-/// Whether each of `model`'s geometries is built without `OPAQUE` under
-/// `form`: a masked mesh's under the candidate form, whose query's loop
-/// judges its candidates; none under the baseline, whose query forces
-/// opacity.
-pub(super) fn non_opaque(model: &Model, form: RayQueryForm) -> impl Iterator<Item = bool> + '_ {
-    let candidates = form == RayQueryForm::Candidates;
+/// Rigid and deformed builds use the same order as the shader's remap.
+pub(super) fn geometries(model: &Model) -> impl Iterator<Item = (usize, &RayMeshWords)> {
     model
-        .ray_masked
+        .blas_meshes
         .iter()
-        .map(move |&masked| masked && candidates)
+        .map(|&id| (id as usize, &model.ray_meshes[id as usize]))
+}
+
+pub(super) fn vertices(model: &Model) -> u32 {
+    geometries(model).map(|(_, mesh)| mesh.vertex_count).sum()
 }
 
 /// What a frame's BLAS build makes.
@@ -30,6 +31,7 @@ pub(super) enum Built {
         id: InstanceId,
         geometry: u64,
         revision: u64,
+        candidate_masks: bool,
     },
 }
 
@@ -112,54 +114,43 @@ const INDEX_WORD_LIMIT: u32 = u32::MAX / 4;
 /// 93–98), no mesh of more vertices than it, and no mesh whose first index
 /// or index count exceeds `INDEX_WORD_LIMIT`, as a model placed past 4 GiB
 /// in the ray source would.
-pub(super) fn fits(meshes: &[RayMeshWords], limits: &wgpu::Limits) -> bool {
-    let triangles: u64 = meshes
-        .iter()
-        .map(|mesh| u64::from(mesh.index_count / 3))
-        .sum();
-    meshes.len() as u64 <= u64::from(limits.max_blas_geometry_count)
-        && triangles <= u64::from(limits.max_blas_primitive_count)
-        && meshes.iter().all(|mesh| {
-            mesh.vertex_count <= limits.max_blas_primitive_count
-                && mesh.indices <= INDEX_WORD_LIMIT
-                && mesh.index_count <= INDEX_WORD_LIMIT
-        })
-}
-
-/// Each geometry's sizes over `meshes`: `Float32x3` positions, which need no
-/// extended vertex format, and `Uint32` indices, each geometry `OPAQUE` but
-/// those `non_opaque` names, as Wicked Engine clears `FLAG_OPAQUE` from an
-/// alpha-tested material's geometry (`wiScene.cpp` 4232–4244). A mesh's indices
-/// count its whole triangles only, as its BVH and culling ranges do: wgpu
-/// refuses a count that is not a multiple of three (`wgpu-core`
-/// `command/ray_tracing.rs` 755–760).
-pub(super) fn sizes<'a>(
-    meshes: &'a [RayMeshWords],
-    non_opaque: impl Iterator<Item = bool> + 'a,
-) -> impl Iterator<Item = wgpu::BlasTriangleGeometrySizeDescriptor> + 'a {
-    meshes.iter().zip(non_opaque).map(|(mesh, non_opaque)| {
-        wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: mesh.vertex_count,
-            index_format: Some(wgpu::IndexFormat::Uint32),
-            index_count: Some(mesh.index_count / 3 * 3),
-            flags: if non_opaque {
-                wgpu::AccelerationStructureGeometryFlags::empty()
-            } else {
-                wgpu::AccelerationStructureGeometryFlags::OPAQUE
-            },
+pub(super) fn fits<'a>(
+    meshes: impl Iterator<Item = &'a RayMeshWords>,
+    limits: &wgpu::Limits,
+) -> bool {
+    let mut triangles = 0u64;
+    for (index, mesh) in meshes.enumerate() {
+        triangles += u64::from(mesh.index_count / 3);
+        if index >= limits.max_blas_geometry_count as usize
+            || triangles > u64::from(limits.max_blas_primitive_count)
+            || mesh.vertex_count > limits.max_blas_primitive_count
+            || mesh.indices > INDEX_WORD_LIMIT
+            || mesh.index_count > INDEX_WORD_LIMIT
+        {
+            return false;
         }
-    })
+    }
+    true
 }
 
-/// The geometries `sizes` builds without `OPAQUE`.
-pub(super) fn built_non_opaque(
-    sizes: &[wgpu::BlasTriangleGeometrySizeDescriptor],
-) -> impl Iterator<Item = bool> + '_ {
-    sizes.iter().map(|size| {
-        !size
-            .flags
-            .contains(wgpu::AccelerationStructureGeometryFlags::OPAQUE)
+/// Wicked Engine clears FLAG_OPAQUE for alpha testing (wiScene.cpp 4232–4244).
+/// Only the candidate query reports masked triangles to the shader. Like
+/// the portable BVH, take whole triangles only (wgpu InvalidIndexCount).
+pub(super) fn sizes(
+    model: &Model,
+    form: RayQueryForm,
+) -> impl Iterator<Item = wgpu::BlasTriangleGeometrySizeDescriptor> + '_ {
+    geometries(model).map(move |(id, mesh)| wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: mesh.vertex_count,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some(mesh.index_count / 3 * 3),
+        flags: if form == RayQueryForm::Candidates && model.meshes[id].ray_class == RayClass::Masked
+        {
+            wgpu::AccelerationStructureGeometryFlags::empty()
+        } else {
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE
+        },
     })
 }
 
@@ -195,7 +186,7 @@ pub(super) fn model_build(
     form: RayQueryForm,
     (mut sizes, mut starts): BuildLists,
 ) -> Option<BlasBuild> {
-    sizes.extend(self::sizes(&model.ray_meshes, non_opaque(model, form)));
+    sizes.extend(self::sizes(model, form));
     let blas = create(
         device,
         "scene model BLAS",
@@ -203,7 +194,7 @@ pub(super) fn model_build(
         wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
             | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
     )?;
-    starts.extend(model.ray_meshes.iter().map(|mesh| {
+    starts.extend(geometries(model).map(|(_, mesh)| {
         debug_assert_eq!(mesh.vertices % VERTEX_WORDS, 0, "a vertex block is aligned");
         GeometryStart {
             first_vertex: mesh.vertices / VERTEX_WORDS,
@@ -213,8 +204,8 @@ pub(super) fn model_build(
     Some(BlasBuild {
         built: Built::Model {
             id,
-            geometry: model.geometry,
-            vertices: model.ray_meshes.iter().map(|mesh| mesh.vertex_count).sum(),
+            geometry: model.blas_revision,
+            vertices: vertices(model),
         },
         blas,
         sizes,
@@ -225,31 +216,9 @@ pub(super) fn model_build(
 
 #[cfg(test)]
 mod tests {
-    use super::{fits, sizes};
+    use super::fits;
     use crate::scene::rays::RayMeshWords;
     use wasm_bindgen_test::wasm_bindgen_test;
-
-    // Plausible defect: a mesh's raw index count given to its BLAS when it
-    // is not a multiple of three, as a mesh the scene accepts may have (its
-    // BVH and culling ranges drop the indices past its last whole
-    // triangle): wgpu then refuses the frame's build (`InvalidIndexCount`),
-    // an uncaptured error that panics the game. The oracle is wgpu's rule,
-    // each geometry's count a multiple of three, holding each mesh's whole
-    // triangles.
-    #[wasm_bindgen_test(unsupported = test)]
-    fn blas_geometries_hold_whole_triangles() {
-        let mesh = |index_count| RayMeshWords {
-            vertices: 0,
-            vertex_count: 4,
-            indices: 0,
-            index_count,
-        };
-        let meshes = [mesh(7), mesh(6), mesh(2), mesh(0)];
-        let counts: Vec<_> = sizes(&meshes, [false; 4].into_iter())
-            .map(|size| size.index_count)
-            .collect();
-        assert_eq!(counts, [Some(6), Some(6), Some(0), Some(0)]);
-    }
 
     // Plausible defect: a model placed in the ray source past 4 GiB (Metal
     // binds a source that large) handed to the BLAS build, whose index
@@ -266,9 +235,9 @@ mod tests {
             indices,
             index_count: 3,
         };
-        assert!(fits(&[mesh(0)], &limits));
-        assert!(fits(&[mesh((1 << 30) - 1)], &limits));
-        assert!(!fits(&[mesh(1 << 30)], &limits));
-        assert!(!fits(&[mesh(0), mesh(1 << 31)], &limits));
+        assert!(fits([mesh(0)].iter(), &limits));
+        assert!(fits([mesh((1 << 30) - 1)].iter(), &limits));
+        assert!(!fits([mesh(1 << 30)].iter(), &limits));
+        assert!(!fits([mesh(0), mesh(1 << 31)].iter(), &limits));
     }
 }

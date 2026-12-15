@@ -24,6 +24,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod blas;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use blas::MOST_VERTICES_PER_FRAME;
 
 use blas::{BlasBuild, Blases};
 
@@ -265,7 +267,7 @@ impl AccelerationStructures {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         (models, instances): (&Models, &Instances),
-        (entries, eye, form): (usize, Vec3, RayQueryForm),
+        (entries, eye, form): (&mut super::instances::RayInstances, Vec3, RayQueryForm),
     ) -> RayTracingStats {
         let limits = device.limits();
         // The last frame's builds' list, emptied, for this frame's.
@@ -293,6 +295,7 @@ impl AccelerationStructures {
             if !instance.state.capture_visible || model.ray_class == RayClass::None {
                 continue;
             }
+            entries.set_geometry_map(id.index(), model.geometry_map());
             if instance.deformation.is_some() {
                 deforming.push(id);
             } else if model.ray_class.traced(form) {
@@ -313,7 +316,7 @@ impl AccelerationStructures {
         for &id in &traced {
             let instance = instances.slots.get(id).expect("a live instance");
             let model = instance.state.model;
-            let Some(blas) = self.blases.model(models, model, form) else {
+            let Some(blas) = self.blases.model(models, model) else {
                 stats.portable += 1;
                 stats.left_out += u32::from(self.blases.left_out(models, model));
                 continue;
@@ -356,7 +359,7 @@ impl AccelerationStructures {
                     == RayClass::Masked,
             });
         }
-        self.reserve(device, &limits, entries);
+        self.reserve(device, &limits, entries.capacity());
         let kept = keep(
             &mut held,
             self.capacity,

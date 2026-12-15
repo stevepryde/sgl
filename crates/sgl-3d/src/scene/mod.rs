@@ -515,7 +515,7 @@ impl Scene {
             device,
             queue,
             (&self.models, &self.instances),
-            (self.ray_instances.capacity(), eye, form),
+            (&mut self.ray_instances, eye, form),
         ))
     }
 

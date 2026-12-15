@@ -213,6 +213,7 @@ impl PreparedRayModel {
         );
         let ray = RayModel {
             mesh_word: base,
+            geometry_table: 0,
             bvh_root: self.built_bvh.rebased_root(base),
         };
         let meshes = self

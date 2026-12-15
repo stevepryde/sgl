@@ -105,7 +105,8 @@ impl Scene {
         self.planar_reflectors.count(old.planar_reflector, -1);
         self.planar_reflectors.count(values.planar_reflector, 1);
         if blending || std::mem::discriminant(&old.alpha) != std::mem::discriminant(&values.alpha) {
-            self.models.classify_users(id, &self.materials);
+            self.models
+                .classify_users(&users, &self.materials, &self.rays, queue);
             // What rays stop at changed, and so which static instances the
             // portable BVH covers.
             self.ray_instances.rebuild_statics();

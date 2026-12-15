@@ -93,6 +93,13 @@ fn blended() -> Material {
     )
 }
 
+fn glass() -> Material {
+    Material {
+        transmission: 0.75,
+        ..opaque()
+    }
+}
+
 fn masked(double_sided: bool) -> Material {
     material(AlphaMode::Mask { cutoff: 0.5 }, double_sided, 0)
 }
@@ -199,7 +206,7 @@ struct Triangle {
 }
 
 /// Every triangle of `placed` that rays may stop at under the visibility
-/// mask `mask`: none of a blended material, or of a group the mask hides.
+/// mask `mask`: no blending, transmission or hidden groups.
 fn triangles(placed: &[Placed], mask: u32) -> Vec<Triangle> {
     let mut triangles = Vec::new();
     for instance in placed {
@@ -212,6 +219,7 @@ fn triangles(placed: &[Placed], mask: u32) -> Vec<Triangle> {
         for (mesh_id, mesh) in instance.asset.meshes.iter().enumerate() {
             let material = &instance.asset.materials[mesh.material];
             let rule = match material.alpha {
+                _ if material.transmission > 0. => continue,
                 AlphaMode::Blend { .. } => continue,
                 _ if material.visibility_group & mask != material.visibility_group => continue,
                 AlphaMode::Opaque => Rule::Solid {
@@ -777,10 +785,12 @@ fn oracle_scene(gpu: (&wgpu::Device, &wgpu::Queue), scene: &mut Scene) -> Vec<Pl
     add(
         asset(
             vec![
+                solid(Vec3::Y, 2., Vec3::Y, 2),
                 solid(Vec3::ZERO, 2., Vec3::Y, 0),
+                solid(Vec3::new(2.2, 1., 0.), 2., Vec3::Y, 3),
                 square(Vec3::new(2.2, 0., 0.), 2., Vec3::Y, 1, gradient),
             ],
-            vec![opaque(), masked(false)],
+            vec![opaque(), masked(false), blended(), glass()],
         ),
         at(Vec3::new(5., 0.5, 4.)),
         Mobility::Moving,
@@ -990,17 +1000,17 @@ fn hardware_rays_match_the_oracle() {
             let t_max = 2. + (i % 37) as f32 * 0.5;
             (0.05 * (i % 3) as f32, t_max)
         });
-        // The moving rays leave the deforming instance's first triangle,
+        // The moving rays leave the deforming instance's first opaque triangle,
         // the static ones the wall's, and the nearest rays of both kinds
         // either, as a receiver's own triangle: its index plus one and the
         // word of its first index.
-        let receiver = |placed: &Placed| {
-            let indices = scene.models.get(placed.model).unwrap().ray_meshes[0].indices;
+        let receiver = |placed: &Placed, mesh: usize| {
+            let indices = scene.models.get(placed.model).unwrap().ray_meshes[mesh].indices;
             let index = placed.id.index() as u32;
-            ([index + 1, indices], Some((index, 0, 0)))
+            ([index + 1, indices], Some((index, mesh as u32, 0)))
         };
-        let (moving, moving_id) = receiver(placed.last().unwrap());
-        let (wall, wall_id) = receiver(&placed[0]);
+        let (moving, moving_id) = receiver(placed.last().unwrap(), 1);
+        let (wall, wall_id) = receiver(&placed[0], 0);
         let none = ([0; 2], None);
         let batches = [
             (Function::Nearest, AS_RASTER, none, &nearest),
@@ -1074,6 +1084,137 @@ fn hardware_rays_match_the_oracle() {
                 "{form:?} {function:?}: the oracle decided only {decided} of {} rays",
                 rays.len()
             );
+        }
+    }
+}
+
+// A material edit can change BLAS membership without changing the model
+// class, the number of descriptors or the pose. Trace immediately and
+// again after compaction, comparing both stacks to their authored planes.
+#[test]
+fn hardware_rays_match_the_oracle_after_material_edits() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    for form in forms(&device) {
+        let mut scene = Scene::new(&device, &queue);
+        let query = Query::with_path(&device, Some(form));
+        let mut deform = Deform::new(&device);
+        let stack = asset(
+            vec![
+                square(Vec3::Z * 2., 2., Vec3::Z, 0, [0., 1., 1., 0.]),
+                solid(Vec3::ZERO, 2., Vec3::Z, 1),
+                solid(Vec3::Z, 2., Vec3::Z, 2),
+            ],
+            vec![blended(), opaque(), glass()],
+        );
+        let mut placed = [
+            place(
+                gpu,
+                &mut scene,
+                stack.clone(),
+                Mat4::from_translation(-2. * Vec3::X),
+                Mobility::Static,
+                None,
+            ),
+            place(
+                gpu,
+                &mut scene,
+                stack,
+                Mat4::from_translation(2. * Vec3::X),
+                Mobility::Moving,
+                Some(Mat4::IDENTITY),
+            ),
+        ];
+        // Spend the first frame's budget outside the test rays. The rigid
+        // stack starts on the walk and is edited before its first build.
+        let mut large = solid(Vec3::Z * 4., 0.5, Vec3::Z, 0);
+        large.vertices.resize(
+            super::acceleration::MOST_VERTICES_PER_FRAME as usize,
+            large.vertices[0],
+        );
+        test_support::add_static(
+            &device,
+            &queue,
+            &mut scene,
+            asset(vec![large], vec![opaque()]),
+        );
+        let rays = [-2.5, -1.5, 1.5, 2.5].map(|x| [x, 0.125, 5., 0., 0., 0., -1., 10.]);
+        let segments = rays.map(|mut ray| {
+            ray[7] = 4.5;
+            ray
+        });
+        let batches =
+            [(Function::Nearest, &rays), (Function::Visible, &segments)].map(|(function, rays)| {
+                Batch {
+                    function,
+                    sides: BOTH,
+                    receiver: [0; 2],
+                    rays,
+                }
+            });
+        let mut trace = |scene: &mut Scene, placed: &[Placed]| {
+            let hits = frame(
+                gpu,
+                scene,
+                (&query, &mut deform, form),
+                Vec3::Z * 5.,
+                &batches,
+            );
+            let geometry = triangles(placed, 0);
+            for (batch, hits) in batches.iter().zip(&hits) {
+                assert_eq!(
+                    check(
+                        (&geometry, form),
+                        (batch.function, BOTH, None),
+                        batch.rays,
+                        hits
+                    ),
+                    rays.len()
+                );
+            }
+            let acceleration = scene.acceleration_structures().unwrap();
+            // Count the budget-spending quad and the oracle triangles
+            // resident on hardware. A predicate-only fix leaves extra triangles.
+            let held = geometry
+                .iter()
+                .filter(|t| acceleration.holds(t.id.0 as usize))
+                .count();
+            assert_eq!(scene.diagnostic_resources().blas_triangles, held as u64 + 2);
+            acceleration.holds(placed[0].id.index())
+        };
+        assert!(!trace(&mut scene, &placed));
+        let edit = |scene: &mut Scene, placed: &mut [Placed], mesh: usize, material: Material| {
+            for p in placed {
+                let id = scene.drawn_model(p.model).meshes[mesh].material;
+                let mut values = scene.material(id).unwrap();
+                values.alpha = material.alpha;
+                values.transmission = material.transmission;
+                scene.set_material(&queue, id, values).unwrap();
+                p.asset.materials[mesh] = material.clone();
+            }
+        };
+        edit(&mut scene, &mut placed, 0, opaque());
+        assert!(trace(&mut scene, &placed));
+        // Let the rigid build start compaction before changing its mapping.
+        trace(&mut scene, &placed);
+        trace(&mut scene, &placed);
+        edit(&mut scene, &mut placed, 0, blended());
+        edit(&mut scene, &mut placed, 2, opaque());
+        assert!(trace(&mut scene, &placed));
+        edit(&mut scene, &mut placed, 2, glass());
+        assert!(trace(&mut scene, &placed));
+        edit(&mut scene, &mut placed, 0, masked(false));
+        assert_eq!(trace(&mut scene, &placed), form == RayQueryForm::Candidates);
+        let joint = Mat4::from_translation(Vec3::Z * 0.25);
+        scene
+            .set_instance_deformation(&queue, placed[1].id, &[joint], &[])
+            .unwrap();
+        placed[1].joint = Some(joint);
+        edit(&mut scene, &mut placed, 0, blended());
+        for _ in 0..5 {
+            assert!(trace(&mut scene, &placed));
         }
     }
 }
