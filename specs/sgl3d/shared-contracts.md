@@ -843,8 +843,14 @@ TLAS over the same entries, each instance naming its model's BLAS as the entry n
 BVH, with the index as the instance's custom index and its kind as its mask bit, selected by
 the ray's cull mask, and judges a hardware hit by the same predicate, so both paths share
 one list and one hit: the instance index, mesh (the BLAS's geometry index), triangle (its
-primitive index), distance and barycentrics, decoded once from the entry; the hardware's own
-front-face flag is never read, since winding conventions differ by backend. The predicate
+primitive index), distance and barycentrics. A consumer may decode only the geometry
+of an accepted hit. `shading::scene_rays` resolves distance, triangle identity,
+material address and geometric facing once for both partial and full decodes.
+Facing uses the current triangle positions, including deformation, and the
+inverse-transpose of the instance pose to preserve authored sides under mirroring.
+The full decode extends that geometry with the shading frame and interpolated
+attributes. The hardware's own front-face flag is never read, since winding
+conventions differ by backend. The predicate
 takes a found candidate and the ray in the model's space and decides it (the receiver's own
 triangle, visibility group, alpha mode, side from the triangle's object-space winding,
 cut-out texels, the interval and its open end); the triangle solve that finds a candidate

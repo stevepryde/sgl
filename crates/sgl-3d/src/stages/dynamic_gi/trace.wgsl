@@ -244,9 +244,9 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
     }
     break;
    }
-   let hit=scene_decode_hit(raw,probe_pos,direction);
-   let double_sided=(scene_material(hit.material_word).values.flags&MATERIAL_DOUBLE_SIDED)!=0u;
-   if !hit.front_face && !double_sided {
+   // Classification and coplanar escapes need only geometry and sidedness.
+   let hit=scene_hit_geometry(raw,direction);
+   if !hit.front_face && (scene_material_flags(hit.material_word)&MATERIAL_DOUBLE_SIDED)==0u {
     if skips<DDGI_MOST_COPLANAR_SKIPS && hit.distance<=0. {
      skips+=1u;
      trace_ray.origin.w=scene_ray_after(hit.distance);
@@ -257,12 +257,11 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
     break;
    }
    ray.depth=hit.distance;
-   let id3=vec3(hit.instance_id,hit.mesh_id,hit.primitive_id);
    if directed {
     // The normal query already enforces the visibility mask, alpha and sides.
     // A closer blocker or an adjacent triangle cannot contribute this sample.
-    if all(id3==chosen) && (instance_emission_enabled || (hit.instance_flags&OBJECT_STATIC)!=0u) {
-     ray.radiance=(scene_material(hit.material_word).values.emission+object_override_emission(hit.instance_id))*factor;
+    if all(hit.id==chosen) && (instance_emission_enabled || (objects[hit.id.x].flags&OBJECT_STATIC)!=0u) {
+     ray.radiance=(scene_material_emission(hit.material_word)+object_override_emission(hit.id.x))*factor;
     }
     break;
    }
@@ -276,17 +275,18 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    var rng=ddgi_rng_init(light_sample.seed,ddgi_sample_index(entry,0u));
    let random=vec3(ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng),ddgi_rng_next_float(&rng));
    var own_weight=1.;
-   if area>0u && any(scene_material(hit.material_word).values.emission+object_override_emission(hit.instance_id)!=vec3(0.)) {
+   if area>0u && any(scene_material_emission(hit.material_word)+object_override_emission(hit.id.x)!=vec3(0.)) {
     for (var i=0u;i<DDGI_EMITTER_LIMIT;i++) {
      if i>=volume.emitter_info.x { break; }
-     if all(volume.emitters[i].xyz==id3) {
+     if all(volume.emitters[i].xyz==hit.id) {
       ray.kind=-1.;
-      own_weight=ddgi_area_weight(ddgi_triangle(id3),direction,hit.distance*hit.distance,sphere,area).x;
+      own_weight=ddgi_area_weight(ddgi_triangle(hit.id),direction,hit.distance*hit.distance,sphere,area).x;
       break;
      }
     }
    }
-   plan=shade_probe_hit_plan(hit,-direction,random,light_sample.spread,own_weight);
+   let surface=scene_complete_hit(hit,raw.coords.yz,probe_pos,direction);
+   plan=shade_probe_hit_plan(surface,-direction,random,light_sample.spread,own_weight);
    if plan.needs_ray {
     trace_ray=plan.ray;
     any_hit=true;

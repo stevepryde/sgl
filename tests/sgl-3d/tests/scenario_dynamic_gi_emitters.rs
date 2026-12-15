@@ -20,7 +20,7 @@ use scenario::image::{Image, Region};
 use scenario::rig::{Gpu, Rig, gpu};
 use sgl_3d::asset::{self, Asset, CpuMesh, Material, MaterialTexture, Vertex};
 use sgl_3d::diagnostics::{self, DiagnosticTarget};
-use sgl_3d::glam::{DVec3, Vec3};
+use sgl_3d::glam::{DVec3, Mat4, Vec3};
 use sgl_3d::settings::{Antialiasing, DynamicGiQuality};
 use sgl_3d::{DynamicGiVolume, HemisphereLight, InstanceId, InstanceState, Mobility};
 
@@ -1336,4 +1336,33 @@ fn overlapping_area_and_sphere_samples_count_a_panel_once() {
     let dark = sample(&mut rig, 160);
     eprintln!("panel expected {expected}, lit {lit}, excluded {dark}");
     assert!((lit / expected - 1.).abs() < 0.1 && dark < 0.01 * expected);
+
+    // The excluded panel still blocks the left half of a mirrored copy
+    // twice as far away. A directed ray hitting the nearer instance must
+    // contribute nothing, even when its mesh and primitive indices match.
+    let mut copy = InstanceState::new(rig.scene.instance(panel).unwrap().model);
+    copy.pose =
+        Mat4::from_translation(Vec3::new(6., 0., 2.)) * Mat4::from_scale(Vec3::new(-2., 2., 2.));
+    let moving = rig
+        .scene
+        .add_instance(&gpu.device, &gpu.queue, copy, Mobility::Moving)
+        .unwrap();
+    rig.scene
+        .set_instance_material_override(
+            &gpu.queue,
+            moving,
+            Some(sgl_3d::MaterialOverride {
+                emissive: EMISSIVE,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    // The override doubles the radiance of the visible half, x = 6..12.
+    let visible = [(6., -6.), (6., 6.), (12., 6.), (12., -6.)].map(|(x, y)| DVec3::new(x, y, 4.));
+    let expected = 2. * form_factor(point.as_dvec3(), DVec3::Z, &visible);
+    let partial = sample(&mut rig, 320);
+    assert!(
+        (partial / expected - 1.).abs() < 0.1,
+        "partial panel {partial}, expected {expected}"
+    );
 }

@@ -49,13 +49,19 @@ fn scene_v4(at:u32)->vec4<f32> {
 fn scene_normal_layer(at:u32)->NormalLayer {
  return NormalLayer(scene_v2(at+SCENE_NORMAL_LAYER_CYCLES),scene_f32(at+SCENE_NORMAL_LAYER_SCALE),scene_f32(at+SCENE_NORMAL_LAYER_STRENGTH));
 }
+fn scene_material_emission(at:u32)->vec3<f32> {
+ return scene_v3(at+SCENE_MATERIAL_EMISSION);
+}
+fn scene_material_flags(at:u32)->u32 {
+ return scene_source[at+SCENE_MATERIAL_FLAGS];
+}
 fn scene_material_values(at:u32)->Material {
  let layers=at+SCENE_MATERIAL_NORMAL_LAYERS;
  let samplers=at+SCENE_MATERIAL_MAP_SAMPLERS;
- return Material(scene_v4(at+SCENE_MATERIAL_BASE),scene_v3(at+SCENE_MATERIAL_EMISSION),scene_f32(at+SCENE_MATERIAL_ENVIRONMENT_SCALE),
+ return Material(scene_v4(at+SCENE_MATERIAL_BASE),scene_material_emission(at),scene_f32(at+SCENE_MATERIAL_ENVIRONMENT_SCALE),
  scene_f32(at+SCENE_MATERIAL_METALLIC),scene_f32(at+SCENE_MATERIAL_ROUGHNESS),scene_f32(at+SCENE_MATERIAL_COAT),scene_f32(at+SCENE_MATERIAL_COAT_ROUGHNESS),
  scene_f32(at+SCENE_MATERIAL_NORMAL_SCALE),scene_f32(at+SCENE_MATERIAL_BUMP_SCALE),scene_f32(at+SCENE_MATERIAL_ANISOTROPY_STRENGTH),scene_f32(at+SCENE_MATERIAL_ANISOTROPY_ROTATION),
- scene_f32(at+SCENE_MATERIAL_ALPHA_CUTOFF),scene_source[at+SCENE_MATERIAL_VISIBILITY_GROUP],scene_source[at+SCENE_MATERIAL_FLAGS],
+ scene_f32(at+SCENE_MATERIAL_ALPHA_CUTOFF),scene_source[at+SCENE_MATERIAL_VISIBILITY_GROUP],scene_material_flags(at),
  scene_f32(at+SCENE_MATERIAL_OCCLUSION_STRENGTH),scene_v3(at+SCENE_MATERIAL_SPECULAR_F0),scene_f32(at+SCENE_MATERIAL_SPECULAR),
  array<NormalLayer,2>(scene_normal_layer(layers),scene_normal_layer(layers+SCENE_NORMAL_LAYER_WORDS)),
  scene_source[at+SCENE_MATERIAL_MAPS],scene_f32(at+SCENE_MATERIAL_COAT_NORMAL_SCALE),
@@ -485,45 +491,68 @@ struct RawSceneHit {
 }
 // A triangle's vertices, whose tangents a hit interpolates.
 const SCENE_TRIANGLE_VERTICES:u32=3u;
-// The one hit decode of every trace, portable or hardware: the raw hit's
-// instance, mesh and triangle read through its entry, its positions,
-// normals and tangents as the instance shows them (scene_shown_position).
-fn scene_decode_hit(raw:RawSceneHit,origin:vec3<f32>,direction:vec3<f32>)->SceneHit {
- var result:SceneHit;
- if raw.intersection.x==0u {
-  return result;
- }
- let index=raw.intersection.y;
+// Geometry of an accepted hit, portable or hardware. Keep the addresses and
+// positions used for facing so shading can continue without fetching them again.
+struct SceneHitGeometry {
+ id:vec3<u32>, // instance, mesh, primitive
+ distance:f32, material_word:u32, front_face:bool, geometric_normal:vec3<f32>,
+ mesh:u32, triangle:vec3<u32>, vertices:vec3<u32>,
+ positions:array<vec3<f32>,3>, normal_matrix:mat4x4<f32>,
+}
+fn scene_hit_geometry(raw:RawSceneHit,direction:vec3<f32>)->SceneHitGeometry {
+ let id=raw.intersection.yzw;
+ let index=id.x;
  let instance=scene_instances[index];
- let world=objects[index].model;
  let normal_matrix=transpose(instance.inverse_world);
- let mesh=instance.mesh_word+raw.intersection.z*SCENE_MESH_WORDS;
- let triangle=scene_triangle(mesh,raw.intersection.w);
+ let mesh=instance.mesh_word+id.y*SCENE_MESH_WORDS;
+ let triangle=scene_triangle(mesh,id.z);
  let vbase=scene_source[mesh+SCENE_MESH_VERTICES];
  let vertices=vec3(vbase+triangle.x*PACKED_VERTEX_WORDS,vbase+triangle.y*PACKED_VERTEX_WORDS,vbase+triangle.z*PACKED_VERTEX_WORDS);
  let deformed=objects[index].deformed_positions;
  var positions:array<vec3<f32>,3>;
- var frames:array<PackedFrame,3>;
  if deformed!=0u {
-  let normals=objects[index].deformed_normals;
   positions=array<vec3<f32>,3>(scene_deformed_position(deformed,mesh,triangle.x),scene_deformed_position(deformed,mesh,triangle.y),scene_deformed_position(deformed,mesh,triangle.z));
-  frames=array<PackedFrame,3>(scene_deformed_frame(normals,mesh,triangle.x),scene_deformed_frame(normals,mesh,triangle.y),scene_deformed_frame(normals,mesh,triangle.z));
  } else {
   positions=array<vec3<f32>,3>(scene_vertex_position(vertices.x),scene_vertex_position(vertices.y),scene_vertex_position(vertices.z));
+ }
+ let geometric=scene_world_geometric(normal_matrix,positions);
+ return SceneHitGeometry(id,raw.coords.x,scene_source[mesh+SCENE_MESH_MATERIAL_WORD],dot(geometric,direction)<0.,geometric,
+  mesh,triangle,vertices,positions,normal_matrix);
+}
+fn scene_decode_hit(raw:RawSceneHit,origin:vec3<f32>,direction:vec3<f32>)->SceneHit {
+ if raw.intersection.x==0u {
+  return SceneHit();
+ }
+ return scene_complete_hit(scene_hit_geometry(raw,direction),raw.coords.yz,origin,direction);
+}
+fn scene_complete_hit(hit:SceneHitGeometry,barycentrics:vec2<f32>,origin:vec3<f32>,direction:vec3<f32>)->SceneHit {
+ let index=hit.id.x;
+ let world=objects[index].model;
+ let normal_matrix=hit.normal_matrix;
+ let mesh=hit.mesh;
+ let triangle=hit.triangle;
+ let vertices=hit.vertices;
+ let positions=hit.positions;
+ var frames:array<PackedFrame,3>;
+ if objects[index].deformed_positions!=0u {
+  let normals=objects[index].deformed_normals;
+  frames=array<PackedFrame,3>(scene_deformed_frame(normals,mesh,triangle.x),scene_deformed_frame(normals,mesh,triangle.y),scene_deformed_frame(normals,mesh,triangle.z));
+ } else {
   frames=array<PackedFrame,3>(scene_vertex_frame(vertices.x),scene_vertex_frame(vertices.y),scene_vertex_frame(vertices.z));
  }
- let b=vec3(1.-raw.coords.yz.x-raw.coords.yz.y,raw.coords.yz);
+ let b=vec3(1.-barycentrics.x-barycentrics.y,barycentrics);
  let rect=scene_mesh_uv_rect(mesh);
  let uv0=scene_vertex_uv(vertices.x,rect);
  let uv1=scene_vertex_uv(vertices.y,rect);
  let uv2=scene_vertex_uv(vertices.z,rect);
  let n=frames[0].normal*b.x+frames[1].normal*b.y+frames[2].normal*b.z;
+ var result:SceneHit;
  result.hit=true;
- result.distance=raw.coords.x;
+ result.distance=hit.distance;
  // Reconstruct from the ACTUAL offset query origin, never the receiver position.
- result.position=origin+direction*raw.coords.x;
- result.geometric_normal=scene_world_geometric(normal_matrix,positions);
- result.front_face=dot(result.geometric_normal,direction)<0.;
+ result.position=origin+direction*hit.distance;
+ result.geometric_normal=hit.geometric_normal;
+ result.front_face=hit.front_face;
  result.normal=normalize((normal_matrix*vec4(n,0.)).xyz);
  // Match raster: transform and orthogonalize each authored vertex frame before
  // interpolation, then reorthogonalize the interpolated tangent at shading.
@@ -545,10 +574,10 @@ fn scene_decode_hit(raw:RawSceneHit,origin:vec3<f32>,direction:vec3<f32>)->Scene
  result.color=scene_interpolated_color(vertices,b);
  result.instance_id=index;
  result.instance_flags=objects[index].flags;
- result.mesh_id=raw.intersection.z;
- result.primitive_id=raw.intersection.w;
- result.material_word=scene_source[mesh+SCENE_MESH_MATERIAL_WORD];
- result.barycentrics=raw.coords.yz;
+ result.mesh_id=hit.id.y;
+ result.primitive_id=hit.id.z;
+ result.material_word=hit.material_word;
+ result.barycentrics=barycentrics;
  let dp1=(world*vec4(positions[1]-positions[0],0.)).xyz;
  let dp2=(world*vec4(positions[2]-positions[0],0.)).xyz;
  let first=scene_uv_frame(dp1,dp2,uv1-uv0,uv2-uv0);

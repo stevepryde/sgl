@@ -231,8 +231,16 @@ A change in emitted radiance on a registered panel invalidates its light even
 outside the local edit radius. If the sphere batch misses a texel's entire
 front hemisphere, retain its history. The panel batch alone cannot estimate
 the other paths or determine their weighting.
-An area sample contributes only its own emitted light and only if a nearest
-hit returns its selected triangle. Its density in solid angle is distance
+The trace starts with the [shared geometric decode](shared-contracts.md#ray-source)
+for the coplanar escape and back-face rules (D-197). Fixed rays stop at
+classification depth and sidedness. A directed ray contributes only when the
+nearest hit matches the selected instance, mesh and primitive and emission is
+enabled for that instance. It reads only the panel's constant emission and
+the instance's additive override for radiance. Only shaded sphere hits complete
+the surface decode. This leaves the sample sequences, relocation inputs and
+irradiance estimator unchanged.
+
+An area sample's density in solid angle is distance
 squared divided by projected area and the triangle count. Use the
 [balance heuristic](https://www.pbr-book.org/4ed/Monte_Carlo_Integration/Improving_Efficiency)
 between that density and the uniform sphere, including actual sample counts,
@@ -431,8 +439,8 @@ within Wicked's keep distance, scaling the first turn's relocation push by
 `4 / max(ray_count, 16)` so coplanar probes clear `DDGI_KEEP_DISTANCE` in one
 turn without overshooting before settling at `0.01` a turn, and re-seeding
 irradiance and depth estimators whenever an unblended or inactive probe wakes
-(G-5, G-8, #954, #1084). A hit is shaded through
-`shade_ray_hit` for its diffuse
+(G-5, G-8, #954, #1084). A sphere hit that supplies light is shaded through
+`shade_probe_hit_plan` for its diffuse
 radiance alone, as the fourth shadow receiver kind, the probe hit: its
 direct light is one light drawn from the frame's directional lights and
 the volume list's lights the hit takes, each by its share of the

@@ -1593,6 +1593,66 @@ const KEEP: f32 = 0.1 * 1.5 * 2.;
 // face pushes while 0.9 d - 0.01 < KEEP.
 const BACK_FACE_REACH: f32 = (KEEP + 0.01) / 0.9;
 
+// Centre each probe in its own mirrored unit cube, beyond relocation
+// reach. Every ray meets a back face. Check the second turn, when the
+// fixed rays join the sphere rays, before blending can hide a wrong depth.
+#[test]
+fn fixed_and_sphere_rays_store_the_back_face_depth_for_each_side_policy() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let settings = settings(DynamicGiQuality::Low);
+    let input = input(Vec3::ZERO);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    for (double_sided, scale) in [(false, 0.2), (true, 0.9)] {
+        let mut scene = Scene::new(&device, &queue);
+        let mut cube = test_support::cube();
+        cube.materials[0].double_sided = double_sided;
+        let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+        for i in 0..8 {
+            let centre = Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32) * 2.;
+            let mut state = InstanceState::new(model);
+            state.pose = Mat4::from_translation(centre) * Mat4::from_scale(Vec3::new(-1., 1., 1.));
+            scene
+                .add_instance(&device, &queue, state, Mobility::Static)
+                .unwrap();
+        }
+        scene
+            .set_dynamic_gi_volumes(&device, &[PLATE_VOLUME])
+            .unwrap();
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            2,
+        );
+        let gi = renderer.test_dynamic_gi();
+        let traced = gi.test_traced_rays(&device, &queue, 0);
+        let sphere = gi.test_probe_rays(&device, &queue, 0).iter().sum::<u32>();
+        assert!(
+            traced > sphere && sphere > 0,
+            "{traced} rays, {sphere} sphere"
+        );
+        let results = gi.test_volume(0).unwrap().rays.results.texture();
+        let bytes = test_support::read(&device, &queue, results, 16);
+        for ray in bytes.chunks_exact(16).take(traced as usize) {
+            let half = |at: usize| test_support::half(&ray[at..at + 2]);
+            let direction = Vec3::from_array([0, 2, 4].map(half));
+            // The largest component reaches its plane at ±0.5 first.
+            let distance = 0.5 / direction.abs().max_element();
+            let depth = half(6);
+            // Both direction and depth have rounded to half precision.
+            assert!(
+                close(depth, scale * distance, 0.001),
+                "double sided {double_sided}, direction {direction}, distance {distance}, depth {depth}"
+            );
+        }
+    }
+}
+
 /// A black single-sided plate `half` metres to each side of the +X axis
 /// and 2 cm thick, built to be seen from within, so each of its faces is a
 /// back face from outside; the face toward probe 0 of `PLATE_VOLUME` lies
