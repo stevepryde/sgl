@@ -98,10 +98,7 @@ pub(super) struct Plan {
     edit_lights: HashMap<LightId, ((Vec3, f32), Range<usize>)>,
     near_edits: Vec<usize>,
     pub stats: LocalShadowStats,
-    /// The last frame's shadowed lights, in the order it ranked and placed
-    /// them: largest screen coverage first.
-    ranking: Vec<LightId>,
-    /// The places `place_lights` gave them, for `prepare`.
+    /// The lights admitted to a requested atlas, with their face locations.
     placements: Vec<(LightId, LightView, Placement)>,
     /// What planning gathers, kept between frames so that a frame
     /// allocates nothing once it has grown (AR-14).
@@ -115,7 +112,7 @@ struct Scratch {
     shaded: Vec<Shaded>,
     /// The scene's moving casters with their bounds.
     moving: Vec<Moving>,
-    /// The lights to place, largest coverage first (`candidates`).
+    /// Eligible lights in descending coverage order.
     candidates: Vec<(LightId, LightView, f32)>,
     /// One light's: the moving and the shaded static casters its range
     /// reaches, by their index in those lists.
@@ -140,7 +137,6 @@ impl Plan {
             edit_lights: HashMap::new(),
             near_edits: Vec::new(),
             stats: LocalShadowStats::default(),
-            ranking: Vec::new(),
             placements: Vec::new(),
             scratch: Scratch::default(),
         }
@@ -154,10 +150,9 @@ impl Plan {
         }
     }
 
-    /// The last frame's shadowed lights, in the order it ranked and placed
-    /// them: largest screen coverage first.
-    pub fn ranking(&self) -> &[LightId] {
-        &self.ranking
+    /// Eligible camera lights in descending coverage order, before placement.
+    pub fn ranking(&self) -> impl Iterator<Item = LightId> + '_ {
+        self.scratch.candidates.iter().map(|&(id, _, _)| id)
     }
 
     /// The faces this frame draws.
@@ -170,18 +165,11 @@ impl Plan {
         &self.records
     }
 
-    /// Places the shadows of `scene`'s casting lights that reach the view
-    /// of a camera with `view` and `projection`, when `enabled`, in ranking
-    /// order, for the frame `prepare` then plans: each light's place, and
-    /// the ranking (`ranking`), which the ray-traced shadow stage's slots
-    /// follow.
-    pub fn place_lights(&mut self, scene: &Scene, (view, projection): (Mat4, Mat4), enabled: bool) {
+    /// Rank once for both the traced mask and any maps the view needs.
+    pub fn rank_lights(&mut self, scene: &Scene, (view, projection): (Mat4, Mat4), enabled: bool) {
         self.begin(scene);
         self.stats = LocalShadowStats::default();
-        self.ranking.clear();
-        self.placements.clear();
         let volume = ViewVolume::new(projection * view);
-        let mut candidates = std::mem::take(&mut self.scratch.candidates);
         gather_candidates(
             scene,
             enabled,
@@ -189,37 +177,18 @@ impl Plan {
                 if volume.reaches(light) {
                     Some(shadow.coverage(view, projection))
                 } else {
-                    // Reflected hits can see outside this
-                    // camera's frustum. Such a light requested a shadow
-                    // but has no map to certify a clear path.
+                    // A reflected hit may see this light outside the camera.
                     self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
                     None
                 }
             },
-            &mut candidates,
+            &mut self.scratch.candidates,
         );
-        self.allocate(&candidates);
-        for &(id, shadow, _) in &candidates {
-            let Some(placement) = self.allocation.placed(id) else {
-                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
-                self.stats.unshadowed += 1;
-                continue;
-            };
-            self.stats.shadowed += 1;
-            self.ranking.push(id);
-            self.placements.push((id, shadow, placement));
-        }
-        self.scratch.candidates = candidates;
     }
 
-    /// Plans `frame` of `scene` for the lights `place_lights` placed: where
-    /// `draw`, the faces whose content changed and each light's shadow
-    /// record; else, where nothing in the frame reads the atlas, no face and
-    /// no atlas placement in the records, and each light's view as
-    /// the frame saw it, as a light is seen in a frame that draws it, so a
-    /// light that moves while the atlas goes unread still draws everything
-    /// at once when it is read again (S-31). The faces it would have drawn
-    /// keep what the atlas held (S-36).
+    /// Place the ranked lights and plan changed faces only for map readers.
+    /// On a traced-only frame remember light motion (S-31) but commit no
+    /// face, so the next reader compares against actual atlas content (S-36).
     pub fn prepare(
         &mut self,
         drawn: &mut DrawInstances,
@@ -227,14 +196,18 @@ impl Plan {
         frame: ShadowFrame,
         draw: bool,
     ) {
-        let placements = std::mem::take(&mut self.placements);
         if !draw {
-            for &(id, shadow, _) in &placements {
+            self.stats.shadowed = self.scratch.candidates.len();
+            for &(id, shadow, _) in &self.scratch.candidates {
+                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
                 self.cache.shadowed(id, shadow);
             }
-            self.placements = placements;
             return;
         }
+        self.allocate();
+        let placements = std::mem::take(&mut self.placements);
+        self.stats.shadowed = placements.len();
+        self.stats.unshadowed = self.scratch.candidates.len() - placements.len();
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         shaded_statics(scene, frame.time, &mut shaded);
         let shades = scene.materials.shader_casts();
@@ -300,28 +273,15 @@ impl Plan {
         self.scratch.moving = moving;
     }
 
-    /// Both kinds of capture place lights about the probe, including ones
-    /// the camera cannot see. Live captures then call `prepare` to include
-    /// moving casters, while bakes plan only the static layers below.
-    pub fn place_capture(&mut self, scene: &Scene, center: Vec3, enabled: bool) {
+    /// Captures rank about the probe, including lights the camera cannot see.
+    pub fn rank_capture(&mut self, scene: &Scene, center: Vec3, enabled: bool) {
         self.begin(scene);
-        self.placements.clear();
-        let mut candidates = std::mem::take(&mut self.scratch.candidates);
         gather_candidates(
             scene,
             enabled,
             |_, _, shadow| Some(shadow.capture_coverage(center)),
-            &mut candidates,
+            &mut self.scratch.candidates,
         );
-        self.allocate(&candidates);
-        for &(id, shadow, _) in &candidates {
-            if let Some(placement) = self.allocation.placed(id) {
-                self.placements.push((id, shadow, placement));
-            } else {
-                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
-            }
-        }
-        self.scratch.candidates = candidates;
     }
 
     /// Plans a probe capture at `center` of `scene` for `frame`: the static
@@ -337,7 +297,8 @@ impl Plan {
         frame: ShadowFrame,
         enabled: bool,
     ) {
-        self.place_capture(scene, center, enabled);
+        self.rank_capture(scene, center, enabled);
+        self.allocate();
         let placements = std::mem::take(&mut self.placements);
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         shaded_statics(scene, frame.time, &mut shaded);
@@ -357,13 +318,22 @@ impl Plan {
         self.scratch.shaded = shaded;
     }
 
-    fn allocate(&mut self, candidates: &[(LightId, LightView, f32)]) {
+    fn allocate(&mut self) {
+        let candidates = &self.scratch.candidates;
         self.allocation.place(
             candidates
                 .iter()
                 .map(|&(id, shadow, coverage)| (id, coverage, shadow.slots())),
             self.frame,
         );
+        self.placements.clear();
+        for &(id, shadow, _) in candidates {
+            if let Some(placement) = self.allocation.placed(id) {
+                self.placements.push((id, shadow, placement));
+            } else {
+                self.records[id.index()] = LocalShadowRecord::UNAVAILABLE;
+            }
+        }
     }
 
     /// Starts planning a frame or capture of `scene`: no faces drawn yet,
@@ -719,6 +689,13 @@ fn record(shadow: LightView, placement: Placement, layered: bool) -> LocalShadow
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+impl super::Local {
+    pub(in crate::stages::shadows) fn test_allocation(&mut self) -> &mut Atlas {
+        &mut self.plan.allocation
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod dimension_tests {
     use super::*;
 
@@ -745,7 +722,8 @@ mod dimension_tests {
         let mut plan = Plan::new(2048);
         for angle in [0., f32::from_bits(1), 1e-40] {
             scene.set_light(&queue, light, spot(0.4)).unwrap();
-            plan.allocate(&gathered(&scene));
+            plan.scratch.candidates = gathered(&scene);
+            plan.allocate();
             assert!(plan.allocation.holds(light));
             scene.set_light(&queue, light, spot(angle)).unwrap();
             plan.begin(&scene);
@@ -804,7 +782,7 @@ mod moving_tests {
             time: 0.,
             layers: LayerConstants::ALL,
         };
-        plan.place_lights(scene, (Mat4::IDENTITY, Mat4::IDENTITY), true);
+        plan.rank_lights(scene, (Mat4::IDENTITY, Mat4::IDENTITY), true);
         plan.prepare(&mut DrawInstances::default(), scene, frame, true);
         let faces = plan.faces().iter();
         let drawn = faces

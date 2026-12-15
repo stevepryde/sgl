@@ -1,10 +1,9 @@
 //! Which light each slot of the shadow mask holds (the architecture's
 //! Ray-traced shadows). Slot 0 is the directional light with the frame's
-//! cascades; slots 1 to 15 go to the casting local lights the local-light
-//! atlas places, in its ranking, largest screen coverage first. A light
-//! keeps its slot while the atlas places it, as it keeps its atlas slots,
-//! so a slot's history is one light's; a freed slot goes to the
-//! highest-ranked light without one, and its history restarts. Wicked
+//! cascades. Slots 1 to 15 go to eligible local lights by screen coverage,
+//! independently of atlas space. Each light keeps its slot while eligible.
+//! A freed slot goes to the highest-ranked light without one, and its
+//! history restarts. Wicked
 //! Engine's slot is a light's index among the first sixteen of its sorted
 //! entity array (2ff1d9e `screenspaceshadowCS.hlsl` 76–84); SGL3D's lights
 //! have no such order.
@@ -17,8 +16,8 @@ use crate::shading::uniforms::FrameValues;
 
 /// The lights a frame's slots may hold: the directional light with the
 /// frame's cascades, by its index in `FrameInput::directional_lights`, and
-/// the casting local lights the atlas placed, best first. Only lights
-/// above the shadow opacity cutoff take a slot.
+/// eligible camera lights, best first. Only lights above the shadow
+/// opacity cutoff take a slot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SlotLights {
     pub directional: Option<usize>,
@@ -26,16 +25,14 @@ pub(crate) struct SlotLights {
 }
 
 impl SlotLights {
-    /// Becomes the lights of a frame of `scene` seen as `input`, whose
-    /// frame data is `values`, with the local lights the atlas placed
-    /// `ranked`, in the storage it holds, which grows only past the most
-    /// lights a frame has ranked (AR-14).
+    /// Keep the complete camera ranking, including lights beyond the
+    /// slot budget. They may hold slots from the last finished frame.
     pub fn fill(
         &mut self,
         input: &crate::FrameInput,
         values: &FrameValues,
         scene: &crate::Scene,
-        ranked: &[LightId],
+        ranked: impl Iterator<Item = LightId>,
     ) {
         self.directional = crate::view::directional_shadow(input, input.camera.eye)
             .map(|(index, _)| index)
@@ -43,7 +40,7 @@ impl SlotLights {
                 values.frame.directional_lights[index].shadow_opacity > SHADOW_OPACITY_CUTOFF
             });
         self.local.clear();
-        self.local.extend(ranked.iter().copied().filter(|&id| {
+        self.local.extend(ranked.filter(|&id| {
             scene
                 .light(id)
                 .is_ok_and(|light| light.shadow_opacity > SHADOW_OPACITY_CUTOFF)
@@ -69,7 +66,7 @@ pub(crate) struct Slots {
 impl Slots {
     /// This frame's slot table, for the shadowed directional light
     /// `directional` (by its index in `FrameInput::directional_lights`) and
-    /// the local lights the atlas placed, `ranked` best first. A slot
+    /// eligible local lights, `ranked` best first. A slot
     /// whose light changed restarts its history.
     pub fn assign(&mut self, directional: Option<usize>, ranked: &[LightId]) -> ShadowMaskSlots {
         let mut restart = 0;
@@ -77,7 +74,7 @@ impl Slots {
             restart |= 1;
         }
         self.directional = directional;
-        // A light keeps its slot while the atlas places it.
+        // A light keeps its slot while eligible.
         for held in &mut self.local {
             if held.is_some_and(|light| !ranked.contains(&light)) {
                 *held = None;
@@ -135,13 +132,13 @@ mod tests {
     }
 
     // Plausible defects: slots reassigned by rank each frame (a light's
-    // history then mixes lights'), a slot kept for a light the atlas no
-    // longer places, a freed slot given to a lower-ranked light, more
+    // history then mixes lights'), a slot kept for an ineligible
+    // light, a freed slot given to a lower-ranked light, more
     // lights than slots overflowing, the directional light outside slot 0,
     // or restarts missing for a slot whose light changed, or set for one
     // whose light stayed. The oracle is the architecture's rule.
     #[wasm_bindgen_test(unsupported = test)]
-    fn a_light_keeps_its_slot_while_placed_and_a_freed_slot_goes_to_the_best_ranked() {
+    fn a_light_keeps_its_slot_while_eligible_and_a_freed_slot_goes_to_the_best_ranked() {
         let mut slots = Slots::default();
         let [a, b, c, d, e] = [10, 11, 12, 13, 14].map(light);
         let first = slots.assign(Some(1), &[a, b, c]);
@@ -213,12 +210,16 @@ mod tests {
             let expected = (rank < RT_SHADOW_LIGHTS - 1).then_some(rank + 1);
             assert_eq!(slot_of(&table, light), expected, "rank {rank}");
         }
-        // The seventh leaves: the sixteenth, the best without a slot, takes
-        // its slot.
+        // Reranking across the budget keeps the incumbents. Once the
+        // seventh leaves, the new leader takes its slot.
         let mut next = ranked.clone();
-        next.remove(6);
+        next.reverse();
+        let reranked = slots.assign(None, &next);
+        assert_eq!(keys(&reranked), keys(&table));
+        assert_eq!(reranked.restart, 0);
+        next.retain(|&id| id != ranked[6]);
         let table = slots.assign(None, &next);
-        assert_eq!(slot_of(&table, ranked[15]), Some(7));
+        assert_eq!(slot_of(&table, ranked[19]), Some(7));
         assert_eq!(table.restart, 1 << 7);
     }
 }

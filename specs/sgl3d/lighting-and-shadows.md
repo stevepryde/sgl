@@ -56,16 +56,19 @@ decal-adjusted base normal in both inline and separate material passes.
 Unlit materials take no decals.
 ## Shadows
 
-Local lights share one 2D depth atlas. The casting lights
-that reach the camera's view are placed by screen coverage, as Godot's
-quadrant atlas places them. Admission considers the full pass before
-eviction, including lights lower in the ranking. Under pressure, reclaim
+Local lights share one 2D depth atlas per view. Rank eligible casting
+lights that reach the camera by descending screen coverage, breaking
+ties by light index. The traced mask selects from this ranking before
+atlas admission. When a map reader exists, place the same candidates
+in ranking order, as in Godot's quadrant atlas. Admission considers
+the full pass before eviction, including lights lower in the ranking. Under pressure, reclaim
 absent lights' slots without waiting for their grace period. Use a free
 larger slot before repacking genuinely fragmented runs (S-33). When even
 a packed atlas cannot hold a light, count it in `LocalShadowStats::unshadowed`
 and withhold the part of its contribution that requires a visibility
-test. This can dim an open receiver under real overflow, but a missing
-map cannot make light cross an opaque wall. A casting light outside the
+test on map receivers. This can dim an open receiver, but a missing
+map cannot make light cross an opaque wall. Opaque receivers with
+a traced slot still use it. A casting light outside the
 camera frustum also lacks a map for secondary receivers. Withhold the
 same share from reflected ray hits without counting the light as overflow.
 Live probe captures place their own maps by coverage about the probe,
@@ -173,27 +176,25 @@ take a light's slot visibility in place of its map through the one
 shadow-opacity blend ([Lights and shadows](shared-contracts.md)), and the
 maps stay for everything else: the fog, blended surfaces, probe captures,
 ray hits, the lights the mask does not hold, and the fallback. A frame
-draws each map only while something in it reads it
-(`renderer::effective::shadow_maps`, D-132): the cascades unless the mask
-holds the directional light and the frame has no fog, no world-space ray
-hits, no blended surface in the camera's list and no material that passes
-diffuse light through; the local atlas's faces on the same terms, where
-the slots hold every light the atlas places (fifteen at most). A
-frame that leaves the atlas unread still places and ranks its lights,
-which the slots follow, but draws no face and places no shadow in its
-records, and the atlas's cache keeps what the atlas holds (the history
-register's S-36). A planning pass draws both, so their programs are ready
-for a frame that reads them; a probe capture draws its own. Slot 0 is
-the directional light with the frame's cascades; slots 1 to 15 go to the
-casting local lights that reach the camera's view in the local atlas's
-own ranking, subject to the shadow opacity cutoff. The ranking is
-a value the renderer passes from the atlas's plan, so a
-light with a slot is one the atlas places too, and a light keeps its slot
-while it is seen, as it keeps its atlas slots, so the slot's history is
-one light's (the slots therefore hold the longest-seen lights, not
-always the highest-ranked: a stable history is worth more than rank); a
-freed slot goes to the highest-ranked light without one
-and restarts. Wicked's slot is the light's index among the first sixteen
+draws each map only while something reads it
+(`renderer::effective::shadow_maps`, D-132). World-space ray hits,
+blended surfaces in the camera's list and materials that pass diffuse
+light through require maps. Fog requires the local atlas and, if it takes
+the directional light, its cascades. Each eligible light without a slot
+also needs its map. When all eligible lights have slots
+and no other reader needs the atlas, skip placement and drawing, retain
+cached faces (S-36) and record requested maps as unavailable. In this
+case `LocalShadowStats::shadowed` counts the traced lights and there is
+no overflow. When maps are needed the two counts report atlas admission
+and overflow, independently of traced coverage. A planning pass prepares
+both kinds of maps. Probe captures place their own maps.
+
+Slot 0 belongs to the directional light with cascades. Slots 1 to 15 go
+to eligible local lights with shadow opacity above 0.001. Keep each
+light's slot while eligible, even across changes of rank or map availability.
+Fill vacant slots lowest first from the highest-ranked lights without
+slots. A new occupant restarts only its own history (S-6).
+Wicked's slot is the light's index among the first sixteen
 of its sorted entity array (76–84); SGL3D's lights have no such order.
 The trace runs at half resolution (Wicked's `DOWNSAMPLE` 2) in 8×4
 workgroups; each workgroup first gathers a 3D world-space AABB of its

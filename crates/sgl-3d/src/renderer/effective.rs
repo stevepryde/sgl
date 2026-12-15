@@ -86,10 +86,8 @@ pub(super) struct MapReaders {
 /// their light, `MapReaders::fog_cascades`), no world-space ray hits, no
 /// blended surface, no surface that passes diffuse light through. Live probes
 /// draw their own shadows. The cascades are the directional slot's
-/// light's; the atlas's faces are the local lights it places, which the
-/// slots hold while they number no more than the local slots. A light the
-/// atlas places at or below the shadow-opacity cutoff has no slot, and no
-/// receiver reads its map.
+/// light's. Count every eligible local light before atlas placement:
+/// any beyond the slot budget still need a map.
 pub(super) fn shadow_maps(
     effective: Effective,
     traced: bool,

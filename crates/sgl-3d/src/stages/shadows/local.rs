@@ -3,8 +3,9 @@
 //!
 //! Lights that cast a shadow and reach the camera's view are placed in the
 //! atlas by screen coverage (`atlas`, Godot's shadow atlas); lights it has
-//! no room for keep only their unshadowed share. A point light has six cube faces,
-//! laid out as Wicked Engine lays them; a spot light one face, or the cube
+//! no room for keep only their unshadowed share on map receivers.
+//! A point light has six cube faces, laid out as Wicked Engine lays them.
+//! A spot light has one face, or the cube
 //! faces its cone reaches when it is wider than a face (`shape`).
 //!
 //! Each face keeps a static layer in a second atlas of the same layout: its
@@ -66,11 +67,13 @@ use textures::Atlases;
 /// (`View::local_shadow_stats`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LocalShadowStats {
-    /// Lights that cast a shadow, reach the camera's view and have one.
+    /// Lights admitted to the atlas, or all eligible local lights when
+    /// traced shadows cover every reader and placement is skipped.
     pub shadowed: usize,
     /// Lights that cast a shadow and reach the camera's view, but for which
     /// the atlas had no room. Map receivers keep only the part of each
-    /// light exempt from shadows (`1 - shadow_opacity`).
+    /// light exempt from shadows (`1 - shadow_opacity`). A traced slot
+    /// can still shadow the light on opaque camera surfaces.
     pub unshadowed: usize,
     /// Faces whose static layer was drawn.
     pub layers_drawn: usize,
@@ -241,7 +244,7 @@ impl RefreshShadows {
         if !self.borrowers.iter().any(|weak| weak.ptr_eq(&groups)) {
             self.borrowers.push(groups);
         }
-        self.plan.place_capture(scene, center, enabled);
+        self.plan.rank_capture(scene, center, enabled);
         self.plan.prepare(drawn, scene, frame, true);
         if self.atlas.is_none() && !self.plan.faces().is_empty() {
             self.atlas = Some(textures::Atlas::new(
@@ -547,25 +550,19 @@ impl Local {
         self.plan.stats
     }
 
-    /// The last frame's shadowed lights in the atlas's ranking, largest
-    /// screen coverage first: the lights the ray-traced shadow stage gives
-    /// its slots to.
-    pub fn ranking(&self) -> &[crate::content::identity::LightId] {
+    /// Eligible camera lights, best coverage first, including map overflow.
+    pub fn ranking(&self) -> impl Iterator<Item = crate::LightId> + '_ {
         self.plan.ranking()
     }
 
-    /// Places the shadows of `scene`'s casting lights that reach the view of
-    /// a camera with `view` and `projection`, when `enabled`, and ranks
-    /// them (`ranking`), for the frame `prepare` then plans.
+    /// Begin placement by ranking candidates. Defer allocation until the
+    /// renderer knows which shadow maps the frame reads.
     pub fn place(&mut self, scene: &Scene, camera: (Mat4, Mat4), enabled: bool) {
-        self.plan.place_lights(scene, camera, enabled);
+        self.plan.rank_lights(scene, camera, enabled);
     }
 
-    /// Plans the faces whose content changed for `frame` of the lights
-    /// `place` placed, with their draws' instances in `drawn`, where `draw`
-    /// (`ShadowMapDraws::local`): nothing else reads the atlas in a frame
-    /// that does not draw it, which draws no face and places no shadow in
-    /// its records. Uploads the faces' views and the lights' shadow records.
+    /// Place and draw only where `ShadowMapDraws::local` requests maps.
+    /// Upload the planned faces' views and the lights' shadow records.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -576,9 +573,11 @@ impl Local {
         draw: bool,
     ) {
         self.plan.prepare(drawn, scene, frame, draw);
-        self.create_when_placed(device);
-        self.views
-            .upload(device, queue, bindings, &bindings.frame, self.plan.faces());
+        if draw {
+            self.create_when_placed(device);
+            self.views
+                .upload(device, queue, bindings, &bindings.frame, self.plan.faces());
+        }
         let records = self.plan.records();
         if self.written.len() < records.len() {
             // A new buffer holds zeros: every light without a shadow.

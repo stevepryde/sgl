@@ -3137,8 +3137,8 @@ fn narrow_spot(position: Vec3) -> Light {
 // Plausible defects: the atlas's faces skipped while something still reads
 // them (a blended surface, a light the ray-traced slots cannot hold, a
 // surface that passes
-// diffuse light through), or drawn while the slots hold every light the
-// atlas places and nothing else reads it (the cost the skip removes); and a
+// diffuse light through), or placed while the slots hold every eligible
+// light and nothing else reads the atlas (the cost the skip removes); and a
 // cache that records faces it skipped as drawn, or forgets what the atlas
 // still holds, so that the frame that reads the atlas again shows a stale
 // or missing shadow. The oracles: the faces the production encoder drew,
@@ -3166,6 +3166,8 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
     // The rays alone: no face drawn, and no atlas made, with the moving
     // blocker coming into range.
     skips(harness.frame(&mut scene, &input), 1, "rays alone");
+    let atlas = harness.renderer.view.shadows.local.test_allocation();
+    assert!(!atlas.holds(light), "an unread atlas placed the light");
     scene
         .set_instance(&queue, far, at(model, Vec3::new(0., 0., 2.)))
         .unwrap();
@@ -3261,8 +3263,15 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
         &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 1.)],
         "sixteen lights",
     );
+    let mut fading = *scene.light(spots[0]).unwrap();
+    fading.shadow_opacity = 0.001;
+    scene.set_light(&queue, spots[0], fading).unwrap();
+    skips(
+        harness.frame(&mut scene, &input),
+        15,
+        "at the opacity cutoff",
+    );
     scene.remove_light(spots[0]).unwrap();
-    skips(harness.frame(&mut scene, &input), 15, "fifteen lights");
     scene
         .set_instance(&queue, far, at(model, Vec3::new(0., 0., 2.)))
         .unwrap();
@@ -3271,6 +3280,27 @@ fn the_local_atlas_is_drawn_only_while_something_reads_it() {
         15,
         "fifteen lights, moved",
     );
+    // Fog brings back the maps. A moving light must compare against the
+    // previous unread frame, even if it returns to its old atlas position.
+    scene.set_light(&queue, light, point(Vec3::Y, 9.)).unwrap();
+    skips(harness.frame(&mut scene, &input), 15, "unread, light moved");
+    scene
+        .set_light(&queue, light, point(Vec3::ZERO, 9.))
+        .unwrap();
+    let mut foggy = input;
+    foggy.camera.projection = crate::perspective(1., 1., 0.1);
+    foggy.atmosphere = true;
+    foggy.fog.density = 0.05;
+    harness.settings.atmosphere = true;
+    let read = harness.frame(&mut scene, &foggy);
+    assert_eq!(read.faces_drawn, 6, "moving light in fog: {read:?}");
+    harness.expect_seen(
+        light,
+        &[(BEHIND_STATIC, 0.), (BEHIND_MOVING, 0.)],
+        Seen::Fog,
+        "fog",
+    );
+    skips(harness.frame(&mut scene, &input), 15, "fog gone");
     // A material that passes diffuse light through reads the atlas for its
     // other side, wherever it is.
     let mut leaf = asset(vec![plane(Vec3::new(0., 0., 40.), Vec3::X, Vec3::Y)]);

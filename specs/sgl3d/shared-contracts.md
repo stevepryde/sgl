@@ -472,10 +472,12 @@ decals'. A light's shadow record, at the same index in a buffer the shadow stage
 a light's record changes (its copy follows the queued writes, which an abandoned frame does
 not undo), places its faces in the local-light atlas. The record distinguishes
 a light with no shadow requested from an unavailable map. The former has
-full visibility. For overflow or a casting light culled outside the camera,
-map consumers (both surface sides, fog, captures and reflected hits) take
-zero visibility before shadow opacity. Real visibility queries by GI
-rays are independent of map admission. One
+full visibility. A camera surface with a usable traced slot takes its
+visibility before consulting the map record. For an unavailable requested
+map (overflow, a culled light or an unread atlas), a receiver without a
+usable slot takes zero visibility before shadow opacity. This includes the
+transmitted side, fog, captures and reflected hits. GI visibility rays
+also work independently of map admission. One
 sampling function per shadow kind, and one set of filters and receiver bias for every 2D
 shadow map, in `shading::shadow_sampling` : Bevy's Castano '13 kernel, its Jimenez '14
 spiral where temporal antialiasing resolves it, its one hardware 2×2 tap for the camera's

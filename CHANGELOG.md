@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Settings::ray_traced_shadows` keeps local shadows on opaque
+  surfaces when the atlas overflows. No game-code changes are needed.
+
 - `sgl-3d` `WorldSpaceReflections` filters glossy hits by roughness and distance
   instead of always sampling level 0. No game-code changes are needed.
 

@@ -196,10 +196,11 @@ Optional and off by default (`Settings::hardware_ray_tracing = false`). Request
 `graphics_device::ray_tracing_features(&adapter)` with
 `wgpu::ExperimentalFeatures::enabled()` on supported native adapters to trace
 world-space reflections, dynamic GI, and opt-in `Settings::ray_traced_shadows`
-(directional + up to 15 local lights, AMD FidelityFX shadow denoiser) against
-hardware BLAS/TLAS structures (including skinned/morphed instances, and masked
-geometry in hardware on Metal). Without it, reflections and GI trace SGL3D's
-4-wide software QBVH and shadow maps handle all shadows. Query effective state
+(directional + up to 15 local lights independent of atlas space, AMD FidelityFX
+shadow denoiser) against hardware BLAS/TLAS structures (including skinned
+and morphed instances and, on Metal, masked geometry). Without it,
+reflections and GI trace SGL3D's 4-wide software QBVH and shadow maps
+handle all shadows. Query effective state
 with `Renderer::ray_tracing_in_effect`, `ray_tracing_error`, and
 `ray_traced_shadows_in_effect`.
 

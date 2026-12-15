@@ -412,10 +412,12 @@ them through unrefracted. A probe captured on an
   sized and chosen by screen coverage. Under pressure SGL reclaims absent
   lights' slots and compacts the atlas. Any remaining overflow lights retain
   only their unshadowed fraction (one minus shadow opacity) on map receivers.
-  `View::local_shadow_stats` counts these as unshadowed. Each view has its own
-  atlas, placed for its camera and created when it first places a shadow. A closed or unrepresentably
-  narrow spot cone remains valid scene content and releases its shadow slots
-  until its projection is finite. Static casters are
+  On frames that need maps, `View::local_shadow_stats` counts these as
+  unshadowed even if their opaque receivers have traced shadows. When
+  rays cover all readers, it counts the traced lights as shadowed and
+  skips atlas placement. Each view creates its atlas on first placement.
+  A closed or unrepresentably narrow spot cone remains valid scene content
+  and releases its shadow slots until its projection is finite. Static casters are
   cached per face, so a frame redraws a light's shadow only where something
   moved or changed in its range, including where a casting shader's
   parameters change or, for a shader that reads the time, every frame the
@@ -578,18 +580,18 @@ Environment and probe specular always apply. On top of them:
 - **Ray-traced shadows** (opt-in, `Settings::ray_traced_shadows`, which
   needs hardware ray tracing): the camera's opaque surfaces take the
   shadows of the directional light and of up to fifteen casting local
-  lights from rays instead of the maps, soft by the light's size (a point
-  or spot light's `radius`, the directional light's `angular_diameter`),
-  each denoised by AMD's FidelityFX shadow denoiser, in fewer passes at
-  `Settings::ray_traced_shadow_quality` Low, reaching beyond the directional
-  shadow's distance; a material with `casts_directional_shadow` off casts
-  none from the directional light, as under the maps; the fog, blended
-  surfaces and reflections keep the maps, and without hardware ray tracing
-  the maps shadow everything. A frame in which nothing else reads a map
-  draws none: no cascades, and no local shadow faces while the rays hold
-  every shadowed local light. Live probes draw their own maps during refresh. Meshes with
-  levels of detail draw at full
-  detail while they are in effect.
+  lights from rays even when their maps do not fit. Lights keep their slots
+  while eligible. Larger screen coverage takes priority for free slots.
+  Shadows soften with the light's size (a point or spot light's `radius`,
+  the directional light's `angular_diameter`). AMD's FidelityFX shadow
+  denoiser filters each light, with fewer passes at
+  `Settings::ray_traced_shadow_quality` Low. Traced directional shadows
+  reach beyond the cascades' distance and respect `casts_directional_shadow`.
+  Fog, blended surfaces, diffuse transmission and reflections keep the
+  maps. Without hardware ray tracing the maps shadow everything. The
+  camera skips maps it doesn't need. Live probes draw their own maps
+  during refresh. Meshes with levels of detail draw at full detail while
+  ray-traced shadows are in effect.
   `Renderer::ray_traced_shadows_in_effect` reports it.
   [Hardware ray tracing](../README.md#hardware-ray-tracing).
 - **Contact shadows** (opt-in, `Settings::contact_shadows`: `Short`,

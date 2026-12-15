@@ -440,7 +440,7 @@ fn a_normal_facing_away_from_the_view_widens_the_depth_tolerance_to_a_tenth_and_
     }
 }
 
-// Plausible defect: a light that leaves the atlas's ranking for a frame
+// Plausible defect: a light that leaves the camera's ranking for a frame
 // keeping its slot's history when it returns (S-6), which then holds what
 // the slot held while it was away. A light leaves the ranking when its
 // range no longer reaches the view, so no pixel it lights on its return

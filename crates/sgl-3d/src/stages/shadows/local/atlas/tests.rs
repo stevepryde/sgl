@@ -7,6 +7,16 @@ use wasm_bindgen_test::wasm_bindgen_test;
 /// The atlas's size: its slots are 512, 256, 128 and 64 texels.
 const SIZE: u32 = 4096;
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Atlas {
+    /// Force overflow below the traced slot budget without changing face sizes.
+    pub(in crate::stages::shadows) fn limit_to_four_cubes(&mut self) {
+        for quadrant in &mut self.quadrants {
+            quadrant.truncate(6);
+        }
+    }
+}
+
 fn light(index: usize) -> LightId {
     LightId::issue(index, index as u64 + 1)
 }

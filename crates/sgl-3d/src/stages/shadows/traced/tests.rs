@@ -329,9 +329,8 @@ fn advance(
 }
 
 /// Three faint casting lights about `eye`, whose ranges hold the camera so
-/// that they cover the whole view and outrank, in the atlas's ranking, the
-/// lights a test watches, which then take slots 4 and on, in the slot
-/// table's second word and later.
+/// that they cover the whole view and outrank the lights a test watches,
+/// which then take slots 4 and on, in the slot table's second word and later.
 fn decoys(eye: Vec3) -> [Light; 3] {
     [-1., 0., 1.].map(|offset| Light {
         position: eye + Vec3::new(offset, 0.5, 0.),
@@ -1178,23 +1177,18 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     };
     let gpu = (&device, &queue);
     let size = [128, 128];
-    let at = |z: f32, casts_shadow: bool| Light {
+    let at = |z: f32| Light {
         position: Vec3::new(0., 6., z),
         shape: LightShape::Point { radius: 0. },
         intensity: 60.,
         range: 20.,
-        casts_shadow,
+        casts_shadow: true,
         ..Light::default()
     };
     let eye = Vec3::new(0., 9., 3.);
     let [one, two, three] = decoys(eye);
-    let (mut scene, ids) = scene(
-        gpu,
-        6.,
-        &grate(),
-        &[one, two, three, at(-0.3, true), at(0.3, false)],
-    );
-    let [first, second] = [ids[3], ids[4]];
+    let (mut scene, ids) = scene(gpu, 6., &grate(), &[one, two, three, at(-0.3)]);
+    let first = ids[3];
     let camera = camera(eye, Vec3::ZERO, size);
     let settings = settings(true);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
@@ -1214,7 +1208,7 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     }
     // The control: the light moves half a stripe without a restart, and
     // its history shows.
-    scene.set_light(&queue, first, at(0.3, true)).unwrap();
+    scene.set_light(&queue, first, at(0.3)).unwrap();
     let control = frame(&mut renderer, &mut scene, false, &settings);
     let differing = control.differing(
         slot,
@@ -1228,9 +1222,11 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     for _ in 1..TURN {
         frame(&mut renderer, &mut scene, false, &settings);
     }
-    // The other light takes the first's slot: its history restarts.
-    scene.set_light(&queue, first, at(0.3, false)).unwrap();
-    scene.set_light(&queue, second, at(-0.3, true)).unwrap();
+    // Reuse the GPU key for a new light. The denoiser must distinguish
+    // its identity even though the key and slot are unchanged.
+    scene.remove_light(first).unwrap();
+    let second = scene.add_light(&device, &queue, at(-0.3)).unwrap();
+    assert_eq!(first.index(), second.index());
     let changed = frame(&mut renderer, &mut scene, false, &settings);
     assert_eq!(
         changed.slot(second.index() as u32),
@@ -1248,7 +1244,7 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
     );
     // A camera cut restarts every slot, as a renderer with no history has
     // none.
-    scene.set_light(&queue, second, at(0.3, true)).unwrap();
+    scene.set_light(&queue, second, at(0.3)).unwrap();
     let cut = frame(&mut renderer, &mut scene, true, &settings);
     let fresh = {
         let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
@@ -1277,7 +1273,7 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
             .mask
             .is_none()
     );
-    scene.set_light(&queue, second, at(-0.3, true)).unwrap();
+    scene.set_light(&queue, second, at(-0.3)).unwrap();
     let resumed = frame(&mut renderer, &mut scene, false, &settings);
     let differing = resumed.differing(
         slot,
@@ -1289,7 +1285,7 @@ fn a_slot_whose_light_changed_and_a_camera_cut_restart_its_history() {
         "after a frame without the stage, slot {slot} differs from a camera cut at {differing} pixels"
     );
     // So does a resize, which reallocates its targets.
-    scene.set_light(&queue, second, at(0.3, true)).unwrap();
+    scene.set_light(&queue, second, at(0.3)).unwrap();
     renderer.view.resize(&device, [120, 120], 1., &settings);
     let resized = frame(&mut renderer, &mut scene, false, &settings);
     let differing = resized.differing(
@@ -2555,7 +2551,8 @@ fn later_slots_trace_point_lights_on_static_and_moving_receivers() {
         ..Light::default()
     };
     let eye = Vec3::new(0., 10., 8.);
-    let decoys = decoys(eye);
+    let [one, two, three] = decoys(eye);
+    let decoys = [one, two, three, one];
     let lights: Vec<_> = decoys.iter().copied().chain([above, side]).collect();
     let (mut scene, ids) = scene(gpu, 6., &blocks, &lights);
     let size = [256, 192];
@@ -2564,7 +2561,28 @@ fn later_slots_trace_point_lights_on_static_and_moving_receivers() {
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
     let mut input = input(camera, None);
     input.camera_cut = true;
+    // Transmission requests maps even though the floor takes the mask.
+    // Give the four higher-ranked lights all the space in a small atlas.
+    // The watched lights must still cast the same shadows and illuminate
+    // the same open receivers as with room for all six.
+    let mut leaf = quad(1., true);
+    leaf.materials[0].diffuse_transmission = 1.;
+    scene.add_asset(&device, &queue, leaf).unwrap();
+    let reference = render(gpu, &mut renderer, &mut scene, &input, &settings);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    renderer
+        .view
+        .shadows
+        .local
+        .test_allocation()
+        .limit_to_four_cubes();
     let observed = render(gpu, &mut renderer, &mut scene, &input, &settings);
+    assert_eq!(renderer.view.local_shadow_stats().unshadowed, 2);
+    assert!(reference.red.iter().any(|&r| r > 0.05));
+    assert!(
+        observed.red == reference.red,
+        "atlas overflow changed opaque lighting"
+    );
     let [above_slot, side_slot] =
         [0, 1].map(|i| observed.slot(ids[decoys.len() + i].index() as u32));
     assert!(

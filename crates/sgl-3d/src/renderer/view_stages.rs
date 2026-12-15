@@ -222,8 +222,7 @@ pub(super) fn begin_view(
     );
     // The ray-traced shadows run where the frame's rays trace in hardware
     // and its slots hold a light: the directional light with cascades and
-    // the local lights the atlas placed. The frame then draws the shadow
-    // maps something reads.
+    // eligible local lights. Resolve readers before placing any local maps.
     let mut slot_lights = traced_shadows.take_slot_lights();
     slot_lights.fill(input, &values, scene, shadows.local.ranking());
     let narrowed =

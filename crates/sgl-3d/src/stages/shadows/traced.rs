@@ -11,8 +11,7 @@
 //! the opaque stage's lighting pass reads with the slot table at its group
 //! 3. Slot 0
 //! is the directional light with the frame's cascades, slots 1 to 15 the
-//! casting local lights the local-light atlas places, in its ranking
-//! (`slots`).
+//! eligible local lights selected by coverage and history (`slots`).
 //!
 //! Reads: the G-buffer's depth, normals, F0 and motion, the camera's lit
 //! group 0 (its frame's directional lights and the scene's lights), the
@@ -550,7 +549,7 @@ impl TracedShadows {
 
     /// Traces, denoises and upsamples the shadows of the frame's slots: slot
     /// 0 the directional light with the frame's cascades, the others the
-    /// local lights the atlas placed, best first (`lights`). Returns the
+    /// eligible local lights, best first (`lights`). Returns the
     /// mask and slot table for the lighting pass; none where the stage does
     /// not run (`Effective::ray_traced_shadows`), a frame whose rays do not
     /// trace in hardware or whose slots hold no light.

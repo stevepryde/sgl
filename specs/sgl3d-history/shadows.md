@@ -71,21 +71,21 @@ and the uniform-tile resets of moving penumbrae (S-23).
   varying order every frame.
 - **Source.** SGL3D's own; Wicked's slot is a light's index in its sorted entity array.
   Code: `src/stages/shadows/traced/slots.rs` (`Slots::assign`, `SlotLights::fill`).
-- **Guard.** `a_light_keeps_its_slot_while_placed_and_a_freed_slot_goes_to_the_best_ranked`
+- **Guard.** `a_light_keeps_its_slot_while_eligible_and_a_freed_slot_goes_to_the_best_ranked`
   (`src/stages/shadows/traced/slots.rs`).
 - **Status.** Rule.
 
 #### S-6 A local light that leaves the ranking frees its slot and restarts on return
 
-- **Rule.** When a local light held in slots 1 to 15 is absent from the local atlas's ranking for a
+- **Rule.** When a local light held in slots 1 to 15 is absent from the camera's eligible lights for a
   frame, it frees its slot at once; a light without a slot takes the lowest free slot, sets that
   slot's restart bit and its lane starts with a denoiser first frame (S-16).
   A light returning after a frame away is such a light: it takes its own slot again where no lower
   slot is free. A held light leaves the ranking when its range sphere no longer reaches the
   camera's frustum, or by a change of the game's: it stops casting or is turned off, its range falls
-  to the local shadow near plane or its shadow opacity to 0.001. A light also
-  leaves the ranking if higher-ranked lights exhaust the available faces
-  (S-33). In this case the restart discards any stale mask on readmission.
+  to the local shadow near plane or its shadow opacity to 0.001. Changes of rank,
+  atlas overflow (S-33) and skipped placement (S-36) leave its slot intact.
+  A replacement light reusing a scene index is a new occupant.
   A light whose range does not reach the view lights no pixel on
   screen, so every pixel it lights on its return was off screen or hidden the frame before, and its
   slot's history there, whether the slot was left empty or kept tracing it while it was away, is
@@ -103,10 +103,9 @@ and the uniform-tile resets of moving penumbrae (S-23).
   not. Measured by the guard below: with the slot kept for the light, traced or empty while it was
   away, and taken back without a restart, the slot it returned to differed from a camera cut's at
   5552 of 16384 pixels; with the restart, at none. Code: `src/stages/shadows/traced/slots.rs`
-  (`Slots::assign`), `src/stages/shadows/local/plan.rs` (`Plan::prepare`, `candidates`),
-  `src/stages/shadows/local/atlas.rs` (`Atlas::update`).
+  (`Slots::assign`), `src/stages/shadows/local/plan.rs` (`gather_candidates`).
 - **Guard.** `a_light_absent_for_a_frame_returns_to_the_lowest_free_slot_and_restarts_it`,
-  `a_light_keeps_its_slot_while_placed_and_a_freed_slot_goes_to_the_best_ranked`,
+  `a_light_keeps_its_slot_while_eligible_and_a_freed_slot_goes_to_the_best_ranked`,
   `more_lights_than_slots_fill_them_in_rank_order` (`src/stages/shadows/traced/slots.rs`);
   `a_light_that_leaves_the_view_restarts_its_slot_when_it_returns`
   (`src/stages/shadows/traced/tests/history.rs`);
@@ -513,7 +512,8 @@ These rules redraw a cached face exactly; they cost time, not history.
 
 #### S-31 A moved light draws everything and keeps no static layer
 
-- **Rule.** When a light's `LightView` differs at all from the last finished frame's, every face
+- **Rule.** Compare a light's `LightView` with the last finished frame's, even if that
+  frame skipped atlas placement (S-36). If it changed, every requested face
   draws every caster into the frame atlas, no static layer is kept, and its shadow record carries
   `layers` 0. A reflection ray hit reads static layers and gets no local shadow
   from that light. A live specular probe refresh draws both kinds of caster
@@ -554,8 +554,8 @@ These rules redraw a cached face exactly; they cost time, not history.
   in increasing size order before displacing any admitted light. Only
   when no suitable run remains, repack in rank order, reserving room for
   the remaining cubes. Cache validity follows the face held at each slot.
-  Lights beyond capacity leave the ranking (S-6) and maps withhold their
-  shadow-dependent light until readmitted. The same holds for eligible
+  Overflow leaves traced slots intact (S-6). Maps withhold each such light's
+  shadow-dependent contribution until readmission. The same holds for eligible
   lights culled outside the camera when a secondary view borrows its maps.
 - **Raised by.** Screen coverage crossing a power-of-two boundary, rapid
   camera moves, fragmented cube slots and many casting lights.
@@ -568,7 +568,9 @@ These rules redraw a cached face exactly; they cost time, not history.
   `spill_into_a_larger_quadrant_preserves_resident_faces`
   (`src/stages/shadows/local/atlas/tests.rs`), `atlas_overflow_withholds_shadowed_light_and_recovers`,
   `off_camera_shadow_requests_do_not_leak_into_reflected_hits`
-  (`src/stages/shadows/local/tests.rs`) and
+  (`src/stages/shadows/local/tests.rs`),
+  `later_slots_trace_point_lights_on_static_and_moving_receivers`
+  (`src/stages/shadows/traced/tests.rs`) and
   `a_refresh_shadows_its_room_independently_of_the_camera`
   (`src/renderer/probe_capture/refresh/tests.rs`).
 - **Status.** Rule.
@@ -593,15 +595,15 @@ These rules redraw a cached face exactly; they cost time, not history.
 
 #### S-36 A frame that does not read the atlas commits no face
 
-- **Rule.** A frame in which nothing reads the local-light atlas (ray-traced shadows hold every light
-  it places and nothing else reads it: D-132, `renderer::effective::shadow_maps`) places and ranks
-  its lights but plans and draws no face and places no shadow in the records. It commits each placed
-  light's `LightView`, as a frame that drew it does, and no slot, so every slot keeps what the atlas
+- **Rule.** When the mask covers every eligible light and nothing else reads the local atlas
+  (D-132, `renderer::effective::shadow_maps`), rank lights but skip placement, face planning
+  and drawing. Mark requested maps unavailable. Commit each candidate's `LightView`
+  and no face, so every slot keeps what the atlas
   holds and the next frame that reads the atlas redraws each face whose content changed meanwhile
   (S-29, S-30), everything of a light still moving (S-31). Its static edits are examined and their
   slots cleared, as in any frame (S-32).
 - **Raised by.** Ray-traced shadows over an opaque frame with no fog, world-space reflections,
-  blended surface or diffuse-transmitting material, and at most fifteen placed lights.
+  blended surface or diffuse-transmitting material, and at most fifteen eligible lights.
 - **Stays triggered while.** Those hold (cost saved, not history lost).
 - **Source.** SGL3D's own. Code: `src/stages/shadows/local/plan.rs` (`Plan::prepare`).
 - **Guard.** `the_local_atlas_is_drawn_only_while_something_reads_it`
