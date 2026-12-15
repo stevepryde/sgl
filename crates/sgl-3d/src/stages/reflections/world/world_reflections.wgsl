@@ -94,7 +94,8 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
   }
  }
  let hit=scene_decode_hit(raw,p,direction);
- output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),1.);
+ let spread=world_reflection_spread(receiver.roughness);
+ output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),spread),1.);
  output.length=hit.distance;
  return output;
 }

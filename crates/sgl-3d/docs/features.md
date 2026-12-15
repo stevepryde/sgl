@@ -561,7 +561,9 @@ Environment and probe specular always apply. On top of them:
   reach moving objects (`Moving`), or everything (`All`), which shows
   static surfaces as they stand rather than as their probes recorded them,
   resolves escaped full-scene rays directly against the sharp reflection
-  environment, and is meant for hardware ray tracing.
+  environment, and is meant for hardware ray tracing. Glossy hits select
+  material mips from the reflecting surface's roughness and the footprint
+  at the hit. Mirrors (roughness up to 0.05) and cut-out tests use level zero.
 - **Hardware ray tracing** (opt-in): on a device with ray queries and with
   `Settings::hardware_ray_tracing` on, world-space reflections' rays, the
   dynamic GI volume's and ray-traced shadows' trace the scene's

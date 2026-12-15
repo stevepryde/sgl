@@ -2,13 +2,25 @@
 // drawn with, which the resolve divides its reuse by: Wicked Engine's
 // (revision 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see
 // LICENSE-wicked.txt) ReflectionDir_GGX, ImportanceSampleVisibleGGX,
-// GetTangentBasis and SampleDisk from shaders/stochasticSSRHF.hlsli.
+// GetTangentBasis and SampleDisk from shaders/stochasticSSRHF.hlsli,
+// and the roughness spread from shaders/rtreflectionCS.hlsl 68–70.
 // Modified: translated to WGSL; the density is the reflected direction's,
 // where Wicked stores the half vector's (world_reflected_pdf, D-119).
 
 // Bias used on the GGX importance sample when denoising, to remove part of the
 // tail that creates much more noise.
 const WORLD_GGX_IMPORTANCE_SAMPLE_BIAS:f32=0.1;
+const WORLD_MIRROR_ROUGHNESS:f32=.05;
+
+// Wicked adds GGX alpha (perceptual roughness squared) to a pixel cone.
+// Start at zero instead and subtract the mirror threshold's alpha so the
+// footprint opens continuously. At normal incidence the median GGX slope
+// is alpha, so reflection spans about 4 alpha across the central half of
+// the lobe. Filter only one alpha per ray; the sampled directions and
+// denoiser already integrate the lobe.
+fn world_reflection_spread(roughness:f32)->f32 {
+ return max(0.,roughness*roughness-WORLD_MIRROR_ROUGHNESS*WORLD_MIRROR_ROUGHNESS);
+}
 
 // Duff et al. 2017, "Building an Orthonormal Basis, Revisited".
 fn world_tangent_basis(z:vec3<f32>)->mat3x3<f32> {
@@ -75,7 +87,7 @@ fn world_sample_visible_ggx(disk:vec2<f32>,roughness:f32,v:vec3<f32>)->vec4<f32>
 // 1 at or below perceptual roughness 0.05, where the lobe is not sampled.
 fn world_reflection_ggx(v:vec3<f32>,n:vec3<f32>,roughness_in:f32,random:vec2<f32>)->vec4<f32> {
  let roughness=clamp(roughness_in,WORLD_MIN_ROUGHNESS,1.);
- if roughness>.05 {
+ if roughness>WORLD_MIRROR_ROUGHNESS {
   let basis=world_tangent_basis(n);
   let tangent_v=transpose(basis)*v;
   var xi=random;

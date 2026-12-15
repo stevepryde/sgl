@@ -431,8 +431,14 @@ tiles holding a receiver, which cost the classification 0.12–0.14 ms for
 0.02 ms saved; a flag of the tiles holding a ray costs it about 0.01 ms
 and takes the denoise passes from 0.27 ms to 0.006 at 1920×1080 on a
 route that traces no world-space ray ([D-181](../decisions.md)).
-A ray's direction and the density it is drawn with have one owner,
-`world_reflections_lobe.wgsl`: the density is the reflected direction's,
+A ray's direction, density and material cone spread have one owner,
+`world_reflections_lobe.wgsl`. For perceptual roughness r the spread in
+radians is max(0, r² − 0.05²), zero throughout the mirror range. This
+filters detail within each GGX sample while the directions and denoiser
+integrate the lobe. For both reaches and tracing paths, `shade_ray_hit`
+uses the [shared footprint](shared-contracts.md#ray-source) at the hit
+distance. Masked acceptance and escaped sky still sample level 0.
+The density is the reflected direction's,
 capped at binary16's largest value, which the resolve divides the ray's
 BRDF by. The resolve's first tap is the texel's own ray, its others are
 scattered about the texel's centre over a footprint that starts at
@@ -789,9 +795,9 @@ non-mipmapped minification filter selects level 0 by nearest mip
 selection with `lod_max_clamp` 0.25, the Vulkan specification's emulation
 of OpenGL's `NEAREST` and `LINEAR` minification (VkSamplerCreateInfo), so
 a minified sample still takes the minification filter. Ray hits read each
-binding's state from the record and sample level 0, their one level
-([D-45](../decisions.md)), with its magnification filter and wrapping, as a
-sample at an explicit level of detail 0 does. The wrap formula is one
+binding's state from the record. A magnified hit uses the magnification
+filter at level 0. A minified hit uses the minification and mipmap filters
+on the chain for that map's colour or data. The wrap formula is one
 function (`sampler_wrap`) for ray hits and the shader path alike; probe
 captures are raster. Both tiers honour every state. A map the Basic tier
 does not bind is not sampled at all. The packed occlusion map is read
@@ -854,11 +860,12 @@ nothing more. A ray hit decodes its triangle's second
 set, and its position derivatives along it, only where a binding of its
 material samples it (`scene_decode_hit`), and resolves each map with
 `scene_map_uv`, which reads a binding's rows only where its bit is set;
-the any-hit cut-out test resolves the base map alike. The sampled level
-follows the resolved coordinates: the bound sampler's from their
-implicit derivatives, the shader path's from `dpdx` and `dpdy` of the
-same value; ray hits sample level 0 ([D-45](../decisions.md)), and a ray
-hit's bump step is a texel along the bump map's own coordinates. A
+the any-hit cut-out test resolves the base map alike. The bound sampler
+selects the level from implicit derivatives of the resolved coordinates,
+the shader path from `dpdx` and `dpdy` of the same value. A ray hit uses
+the cone width, incidence and area spanned by its transformed UV frame.
+A ray hit's bump step is a texel along
+the bump map's own coordinates. A
 relief texel (normal, bump, clearcoat normal) is taken on the frame of
 the coordinates it was sampled at: raster's derivative frame from the
 resolved coordinates; a ray hit's the dual of its triangle's position

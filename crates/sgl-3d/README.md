@@ -203,6 +203,10 @@ geometry in hardware on Metal). Without it, reflections and GI trace SGL3D's
 with `Renderer::ray_tracing_in_effect`, `ray_tracing_error`, and
 `ray_traced_shadows_in_effect`.
 
+On both paths, glossy world reflections filter material maps by receiver
+roughness, hit distance, incidence and UV scale. Mirrors and masked visibility
+tests sample level 0.
+
 ## Binding tiers
 
 `Renderer::binding_tier` selects `BindingTier::Extended` when the adapter

@@ -767,17 +767,22 @@ buffer.
 
 ## Ray source
 
-Each material, texture and model owns ranges of the ray buffers (its record; its level 0 in
-its image's format: RGBA8 texels, or a block-compressed image's blocks as stored, which a
-ray decodes texel by texel as raster's level 0 decodes them; below level 0 its mip chains,
-one for sRGB colour filtered in linear light and one for linear data, each built by the rule
-of the texture's own (a BC7 image's stored levels serving both), which a hit samples at the
-level of detail its ray's cone gives (`ray_cone`, `ray_map_footprint` ,
-`scene_sample_texture` ; Akenine-Möller et al., Ray Tracing Gems ch. 20, 2019): a dynamic GI
-probe ray spreads by sqrt(4π / its probe's rays), and a world reflection ray, a shadow ray
-and every ray before cones by none, which samples level 0; its vertices, packed ([Vertex
-encoding](shared-contracts.md)), indices and optional portable BVH; a deforming
-model's influences and morph targets), and each deforming instance its joint matrices,
+Each material, texture and model owns ranges of the ray buffers. A material owns
+its record. A texture owns level 0 in its image's format (RGBA8 texels or stored
+blocks decoded texel by texel as in raster) and its mip chains for sRGB colour
+filtered in linear light and for linear data. Both follow the texture's own
+mip rules (a BC7 image's stored levels serve both). A hit samples at the
+level of detail its ray's cone gives (`ray_cone`,
+`ray_map_footprint`, `scene_sample_texture`, Akenine-Möller et al., Ray Tracing
+Gems ch. 20, 2019). A dynamic GI
+probe ray spreads by sqrt(4π / its probe's rays). A world reflection hit takes the
+[receiver lobe's spread](surfaces-and-reflections.md#reflections). Zero width or
+degenerate triangle UVs give level 0. Masked acceptance, including shadow rays,
+always uses level 0.
+
+A model owns its [packed vertices](#vertex-encoding), indices, optional portable
+BVH and, for deforming models, influences and morph targets. Each deforming
+instance owns its joint matrices,
 morph weights and deformed vertices (`shading::deformation`), written when it is added
 or replaced and freed for reuse when it is removed. A model's words arrive prepared
 and addressed from zero ([Prepared

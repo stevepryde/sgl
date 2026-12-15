@@ -3078,3 +3078,91 @@ fn rough_floor_world_reflections_are_unbiased_and_low_variance() {
         "rough floor stationary temporal RMS too high: {temporal_rms:.4}"
     );
 }
+
+// A mirror and an offscreen ceiling 8 m apart. Its map repeats every 8 m
+// after the binding transform (32 texels/m). Red alternates every texel,
+// green every half metre and blue every four metres.
+fn striped_ceiling(device: &wgpu::Device, queue: &wgpu::Queue, roughness: f32) -> MirrorScene {
+    use crate::asset::{Image, MaterialTexture, TextureFilter};
+    let mut scene = Scene::new(device, queue);
+    let mut mirror = floor();
+    mirror.materials[0].roughness = roughness;
+    let (_, mirror) = test_support::add_static(device, queue, &mut scene, mirror);
+    let mut ceiling = plane([-128., 128.], [-128., 128.], 8., 1., 0., 1.);
+    for v in &mut ceiling.meshes[0].vertices {
+        v.uv = [v.position[0] / 256., v.position[2] / 256.];
+    }
+    let mut map = MaterialTexture::new(0);
+    map.transform.scale = [32.; 2];
+    map.sampler.mag_filter = TextureFilter::Nearest;
+    ceiling.materials[0].double_sided = true;
+    ceiling.materials[0].unlit = true;
+    ceiling.materials[0].base_texture = Some(map);
+    ceiling.images = vec![Image::Rgba8(image::RgbaImage::from_fn(256, 256, |x, _| {
+        let stripe = |half: u32| if (x + half / 2) & half == 0 { 255 } else { 0 };
+        image::Rgba([stripe(1), stripe(16), stripe(128), 255])
+    }))];
+    test_support::add_static(device, queue, &mut scene, ceiling);
+    let eye = Vec3::Y * 2.;
+    let input = FrameInput::new(Camera {
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Z),
+        projection: crate::perspective(0.012, 1., 0.1),
+        eye,
+    });
+    MirrorScene {
+        scene,
+        mirror,
+        input,
+    }
+}
+
+#[test]
+fn world_hits_filter_fine_stripes_and_preserve_broad_bands() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut settings = mirror_settings(All);
+    settings.reflection_method = settings::ReflectionMethod::Velvet;
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    // The mirror spans equal black and white. Normal-incidence GGX
+    // integration gives the green and blue means below (integrate the
+    // stripes at x = 8 tan(2 atan(r² sqrt(u/(1-u)))) cos(phi) for uniform
+    // azimuth and u in [0,0.9]). Allow for the finite view and mip filtering.
+    for (roughness, channel, expected) in [(0., 0, 0.5), (0.12, 1, 0.80), (0.3, 2, 0.87)] {
+        let mut frame = striped_ceiling(&device, &queue, roughness);
+        render_mirror(
+            (&device, &queue),
+            &mut renderer,
+            &mut frame,
+            &settings,
+            SIZE,
+        );
+        // Inspect individual rays before spatial or temporal averaging can
+        // hide undersampling. Nearest magnification reads black or white.
+        // Every coarser red mip holds their linear mean within sRGB8 rounding.
+        let (raw, _) = renderer.world_reflections().unwrap().test_radiance();
+        let bytes = test_support::read(&device, &queue, raw.texture(), 8);
+        let mut sum = 0.;
+        for pixel in bytes.chunks_exact(8) {
+            let [fine, medium, broad] = [0, 2, 4].map(|i| test_support::half(&pixel[i..]));
+            sum += [fine, medium, broad][channel];
+            let contrast = (fine - 0.5).abs();
+            if roughness == 0. {
+                assert!(contrast > 0.49, "mirror lost fine stripes: {fine}");
+            } else {
+                assert!(contrast < 0.01, "glossy stripe at {roughness}: {fine}");
+            }
+            if roughness == 0.3 {
+                assert!(
+                    (medium - 0.5).abs() < 0.1,
+                    "metre-period aliasing: {medium}"
+                );
+            }
+        }
+        let mean = sum / (bytes.len() / 8) as f32;
+        assert!(
+            (mean - expected).abs() < 0.05,
+            "roughness {roughness}: mean {mean}, expected {expected}"
+        );
+    }
+}

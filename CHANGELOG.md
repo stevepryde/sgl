@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `WorldSpaceReflections` filters glossy hits by roughness and distance
+  instead of always sampling level 0. No game-code changes are needed.
+
 ## 0.19.0 — 2026-12-12
 
 Move every SGL crate to `0.19.0` together and commit the updated `Cargo.lock`.

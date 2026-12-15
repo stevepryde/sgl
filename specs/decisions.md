@@ -323,7 +323,8 @@ texture, through padded staging rows where a level's row is not 256-byte aligned
 levels. A hit samples at the level of detail its cone's footprint over the binding's UV area
 gives, filtered by the sampler's mipmap filter; `shade_ray_hit` takes the cone's spread,
 sqrt(4π / rays) for a dynamic GI probe ray and 0 for a world reflection ray, which samples
-level 0 exactly as before. (4) Deferred resolve: where a view defers it
+level 0 exactly as before (world reflection spread superseded by D-212).
+(4) Deferred resolve: where a view defers it
 (`Effective::deferred_gi`: dynamic GI in effect, a volume in the scene,
 `DisabledLayers::deferred_gi` clear), a lit opaque fragment that no bake, chart or
 irradiance volume share lights and that is not moving leaves the volumes' sample and the
@@ -1124,3 +1125,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   visibility per cell beneath dynamic GI. A single filtered RGBA16F texel
   replaces six identical faces for this use. Games own propagation. SGL
   samples the same field for moving and static surfaces, even without rays.
+- **D-212 — Filter glossy world reflections at material hits (2026-12-15, #1128).**
+  Supersedes the zero world reflection spread in D-169 (3). Distant texture
+  detail shimmered between GGX samples. Use Wicked Engine 2ff1d9e's squared
+  roughness spread above the mirror range, subtracting the squared mirror
+  threshold to open continuously from zero. Omit the pixel cone to keep
+  mirrors sharp. A full lobe footprint would blur the sampled directions
+  again. Accept the cost of mip filtering for glossy hits. Masked visibility,
+  escaped sky (D-186) and the independent GI cone are unchanged.
