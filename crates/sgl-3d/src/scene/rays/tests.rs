@@ -125,7 +125,7 @@ impl Fixture {
                     [min.min(p), max.max(p)]
                 },
             );
-            let mut prepared = super::prepare_model(&meshes, crate::RayData::Enabled);
+            let mut prepared = super::prepare_model(&meshes, true);
             let placed = rays
                 .place_model(device, queue, &mut prepared, &material_words)
                 .unwrap();

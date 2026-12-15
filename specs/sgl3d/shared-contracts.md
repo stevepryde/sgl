@@ -776,13 +776,17 @@ level of detail its ray's cone gives (`ray_cone`, `ray_map_footprint` ,
 `scene_sample_texture` ; Akenine-Möller et al., Ray Tracing Gems ch. 20, 2019): a dynamic GI
 probe ray spreads by sqrt(4π / its probe's rays), and a world reflection ray, a shadow ray
 and every ray before cones by none, which samples level 0; its vertices, packed ([Vertex
-encoding](shared-contracts.md)), indices and BVH; a deforming model's influences and morph
-targets), and each deforming instance its joint matrices, morph weights and deformed
-vertices (`shading::deformation`), written when it is added or replaced and freed for reuse
-when it is removed. A model's words arrive prepared and addressed from zero ([Prepared
+encoding](shared-contracts.md)), indices and optional portable BVH; a deforming
+model's influences and morph targets), and each deforming instance its joint matrices,
+morph weights and deformed vertices (`shading::deformation`), written when it is added
+or replaced and freed for reuse when it is removed. A model's words arrive prepared
+and addressed from zero ([Prepared
 geometry](scene-content.md)). Placement sets each mesh's material record address and
 rebases its vertex, index, section table and optional shader data and UV1 addresses.
-A section's first index stays mesh-relative. The BVH builder rebases child and escape
+A section's first index stays mesh-relative. A deforming model has no portable
+BVH and its root stays zero after placement. Hardware builds each instance's
+BLAS from its deformed positions and the model's indices, using the same mesh
+records for hit decoding. The BVH builder rebases child and escape
 addresses, and `scene::deformation` rebases the influence and morph target starts. No
 model BVH is built on the thread that places it. Each BVH level is built as Wicked Engine
 builds its acceleration structures, its TLAS to build fast and a static BLAS to trace fast
@@ -839,10 +843,11 @@ entries and both BVHs are in the object records' space, so a ray from the G-buff
 without a transform; a change of that space's origin (#17) is one scene operation that
 rewrites every entry and rebuilds both BVHs, never a static edit per instance nor a rewrite
 per frame. The hardware path ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)) builds its
-TLAS over the same entries, each instance naming its model's BLAS as the entry names its
-BVH, with the index as the instance's custom index and its kind as its mask bit, selected by
-the ray's cull mask, and judges a hardware hit by the same predicate, so both paths share
-one list and one hit: the instance index, mesh (the BLAS's geometry index), triangle (its
+TLAS over the same entries. A rigid instance names its model's BLAS and a
+deforming instance names its own. The entry index is the instance's custom
+index and its kind is its mask bit, selected by the ray's cull mask. The same
+predicate judges hardware hits, so both paths share one list and one hit:
+the instance index, mesh (the BLAS's geometry index), triangle (its
 primitive index), distance and barycentrics. A consumer may decode only the geometry
 of an accepted hit. `shading::scene_rays` resolves distance, triangle identity,
 material address and geometric facing once for both partial and full decodes.

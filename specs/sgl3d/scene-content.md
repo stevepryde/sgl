@@ -271,21 +271,23 @@ that gains or changes its shader, which gives it a new block, writes no
 motion from its parameters in its first frame.
 
 **Prepared geometry.** A model's geometry reaches `add_model` and
-`set_model` prepared, a model at a time, since its BVH's leaves name a mesh
-and a triangle across all its meshes. `PreparedModel::new(meshes)` is a pure step that needs
+`set_model` prepared, a model at a time. `PreparedModel::new(meshes)` needs
 no device and no scene and returns a `Send` value, so the game runs it on
 whichever thread it chooses (S3D-1); SGL3D starts no thread. It does every
 part of building a model that depends only on its meshes: it validates them
 (indices name vertices, positions and both UV sets are finite, each UV set
 spans a finite rectangle, normals are finite and not zero, a deformation
 fits its vertices), records whether each has authored tangent frames,
-builds each mesh's culling hierarchy and local-light caster clusters and
-the model's BVH, and packs the model's ray-source words (its
+builds each mesh's culling hierarchy and local-light caster clusters,
+and packs the model's ray-source words (its
 mesh records, section tables, vertices ([Vertex encoding](shared-contracts.md)),
-indices and BVH, and a deforming model's influences and morph targets) and raster
+indices, and a deforming model's influences and morph targets) and raster
 geometry, addressed from zero, each mesh's vertex block starting at a
 multiple of seven words, since a BLAS addresses its vertices in whole
 28-byte strides ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
+Preparation builds and appends a portable QBVH4 only for a rigid model
+with `RayData::Enabled`. If any mesh deforms, portable rays skip the whole
+model. Its ray-data capability still has to match the scene's.
 `PreparedModel::with_shader_data` prepares alike, each mesh with the data
 its material's shader reads per vertex, four `f32` a vertex, packed beside
 its indices only where it is given ([Vertex encoding](shared-contracts.md));

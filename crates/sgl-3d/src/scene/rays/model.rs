@@ -1,11 +1,10 @@
 //! A model's words in the ray source, prepared without the source
 //! (`prepare_model`): its mesh records, section tables, packed
-//! vertices, indices and BVH, addressed from zero, which
+//! vertices, indices and optional portable BVH, addressed from zero, which
 //! `SceneRays::place_model` places and rebases.
 use super::{RayMeshWords, RayModel, VERTEX_WORDS, bvh, words};
 use crate::asset::Vertex;
 use crate::counters::{BuildStep, step};
-use crate::scene::RayData;
 use crate::scene::mesh_ranges::MeshRanges;
 use crate::shading::packed_vertex::{self, PackedVertex, UvRect};
 use glam::Vec3;
@@ -23,7 +22,7 @@ pub(crate) struct RayMesh<'a> {
 }
 
 /// A model's words prepared without the source (`prepare_model`): its mesh
-/// records, vertices, indices and BVH, addressed from zero, with its mesh
+/// records, vertices, indices and optional BVH, addressed from zero, with its mesh
 /// records' material words still to name.
 pub(crate) struct PreparedRayModel {
     words: Vec<u32>,
@@ -38,13 +37,12 @@ pub(crate) struct PreparedRayModel {
 /// `meshes`' words, addressed from zero, which `SceneRays::place_model`
 /// places: its mesh records and section tables, each mesh's packed
 /// vertices (`shading::packed_vertex`) aligned to `VERTEX_WORDS`, indices,
-/// and optional shader data and second UV stream,
-/// and its BVH. The geometry has already been validated: indices name
+/// optional shader data and second UV stream, then the portable BVH if
+/// requested. The geometry has already been validated: indices name
 /// vertices, positions and UVs are finite and normals are finite and nonzero.
 /// Shared raster/ray geometry stays in one source, as NVIDIA recommends
 /// (Practical Tips for Optimizing Ray Tracing, developer.nvidia.com/blog/?p=58067).
-/// The immutable opt-out omits only the BVH appended after that geometry.
-pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], ray_data: RayData) -> PreparedRayModel {
+pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], build_bvh: bool) -> PreparedRayModel {
     let table_word = meshes.len() * MESH_WORDS;
     let vertex_block = |word: usize| word.next_multiple_of(VERTEX_WORDS as usize);
     let (mut words, mesh_words, len) = step(BuildStep::Pack, || {
@@ -131,20 +129,19 @@ pub(crate) fn prepare_model(meshes: &[RayMesh<'_>], ray_data: RayData) -> Prepar
     debug_assert_eq!(words.len(), len, "a model's geometry fills its words");
     // Align the BVH start to 16 words (64 bytes = one GPU cache line) so every
     // interior node stays inside one cache line once placed at a 16-word base.
-    let (bvh, built) = match ray_data {
-        RayData::Enabled => {
-            words.resize(words.len().next_multiple_of(bvh::NODE_WORDS), 0);
-            let bvh = words.len();
-            let built = step(BuildStep::RayBvh, || bvh::append(meshes, &mut words, 0));
-            (bvh, built)
-        }
-        RayData::Disabled => (
+    let (bvh, built) = if build_bvh {
+        words.resize(words.len().next_multiple_of(bvh::NODE_WORDS), 0);
+        let bvh = words.len();
+        let built = step(BuildStep::RayBvh, || bvh::append(meshes, &mut words, 0));
+        (bvh, built)
+    } else {
+        (
             words.len(),
             bvh::BuiltBvh {
                 root: None,
                 interior_words: 0,
             },
-        ),
+        )
     };
     PreparedRayModel {
         words,
@@ -364,7 +361,7 @@ mod record_tests {
                 shader_data: &[],
             })
             .collect();
-        let mut prepared = prepare_model(&rays, crate::RayData::Enabled);
+        let mut prepared = prepare_model(&rays, true);
         // A model's range starts at a multiple of the stride.
         let (base, materials) = (8_750 * VERTEX_WORDS, [11, 22, 33, 44]);
         rebase_records(

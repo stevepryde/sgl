@@ -99,8 +99,8 @@ impl PreparedModel {
     /// fits its vertices, a mesh
     /// holds at most 65,536 sections of 128 triangles), with each mesh's
     /// culling hierarchy, whose leaves are its sections, and shadow-caster
-    /// clusters, the model's BVH, and its ray-source words (its section
-    /// tables among them) and shadow-caster geometry packed. What needs the
+    /// clusters, a portable BVH for a rigid model, and its ray-source words
+    /// (including section tables) and shadow-caster geometry packed. What needs the
     /// scene or the device (its materials, the device's limits) is checked
     /// when it is added.
     pub fn new(meshes: Vec<ModelMesh>) -> Result<Self, SceneError> {
@@ -203,6 +203,9 @@ impl PreparedModel {
             .collect();
         let deformation = step(BuildStep::Pack, || PreparedDeformation::new(&meshes));
         let deforms = deformation.is_some();
+        // Portable rays skip deforming instances. Hardware traces their
+        // deformed positions with the original mesh records and indices.
+        let build_bvh = options.ray_data == RayData::Enabled && !deforms;
         let bounds = meshes.iter().flat_map(|mesh| &mesh.vertices).fold(
             [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
             |bounds, vertex| {
@@ -232,7 +235,7 @@ impl PreparedModel {
                         .collect()
                 }
             });
-            let rays = rays::prepare_model(&ray_meshes, options.ray_data);
+            let rays = rays::prepare_model(&ray_meshes, build_bvh);
             let clusters = step(BuildStep::Clusters, || {
                 clusters_handle
                     .join()
@@ -242,7 +245,7 @@ impl PreparedModel {
         });
         #[cfg(target_arch = "wasm32")]
         let (rays, clusters_list) = (
-            rays::prepare_model(&ray_meshes, options.ray_data),
+            rays::prepare_model(&ray_meshes, build_bvh),
             meshes
                 .iter()
                 .map(|mesh| {
@@ -300,10 +303,12 @@ mod tests {
     use crate::content::identity::Identity;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    // A raster-only preparation must omit the actual BVH build and words,
-    // while preserving the one shared geometry/custom-data representation.
+    // The same geometry in all three cases. Skinning just the second mesh
+    // must skip the whole tree without losing the shared vertex streams.
     #[wasm_bindgen_test(unsupported = test)]
-    fn disabled_ray_data_skips_bvh_and_preserves_shared_geometry() {
+    fn only_rigid_ray_enabled_models_build_a_portable_bvh() {
+        use crate::deformation::Influence;
+
         let vertices: Vec<_> = (0..768)
             .map(|i| Vertex {
                 position: [
@@ -311,6 +316,7 @@ mod tests {
                     (i % 3 == 1) as u8 as f32,
                     (i % 3 == 2) as u8 as f32,
                 ],
+                uv1: [i as f32, 1.],
                 normal: [0., 0., 1.],
                 ..bytemuck::Zeroable::zeroed()
             })
@@ -322,34 +328,42 @@ mod tests {
             deformation: Default::default(),
         };
         let shader_data = vec![[1., 2., 3., 4.]; mesh.vertices.len()];
-        let enabled =
-            PreparedModel::with_shader_data(vec![mesh.clone()], vec![shader_data.clone()]).unwrap();
-        assert_eq!(enabled.ray_data(), RayData::Enabled);
-        let before = crate::counters::snapshot();
-        let disabled = PreparedModel::with_shader_data_and_options(
-            vec![mesh],
-            vec![shader_data],
-            PreparedModelOptions {
-                ray_data: RayData::Disabled,
-            },
-        )
-        .unwrap();
-        let delta = crate::counters::snapshot().since(&before);
+        let prepare = |second, ray_data| {
+            let before = crate::counters::snapshot();
+            let model = PreparedModel::with_shader_data_and_options(
+                vec![mesh.clone(), second],
+                vec![Vec::new(), shader_data.clone()],
+                PreparedModelOptions { ray_data },
+            )
+            .unwrap();
+            (model, crate::counters::snapshot().since(&before))
+        };
+        let (enabled, delta) = prepare(mesh.clone(), RayData::Enabled);
+        assert_eq!(delta.step(BuildStep::RayBvh).calls, 1);
+        let (disabled, delta) = prepare(mesh.clone(), RayData::Disabled);
         assert_eq!(delta.step(BuildStep::RayBvh).calls, 0);
         assert!(delta.step(BuildStep::Ranges).calls > 0);
         assert!(delta.step(BuildStep::Clusters).calls > 0);
-        assert_eq!(disabled.ray_data(), RayData::Disabled);
-        assert_eq!(
-            &enabled.rays.words()[..disabled.rays.words().len()],
-            disabled.rays.words()
-        );
-        assert!(enabled.rays.words().len() > disabled.rays.words().len() + 1024);
+        assert!(enabled.rays.words().starts_with(disabled.rays.words()));
+        assert!(enabled.rays.words().len() > disabled.rays.words().len());
         assert_eq!(
             enabled.meshes[0].positions.len(),
             disabled.meshes[0].positions.len()
         );
         assert_eq!(enabled.meshes[0].indices, disabled.meshes[0].indices);
         assert!(disabled.meshes[0].clusters.is_some());
+
+        let mut skinned = mesh.clone();
+        skinned.deformation.influences = vec![
+            Influence {
+                joints: [0; 4],
+                weights: [1., 0., 0., 0.],
+            };
+            skinned.vertices.len()
+        ];
+        let (mixed, delta) = prepare(skinned, RayData::Enabled);
+        assert_eq!(delta.step(BuildStep::RayBvh).calls, 0);
+        assert_eq!(mixed.rays.words(), disabled.rays.words());
     }
 
     /// One mesh of triangles at `vertices`, three to a triangle.
