@@ -403,7 +403,7 @@ override fixture_observe:u32=0u;
     let scene_group = scene.scene_group(device);
     scene
         .query
-        .trace(&mut encoder, &scene_group, &bindings, ray_count);
+        .trace(&mut encoder, &scene_group, None, &bindings, ray_count);
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&compute);

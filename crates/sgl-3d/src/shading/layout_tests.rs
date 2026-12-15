@@ -638,6 +638,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
 fn traced_programs(form: Option<super::RayQueryForm>) -> Vec<Program> {
     use naga::ShaderStage::Compute;
     let root = super::ray_trace_root(form);
+    // Exercise native descriptor indexing in the SPIR-V and HLSL writers.
+    let compose = |roots: &[&'static super::Module]| super::compose_trace(roots, form.is_some());
     let world = &crate::stages::reflections::world::TRACE;
     let gi = &crate::stages::dynamic_gi::pipelines::TRACE;
     let query = &crate::scene::rays::QUERY;
@@ -766,6 +768,20 @@ fn hardware_programs_write_for_vulkan_and_dx12() {
     };
     let hlsl = naga::back::hlsl::Options {
         shader_model: naga::back::hlsl::ShaderModel::V6_5,
+        // DX12 supplies the length of an unsized texture binding array
+        // from its bind group layout (wgpu-hal dx12/device.rs).
+        binding_map: [(
+            naga::ResourceBinding {
+                group: 2,
+                binding: super::bind::ray_maps::VIEWS,
+            },
+            naga::back::hlsl::BindTarget {
+                space: 2,
+                binding_array_size: Some(super::bind::ray_maps::MAX_VIEWS),
+                ..Default::default()
+            },
+        )]
+        .into(),
         ..Default::default()
     };
     for (label, source, entry_points) in hardware_programs() {

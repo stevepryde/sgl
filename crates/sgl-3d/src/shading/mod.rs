@@ -58,7 +58,9 @@ mod scene_ray_valid_tests;
 mod scene_rays;
 pub(crate) mod shader;
 pub(crate) mod sky;
-pub(crate) use scene_rays::{RayQueryForm, SCENE_RAYS, SCENE_RAYS_PREDICATE, ray_trace_root};
+pub(crate) use scene_rays::{
+    RayQueryForm, SCENE_RAYS, SCENE_RAYS_PREDICATE, compose_trace, ray_trace_root,
+};
 #[cfg(test)]
 pub(crate) use scene_rays::{SCENE_RAYS_PORTABLE, SCENE_RAYS_QUERY_OPAQUE};
 pub(crate) mod shadow_mask;
@@ -91,6 +93,10 @@ pub(crate) struct Module {
 /// each module once, with every `enable` directive a module declares
 /// hoisted to the program's head, once, where naga alone accepts it.
 pub(crate) fn compose(roots: &[&'static Module]) -> String {
+    compose_with(roots, |module| module.source)
+}
+
+fn compose_with(roots: &[&'static Module], source: impl Fn(&Module) -> &'static str) -> String {
     fn visit(module: &'static Module, ordered: &mut Vec<&'static Module>) {
         if let Some(seen) = ordered.iter().find(|seen| seen.name == module.name) {
             debug_assert!(
@@ -112,7 +118,7 @@ pub(crate) fn compose(roots: &[&'static Module]) -> String {
     let is_directive = |line: &&str| line.trim_start().starts_with("enable ");
     let mut program = String::new();
     for module in &ordered {
-        for directive in module.source.lines().filter(is_directive) {
+        for directive in source(module).lines().filter(is_directive) {
             if !program.lines().any(|line| line == directive) {
                 program.push_str(directive);
                 program.push('\n');
@@ -123,7 +129,7 @@ pub(crate) fn compose(roots: &[&'static Module]) -> String {
         program.push_str("\n// ---- module ");
         program.push_str(module.name);
         program.push('\n');
-        for line in module.source.lines().filter(|line| !is_directive(line)) {
+        for line in source(module).lines().filter(|line| !is_directive(line)) {
             program.push_str(line);
             program.push('\n');
         }
@@ -647,11 +653,19 @@ pub(crate) static VERTEX_PULL: Module = Module {
 /// point and its own bindings at group 3.
 #[cfg(test)]
 pub(crate) fn lit_compute_library() -> String {
-    compose(&[
-        &BIND_LIT,
-        &SURFACE_RAY,
-        &SHADOW_MASK_NONE,
-        &CONTACT_SHADOW_NONE,
-        &SCENE_RAYS_PORTABLE,
-    ])
+    lit_compute_with_maps(false)
+}
+
+#[cfg(test)]
+pub(crate) fn lit_compute_with_maps(arrays: bool) -> String {
+    compose_trace(
+        &[
+            &BIND_LIT,
+            &SURFACE_RAY,
+            &SHADOW_MASK_NONE,
+            &CONTACT_SHADOW_NONE,
+            &SCENE_RAYS_PORTABLE,
+        ],
+        arrays,
+    )
 }

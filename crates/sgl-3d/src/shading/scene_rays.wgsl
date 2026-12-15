@@ -217,12 +217,15 @@ fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,footprin
   return vec4(1.);
  }
  let size=scene_image_size(image_word);
- let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
- let first=image_word+SCENE_IMAGE_TEXELS;
  var lod=0.;
  if footprint>0. {
   lod=.5*log2(footprint*f32(size.x)*f32(size.y));
  }
+ return scene_sample_image(image_word,uv,state,srgb,size,lod);
+}
+fn scene_sample_software(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,size:vec2<u32>,lod:f32)->vec4<f32> {
+ let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
+ let first=image_word+SCENE_IMAGE_TEXELS;
  var linear=(state&SAMPLER_MAG_LINEAR)!=0u;
  var upper_texels=first;
  var upper_size=size;

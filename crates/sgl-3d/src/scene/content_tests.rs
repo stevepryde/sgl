@@ -278,7 +278,8 @@ fn ray_dispatch(
 // the masked plane only on its opaque half.
 #[test]
 fn rays_pass_through_cut_out_texels_and_blended_surfaces() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
         return;
     };
     let mut scene = Scene::new(&device, &queue);

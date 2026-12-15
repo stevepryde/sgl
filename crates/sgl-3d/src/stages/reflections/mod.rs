@@ -439,6 +439,7 @@ impl Reflections {
                 (ctx.device, ctx.compiler),
                 ctx.queue,
                 [ctx.bindings.ray_hit_lit(), &ctx.scene.scene_group],
+                ctx.scene.materials.ray_maps(),
                 LitConstants::of(ctx.scene),
                 ctx.hardware_rays,
                 reach,

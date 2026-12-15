@@ -153,7 +153,8 @@ fn portable_tree_and_geometry_fit_independent_binding_limits() {
 // not only skip dispatch. Raster geometry and candidate records still exist.
 #[test]
 fn disabled_scene_omits_image_bvh_and_instance_source_allocation() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
         return;
     };
     let mut enabled = scene(&device, &queue, RayData::Enabled);

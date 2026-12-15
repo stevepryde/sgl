@@ -772,7 +772,8 @@ area mean of its own level above, the CPU's to the nearest code and the
 stage's within one 8-bit step, the device's rounding; built whole, the
 two chains drift apart by that rounding, a few steps at most
 ([D-78](../decisions.md)).
-Rays and the decal atlas read an image's first level from the CPU image.
+Native ray views share raster mip chains; only software ray sampling copies
+levels into the ray source. Decals still read the first level from the CPU image.
 The environment's panorama, which the backdrop samples at its first level
 alone, has one level. Both binding tiers build chains alike; the stage
 binds four sampled textures to its own fragment stage, within S3D-1's
@@ -813,7 +814,8 @@ a minified sample still takes the minification filter. Ray hits read each
 binding's state from the record. A magnified hit uses the magnification
 filter at level 0. A minified hit uses the minification and mipmap filters
 on the chain for that map's colour or data. The wrap formula is one
-function (`sampler_wrap`) for ray hits and the shader path alike; probe
+function (`sampler_wrap`) for software ray hits and the shader path alike;
+native ray views use the matching hardware address modes, and probe
 captures are raster. Both tiers honour every state. A map the Basic tier
 does not bind is not sampled at all. The packed occlusion map is read
 from the metallic-roughness binding's sample only where its slot is that
@@ -1135,5 +1137,4 @@ cascades with the local-light atlas as Wicked Engine does, at the atlas's
 resolution, dropping emission maps or blended surfaces' screen-space reflections
 on `Basic`, repacking a material's
 images at load, which costs time and memory and needs matching sizes
-and UVs; and bindless binding arrays, a native specialisation of their
-own that nothing needs yet.
+and UVs; and bindless binding arrays, which only native ray passes use.

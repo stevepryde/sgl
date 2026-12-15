@@ -563,6 +563,7 @@ impl WorldReflections {
         (device, compiler): (&wgpu::Device, &Compiler),
         queue: &wgpu::Queue,
         [lit, scene]: [&wgpu::BindGroup; 2],
+        maps: Option<&wgpu::BindGroup>,
         lit_constants: LitConstants,
         hardware: Option<HardwareRays<'_>>,
         reach: WorldSpaceReflections,
@@ -680,6 +681,9 @@ impl WorldReflections {
             );
             pass.set_bind_group(0, lit, &[]);
             pass.set_bind_group(1, scene, &[]);
+            if let Some(maps) = maps {
+                pass.set_bind_group(2, maps, &[]);
+            }
             pass.set_bind_group(3, trace_group, &[]);
             pass.dispatch_workgroups_indirect(&t.lists.count, classify::GROUPS_OFFSET);
         }

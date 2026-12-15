@@ -46,6 +46,64 @@ pub(crate) mod group1 {
 pub(crate) mod group2;
 pub(crate) use group2::{BindingTier, material};
 
+/// Native group 2 of the tracing passes. wgpu charges samplers against
+/// both array limits. Reserve one colour/data pair per registry slot and
+/// cap the padded table at 4096 descriptors even on million-entry heaps.
+pub(crate) mod ray_maps {
+    pub const FEATURES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+        .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+    pub const VIEWS: u32 = 0;
+    pub const SAMPLERS: u32 = 1;
+    pub const SAMPLER_COUNT: u32 = 2 * 3 * 3;
+    pub const MAX_VIEWS: u32 = 4096;
+
+    pub fn capacity(features: wgpu::Features, limits: &wgpu::Limits) -> u32 {
+        if cfg!(target_arch = "wasm32")
+            || !features.contains(FEATURES)
+            || limits.max_binding_array_sampler_elements_per_shader_stage < SAMPLER_COUNT
+        {
+            return 0;
+        }
+        limits
+            .max_binding_array_elements_per_shader_stage
+            .saturating_sub(SAMPLER_COUNT)
+            .min(MAX_VIEWS)
+            / 2
+    }
+
+    pub fn layout(device: &wgpu::Device) -> Option<wgpu::BindGroupLayout> {
+        let slots = capacity(device.features(), &device.limits());
+        (slots != 0).then(|| {
+            let entry = |binding, ty, count| wgpu::BindGroupLayoutEntry {
+                binding,
+                ty,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                count: std::num::NonZeroU32::new(count),
+            };
+            super::layout(
+                device,
+                "ray material maps",
+                &[
+                    entry(
+                        VIEWS,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        slots * 2,
+                    ),
+                    entry(
+                        SAMPLERS,
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        SAMPLER_COUNT,
+                    ),
+                ],
+            )
+        })
+    }
+}
+
 /// The scene's TLAS, which each tracing pass binds in its own group 3, as
 /// scene_rays_hardware.wgsl declares it.
 pub(crate) mod hardware {

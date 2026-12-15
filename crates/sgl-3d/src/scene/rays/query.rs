@@ -57,28 +57,34 @@ pub(crate) struct SceneRayBindings {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Query {
-    /// The portable path's dispatch.
+    /// The portable path's dispatch for fixtures with software image records.
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_path(device, None)
+        Self::build(device, None, false, None)
     }
 
     /// The portable path's dispatch, counting the nodes its rays' walks
     /// visit (`ray_observation_enabled`), which `Function::NearestVisits`
     /// reports.
     pub fn observing(device: &wgpu::Device) -> Self {
-        Self::build(device, None, true)
+        Self::build(device, None, true, None)
     }
 
     /// The dispatch over the path `form` takes: the hardware form's, or the
-    /// portable path's for none.
+    /// portable path's for none. Uses the scene registry's map bindings.
     pub fn with_path(device: &wgpu::Device, form: Option<crate::shading::RayQueryForm>) -> Self {
-        Self::build(device, form, false)
+        Self::build(
+            device,
+            form,
+            false,
+            crate::shading::bind::ray_maps::layout(device),
+        )
     }
 
     fn build(
         device: &wgpu::Device,
         form: Option<crate::shading::RayQueryForm>,
         observing: bool,
+        maps: Option<wgpu::BindGroupLayout>,
     ) -> Self {
         let scene = crate::shading::bind::scene(device);
         let storage = |read_only| wgpu::BindingType::Buffer {
@@ -114,7 +120,11 @@ impl Query {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("material-aware scene query"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::shading::compose(&[&QUERY, crate::shading::ray_trace_root(form)]).into(),
+                crate::shading::compose_trace(
+                    &[&QUERY, crate::shading::ray_trace_root(form)],
+                    maps.is_some(),
+                )
+                .into(),
             ),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -122,7 +132,7 @@ impl Query {
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("scene query"),
-                    bind_group_layouts: &[None, Some(&scene), None, Some(&layout)],
+                    bind_group_layouts: &[None, Some(&scene), maps.as_ref(), Some(&layout)],
                     immediate_size: 0,
                 }),
             ),
@@ -229,6 +239,7 @@ impl Query {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         scene: &wgpu::BindGroup,
+        maps: Option<&wgpu::BindGroup>,
         bindings: &SceneRayBindings,
         count: u32,
     ) {
@@ -242,6 +253,9 @@ impl Query {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, scene, &[]);
+        if let Some(maps) = maps {
+            pass.set_bind_group(2, maps, &[]);
+        }
         pass.set_bind_group(3, &bindings.group, &[]);
         let columns = count.div_ceil(64).min(65535);
         pass.dispatch_workgroups(columns, count.div_ceil(64).div_ceil(columns), 1);

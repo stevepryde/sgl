@@ -774,7 +774,16 @@ buffer.
 ## Ray source
 
 Each material, texture and model owns ranges of the ray buffers. A material owns
-its record. A texture owns level 0 in its image's format (RGBA8 texels or stored
+its record. On native devices with non-uniform texture and sampler binding arrays,
+the three tracing passes bind the scene's existing colour and data views and
+samplers at group 2, independently of traversal and binding tier. The diagnostic
+GI trace binds its costs with its other outputs at group 3. A bound image owns
+only its header in the ray source. A zero level count marks the two chain words
+as view indices. The registry releases the cached group when a bound slot
+changes. Cone LOD and the map's own filters select the level and sampler for
+`textureSampleLevel` (Bevy Solari b56fc29, Wicked Engine 2ff1d9e).
+On WebGPU, without the features or limits, and for slots beyond capacity,
+a texture owns level 0 in its image's format (RGBA8 texels or stored
 blocks decoded texel by texel as in raster) and its mip chains for sRGB colour
 filtered in linear light and for linear data. Both follow the texture's own
 mip rules (a BC7 image's stored levels serve both). A hit samples at the

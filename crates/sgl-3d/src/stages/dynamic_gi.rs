@@ -522,26 +522,27 @@ impl DynamicGi {
                     0,
                     bytemuck::bytes_of(&uniform),
                 );
+                let entries = [
+                    (0, buffers.uniform.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(&volume.rays.list)),
+                    (2, wgpu::BindingResource::TextureView(&volume.rays.results)),
+                    (
+                        3,
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffers.allocation,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    ),
+                ];
+                #[cfg(feature = "diagnostics")]
+                if let Some(observer) = observer.as_deref_mut() {
+                    let group = observer.trace_group(ctx.device, cascade, &volume.rays, entries);
+                    return Some((volume, uniform, group.clone()));
+                }
                 let trace_group = trace
                     .paths
-                    .group_at(
-                        ctx.device,
-                        ctx.hardware_rays,
-                        cascade,
-                        &[
-                            (0, buffers.uniform.as_entire_binding()),
-                            (1, wgpu::BindingResource::TextureView(&volume.rays.list)),
-                            (2, wgpu::BindingResource::TextureView(&volume.rays.results)),
-                            (
-                                3,
-                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &buffers.allocation,
-                                    offset: 0,
-                                    size: std::num::NonZeroU64::new(16),
-                                }),
-                            ),
-                        ],
-                    )
+                    .group_at(ctx.device, ctx.hardware_rays, cascade, &entries)
                     .clone();
                 Some((volume, uniform, trace_group))
             });
@@ -618,19 +619,16 @@ impl DynamicGi {
                     .ready()
                     .expect("the trace's pipeline was made above"),
             );
-            for cascade in cascades.iter().flatten() {
-                let (volume, _, trace_group) = cascade;
-                #[cfg(feature = "diagnostics")]
-                if let Some(observer) = observer.as_deref_mut() {
-                    observer.bind_trace(
-                        ctx.device,
-                        pass,
-                        lit,
-                        (cascade.1.cascade as usize, &volume.rays),
-                    );
-                }
-                pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
-                pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
+            #[cfg(feature = "diagnostics")]
+            if let Some(observer) = observer.as_deref() {
+                pass.set_pipeline(observer.trace_pipeline_for(lit));
+            }
+            pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
+            pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
+            if let Some(maps) = ctx.scene.materials.ray_maps() {
+                pass.set_bind_group(2, maps, &[]);
+            }
+            for (volume, _, trace_group) in cascades.iter().flatten() {
                 pass.set_bind_group(3, trace_group, &[]);
                 pass.dispatch_workgroups_indirect(&volume.buffers.allocation, 0);
             }

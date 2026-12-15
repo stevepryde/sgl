@@ -36,6 +36,15 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, assets: &[&Asset]) -> Self {
+        Self::with_textures(device, queue, assets, None)
+    }
+
+    pub fn with_textures(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &[&Asset],
+        mut textures: Option<&mut crate::scene::textures::Textures>,
+    ) -> Self {
         let mut rays = SceneRays::with_ray_data(device, crate::RayData::Enabled);
         let mut models = Vec::new();
         let mut materials = Vec::new();
@@ -44,6 +53,12 @@ impl Fixture {
                 .images
                 .iter()
                 .map(|image| {
+                    if let Some(textures) = &mut textures {
+                        let index = textures
+                            .add(device, queue, &mut rays, image, [true, true])
+                            .unwrap();
+                        return textures.get(index).ray.start;
+                    }
                     rays.add_image(device, queue, image, [true, true])
                         .unwrap()
                         .range
@@ -469,7 +484,7 @@ struct TestResult { position_t:vec4<f32>, normal_front:vec4<f32>, ids:vec4<f32>,
             let mut encoder = device.create_command_encoder(&Default::default());
             scene.update(&device, &queue, &poses);
             let group = scene.scene_group(&device);
-            scene.query.trace(&mut encoder, &group, &bindings, 8);
+            scene.query.trace(&mut encoder, &group, None, &bindings, 8);
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&pipeline);

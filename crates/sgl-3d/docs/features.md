@@ -130,7 +130,9 @@ them through unrefracted. A probe captured on an
   `CompressedImage::from_ktx2`; request the corresponding adapter-supported
   `graphics_device::texture_compression_features`). Games compress
   in their export step and supply the chains while a glTF loads
-  (`LoadOptions::images`). BC7 rays decode level zero from stored blocks;
+  (`LoadOptions::images`). Ray hits share raster views on native devices with
+  non-uniform binding arrays. The software sampler decodes BC7 blocks
+  on WebGPU, on devices without those arrays and for overflow images.
   ETC2/ASTC ray sampling and decals need an explicit decoded companion.
   A no-ray scene can omit that companion for ordinary material textures.
   [Compressed material images](../README.md#compressed-material-images).
@@ -749,7 +751,7 @@ size, and record counts must fit `u32`.
   volume's probes, rays, BVH visits and budget stride, by frame) return what
   they observed; `diagnostics::read_async` reads a target back (natively
   also blocking, `diagnostics::read`), and `diagnostics::read_map_async` a
-  material map's texels from its texture and the ray source. Configuration only:
+  material map's raster and ray texels. Configuration only:
   no environment variables or files. Shipping builds leave it off.
 
 ## Not provided

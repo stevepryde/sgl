@@ -1,14 +1,16 @@
 //! Material textures: each image materials were added with, as the sampled
-//! textures raster binds and as its levels in the ray source. Materials
-//! added together share them; a texture lives while a material uses it. A
+//! textures raster binds and as a view pair or levels in the ray source.
+//! Materials share a texture while any material uses it. A
 //! decoded image's mip chain is built on the GPU by the mip chain stage
 //! (`stages::mip_chains`), which takes the textures waiting here
-//! (`Chains`) and copies their levels into the ray source's chains;
-//! prepared and block-compressed chains are uploaded as stored.
+//! (`Chains`) and copies levels only for software-sampled images.
+//! Prepared and block-compressed chains are uploaded as stored.
 use super::SceneError;
 use super::rays::{ChainCopy, SceneRays};
 use crate::asset::{CompressedFormat, CompressedImage, Image};
+use crate::shading::bind::ray_maps;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// Tests and `diagnostics::read_map_async` read an RGBA8 texture's levels
 /// back.
@@ -459,7 +461,7 @@ pub(crate) struct Texture {
     pub color: Option<wgpu::TextureView>,
     /// Sampled as linear data, when a material uses it for data.
     pub data: Option<wgpu::TextureView>,
-    /// Its record, level 0 and chains in the ray source.
+    /// Its header and any software texels in the ray source.
     pub ray: Range<u32>,
     /// Materials using it.
     users: usize,
@@ -468,14 +470,78 @@ pub(crate) struct Texture {
 
 #[derive(Default)]
 pub(crate) struct Textures {
+    ray_slots: usize,
+    ray_group: OnceLock<wgpu::BindGroup>,
+    samplers: OnceLock<Vec<wgpu::Sampler>>,
     entries: Vec<Option<Texture>>,
     shared: rustc_hash::FxHashMap<MapKey, usize>,
+    // Reuse an array slot before falling back to the software sampler.
+    free_bound: Vec<usize>,
     free: Vec<usize>,
     /// Those of them whose mip chains are not built yet.
     pub chains: Chains,
 }
 
 impl Textures {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            ray_slots: ray_maps::capacity(device.features(), &device.limits()) as usize,
+            ..Default::default()
+        }
+    }
+
+    /// Each slot keeps its indices across registry and source growth.
+    /// Fill holes and unused views with the material fallback so a device
+    /// need not support partially bound arrays.
+    pub fn ray_maps(
+        &self,
+        device: &wgpu::Device,
+        fallback: &wgpu::TextureView,
+    ) -> Option<&wgpu::BindGroup> {
+        (self.ray_slots != 0).then(|| {
+            self.ray_group.get_or_init(|| {
+                // Some backends track every descriptor again at submission.
+                // Bind through the last live slot where short arrays are legal.
+                let slots = if device
+                    .features()
+                    .contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY)
+                {
+                    self.entries
+                        .iter()
+                        .take(self.ray_slots)
+                        .rposition(Option::is_some)
+                        .unwrap_or(0)
+                        + 1
+                } else {
+                    self.ray_slots
+                };
+                let mut views = vec![fallback; slots * 2];
+                for (slot, texture) in views.chunks_exact_mut(2).zip(&self.entries) {
+                    if let Some(texture) = texture {
+                        slot[0] = texture.color.as_ref().unwrap_or(fallback);
+                        slot[1] = texture.data.as_ref().unwrap_or(fallback);
+                    }
+                }
+                let samplers = self.samplers.get_or_init(|| ray_samplers(device));
+                let samplers: Vec<_> = samplers.iter().collect();
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ray material maps"),
+                    layout: &ray_maps::layout(device).unwrap(),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: ray_maps::VIEWS,
+                            resource: wgpu::BindingResource::TextureViewArray(&views),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: ray_maps::SAMPLERS,
+                            resource: wgpu::BindingResource::SamplerArray(&samplers),
+                        },
+                    ],
+                })
+            })
+        })
+    }
+
     /// `image`, as colour and data where `color` and `data` ask, with no
     /// additional users yet. Materials take references once bound.
     pub fn add(
@@ -490,9 +556,22 @@ impl Textures {
         if let Some(index) = key.and_then(|k| self.shared.get(&k)) {
             return Ok(*index);
         }
+        let free = if self.free_bound.is_empty() {
+            &mut self.free
+        } else {
+            &mut self.free_bound
+        };
+        let index = free.last().copied().unwrap_or(self.entries.len());
+        let mut add_image = || {
+            if index < self.ray_slots && rays.ray_data() == super::RayData::Enabled {
+                rays.add_bound_image(device, queue, image.size(), index as u32)
+            } else {
+                rays.add_image(device, queue, image, [color, data])
+            }
+        };
         let (ray, [color, data]) = match image {
             Image::Rgba8(texels) => {
-                let ray = rays.add_image(device, queue, image, [color, data])?;
+                let ray = add_image()?;
                 let [color_ray, data_ray] = ray.waiting;
                 let views = [
                     color.then(|| self.chains.upload(device, queue, texels, true, color_ray)),
@@ -501,7 +580,7 @@ impl Textures {
                 (ray.range, views)
             }
             Image::Rgba8Mips(levels) => {
-                let ray = rays.add_image(device, queue, image, [color, data])?.range;
+                let ray = add_image()?.range;
                 let views = [
                     color.then(|| upload_rgba8_levels(device, queue, levels.levels(true), true)),
                     data.then(|| upload_rgba8_levels(device, queue, levels.levels(false), false)),
@@ -509,7 +588,7 @@ impl Textures {
                 (ray, views)
             }
             Image::Compressed(compressed) => {
-                let ray = rays.add_image(device, queue, image, [color, data])?.range;
+                let ray = add_image()?.range;
                 (
                     ray,
                     upload_compressed(device, queue, compressed, [color, data]),
@@ -552,16 +631,14 @@ impl Textures {
             users: 0,
             key,
         };
-        let index = match self.free.pop() {
-            Some(index) => {
-                self.entries[index] = Some(texture);
-                index
-            }
-            None => {
-                self.entries.push(Some(texture));
-                self.entries.len() - 1
-            }
-        };
+        if free.pop().is_some() {
+            self.entries[index] = Some(texture);
+        } else {
+            self.entries.push(Some(texture));
+        }
+        if index < self.ray_slots {
+            self.ray_group.take();
+        }
         if let Some(key) = key {
             self.shared.insert(key, index);
         }
@@ -597,6 +674,12 @@ impl Textures {
             .as_ref()
             .is_some_and(|texture| texture.users == 0)
         {
+            if index < self.ray_slots {
+                self.ray_group.take();
+                self.free_bound.push(index);
+            } else {
+                self.free.push(index);
+            }
             let texture = self.entries[index].take().unwrap();
             if let Some(key) = texture.key {
                 self.shared.remove(&key);
@@ -605,9 +688,37 @@ impl Textures {
             for view in [&texture.color, &texture.data].into_iter().flatten() {
                 self.chains.forget(view.texture());
             }
-            self.free.push(index);
         }
     }
+}
+
+/// The explicit cone level selects min or mag before sampling. Both
+/// filters therefore match, even when minification selects level zero.
+/// Index order matches scene_rays_maps.wgsl, U changing fastest.
+fn ray_samplers(device: &wgpu::Device) -> Vec<wgpu::Sampler> {
+    use crate::asset::{Sampler, TextureFilter, TextureWrap};
+    let wraps = [
+        TextureWrap::Repeat,
+        TextureWrap::MirroredRepeat,
+        TextureWrap::ClampToEdge,
+    ];
+    let mut samplers = Vec::with_capacity(ray_maps::SAMPLER_COUNT as usize);
+    for filter in [TextureFilter::Nearest, TextureFilter::Linear] {
+        for v in wraps {
+            for u in wraps {
+                let sampler = Sampler {
+                    wrap: [u, v],
+                    mag_filter: filter,
+                    min_filter: filter,
+                    mipmap_filter: Some(TextureFilter::Linear),
+                };
+                samplers.push(
+                    device.create_sampler(&crate::shading::samplers::descriptor(&sampler, 1)),
+                );
+            }
+        }
+    }
+    samplers
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

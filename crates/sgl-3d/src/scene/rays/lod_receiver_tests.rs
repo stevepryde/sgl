@@ -98,7 +98,13 @@ fn trace(
             mapped_at_creation: false,
         });
         let bindings = query.bind(device, (&input, &output), (function, 0, *receiver), tlas);
-        query.trace(&mut encoder, &scene.scene_group, &bindings, 1);
+        query.trace(
+            &mut encoder,
+            &scene.scene_group,
+            scene.materials.ray_maps(),
+            &bindings,
+            1,
+        );
         encoder.copy_buffer_to_buffer(&output, 0, &hits, 32 * at as u64, 32);
     }
     queue.submit([encoder.finish()]);

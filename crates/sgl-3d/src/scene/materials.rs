@@ -55,7 +55,7 @@ impl Materials {
             slots: Slots::default(),
             casters: 0,
             counts: Counts::default(),
-            textures: Textures::default(),
+            textures: Textures::new(device),
             groups: Groups::new(device, queue),
             reframed: Vec::new(),
             moving_params: Vec::new(),
@@ -153,6 +153,12 @@ impl Materials {
     /// The textures whose mip chains the mip chain stage has yet to build.
     pub fn chains(&mut self) -> &mut textures::Chains {
         &mut self.textures.chains
+    }
+
+    /// Group 2 shared by all the scene's tracing passes.
+    pub fn ray_maps(&self) -> Option<&wgpu::BindGroup> {
+        self.textures
+            .ray_maps(&self.groups.device, &self.groups.fallback)
     }
 
     /// The texture at `index`.

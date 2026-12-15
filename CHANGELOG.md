@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `graphics_device::{features, limits}` now request native texture and
+  sampler arrays where available so ray hits share raster views. No game-code
+  changes are needed.
+
 - `sgl-3d` `WorldSpaceReflections::All` skips screen-space tracing with hardware
   rays and no blended receivers. No game-code changes are needed.
 

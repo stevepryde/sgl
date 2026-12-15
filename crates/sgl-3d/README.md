@@ -192,6 +192,11 @@ ktx transcode --target astc --zstd 19 master.ktx2 base.astc.ktx2  # mobile/non-B
 
 ## Hardware ray tracing
 
+On native devices with non-uniform texture and sampler arrays,
+`graphics_device::features` and `limits` let ray hits sample the same views
+as raster, including with software traversal. WebGPU, other devices and
+maps beyond array capacity keep their texels in the ray source.
+
 Optional and off by default (`Settings::hardware_ray_tracing = false`). Request
 `graphics_device::ray_tracing_features(&adapter)` with
 `wgpu::ExperimentalFeatures::enabled()` on supported native adapters to trace

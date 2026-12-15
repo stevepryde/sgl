@@ -55,7 +55,7 @@ pub(super) fn query_through(
     let bindings = dispatch.bind(device, (&input, &hits), (function, 0, [0; 2]), None);
     let mut encoder = device.create_command_encoder(&Default::default());
     let group = scene.scene_group(device);
-    dispatch.trace(&mut encoder, &group, &bindings, rays.len() as u32);
+    dispatch.trace(&mut encoder, &group, None, &bindings, rays.len() as u32);
     encoder.copy_buffer_to_buffer(&hits, 0, &readback, 0, hits.size());
     // Drop application handles before completion: the encoded GPU work and bind
     // groups must retain the allocations actually used by the dispatch.

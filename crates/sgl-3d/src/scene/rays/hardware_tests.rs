@@ -501,6 +501,7 @@ fn frame(
             query.trace(
                 &mut encoder,
                 &scene.scene_group,
+                scene.materials.ray_maps(),
                 &bindings,
                 batch.rays.len() as u32,
             );

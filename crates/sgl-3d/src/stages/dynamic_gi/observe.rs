@@ -13,6 +13,7 @@ use super::buffers::{ALLOCATION_TRACED, Allocation, CONVERGENCE_BYTES, Convergen
 use super::{DynamicGiChanges, volume};
 use crate::content::dynamic_gi::{Cascades, DYNAMIC_GI_MAX_CASCADES};
 use crate::diagnostics::DynamicGiReport;
+use crate::view::cached_group::CachedGroup;
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
 use crate::view::trace_paths::{HardwareProgram, TracePaths};
@@ -87,7 +88,7 @@ struct Pending {
 
 pub(super) struct Observer {
     layout: wgpu::BindGroupLayout,
-    costs_layout: wgpu::BindGroupLayout,
+    trace_groups: [CachedGroup; DYNAMIC_GI_MAX_CASCADES],
     trace_layout: wgpu::PipelineLayout,
     pipeline: wgpu::ComputePipeline,
     /// The observed trace's pipelines for each set of lit constants.
@@ -161,24 +162,23 @@ impl Observer {
                 ),
             ],
         });
-        let costs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("dynamic GI ray costs"),
-            entries: &[entry(
-                0,
-                wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rg32Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-            )],
-        });
+        let mut entries = trace.to_vec();
+        entries.push(entry(
+            4,
+            wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rg32Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+        ));
+        let maps = crate::shading::bind::ray_maps::layout(device);
         let trace = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dynamic GI rays observed"),
-            entries: trace,
+            entries: &entries,
         });
         let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("dynamic GI rays observed"),
-            bind_group_layouts: &[Some(lit), Some(scene), Some(&costs_layout), Some(&trace)],
+            bind_group_layouts: &[Some(lit), Some(scene), maps.as_ref(), Some(&trace)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -212,7 +212,7 @@ impl Observer {
         );
         Self {
             layout,
-            costs_layout,
+            trace_groups: std::array::from_fn(|_| CachedGroup::new(trace.clone())),
             trace_layout,
             pipeline,
             trace: HashMap::new(),
@@ -298,15 +298,18 @@ impl Observer {
         });
     }
 
-    /// Binds the observed trace's pipeline for `lit` and cascade
-    /// `cascade`'s ray costs, sized for its `rays`, at group 2.
-    pub fn bind_trace(
+    pub fn trace_pipeline_for(&self, lit: LitConstants) -> &wgpu::ComputePipeline {
+        &self.trace[&lit]
+    }
+
+    /// The observed trace adds its costs to the cascade's group 3.
+    pub fn trace_group(
         &mut self,
         device: &wgpu::Device,
-        pass: &mut wgpu::ComputePass<'_>,
-        lit: LitConstants,
-        (cascade, rays): (usize, &volume::Rays),
-    ) {
+        cascade: usize,
+        rays: &volume::Rays,
+        entries: [(u32, wgpu::BindingResource<'_>); 4],
+    ) -> &wgpu::BindGroup {
         let size = rays.list.texture().size();
         let costs = &mut self.costs[cascade];
         if costs
@@ -320,16 +323,15 @@ impl Observer {
                 wgpu::TextureFormat::Rg32Uint,
             ));
         }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dynamic GI ray costs"),
-            layout: &self.costs_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(costs.as_ref().unwrap()),
-            }],
-        });
-        pass.set_pipeline(&self.trace[&lit]);
-        pass.set_bind_group(2, &group, &[]);
+        self.trace_groups[cascade].get_from(
+            device,
+            "dynamic GI rays observed",
+            entries.into_iter().chain([(
+                4,
+                wgpu::BindingResource::TextureView(costs.as_ref().unwrap()),
+            )]),
+            None,
+        )
     }
 
     /// After the blends: sums each cascade's ray costs and copies them, its

@@ -68,8 +68,9 @@ texture on the GPU, whose level 0 the scene copies into the ray source on the GP
 CPU texels, so decals refuse it; one texture serves a channel that samples it as sRGB colour
 and one that samples it as data. ETC2/ASTC images need a caller-prepared RGBA8 level-zero
 companion only at ray-enabled material or decal uploads; raster-only material scenes may
-omit it. BC7 rays retain their compressed blocks. Missing required companions fail before
-retained mutation. Content validates dimensions and byte budgets without depending on wgpu;
+omit it. Ray hits share raster texture views on capable native devices. Only the
+[software sampler](shared-contracts.md#ray-source) retains a second copy of BC7 blocks.
+Missing required companions fail before retained mutation. Content validates dimensions and byte budgets without depending on wgpu;
 the scene checks the matching compression feature before mutating content. Each map is a
 slot (`asset::MaterialTexture`): its image and the sampler state it is sampled with
 (`asset::Sampler`: magnification, minification and mipmap filters, the last none for glTF's

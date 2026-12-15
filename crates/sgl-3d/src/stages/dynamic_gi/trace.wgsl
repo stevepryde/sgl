@@ -326,7 +326,7 @@ fn ddgi_pack_ray_cost(walks:SceneRayWalks,fixed:bool,hit:bool)->u32 {
 // ray_observation_enabled: each ray's texel of the ray list's size in
 // ray_costs also takes what its walks cost (ddgi_pack_ray_cost), which
 // observe.wgsl sums.
-@group(2) @binding(0) var ray_costs:texture_storage_2d<rg32uint,write>;
+@group(3) @binding(4) var ray_costs:texture_storage_2d<rg32uint,write>;
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;

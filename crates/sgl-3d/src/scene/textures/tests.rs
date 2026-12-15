@@ -220,7 +220,14 @@ fn compressed_chain_samples_its_stored_levels() {
 // the stored blocks: no decoded copy.
 #[test]
 fn rays_decode_every_bc7_mode_and_partition_as_level_0_samples() {
-    let Some((device, queue)) = bc_device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
         return;
     };
     let [width, height] = [128, 64];
@@ -267,7 +274,14 @@ fn rays_decode_every_bc7_mode_and_partition_as_level_0_samples() {
         0,
         [width, height],
     );
-    let read = ray_texels(&device, &queue, &scene, texture.ray.start, [width, height]);
+    let read = ray_texels(
+        &device,
+        &queue,
+        &scene,
+        texture.ray.start,
+        [width, height],
+        false,
+    );
     let bytes = |texels: &[[f32; 4]]| -> Vec<[u8; 4]> {
         texels
             .iter()
@@ -286,15 +300,17 @@ fn rays_decode_every_bc7_mode_and_partition_as_level_0_samples() {
 }
 
 /// Every texel of the image at `image_word` in `scene`'s ray source, of
-/// `size` texels, as a ray reads it as data.
+/// `size` texels, sampled at the centre of each texel.
 fn ray_texels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &Scene,
     image_word: u32,
     [width, height]: [u32; 2],
+    srgb: bool,
 ) -> Vec<[f32; 4]> {
-    let library = crate::shading::compose(&[&crate::shading::SCENE_RAYS]);
+    let maps = crate::shading::bind::ray_maps::layout(device);
+    let library = crate::shading::compose_trace(&[&crate::shading::SCENE_RAYS], maps.is_some());
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ray image readback"),
         source: wgpu::ShaderSource::Wgsl(
@@ -304,7 +320,8 @@ fn ray_texels(
 @group(0) @binding(1) var<uniform> pick:vec4<u32>;
 @compute @workgroup_size(8,8) fn read_texels(@builtin(global_invocation_id) id:vec3<u32>) {{
  if id.x>=pick.y || id.y>=pick.z {{return;}}
- texels[id.y*pick.y+id.x]=scene_texel(pick.x,vec2<i32>(id.xy),0u,false);
+ let uv=(vec2<f32>(id.xy)+.5)/vec2<f32>(pick.yz);
+ texels[id.y*pick.y+id.x]=scene_sample_texture(pick.x,uv,0u,pick.w!=0u,0.);
 }}"
             )
             .into(),
@@ -340,7 +357,11 @@ fn ray_texels(
         layout: Some(
             &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[Some(&io), Some(&crate::shading::bind::scene(device))],
+                bind_group_layouts: &[
+                    Some(&io),
+                    Some(&crate::shading::bind::scene(device)),
+                    maps.as_ref(),
+                ],
                 immediate_size: 0,
             }),
         ),
@@ -357,7 +378,7 @@ fn ray_texels(
     });
     let pick = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: bytemuck::cast_slice(&[image_word, width, height, 0]),
+        contents: bytemuck::cast_slice(&[image_word, width, height, u32::from(srgb)]),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -380,6 +401,9 @@ fn ray_texels(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &scene.scene_group, &[]);
+        if let Some(maps) = scene.materials.ray_maps() {
+            pass.set_bind_group(2, maps, &[]);
+        }
         pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
     }
     queue.submit([encoder.finish()]);
@@ -544,12 +568,13 @@ fn rays_pass_the_cut_out_texels_of_a_compressed_masked_material() {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let query = Query::new(&device);
+    let query = Query::with_path(&device, None);
     let bindings = query.ray_bind_group(&device, &input, &hits);
     let mut encoder = device.create_command_encoder(&Default::default());
     query.trace(
         &mut encoder,
         &scene.scene_group,
+        scene.materials.ray_maps(),
         &bindings,
         rays.len() as u32,
     );
@@ -622,7 +647,7 @@ fn browser_formats_sample_stored_mips_and_rgba_ray_companions() {
             (texture.ray.end - texture.ray.start) * 4,
             24 + 4 * 4 * 4 + 2 * (2 * 2 + 1) * 4
         );
-        let rays = ray_texels(&device, &queue, &scene, texture.ray.start, [4, 4]);
+        let rays = ray_texels(&device, &queue, &scene, texture.ray.start, [4, 4], false);
         for ray in rays {
             assert_eq!(
                 ray.map(|v| (v * 255.).round() as u8),
@@ -762,4 +787,69 @@ fn sharing_compressed_maps_preserves_distinct_authored_mips() {
     let original = add(2);
     assert_eq!(original, add(2));
     assert_ne!(original.0, add(3).0);
+}
+
+// Only two pairs of views fit. A 256² map cannot fit even its first
+// level into the 128 KiB source. The third map must still sample from
+// software before the first slot is evicted and filled with another colour.
+#[test]
+fn ray_maps_survive_growth_overflow_and_slot_reuse() {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    use crate::shading::bind::ray_maps;
+    if ray_maps::capacity(adapter.features(), &adapter.limits()) < 2 {
+        eprintln!("unsupported: fewer than two ray map slots");
+        return;
+    }
+    let mut limits = crate::graphics_device::limits(&adapter);
+    limits.max_binding_array_elements_per_shader_stage = ray_maps::SAMPLER_COUNT + 4;
+    limits.max_storage_buffer_binding_size = 128 * 1024;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: crate::graphics_device::features(&adapter),
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut scene = Scene::new(&device, &queue);
+    let add = |scene: &mut Scene, red, side| {
+        let mut material = test_support::cube().materials[0].clone();
+        material.base_texture = Some(crate::asset::MaterialTexture::new(0));
+        material.mr_texture = material.base_texture;
+        let image = Image::Rgba8(image::RgbaImage::from_pixel(
+            side,
+            side,
+            image::Rgba([red, 0, 0, 127]),
+        ));
+        scene
+            .add_materials(&device, &queue, &[material], &[image])
+            .unwrap()[0]
+    };
+    let check = |scene: &Scene, id, red| {
+        let (_, range) = scene
+            .materials
+            .map_texture(id, crate::shading::bind::group2::MaterialMap::Base)
+            .unwrap()
+            .unwrap();
+        for (srgb, expected) in [(true, srgb_to_linear(red)), (false, f32::from(red) / 255.)] {
+            let pixel = ray_texels(&device, &queue, scene, range.start, [1, 1], srgb)[0];
+            assert!(
+                (pixel[0] - expected).abs() < 0.001 && (pixel[3] - 127. / 255.).abs() < 0.001,
+                "{pixel:?} for {red}, srgb {srgb}"
+            );
+        }
+    };
+    let first = add(&mut scene, 128, 256);
+    check(&scene, first, 128);
+    let second = add(&mut scene, 64, 256);
+    let overflow = add(&mut scene, 224, 16);
+    check(&scene, second, 64);
+    check(&scene, overflow, 224);
+    scene.remove_material(first).unwrap();
+    // Free the overflow slot last to expose a registry that would use
+    // that slot first and fail the next large upload.
+    scene.remove_material(overflow).unwrap();
+    let replacement = add(&mut scene, 180, 256);
+    check(&scene, replacement, 180);
+    check(&scene, second, 64);
 }

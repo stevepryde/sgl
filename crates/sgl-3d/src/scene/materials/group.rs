@@ -36,7 +36,7 @@ pub(super) struct Groups {
     pub tier: BindingTier,
     layout: wgpu::BindGroupLayout,
     /// White, for maps a material does not have.
-    fallback: wgpu::TextureView,
+    pub(super) fallback: wgpu::TextureView,
     /// Bound twice for a material without a shader.
     zero_params: wgpu::Buffer,
     /// The samplers' `anisotropy_clamp`.

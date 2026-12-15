@@ -155,10 +155,16 @@ pub(crate) fn observe_ray_hits(
     observation: &str,
     outputs: usize,
 ) -> Vec<[f32; 4]> {
+    let maps = crate::shading::bind::ray_maps::layout(device);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ray hit observation"),
         source: wgpu::ShaderSource::Wgsl(
-            format!("{}\n{}", crate::shading::lit_compute_library(), observation).into(),
+            format!(
+                "{}\n{}",
+                crate::shading::lit_compute_with_maps(maps.is_some()),
+                observation
+            )
+            .into(),
         ),
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -182,7 +188,7 @@ pub(crate) fn observe_ray_hits(
                 bind_group_layouts: &[
                     Some(renderer.test_lit_layout()),
                     Some(scene.scene_layout()),
-                    None,
+                    maps.as_ref(),
                     Some(&layout),
                 ],
                 immediate_size: 0,
@@ -216,6 +222,9 @@ pub(crate) fn observe_ray_hits(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, renderer.test_ray_hit_lit(), &[]);
         pass.set_bind_group(1, &scene.scene_group, &[]);
+        if let Some(maps) = scene.materials.ray_maps() {
+            pass.set_bind_group(2, maps, &[]);
+        }
         pass.set_bind_group(3, &group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }

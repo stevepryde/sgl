@@ -282,7 +282,8 @@ pub enum DiagnosticMap {
 pub struct MapTexels {
     /// In the texture the map samples.
     pub texture: Vec<u8>,
-    /// In its image's record in the scene's ray source; `None` where the
+    /// Sampled by rays, from the same texture on devices with binding
+    /// arrays or from the ray source. `None` where the
     /// scene keeps no ray data.
     pub rays: Option<Vec<u8>>,
 }
@@ -315,6 +316,8 @@ pub async fn read_map_async(
     let texels = read_async(device, queue, texture, 4).await;
     let rays = if ray.is_empty() {
         None
+    } else if crate::scene::rays::SceneRays::image_uses_views(&ray) {
+        Some(texels.clone())
     } else {
         let bytes = crate::scene::rays::SceneRays::image_texel_bytes(
             &ray,

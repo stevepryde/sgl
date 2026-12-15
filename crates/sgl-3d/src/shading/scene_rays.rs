@@ -6,6 +6,25 @@ use super::{
     SCENE_SOURCE, SRGB,
 };
 
+/// The portable library never declares native-only binding arrays.
+static RAY_MAPS: Module = Module {
+    name: "scene_rays_maps",
+    source: "fn scene_sample_image(image:u32,uv:vec2<f32>,state:u32,srgb:bool,size:vec2<u32>,lod:f32)->vec4<f32>{
+        return scene_sample_software(image,uv,state,srgb,size,lod);
+    }",
+    deps: &[],
+};
+
+pub(crate) fn compose_trace(roots: &[&'static Module], arrays: bool) -> String {
+    super::compose_with(roots, |module| {
+        if arrays && std::ptr::eq(module, &RAY_MAPS) {
+            sgl_post_fx::embed_wgsl!("scene_rays_maps.wgsl")
+        } else {
+            module.source
+        }
+    })
+}
+
 /// Group 1 supplies scene geometry and materials for ray queries.
 /// Ray hits read the instance pose and flags from the object records.
 pub(crate) static SCENE_RAYS: Module = Module {
@@ -18,6 +37,7 @@ pub(crate) static SCENE_RAYS: Module = Module {
         &PACKED_VERTEX,
         &BIND_SCENE,
         &BC7,
+        &RAY_MAPS,
         &DEFORMATION,
         &super::samplers::SAMPLER_STATE,
     ],

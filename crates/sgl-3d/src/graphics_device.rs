@@ -2,16 +2,27 @@
 
 pub use crate::shading::bind::group2::BindingTier;
 
+use crate::shading::bind::ray_maps;
+
 /// Renderer limits sized to the selected adapter: its sampled textures per
 /// shader stage, which choose the device's `BindingTier`
-/// (`Renderer::binding_tier`), and its acceleration-structure limits, which
+/// (`Renderer::binding_tier`), the native arrays for ray-hit sampling,
+/// and its acceleration-structure limits, which
 /// `Limits::default()` leaves at zero and hardware ray tracing needs
 /// (`ray_tracing_features`), among them. An adapter may report them
 /// whether or not it has the feature (Metal reports its maximums on every
 /// GPU); they take effect only on a device requested with it.
 pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let limits = adapter.limits();
+    let slots = ray_maps::capacity(adapter.features(), &limits);
+    let samplers = if slots == 0 {
+        0
+    } else {
+        ray_maps::SAMPLER_COUNT
+    };
     wgpu::Limits {
+        max_binding_array_elements_per_shader_stage: slots * 2 + samplers,
+        max_binding_array_sampler_elements_per_shader_stage: samplers,
         max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
         max_buffer_size: limits.max_buffer_size,
         max_color_attachment_bytes_per_sample: limits.max_color_attachment_bytes_per_sample,
@@ -34,7 +45,9 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 /// occlusion's depth pyramid is `R16Float` instead of `R32Float` and SSR
 /// stores compact `Rg8Unorm`/`R8Unorm`/`R16Float` targets, asked for only
 /// where the adapter stores to those formats (Vulkan and GL adapters may
-/// not). Hardware ray tracing's feature is apart (`ray_tracing_features`).
+/// not). Native texture and sampler arrays with non-uniform indexing
+/// share raster maps with rays even when traversal uses software.
+/// Hardware ray tracing's feature is apart (`ray_tracing_features`).
 pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
     let mut wanted = wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
     if [
@@ -50,6 +63,9 @@ pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
             .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
     }) {
         wanted |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    }
+    if ray_maps::capacity(adapter.features(), &adapter.limits()) != 0 {
+        wanted |= ray_maps::FEATURES | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
     }
     adapter.features() & wanted
 }

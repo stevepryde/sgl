@@ -748,6 +748,9 @@ impl TracedShadows {
             pass.set_pipeline(&pipelines[usize::from(directional_only)]);
             pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
             pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
+            if let Some(maps) = ctx.scene.materials.ray_maps() {
+                pass.set_bind_group(2, maps, &[]);
+            }
             pass.set_bind_group(3, trace_group, &[]);
             pass.dispatch_workgroups(
                 targets.reduced[0].div_ceil(8),

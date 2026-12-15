@@ -172,9 +172,10 @@ impl TracePaths {
                 entries: &entries,
             });
             let [lit, scene] = &self.layouts;
+            let maps = shading::bind::ray_maps::layout(device);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(self.label),
-                bind_group_layouts: &[Some(lit), Some(scene), None, Some(&group)],
+                bind_group_layouts: &[Some(lit), Some(scene), maps.as_ref(), Some(&group)],
                 immediate_size: 0,
             });
             TraceBindings {
@@ -192,10 +193,12 @@ impl TracePaths {
         let layout = self.bindings(device, program.is_some()).layout.clone();
         let shader = self.shaders.entry(program).or_insert_with(|| {
             let root = self.root;
+            let arrays =
+                shading::bind::ray_maps::capacity(device.features(), &device.limits()) != 0;
             SharedModule::new(self.label, move || {
                 let trace =
                     program.map_or_else(|| shading::ray_trace_root(None), HardwareProgram::root);
-                shading::compose(&[root, trace])
+                shading::compose_trace(&[root, trace], arrays)
             })
         });
         (shader.clone(), layout)
@@ -507,6 +510,9 @@ mod tests {
                 pass.set_pipeline(pipelines[&(variant, program)].ready().unwrap());
                 pass.set_bind_group(0, &empty, &[]);
                 pass.set_bind_group(1, &scene.scene_group, &[]);
+                if let Some(maps) = scene.materials.ray_maps() {
+                    pass.set_bind_group(2, maps, &[]);
+                }
                 pass.set_bind_group(3, group, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }

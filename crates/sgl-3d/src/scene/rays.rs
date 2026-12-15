@@ -106,7 +106,9 @@ struct SourceHeader {
     padding: u32,
 }
 
-/// An image's record in the source, followed by its level 0 row by row
+/// An image's record in the source. A bound image has zero levels and
+/// stores the colour/data view indices in place of the chain offsets.
+/// A software image is followed by its level 0 row by row
 /// (RGBA8 texels, or a BC7 image's blocks as stored, which rays decode
 /// texel by texel) and then by its mip chain below level 0 for each use it
 /// serves: sRGB colour, filtered in linear light, and linear data, filtered
@@ -119,11 +121,11 @@ struct SourceHeader {
 struct ImageHeader {
     width: u32,
     height: u32,
-    /// `IMAGE_RGBA8` or `IMAGE_BC7`.
+    /// `IMAGE_RGBA8` or `IMAGE_BC7` for software images. Unused for views.
     format: u32,
     /// The levels each of its chains holds, level 0 among them: 1 where it
     /// holds level 0 alone, or while its chains wait for the GPU
-    /// (`ChainCopy`).
+    /// (`ChainCopy`), zero for bound views.
     levels: u32,
     /// Where its chain for samples as sRGB colour, and as linear data,
     /// starts (its level 1), in words past the record's first: 0 where that
@@ -390,6 +392,31 @@ impl SceneRays {
     /// Writes `values` at `word`.
     pub fn write(&self, queue: &wgpu::Queue, word: u32, values: &[u32]) {
         self.source.write(queue, word, values);
+    }
+
+    /// A pair of raster views. Neither level zero nor the generated mips
+    /// need storage or copies in the source.
+    pub fn add_bound_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        [width, height]: [u32; 2],
+        slot: u32,
+    ) -> Result<RayImage, SceneError> {
+        let range = self.allocate(device, queue, words::<ImageHeader>())?;
+        let header = ImageHeader {
+            width,
+            height,
+            format: IMAGE_RGBA8,
+            levels: 0,
+            color: 2 * slot,
+            data: 2 * slot + 1,
+        };
+        self.write(queue, range.start, bytemuck::cast_slice(&[header]));
+        Ok(RayImage {
+            range,
+            waiting: [None; 2],
+        })
     }
 
     /// An image's record, its level 0 and its chains for `uses`
@@ -701,6 +728,11 @@ impl SceneRays {
             std::mem::offset_of!(ImageHeader, data)
         };
         self.write(queue, header(field), &[chain.start - chain.image]);
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn image_uses_views(range: &Range<u32>) -> bool {
+        range.len() == words::<ImageHeader>()
     }
 
     /// The source's bytes holding level 0 of the RGBA8 image record at

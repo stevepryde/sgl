@@ -145,7 +145,8 @@ fn ray_chains(words: &[u32], image_word: u32) -> [Vec<image::RgbaImage>; 2] {
 // fissure texel averages to 0.25 in linear light, 0.05 as sRGB codes).
 #[test]
 fn a_decoded_image_s_ray_chains_keep_its_mean_at_every_level() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
         return;
     };
     let scene = chained_scene(
@@ -187,7 +188,8 @@ fn a_decoded_image_s_ray_chains_keep_its_mean_at_every_level() {
 // sides that halve to odd sizes, within one code.
 #[test]
 fn a_decoded_image_s_ray_chains_are_the_area_filtered_levels() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
         return;
     };
     let image = crate::content::images::noise(200, 120, 7);
@@ -376,7 +378,8 @@ const RAYS: usize = 256;
 // at its UV (scene_texel).
 #[test]
 fn probe_rays_read_the_fissure_floor_at_their_cones_level_of_detail() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = test_support::device_without(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    else {
         return;
     };
     let sampler = Sampler {

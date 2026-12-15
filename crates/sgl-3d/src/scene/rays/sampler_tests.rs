@@ -124,24 +124,68 @@ pub(super) fn run(
     asset: &Asset,
     root: &'static crate::shading::Module,
     program: &str,
-    probes: impl FnOnce(&Fixture) -> Vec<u32>,
+    probes: impl Fn(&Fixture) -> Vec<u32>,
     count: usize,
 ) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = crate::test_support::device()?;
-    let mut fixture = Fixture::new(&device, &queue, &[asset]);
+    let software = Fixture::new(&device, &queue, &[asset]);
+    let sample = |fixture: Fixture, maps: Option<&wgpu::BindGroup>| {
+        let words = probes(&fixture);
+        dispatch(
+            (&device, &queue),
+            fixture,
+            maps,
+            root,
+            program,
+            &words,
+            count,
+        )
+    };
+    // The caller checks software against the analytic expectation. Compare
+    // the hardware filter on the same probes to one RGBA8 code, allowing
+    // for sub-texel precision and hardware sRGB conversion.
+    let expected = sample(software, None);
+    if crate::shading::bind::ray_maps::capacity(device.features(), &device.limits()) != 0
+        && asset.images.iter().all(|image| {
+            !matches!(
+                crate::scene::textures::validate(&device, image),
+                Err(crate::SceneError::CompressionUnsupported)
+            )
+        })
+    {
+        let mut textures = crate::scene::textures::Textures::new(&device);
+        let fixture = Fixture::with_textures(&device, &queue, &[asset], Some(&mut textures));
+        let fallback = textures.get(0).color.as_ref().unwrap();
+        let actual = sample(fixture, textures.ray_maps(&device, fallback));
+        for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1.0 / 255., "native {a} vs software {b}");
+        }
+    }
+    Some(expected)
+}
+
+fn dispatch(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    mut fixture: Fixture,
+    maps: Option<&wgpu::BindGroup>,
+    root: &'static crate::shading::Module,
+    program: &str,
+    words: &[u32],
+    count: usize,
+) -> Vec<[f32; 4]> {
     fixture.update(
-        &device,
-        &queue,
+        device,
+        queue,
         &[super::tests::Pose {
             model: 0,
             world: glam::Mat4::IDENTITY,
             id: 0,
         }],
     );
-    let words = probes(&fixture);
+
     let probe_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sampler probes"),
-        contents: bytemuck::cast_slice(&words),
+        contents: bytemuck::cast_slice(words),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let output = device.create_buffer(&wgpu::BufferDescriptor {
@@ -150,7 +194,7 @@ pub(super) fn run(
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
-    let source = crate::shading::compose(&[root]);
+    let source = crate::shading::compose_trace(&[root], maps.is_some());
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ray hit samples"),
         source: wgpu::ShaderSource::Wgsl(format!("{source}\n{program}").into()),
@@ -191,7 +235,9 @@ pub(super) fn run(
                 label: None,
                 bind_group_layouts: &[
                     Some(&io_layout),
-                    Some(&crate::shading::bind::scene(&device)),
+                    Some(&crate::shading::bind::scene(device)),
+                    maps.map(|_| crate::shading::bind::ray_maps::layout(device).unwrap())
+                        .as_ref(),
                 ],
                 immediate_size: 0,
             }),
@@ -206,12 +252,15 @@ pub(super) fn run(
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &io, &[]);
-        pass.set_bind_group(1, &fixture.scene_group(&device), &[]);
+        pass.set_bind_group(1, &fixture.scene_group(device), &[]);
+        if let Some(maps) = maps {
+            pass.set_bind_group(2, maps, &[]);
+        }
         pass.dispatch_workgroups(count as u32, 1, 1);
     }
     queue.submit([encoder.finish()]);
-    let words = crate::test_support::storage_words(&device, &queue, &output);
-    Some(bytemuck::cast_slice(&words).to_vec())
+    let words = crate::test_support::storage_words(device, queue, &output);
+    bytemuck::cast_slice(&words).to_vec()
 }
 
 /// UV coordinates inside texels, between them and past both edges of the
