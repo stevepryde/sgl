@@ -144,7 +144,7 @@ unfinished, or a change the owner has asked to see before it lands.
    done, and the commit.
 3. **Review, in proportion.** A change that adds or alters a stage, a shared
    contract, a layer boundary or a public type (AR-9), and any other whose
-   consequence or uncertainty warrants it, gets an independent Carbon review
+   consequence or uncertainty warrants it, gets an independent GPT-6.3 Astra review
    of the pushed branch against the contracts (AR-10). A localized change
    that follows established patterns gets the landing agent's own reading of
    the diff. Findings are resolved on the branch.

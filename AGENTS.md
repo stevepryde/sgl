@@ -24,17 +24,16 @@ support (`D-51`); add no promises or process for outside users.
   or omits only what WebGPU cannot run — never leave a portable feature
   native-only for convenience. `sgl-2d` renders 2D games and HUDs/UI over 3D.
 
-## Model routing (Gemini 4)
+## Model routing
 
-- **Gemini 4 Carbon (`gemini-4-carbon`):** planning, the `sgl-architect` skill
-  (change plans and periodic **architecture passes**), big design decisions
-  (`specs/decisions.md`), spec amendments (`AR-9`), and independent
-  architectural reviews (`AR-10`).
+- **GPT-6.3 Astra** (`gpt-6.3-astra`) handles architecture reviews, including
+  independent reviews (`AR-10`) and periodic architecture passes.
+- **Gemini 4 Carbon** (`gemini-4-carbon`) handles change plans, big design
+  decisions (`specs/decisions.md`) and spec amendments (`AR-9`).
 - **Gemini 4 Neon (`gemini-4-neon`):** implementation, bug fixes, tests, doc
   updates, and bounded refactors from a settled plan or issue.
-- Delegate across models only at this boundary: Neon escalates unrouted
-  architectural design, spec amendments, or `AR-10` reviews to Carbon; Carbon
-  hands planned issues and pass defects to Neon for implementation.
+- Use the `sgl-architect` skill for change plans and architecture passes.
+  Send review requests directly to Astra.
 
 ## Read by task
 
@@ -118,7 +117,7 @@ support (`D-51`); add no promises or process for outside users.
   `Compiled` pipeline job slots (`AR-13`), typed boundaries, nothing
   game-specific. State architectural fit before coding; if a change alters a
   stage, shared contract, layer boundary, or public type (`AR-9`), amend the
-  spec first and resolve an independent Carbon review (`AR-10`).
+  spec first and resolve an independent GPT-6.3 Astra review (`AR-10`).
 - **Settings (`S3D-6`):** games choose *what* and *how much* (on/off and level,
   with defaults), never *how* (algorithms and internal thresholds stay in
   SGL3D). Correctness fixes and shading conventions are never settings.

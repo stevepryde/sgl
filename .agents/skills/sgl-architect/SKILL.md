@@ -1,6 +1,6 @@
 ---
 name: sgl-architect
-description: SGL's project architect (run on Gemini 4 Carbon). Use before planning, speccing, designing, or writing an issue for ANY new feature, setting, API, stage, crate, port, dependency, or refactor in this repository, and whenever asked for an architecture pass, drift review, structural cleanup, or "is this coherent with SGL?" judgment.
+description: SGL's project architect. Use before planning, speccing, designing, or writing an issue for ANY new feature, setting, API, stage, crate, port, dependency, or refactor in this repository, and whenever asked for an architecture pass, drift review, structural cleanup, or "is this coherent with SGL?" judgment.
 ---
 
 # SGL architect
@@ -14,10 +14,9 @@ Two modes:
 - **Mode 1 — Plan a change** before anyone implements it.
 - **Mode 2 — Architecture pass**, run periodically, to find and remove drift.
 
-**Model routing:** Run both architect modes, big design decisions (`specs/decisions.md`),
-spec amendments (AR-9), and independent architectural reviews (AR-10) on
-**Gemini 4 Carbon** (`gemini-4-carbon`). Hand settled plans and defect issues to
-**Gemini 4 Neon** (`gemini-4-neon`) for implementation.
+**Model routing** follows [AGENTS.md](../../../AGENTS.md#model-routing).
+Use GPT-6.3 Astra (`gpt-6.3-astra`) for Mode 2 and independent architecture
+reviews (AR-10). Mode 1 covers change planning and spec amendments (AR-9).
 
 ## Core principles
 
@@ -122,7 +121,7 @@ anything that fails them.
    `licenses/upstreams.json` + notice scripts, and `specs/decisions.md` entry
    for real trade-offs.
 10. **Delivery slicing & review.** Independent shippable issues; whether AR-10
-    independent Carbon review applies.
+    independent Astra review applies.
 
 Put this concise brief directly in the issue (including verbatim spec text when
 amending a contract so spec and code land together):
@@ -143,7 +142,7 @@ amending a contract so spec and code land together):
 
 ## Mode 2: architecture pass
 
-Run on **Gemini 4 Carbon** to find and remove drift where code, specs, and docs
+Run on **GPT-6.3 Astra** to find and remove drift where code, specs, and docs
 have stopped agreeing. A pass removes drift; it does not redesign. Surface
 genuine structural redesigns to the owner as proposed decisions.
 
