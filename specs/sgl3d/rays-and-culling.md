@@ -77,20 +77,17 @@ native backend can run and to which a device falls back, and one
 **candidate form**, a specialisation for the backends whose shader
 writers lower the loop (Vulkan, DX12 and Metal): `RayQueryForm`
 (`Baseline`, `Candidates`), a typed capability the renderer derives once
-from the adapter's backend (`RayQueryForm::of_backend`), selects the
-per-query module a tracing pipeline composes and the geometry flags the
-scene builds with; nothing else branches on it. The form each backend
-runs is a recorded decision kept as a constant beside `RayQueryForm`,
+from the adapter's backend (`RayQueryForm::of_backend`), selects which
+models the scene admits and the geometry flags it builds with. The form
+each backend runs is a recorded decision kept as a constant beside `RayQueryForm`,
 never a setting (AR-3). Metal runs the candidate form
 (`shading::scene_rays::METAL_FORM`, which records the measurements),
 the owner's choice on #211's measurements on an Apple M5, where it
 matched the CPU oracle and the portable walk over masked content: where
 masked content is traced it costs far less than the portable walk or
-the re-traces it replaces (the tracing passes 30–60 % less), and where
-nothing is masked its larger program costs up to 14 % of the ray-traced
-shadow rays (0.12–0.13 ms; the frame 0.06–0.10 ms more), most of it
-the loop's code rather than traversal without forced opacity. Vulkan
-and DX12 run
+the re-traces it replaces (the tracing passes 30–60 % less). Before
+frame specialisation its larger program added up to 14 % to shadow
+rays over opaque geometry. Vulkan and DX12 run
 the baseline (`LOWERED_FORM`) until the candidate form's
 benefit is measured on their hardware (RD-6); the owner has no Vulkan
 or DX12 hardware that traces rays. On Metal both forms cost more under
@@ -102,9 +99,7 @@ the streaming example returns to naga 29's for world-space reflection
 rays and most of the way for shadow rays, and the candidate form's does
 not move: its loop keeps it on the general path, which every pixel of a
 tracing pass pays whether or not it traces. The hint is naga's to give;
-SGL3D cannot add it to naga's lowering. Were naga to give it, the
-baseline would cost less than the candidate form where nothing is
-masked, a trade `METAL_FORM` would then take again. Ray-query
+SGL3D cannot add it to naga's lowering. Ray-query
 initialisation tracking, which wgpu's checked shaders emit, measured
 within the runs' spread, so SGL3D's tracing programs keep wgpu's
 checked runtime checks: its WGSL meets the rules a program without the
@@ -114,8 +109,8 @@ committed hit only after one that returned false; no NaN or infinity
 in a ray), and the checks stay as a second guard. Shared by both
 forms, in one hardware module, `scene_rays_hardware.wgsl`: the TLAS
 binding, the query's setup from the ray and its side policy, the
-re-trace, the conversion of a committed hit into the one hit, the
-composition with the portable walk's result and the one per-ray budget;
+re-trace, the conversion of a committed hit into the one hit and
+the one per-ray budget;
 and beyond it the instance entries and the one hit decode, the
 acceleration structures with their building, budget, rebuilds and
 compaction, the shared predicate, the settings and reporting, and the
@@ -205,8 +200,8 @@ edited, so the scene keeps each model's ray class from its meshes'
 alpha modes and transmission and recomputes it for the material's users through
 the material's use list, a cost proportional to its users; a pending
 BLAS built or an instance left out; the form or the setting), the
-header's roots those BVHs' and the walk module composed into the
-hardware module as into the portable one ([Ray source](shared-contracts.md)).
+header's roots those BVHs' and the walk module composed only where
+the frame has portable coverage ([Ray source](shared-contracts.md)).
 The scene keeps a material's use list of the models that name it and a
 model's list of the instances that name it, or the implementation adds
 them where the scene keeps reference counts alone. During ramp-in the
@@ -379,6 +374,20 @@ builds them again when it turns on. The structures' builds and
 compactions count through `counters` and the BLASes held through
 `diagnostic_resources` ([Diagnostics](shared-contracts.md)), and a scene
 on a device without the feature holds none of this.
+*Frame specialisation (#1117).* After the capacity cut, the scene reports
+whether any admitted instance has masked geometry (including deformed
+meshes) and whether any instance remains on the portable walk. A masked
+model still pending or left out does not require a candidate loop. With
+no masked geometry in the TLAS, even a candidate device uses the
+forced-opaque query. Selecting it leaves the device's construction form
+and existing BLASes alone. A baseline device and the frame of a candidate
+compile failure also use it, retaining committed-hit mask tests.
+With zero portable instances the program omits the walk entirely. With
+any, it combines the two results under the rules above. Every frame
+selects from its own prepared coverage before tracing, including during
+ramp-in, eviction, material edits and hardware toggles. All combinations
+share the predicate, hit identity, intervals, any-hit policy and
+exhaustion rules.
 *Bindings and composition.* The TLAS is bound only by the passes that
 trace, in each tracing stage's group 3 at one entry
 ([Bind groups](shared-contracts.md)); the hardware module declares `enable

@@ -1,12 +1,7 @@
-// The hardware path's shared module (the architecture's Hardware ray
-// tracing), the hardware implementation of the scene ray function set,
-// which every form's query module composes as the root of a tracing
-// pipeline: the scene's TLAS, which only the passes that trace bind, in
-// their group 3 at this one entry (`shading::bind::tlas_entry`); the
-// re-trace past a hit the shared predicate rejects; the composition with
-// the portable walk over the instances the TLAS does not hold; and the one
-// per-ray budget. The query itself is the form's (`scene_hardware_query`):
-// it takes the ray from `t_min` over the kinds `mask` selects, the nearest
+// Both hardware query modules share the TLAS binding, re-trace and
+// per-ray budget. Only the hybrid root continues into the portable walk.
+// The query itself is the program's scene_hardware_query.
+// It takes the ray from `t_min` over the kinds `mask` selects, the nearest
 // hit or, with `first_hit`, the first the hardware finds, and may judge
 // the candidates it meets by the shared predicate (scene_hardware_accepts)
 // with the ray's `receiver`, `sides` and `open_end`, each a step of its
@@ -140,61 +135,4 @@ fn scene_hardware_trace(ray:SceneRay,mask:u32,any_hit:bool,receiver:vec2<u32>,si
   }
  }
  return accepted;
-}
-
-// The nearer of `ray`'s hit in the TLAS and the portable walk's over the
-// instance BVHs of the same kinds (`kinds`), which on a hardware-traced
-// frame bound the capture-visible instances the TLAS does not hold: under
-// the baseline form those whose model has a masked mesh (predicate
-// instances), and under either those whose model's BLAS is pending or
-// that the device's limits left out. A visibility ray is
-// occluded by either. The walk keeps its own visit budget beside the
-// hardware's steps; either exhausted, the ray reports a miss.
-fn scene_trace_hardware(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
- let miss=RawSceneHit(vec4(0u),vec4(0.));
- if !scene_ray_valid(ray) {
-  return miss;
- }
- var steps=0u;
- let hit=scene_hardware_trace(ray,kinds,any_hit,receiver,sides,open_end,&steps);
- if scene_hardware_exhausted(steps) {
-  return miss;
- }
- if any_hit && hit.intersection.x!=0u {
-  return hit;
- }
- return scene_walk(ray,kinds,any_hit,receiver,sides,open_end,hit);
-}
-
-// The scene ray function set (the architecture's Ray source), as
-// scene_rays_portable.wgsl defines it for the portable path.
-fn scene_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
- return scene_trace_hardware(ray,kinds,any_hit,receiver,sides,open_end);
-}
-// The nearest hit accepting `sides` (SCENE_SIDES_*).
-fn scene_trace_nearest(ray:SceneRay,sides:u32)->RawSceneHit {
- return scene_trace_hardware(ray,SCENE_KINDS_ALL,false,vec2(0u),sides,false);
-}
-
-// Closed [t_min,t_max] visibility interval, blocked by the triangles whose
-// `sides` (SCENE_SIDES_*) it accepts. Direction may be non-unit. Callers
-// choose geometric ray-origin offsets and emitter endpoints; this adds no bias.
-fn scene_segment_visible(origin:vec3<f32>,direction:vec3<f32>,t_min:f32,t_max:f32,sides:u32)->bool {
- let ray=SceneRay(vec4(origin,t_min),vec4(direction,t_max));
- return scene_trace_hardware(ray,SCENE_KINDS_ALL,true,vec2(0u),sides,false).intersection.x==0u;
-}
-
-// The nearest hit of either kind, leaving `receiver`, as raster sides it.
-fn scene_trace_nearest_except_receiver(ray:SceneRay,receiver:vec2<u32>)->RawSceneHit {
- return scene_trace_hardware(ray,SCENE_KINDS_ALL,false,receiver,SCENE_SIDES_AS_RASTER,false);
-}
-
-// The nearest moving hit, leaving `receiver`, as raster sides it.
-fn scene_trace_moving_except_receiver(ray:SceneRay,receiver:vec2<u32>)->RawSceneHit {
- return scene_trace_hardware(ray,SCENE_KIND_MOVING,false,receiver,SCENE_SIDES_AS_RASTER,false);
-}
-
-// Visibility to a moving hit needs only a static any-hit in [t_min,t_hit).
-fn scene_static_segment_visible_except_receiver(ray:SceneRay,receiver:vec2<u32>)->bool {
- return scene_trace_hardware(ray,SCENE_KIND_STATIC,true,receiver,SCENE_SIDES_AS_RASTER,true).intersection.x==0u;
 }

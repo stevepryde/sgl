@@ -1,13 +1,6 @@
-//! A tracing stage's programs for the paths a frame's rays take (the
-//! architecture's Hardware ray tracing, *Bindings and composition*): its
-//! shader composed with the portable function set, or with the query
-//! module of the hardware form in effect (shading::ray_trace_root).
-//! Each has its pipeline layout and group 3, the stage's own bindings and,
-//! on the hardware path, the scene's TLAS at the one entry
-//! `shading::bind::tlas_entry` declares. A path's program is made when a
-//! frame first takes it. The candidate form's programs and pipelines are
-//! made inside error scopes: one that fails falls the device back to the
-//! baseline form for good (`DeviceRayForm`).
+//! Tracing programs specialise to the prepared scene. All hardware
+//! programs share the same layouts and group 3 cache, including across
+//! changes of coverage and a candidate compilation failure.
 use super::cached_group::CachedGroup;
 use super::frame::HardwareRays;
 use crate::shading::bind::LitLayout;
@@ -39,7 +32,7 @@ impl DeviceRayForm {
         }
     }
 
-    /// The form the device's tracing programs take.
+    /// The BLAS construction form, also the most complex query available.
     pub fn form(&self) -> RayQueryForm {
         if self.failure.get().is_some() {
             RayQueryForm::Baseline
@@ -54,28 +47,46 @@ impl DeviceRayForm {
     }
 }
 
-/// One path's program: its shader, its pipeline layout and its group 3s,
-/// one for each set of bindings its stage keeps at once
-/// (`TracePaths::group_at`), the first made with it.
-pub(crate) struct TracePath {
-    shader: SharedModule,
+/// The query used this frame can be simpler than the form the device
+/// built its BLASes for. None in the cache key means software only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HardwareProgram {
+    query: RayQueryForm,
+    portable: bool,
+}
+
+impl HardwareProgram {
+    fn of(rays: HardwareRays<'_>) -> Self {
+        Self {
+            query: if rays.coverage.masked_in_tlas {
+                rays.device_form.form()
+            } else {
+                RayQueryForm::Baseline
+            },
+            portable: rays.coverage.portable,
+        }
+    }
+
+    fn candidates(self) -> bool {
+        self.query == RayQueryForm::Candidates
+    }
+
+    fn root(self) -> &'static Module {
+        if self.portable {
+            shading::ray_trace_root(Some(self.query))
+        } else {
+            self.query.tlas_root()
+        }
+    }
+}
+
+struct TraceBindings {
     layout: wgpu::PipelineLayout,
     groups: Vec<CachedGroup>,
 }
 
-impl TracePath {
-    /// The path's module, created here if no pipeline has needed it: for a
-    /// diagnostic that composes its own pipeline from it.
-    #[cfg(feature = "diagnostics")]
-    pub fn shader(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
-        self.shader.get(device)
-    }
-}
-
-/// A stage's trace pipelines: a slot for each of its own keys and ray
-/// query form (`None` the software BVHs).
 pub(crate) type TracePipelines<K, P = wgpu::ComputePipeline> =
-    HashMap<(K, Option<RayQueryForm>), Compiled<P>>;
+    HashMap<(K, Option<HardwareProgram>), Compiled<P>>;
 
 /// A tracing stage's programs, one for each path a frame took.
 pub(crate) struct TracePaths {
@@ -85,7 +96,9 @@ pub(crate) struct TracePaths {
     entries: Vec<wgpu::BindGroupLayoutEntry>,
     /// Its groups 0 and 1: the lit layout and the scene's.
     layouts: [wgpu::BindGroupLayout; 2],
-    paths: Vec<(Option<RayQueryForm>, TracePath)>,
+    shaders: HashMap<Option<HardwareProgram>, SharedModule>,
+    portable: Option<TraceBindings>,
+    hardware: Option<TraceBindings>,
 }
 
 /// `create`'s result and the first compile, validation or internal error
@@ -116,7 +129,7 @@ impl TracePaths {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
-        for (_, path) in &mut self.paths {
+        for path in self.portable.iter_mut().chain(&mut self.hardware) {
             for group in &mut path.groups {
                 group.forget();
             }
@@ -137,46 +150,60 @@ impl TracePaths {
             root,
             entries: entries.to_vec(),
             layouts: [lit.layout.clone(), scene.clone()],
-            paths: Vec::new(),
+            shaders: HashMap::new(),
+            portable: None,
+            hardware: None,
         }
     }
 
-    /// The program of the path `form` takes: the hardware form's, or the
-    /// portable path's for none.
-    pub fn path(&mut self, device: &wgpu::Device, form: Option<RayQueryForm>) -> &mut TracePath {
-        let index = match self.paths.iter().position(|(path, _)| *path == form) {
-            Some(index) => index,
-            None => {
-                let mut entries = self.entries.clone();
-                if form.is_some() {
-                    entries.push(shading::bind::tlas_entry());
-                }
-                let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some(self.label),
-                    entries: &entries,
-                });
-                let [lit, scene] = &self.layouts;
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some(self.label),
-                    bind_group_layouts: &[Some(lit), Some(scene), None, Some(&group)],
-                    immediate_size: 0,
-                });
-                let root = self.root;
-                let shader = SharedModule::new(self.label, move || {
-                    shading::compose(&[root, shading::ray_trace_root(form)])
-                });
-                self.paths.push((
-                    form,
-                    TracePath {
-                        shader,
-                        layout,
-                        groups: vec![CachedGroup::new(group)],
-                    },
-                ));
-                self.paths.len() - 1
-            }
+    fn bindings(&mut self, device: &wgpu::Device, hardware: bool) -> &mut TraceBindings {
+        let slot = if hardware {
+            &mut self.hardware
+        } else {
+            &mut self.portable
         };
-        &mut self.paths[index].1
+        slot.get_or_insert_with(|| {
+            let mut entries = self.entries.clone();
+            if hardware {
+                entries.push(shading::bind::tlas_entry());
+            }
+            let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(self.label),
+                entries: &entries,
+            });
+            let [lit, scene] = &self.layouts;
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(self.label),
+                bind_group_layouts: &[Some(lit), Some(scene), None, Some(&group)],
+                immediate_size: 0,
+            });
+            TraceBindings {
+                layout,
+                groups: vec![CachedGroup::new(group)],
+            }
+        })
+    }
+
+    fn program(
+        &mut self,
+        device: &wgpu::Device,
+        program: Option<HardwareProgram>,
+    ) -> (SharedModule, wgpu::PipelineLayout) {
+        let layout = self.bindings(device, program.is_some()).layout.clone();
+        let shader = self.shaders.entry(program).or_insert_with(|| {
+            let root = self.root;
+            SharedModule::new(self.label, move || {
+                let trace =
+                    program.map_or_else(|| shading::ray_trace_root(None), HardwareProgram::root);
+                shading::compose(&[root, trace])
+            })
+        });
+        (shader.clone(), layout)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub fn portable_shader(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.shaders[&None].get(device)
     }
 
     /// The path the frame's rays take on `hardware`, whose pipeline for
@@ -199,17 +226,16 @@ impl TracePaths {
         + Clone
         + WasmNotSend
         + 'static,
-    ) -> Option<Option<RayQueryForm>> {
-        let form = hardware.map(|rays| rays.form());
+    ) -> Option<Option<HardwareProgram>> {
+        let program = hardware.map(HardwareProgram::of);
         if let Some(rays) = hardware
-            && form == Some(RayQueryForm::Candidates)
+            && program.is_some_and(HardwareProgram::candidates)
         {
-            let path = self.path(device, form);
             let ready = pipelines
-                .entry((key, form))
+                .entry((key, program))
                 .or_default()
                 .get(compiler, label, || {
-                    let (shader, layout) = (path.shader.clone(), path.layout.clone());
+                    let (shader, layout) = self.program(device, program);
                     let (create, failure) = (create.clone(), rays.device_form.failure.clone());
                     // Created at once, inside error scopes of its own: the
                     // candidate form needs hardware rays, which no browser
@@ -232,24 +258,32 @@ impl TracePaths {
             if !ready {
                 return None;
             }
-            if rays.form() == RayQueryForm::Candidates {
-                return Some(form);
+            if rays.device_form.form() == RayQueryForm::Candidates {
+                return Some(program);
             }
-            // It failed, here or in its job: the baseline's instead.
-            pipelines.retain(|(_, path), _| *path != form);
-            self.paths.retain(|(path, _)| *path != form);
         }
-        let form = hardware.map(|rays| rays.form());
-        let path = self.path(device, form);
+        // A job can fail before this stage next asks for a pipeline.
+        // Neither candidate program can run again on this device.
+        if hardware.is_some_and(|rays| rays.device_form.failure().is_some())
+            && self
+                .shaders
+                .keys()
+                .any(|p| p.is_some_and(HardwareProgram::candidates))
+        {
+            self.shaders
+                .retain(|p, _| !p.is_some_and(HardwareProgram::candidates));
+            pipelines.retain(|(_, p), _| !p.is_some_and(HardwareProgram::candidates));
+        }
+        let program = hardware.map(HardwareProgram::of);
         pipelines
-            .entry((key, form))
+            .entry((key, program))
             .or_default()
             .get(compiler, label, || {
-                let (shader, layout) = (path.shader.clone(), path.layout.clone());
+                let (shader, layout) = self.program(device, program);
                 move |creator: &Creator<'_>| create(creator, shader.get(creator.device()), &layout)
             })
             .is_some()
-            .then_some(form)
+            .then_some(program)
     }
 
     /// Group 3 of the path `hardware` takes, binding `entries` and, on the
@@ -273,7 +307,7 @@ impl TracePaths {
         entries: &[(u32, wgpu::BindingResource<'_>)],
     ) -> &wgpu::BindGroup {
         let label = self.label;
-        let path = self.path(device, hardware.map(|rays| rays.form()));
+        let path = self.bindings(device, hardware.is_some());
         while path.groups.len() <= set {
             path.groups.push(path.groups[0].sibling());
         }
@@ -297,102 +331,222 @@ impl TracePaths {
 impl TracePaths {
     /// The groups its paths keep, for tests that observe their reuse.
     pub(crate) fn cached_groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
-        self.paths
+        self.portable
             .iter()
-            .flat_map(|(_, path)| &path.groups)
+            .chain(&self.hardware)
+            .flat_map(|path| &path.groups)
             .filter_map(CachedGroup::cached)
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{DeviceRayForm, TracePaths};
+    use super::{DeviceRayForm, TracePaths, TracePipelines};
+    use crate::content::identity::Identity;
     use crate::shading::bind::BindingTier;
     use crate::shading::{Module, RayQueryForm};
     use crate::test_support;
-    use crate::view::compile::{Compiled, Compiler, Creator};
+    use crate::view::compile::{Compiler, Creator};
     use crate::view::frame::HardwareRays;
-    use std::collections::HashMap;
+    use crate::{AlphaMode, InstanceState, Mobility, Scene, SurfaceMaterial};
+    use glam::{Mat4, Vec3};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A program that traces one ray through the scene ray function set.
-    static TRACE_ONE: Module = Module {
+    // Two parallel rays through the left and right halves of a unit cube.
+    // The short visibility segments end between the two cubes.
+    static TRACE: Module = Module {
         name: "trace_paths_test",
-        source: "@compute @workgroup_size(1) fn trace_one() {\n _=scene_trace_nearest(SceneRay(vec4(0.),vec4(0.,0.,-1.,1.)),SCENE_SIDES_BOTH);\n}\n",
+        source: r#"
+@group(3) @binding(0) var<storage,read_write> results:array<vec4<u32>>;
+@compute @workgroup_size(2) fn trace(@builtin(local_invocation_index) i:u32) {
+ let o=vec3(select(-0.25,0.25,i==1u),0.,2.);
+ let d=vec3(0.,0.,-1.);
+ let hit=scene_trace_nearest(SceneRay(vec4(o,0.),vec4(d,10.)),SCENE_SIDES_BOTH);
+ let visible=scene_segment_visible(o,d,0.,2.75,SCENE_SIDES_BOTH);
+ results[i]=vec4(hit.intersection.xy,bitcast<u32>(hit.coords.x),select(0u,1u,visible));
+}
+"#,
         deps: &[&crate::shading::SCENE_RAYS_PREDICATE],
     };
 
-    // The candidate form's fallback, which no device here would otherwise
-    // take: Metal's candidate programs compile, and no Mac has Vulkan ray
-    // queries.
-    // Plausible defects: a failed candidate pipeline outside an error scope
-    // (its error reaches the device's uncaptured-error handler, which
-    // panics in wgpu's default, and the frame binds an invalid pipeline);
-    // the fallback not sticky, so each frame tries the failing form again;
-    // or the frame's pipeline left on the failed form. The oracle is
-    // wgpu's validation, on a device with ray queries, of a candidate
-    // pipeline asked for an entry point its program lacks, as a backend's
-    // failed compile fails one.
+    // A stale complete-coverage pipeline loses the nearer portable cube.
+    // A stale opacity choice can lose the hole or spend the wrong pipeline
+    // on an evicted mask. Observe actual GPU hits and compile jobs across
+    // transitions, including fallback over structures built for candidates.
     #[test]
-    fn a_failed_candidate_pipeline_falls_back_to_the_baseline_for_good() {
-        let Some((device, _queue)) = test_support::ray_tracing_device(|limits| limits) else {
+    fn tracing_programs_follow_admission_and_survive_candidate_failure() {
+        let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
+            max_tlas_instance_count: 2,
+            ..limits
+        }) else {
             return;
         };
-        let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: None,
-            max_instances: 1,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
+        let mut scene = Scene::new(&device, &queue);
+        let mut cube = test_support::cube();
+        for vertex in &mut cube.meshes[0].vertices {
+            vertex.color[3] = vertex.position[0] + 0.5;
+        }
+        let (ids, front) = test_support::add_static(&device, &queue, &mut scene, cube);
+        // This model alone spends the first frame's BLAS budget.
+        let mut large = test_support::cube();
+        let vertices = &mut large.meshes[0].vertices;
+        vertices.resize(500_000, vertices[0]);
+        let back_model = scene.add_asset(&device, &queue, large).unwrap().model;
+        let place = |scene: &mut Scene, z| {
+            scene
+                .add_instance(
+                    &device,
+                    &queue,
+                    InstanceState {
+                        pose: Mat4::from_translation(Vec3::Z * z),
+                        ..InstanceState::new(back_model)
+                    },
+                    Mobility::Static,
+                )
+                .unwrap()
+        };
+        let back = place(&mut scene, -2.);
+        let edit = |scene: &mut Scene, alpha| {
+            let material = ids.materials[0];
+            let values = scene.material(material).unwrap();
+            scene
+                .set_material(&queue, material, SurfaceMaterial { alpha, ..values })
+                .unwrap();
+        };
         let device_form = DeviceRayForm::new(RayQueryForm::Candidates);
-        let hardware = Some(HardwareRays {
-            tlas: &tlas,
-            tlas_generation: 0,
-            device_form: &device_form,
-        });
-        let scene = crate::shading::bind::scene(&device);
-        let lit = crate::shading::bind::lit(&device, BindingTier::Basic);
-        let mut paths = TracePaths::new("trace paths test", &TRACE_ONE, &[], &lit, &scene);
         let compiler = Compiler::new(&device);
-        let mut pipelines: HashMap<_, Compiled<wgpu::ComputePipeline>> = HashMap::new();
-        // The first pipeline asked for fails; every later one is valid.
-        let made = Arc::new(AtomicUsize::new(0));
+        let lit = crate::shading::bind::LitLayout {
+            layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[],
+            }),
+            tier: BindingTier::Basic,
+        };
+        let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &lit.layout,
+            entries: &[],
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 32,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let entries = [wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }];
+        let mut paths = TracePaths::new("trace", &TRACE, &entries, &lit, scene.scene_layout());
+        let mut pipelines = TracePipelines::new();
+        let fail = Arc::new(AtomicBool::new(false));
         let create = {
-            let made = made.clone();
+            let fail = fail.clone();
             move |creator: &Creator<'_>,
                   shader: &wgpu::ShaderModule,
                   layout: &wgpu::PipelineLayout| {
-                let first = made.fetch_add(1, Ordering::SeqCst) == 0;
+                let invalid = fail.swap(false, Ordering::Relaxed);
                 creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: None,
                     layout: Some(layout),
                     module: shader,
-                    entry_point: Some(if first { "no_such_entry" } else { "trace_one" }),
+                    entry_point: Some(if invalid { "no_such_entry" } else { "trace" }),
                     compilation_options: Default::default(),
                     cache: None,
                 })
             }
         };
-        let gpu = (&device, &compiler);
-        let form = paths.pipeline(gpu, hardware, (&mut pipelines, 0), "test", create.clone());
-        assert_eq!(form, Some(Some(RayQueryForm::Baseline)));
-        assert_eq!(
-            made.load(Ordering::SeqCst),
-            2,
-            "the candidate pipeline, then the baseline's"
-        );
+        let mut frame = |scene: &mut Scene, eye: Option<f32>, cut_out, new_jobs| {
+            scene.begin_frame(&device, &queue);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            if let Some(z) = eye {
+                scene
+                    .prepare_acceleration_structures(
+                        &device,
+                        &queue,
+                        Vec3::Z * z,
+                        device_form.form(),
+                    )
+                    .unwrap();
+                scene.encode_acceleration_structures(&mut encoder);
+            } else {
+                scene.free_acceleration_structures();
+            }
+            scene.update_rays(&queue, u32::MAX, eye.is_some());
+            let hardware = scene
+                .acceleration_structures()
+                .map(|a| HardwareRays::prepared(a, &device_form));
+            let variant = fail.load(Ordering::Relaxed);
+            let mut pipeline = || {
+                paths.pipeline(
+                    (&device, &compiler),
+                    hardware,
+                    (&mut pipelines, variant),
+                    "trace",
+                    create.clone(),
+                )
+            };
+            let (jobs, _) = compiler.plan(|| {
+                pipeline();
+            });
+            assert_eq!(jobs.len(), new_jobs);
+            for job in jobs {
+                job.run();
+            }
+            let program = pipeline().unwrap();
+            let group = paths.group(&device, hardware, &[(0, output.as_entire_binding())]);
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipelines[&(variant, program)].ready().unwrap());
+                pass.set_bind_group(0, &empty, &[]);
+                pass.set_bind_group(1, &scene.scene_group, &[]);
+                pass.set_bind_group(3, group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit([encoder.finish()]);
+            scene.finish_open_frame();
+            let words = test_support::read_words(&device, &queue, &output);
+            for (i, hit) in words.chunks_exact(4).enumerate() {
+                let hole = cut_out && i == 0;
+                let (instance, t) = if hole { (back, 3.5) } else { (front, 1.5) };
+                assert_eq!(&hit[..2], &[1, instance.index() as u32]);
+                assert!((f32::from_bits(hit[2]) - t).abs() < 1e-5);
+                assert_eq!(hit[3], u32::from(hole));
+            }
+        };
+
+        // First the nearer cube is pending, then both fit.
+        frame(&mut scene, Some(-5.), false, 1);
+        frame(&mut scene, Some(-5.), false, 1);
+        edit(&mut scene, AlphaMode::Mask { cutoff: 0.5 });
+        frame(&mut scene, Some(2.), true, 1);
+        let extra = place(&mut scene, -4.);
+        frame(&mut scene, Some(2.), true, 1);
+        // The only masked instance leaves the TLAS. Reuse the opaque
+        // hybrid program from ramp-in, then the masked one on its return.
+        frame(&mut scene, Some(-5.), true, 0);
+        frame(&mut scene, Some(2.), true, 0);
+        scene.remove_instance(extra).unwrap();
+        edit(&mut scene, AlphaMode::Opaque);
+        frame(&mut scene, Some(2.), false, 0);
+        frame(&mut scene, None, false, 1);
+        frame(&mut scene, Some(2.), false, 0);
+        assert!(device_form.failure().is_none());
+
+        // Fail a fresh variant in a compile job. The fallback must still
+        // cut holes on the already built TLAS, then move that cube to the
+        // walk on the next frame, reusing the first hybrid pipeline.
+        edit(&mut scene, AlphaMode::Mask { cutoff: 0.5 });
+        fail.store(true, Ordering::Relaxed);
+        frame(&mut scene, Some(2.), true, 1);
         assert!(device_form.failure().is_some());
-        // A later pipeline does not try the candidate form again.
-        let form = paths.pipeline(gpu, hardware, (&mut pipelines, 1), "test", create);
-        assert_eq!(form, Some(Some(RayQueryForm::Baseline)));
-        assert_eq!(made.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            pipelines
-                .keys()
-                .filter(|(_, form)| *form == Some(RayQueryForm::Candidates))
-                .count(),
-            0
-        );
+        frame(&mut scene, Some(2.), true, 0);
     }
 }

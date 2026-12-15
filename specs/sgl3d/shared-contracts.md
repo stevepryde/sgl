@@ -869,17 +869,13 @@ compiler under fast math (Metal's default) may fold away. Every scene ray goes t
 set of functions (`scene_trace_nearest`, `scene_trace_nearest_except_receiver` , which the
 `All` reach of world-space reflections takes, `scene_segment_visible` and the moving-nearest
 and static-visibility pair of the `Moving` reach) with one signature and one side policy per
-ray, defined once in each program: the portable walk itself (`scene_rays_walk.wgsl`, the BVH
-traversal over the header's roots) is one module, which the portable implementation of the
-function set (`scene_rays_portable.wgsl`) and the shared hardware module
-(`scene_rays_hardware.wgsl`, which walks the portable BVHs over the instances the TLAS does
-not hold and takes the nearer result) both compose, so a program holds one definition of
-each function; each form's query module (`scene_rays_query_opaque.wgsl`,
-`scene_rays_query_candidates.wgsl` ) is the composition root of the hardware path and
-depends on the shared module, as the shadow-mask providers depend on what calls them, and
-the shared module never lists a query module as a dependency, since `shading::compose`
-recurses forever on a cycle (its `visit` , `shading/mod.rs` ); a tracing pipeline composes
-the root of the form in effect.
+ray. `shading::scene_rays` composes the shared ray kinds, observation
+declarations and tracing functions once. The portable and hybrid roots
+include `scene_rays_walk.wgsl` for BVH traversal. A complete TLAS omits
+it, including its stack and root loads. Both hardware roots use
+`scene_rays_hardware.wgsl` for the TLAS and re-traces and exactly one
+query module, forced opaque or candidates. The hybrid root combines
+the hardware result with the walk over the remaining instances.
 
 ## Program compilation
 
@@ -1037,12 +1033,15 @@ change of the lit constants, the diagnostics layers or `transmission_enabled` ke
 geometry pipelines of the current and the previous specialisation, so a constant that flips
 back finds its pipelines cached, and drops those of any older one. The world-space
 reflection and dynamic GI rendering trace caches likewise keep the current and previous
-`LitConstants` , including every ray form and (for reflections) reach compiled under them;
+`LitConstants` , including every tracing program and (for reflections) reach compiled under them;
 one retention helper in `view::pipelines` owns their two-slot policy. A pipeline that traces
 (the world-space trace, the dynamic GI trace, the ray-traced shadow trace) is keyed by the
-ray form in effect too (portable, hardware baseline or hardware candidates) and composes the
-portable module, or the shared hardware module with that form's query module ([Hardware ray
-tracing](../sgl3d-architecture.md#designs-that-span-stages)); the world-space trace is keyed by its reach as well, a
+`view::TracePaths` program key too. The key selects portable tracing or
+the prepared frame's hardware query and coverage independently of the
+device's BLAS construction form. Each program compiles through a
+`Compiled` slot and reuses its stage bindings. A candidate failure
+selects the forced-opaque query with the same coverage before dispatch
+([Hardware ray tracing](rays-and-culling.md#hardware-ray-tracing)). The world-space trace is keyed by its reach as well, a
 pipeline constant (`world_reach_all`) choosing between `Moving` 's pair of functions and
 `All` 's one. The lit shading library asks one function, `camera_shadow_mask` , for the
 mask's visibility of a light at the camera's pixel, and two provider modules define it:

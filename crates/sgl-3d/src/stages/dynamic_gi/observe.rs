@@ -13,10 +13,9 @@ use super::buffers::{ALLOCATION_TRACED, Allocation, CONVERGENCE_BYTES, Convergen
 use super::{DynamicGiChanges, volume};
 use crate::content::dynamic_gi::{Cascades, DYNAMIC_GI_MAX_CASCADES};
 use crate::diagnostics::DynamicGiReport;
-use crate::shading::RayQueryForm;
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::LitConstants;
-use crate::view::trace_paths::TracePaths;
+use crate::view::trace_paths::{HardwareProgram, TracePaths};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -238,7 +237,7 @@ impl Observer {
         paths: &mut TracePaths,
         trace: &[wgpu::BindGroupLayoutEntry],
         ctx: &FrameContext<'_>,
-        (lit, form): (LitConstants, Option<RayQueryForm>),
+        (lit, form): (LitConstants, Option<HardwareProgram>),
     ) -> Option<&'a mut Self> {
         if !ctx.effective.dynamic_gi_observation || form.is_some() {
             return None;
@@ -255,11 +254,7 @@ impl Observer {
             observer.skipping = true;
             return None;
         }
-        observer.trace_pipeline(
-            ctx.device,
-            lit,
-            paths.path(ctx.device, None).shader(ctx.device),
-        );
+        observer.trace_pipeline(ctx.device, lit, paths.portable_shader(ctx.device));
         Some(observer)
     }
 

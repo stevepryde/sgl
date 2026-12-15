@@ -6,7 +6,6 @@
 //! FidelityFX SSSR traces its rays (`classify`).
 use crate::settings::WorldSpaceReflections;
 use crate::shading;
-use crate::shading::RayQueryForm;
 use crate::view::cached_group::{CachedGroup, joined};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::compute_groups::ComputeGroups;
@@ -14,7 +13,7 @@ use crate::view::frame::HardwareRays;
 use crate::view::history::{HistoryFrame, StageHistory};
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
 use crate::view::reflection_camera;
-use crate::view::trace_paths::{TracePaths, TracePipelines};
+use crate::view::trace_paths::{HardwareProgram, TracePaths, TracePipelines};
 use std::collections::HashMap;
 
 pub(crate) mod classify;
@@ -493,7 +492,7 @@ impl WorldReflections {
         lit: LitConstants,
         hardware: Option<HardwareRays<'_>>,
         all: bool,
-    ) -> Option<Option<RayQueryForm>> {
+    ) -> Option<Option<HardwareProgram>> {
         self.specialisations
             .retain(&mut self.trace, lit, |&((lit, _), _)| lit);
         self.paths.pipeline(
@@ -537,7 +536,7 @@ impl WorldReflections {
         lit_constants: LitConstants,
         hardware: Option<HardwareRays<'_>>,
         reach: WorldSpaceReflections,
-    ) -> Option<Option<RayQueryForm>> {
+    ) -> Option<Option<HardwareProgram>> {
         let all = reach == WorldSpaceReflections::All;
         // Both are asked for before a planning pass that lacks one leaves
         // the stage out.

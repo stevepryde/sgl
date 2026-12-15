@@ -8,7 +8,7 @@ use super::history::HistoryFrame;
 use super::pipelines::GeometryPipelines;
 use super::targets::{SharedTargets, Sizes, Surface};
 use super::trace_paths::DeviceRayForm;
-use crate::shading::RayQueryForm;
+use crate::scene::rays::acceleration::RayCoverage;
 use crate::shading::uniforms::FrameValues;
 use crate::timing::GpuTiming;
 use crate::{FrameInput, Scene};
@@ -47,13 +47,11 @@ pub(crate) struct FrameContext<'a> {
     pub hardware_rays: Option<HardwareRays<'a>>,
 }
 
-/// The hardware path a frame's rays trace (the architecture's Hardware ray
-/// tracing): the device's form, whose query module a tracing pipeline
-/// composes (`shading::ray_trace_root`), and the scene's TLAS, which each
-/// tracing pass binds in its group 3 (`shading::bind::tlas_entry`), lent
-/// from the scene as the ray-hit group is.
+/// The prepared TLAS and its actual coverage. The device's construction
+/// preference can fall back while this frame is being encoded.
 #[derive(Clone, Copy)]
 pub(crate) struct HardwareRays<'a> {
+    pub coverage: RayCoverage,
     pub tlas: &'a wgpu::Tlas,
     /// Changes whenever the scene replaces its TLAS.
     pub tlas_generation: u64,
@@ -77,19 +75,21 @@ impl<'a> HardwareRays<'a> {
         let HardwareRayTracing::On(_) = effective.hardware_ray_tracing else {
             return None;
         };
-        let (tlas, tlas_generation) = scene.acceleration_structures().filter(|_| prepared)?.tlas();
-        Some(Self {
-            tlas,
-            tlas_generation,
-            device_form: device_form?,
-        })
+        let structures = scene.acceleration_structures().filter(|_| prepared)?;
+        Some(Self::prepared(structures, device_form?))
     }
 
-    /// The form a tracing pipeline composes the query module of: the
-    /// frame's prepare built the structures for it, or for the candidate
-    /// form it fell back from, which the baseline traces as well.
-    pub fn form(&self) -> RayQueryForm {
-        self.device_form.form()
+    pub fn prepared(
+        structures: &'a crate::scene::rays::acceleration::AccelerationStructures,
+        device_form: &'a DeviceRayForm,
+    ) -> Self {
+        let (tlas, tlas_generation) = structures.tlas();
+        Self {
+            coverage: structures.coverage(),
+            tlas,
+            tlas_generation,
+            device_form,
+        }
     }
 }
 

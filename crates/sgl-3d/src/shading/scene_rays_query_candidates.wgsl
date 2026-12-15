@@ -1,6 +1,5 @@
-// The candidate form's query (the architecture's Hardware ray tracing,
-// *Candidate form*), the composition root of the hardware path where the
-// backend runs a candidate loop (`shading::scene_rays::METAL_FORM`: Metal, validated
+// The candidate query for a TLAS with masked geometry on a device
+// that runs a candidate loop (`shading::scene_rays::METAL_FORM`: Metal, validated
 // and measured on an Apple M5, #211). naga 30's MSL writer lowers it
 // through Metal's `intersection_query` (`back/msl/ray.rs`: `reset`
 // 363–368, each proceed one `next()` 386–417, a confirmation

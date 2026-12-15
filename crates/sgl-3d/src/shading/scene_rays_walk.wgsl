@@ -11,8 +11,7 @@
 // `scene::rays::bvh` builds every tree, and `scene::rays::instances` the
 // instance BVHs, over the instances the hardware path's TLAS does not hold
 // on a frame it traces.
-// The portable function set (scene_rays_portable.wgsl) and the hardware
-// module (scene_rays_hardware.wgsl) both compose it.
+// Only the portable and hybrid programs compose this walk.
 //
 // An interior QBVH4 node's words in the source (`scene::rays::bvh::Node`):
 // 16 words (64 bytes, one GPU cache line) holding `base_min` (words 0..3),
@@ -42,12 +41,6 @@ const SCENE_BVH_INSTANCE_WORDS:u32=1u;
 // The most records a leaf names, in either kind of BVH
 // (`scene::rays::bvh::LEAF_PRIMITIVES`).
 const SCENE_BVH_LEAF_PRIMITIVES:u32=4u;
-// A ray's kinds of instance, as bits: the instance BVHs the walk takes
-// and, on the hardware path, the TLAS instance masks its cull mask selects
-// (`scene::rays::acceleration`, `MASK_STATIC` and `MASK_MOVING`).
-const SCENE_KIND_STATIC:u32=1u;
-const SCENE_KIND_MOVING:u32=2u;
-const SCENE_KINDS_ALL:u32=SCENE_KIND_STATIC|SCENE_KIND_MOVING;
 // The most BVH nodes one ray visits across its instance walk and the model
 // walks it starts (AR-12), as AMD's FidelityFX SSSR caps a ray's hierarchy
 // lookups at `max_traversal_intersections` (FidelityFX SDK
@@ -78,18 +71,6 @@ fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
 fn scene_bvh_exhausted(visits:u32)->bool {
  return visits>SCENE_BVH_MOST_VISITS;
 }
-// What a pipeline that observes its rays (feature diagnostics: the dynamic
-// GI stage's observation) counts of its invocation's walks so far: the
-// queries, the nodes their walks visited, and those that stopped at
-// SCENE_BVH_MOST_VISITS or at a link that does not lead forward. Every
-// other pipeline leaves ray_observation_enabled off and counts nothing.
-override ray_observation_enabled:bool=false;
-struct SceneRayWalks {
- queries:u32,
- visits:u32,
- exhausted:u32,
-}
-var<private> scene_ray_walks:SceneRayWalks;
 // Counts one query whose walks visited `visits` nodes.
 fn scene_observe_walks(visits:u32) {
  if ray_observation_enabled {

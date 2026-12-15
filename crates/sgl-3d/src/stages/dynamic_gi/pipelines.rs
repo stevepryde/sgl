@@ -1,11 +1,11 @@
 //! The stage's shaders and their compute pipelines: the allocation's and
 //! the blends', and the trace's for each path its rays take.
 use super::volume::Layouts;
-use crate::shading::{self, RayQueryForm};
+use crate::shading;
 use crate::view::compile::{Compiler, Creation, Creator};
 use crate::view::frame::HardwareRays;
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
-use crate::view::trace_paths::{TracePaths, TracePipelines};
+use crate::view::trace_paths::{HardwareProgram, TracePaths, TracePipelines};
 use std::collections::HashMap;
 
 /// What the stage's passes share.
@@ -247,7 +247,7 @@ impl Trace {
         gpu: (&wgpu::Device, &Compiler),
         lit: LitConstants,
         hardware: Option<HardwareRays<'_>>,
-    ) -> Option<Option<RayQueryForm>> {
+    ) -> Option<Option<HardwareProgram>> {
         self.specialisations
             .retain(&mut self.pipelines, lit, |&(lit, _)| lit);
         self.paths.pipeline(

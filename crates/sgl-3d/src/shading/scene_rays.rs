@@ -1,5 +1,5 @@
 //! The scene's ray queries: the WGSL modules that trace the scene, through
-//! the portable walk or the hardware path's query of the device's form, and
+//! the portable walk or a query specialised to the frame's TLAS, and
 //! the root a tracing pipeline composes.
 use super::{
     BC7, BIND_SCENE, DEFORMATION, FINITE, MATERIAL, Module, OBJECT_OVERRIDE, PACKED_VERTEX,
@@ -30,53 +30,42 @@ pub(crate) static SCENE_RAYS_PREDICATE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("scene_rays_predicate.wgsl"),
     deps: &[&SCENE_RAYS, &FINITE, &OBJECT_OVERRIDE],
 };
-/// The portable walk: the BVH traversal over the source header's roots,
-/// which the portable function set and the hardware module both compose.
-pub(crate) static SCENE_RAYS_WALK: Module = Module {
-    name: "scene_rays_walk",
-    source: sgl_post_fx::embed_wgsl!("scene_rays_walk.wgsl"),
+/// Ray kinds, observation records and the shared entry points. Each
+/// composition supplies exactly one implementation of scene_trace_valid.
+static SCENE_RAYS_TRACE: Module = Module {
+    name: "scene_rays_trace",
+    source: sgl_post_fx::embed_wgsl!("scene_rays_trace.wgsl"),
     deps: &[&SCENE_RAYS_PREDICATE],
 };
-/// The scene ray function set through the portable walk alone: a tracing
-/// pipeline's root where the hardware path is not in effect
-/// (`ray_trace_root`).
+static SCENE_RAYS_WALK: Module = Module {
+    name: "scene_rays_walk",
+    source: sgl_post_fx::embed_wgsl!("scene_rays_walk.wgsl"),
+    deps: &[&SCENE_RAYS_TRACE],
+};
 pub(crate) static SCENE_RAYS_PORTABLE: Module = Module {
     name: "scene_rays_portable",
     source: sgl_post_fx::embed_wgsl!("scene_rays_portable.wgsl"),
     deps: &[&SCENE_RAYS_WALK],
 };
-/// The hardware path's shared module: the TLAS binding, the re-trace, the
-/// composition with the portable walk, the per-ray budget and the scene ray
-/// function set. It calls the query of the form in effect, whose module is
-/// the root that composes it, never a dependency of it: `compose` recurses
-/// forever on a cycle.
-pub(crate) static SCENE_RAYS_HARDWARE: Module = Module {
+/// Both query modules provide scene_hardware_query to this shared traversal.
+static SCENE_RAYS_HARDWARE: Module = Module {
     name: "scene_rays_hardware",
     source: sgl_post_fx::embed_wgsl!("scene_rays_hardware.wgsl"),
-    deps: &[&SCENE_RAYS_WALK],
+    deps: &[&SCENE_RAYS_PREDICATE],
 };
-/// The baseline form's query (`RayQueryForm::Baseline`), the root of a
-/// hardware-traced pipeline on Vulkan and DX12 (`LOWERED_FORM`) and on a
-/// device that fell back from the candidate form.
 pub(crate) static SCENE_RAYS_QUERY_OPAQUE: Module = Module {
     name: "scene_rays_query_opaque",
     source: sgl_post_fx::embed_wgsl!("scene_rays_query_opaque.wgsl"),
     deps: &[&SCENE_RAYS_HARDWARE],
 };
-/// The candidate form's query (`RayQueryForm::Candidates`), the root of a
-/// hardware-traced pipeline on a backend that runs the candidate form
-/// (`RayQueryForm::of_backend`: Metal).
-pub(crate) static SCENE_RAYS_QUERY_CANDIDATES: Module = Module {
+static SCENE_RAYS_QUERY_CANDIDATES: Module = Module {
     name: "scene_rays_query_candidates",
     source: sgl_post_fx::embed_wgsl!("scene_rays_query_candidates.wgsl"),
     deps: &[&SCENE_RAYS_HARDWARE],
 };
 
-/// The form of the hardware path's ray queries (the architecture's Hardware
-/// ray tracing, *Two forms, one stage*), a capability of the device's
-/// backend: it selects the query module a tracing pipeline composes and the
-/// geometry flags the scene builds its BLASes with; nothing else branches
-/// on it.
+/// Which geometry the device admits and how it builds its BLASes. A
+/// candidate device can use either query on an opaque TLAS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RayQueryForm {
     /// Every BLAS geometry opaque, one query per look and a re-trace past
@@ -105,19 +94,15 @@ pub(crate) const LOWERED_FORM: RayQueryForm = RayQueryForm::Baseline;
 /// cut-out cards at 1920×1080 the frame took 19.2 against 22.6 (dynamic
 /// GI rays 0.31 against 0.79, ray-traced shadow rays 1.11 against 2.15,
 /// world reflection rays 3.37 against 5.23), and among a crowd's masked
-/// hair cards at 960×540 dynamic GI rays took 0.25 against 0.36. Where
-/// nothing is masked it costs its larger program: 2–3 % of the streaming
-/// example's ray-traced shadow rays on its walk and fly (about 0.02),
-/// nothing measurable on the dynamic GI example or the world reflection
-/// rays, and 14 % of the ray-traced shadow rays over a thousand opaque
-/// props under nine shadowed lights (1.00 against 0.88, 0.12–0.13 more;
-/// the frame 0.06–0.10 more), of which forcing opacity recovers a
-/// quarter, so most is the loop's code, not its traversal. Revisit if naga
-/// sets `assume_geometry_type(triangle)` in its MSL lowering (#221): with
-/// that hint the baseline cost 0.09 of world reflection rays against the
-/// candidate form's 0.20, and 0.59/0.47 of ray-traced shadow rays against
-/// 0.77/0.69, on the streaming example's walk and fly, where nothing is
-/// masked.
+/// hair cards at 960×540 dynamic GI rays took 0.25 against 0.36. The
+/// larger candidate program cost 14% on opaque shadow rays (1.00 vs
+/// 0.88 ms). Keep candidate BLAS construction but specialise the program
+/// per frame (#1117). On M5 Metal at 1080p, release, 120 timed frames,
+/// reconstructed 1,000-prop / nine-light scene: with complete coverage
+/// shadow rays fell from 4.11 to 2.92 ms, with one residual instance
+/// from 6.50 to 6.17. On 266 masked hedges, omitting the empty walk
+/// cut GI rays from 1.19 to 1.00 ms. Keep the hybrid candidate path
+/// for masked TLASes with residual instances.
 pub(crate) const METAL_FORM: RayQueryForm = RayQueryForm::Candidates;
 
 impl RayQueryForm {
@@ -152,16 +137,44 @@ impl RayQueryForm {
             Self::Baseline
         }
     }
+
+    /// Complete coverage. No dependency on the portable traversal.
+    pub fn tlas_root(self) -> &'static Module {
+        const TLAS: &str = sgl_post_fx::embed_wgsl!("scene_rays_tlas.wgsl");
+        static OPAQUE: Module = Module {
+            name: "scene_rays_tlas_opaque",
+            source: TLAS,
+            deps: &[&SCENE_RAYS_TRACE, &SCENE_RAYS_QUERY_OPAQUE],
+        };
+        static CANDIDATES: Module = Module {
+            name: "scene_rays_tlas_candidates",
+            source: TLAS,
+            deps: &[&SCENE_RAYS_TRACE, &SCENE_RAYS_QUERY_CANDIDATES],
+        };
+        match self {
+            Self::Baseline => &OPAQUE,
+            Self::Candidates => &CANDIDATES,
+        }
+    }
 }
 
-/// The root a tracing pipeline composes after its own modules: the hardware
-/// path's query module for the form in effect, else the portable function
-/// set. Each defines the scene ray function set once in the program.
+/// A program that must walk the portable BVHs, alone or alongside a TLAS.
 pub(crate) fn ray_trace_root(form: Option<RayQueryForm>) -> &'static Module {
+    const HYBRID: &str = sgl_post_fx::embed_wgsl!("scene_rays_hybrid.wgsl");
+    static OPAQUE: Module = Module {
+        name: "scene_rays_hybrid_opaque",
+        source: HYBRID,
+        deps: &[&SCENE_RAYS_WALK, &SCENE_RAYS_QUERY_OPAQUE],
+    };
+    static CANDIDATES: Module = Module {
+        name: "scene_rays_hybrid_candidates",
+        source: HYBRID,
+        deps: &[&SCENE_RAYS_WALK, &SCENE_RAYS_QUERY_CANDIDATES],
+    };
     match form {
         None => &SCENE_RAYS_PORTABLE,
-        Some(RayQueryForm::Baseline) => &SCENE_RAYS_QUERY_OPAQUE,
-        Some(RayQueryForm::Candidates) => &SCENE_RAYS_QUERY_CANDIDATES,
+        Some(RayQueryForm::Baseline) => &OPAQUE,
+        Some(RayQueryForm::Candidates) => &CANDIDATES,
     }
 }
 

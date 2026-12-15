@@ -74,6 +74,13 @@ pub struct RayTracingStats {
     pub left_out: u32,
 }
 
+/// Actual coverage after the build budget and TLAS capacity cut.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RayCoverage {
+    pub portable: bool,
+    pub masked_in_tlas: bool,
+}
+
 /// An instance the TLAS may hold this frame: its entry, its BLAS, its pose,
 /// its kind and whether it deforms.
 struct TlasEntry {
@@ -82,6 +89,7 @@ struct TlasEntry {
     pose: Mat4,
     mask: u8,
     deforms: bool,
+    masked: bool,
 }
 
 /// Orders `entries` so that those the TLAS keeps come first, and returns
@@ -127,6 +135,7 @@ pub(crate) struct AccelerationStructures {
     /// The instances `tlas` can hold, and how many the last frame set.
     capacity: usize,
     held: usize,
+    coverage: RayCoverage,
     /// Whether the last prepared frame's TLAS holds each entry, by index:
     /// the portable walk covers the capture-visible instances it does not.
     /// The last frame's, emptied, for the next frame to fill (AR-14).
@@ -225,6 +234,7 @@ impl AccelerationStructures {
             tlas_generation: crate::scene::next_generation(),
             capacity: 1,
             held: 0,
+            coverage: RayCoverage::default(),
             holds: Vec::new(),
             spare_holds: Vec::new(),
             holds_revision: crate::scene::next_generation(),
@@ -311,6 +321,7 @@ impl AccelerationStructures {
                     Mobility::Moving => MASK_MOVING,
                 },
                 deforms: false,
+                masked: models.get(model).expect("a live model").ray_class == RayClass::Masked,
             });
         }
         for &id in &deforming {
@@ -328,6 +339,11 @@ impl AccelerationStructures {
                 pose: instance.state.pose,
                 mask: MASK_MOVING,
                 deforms: true,
+                masked: models
+                    .get(instance.state.model)
+                    .expect("a live model")
+                    .ray_class
+                    == RayClass::Masked,
             });
         }
         self.reserve(device, &limits, entries);
@@ -348,6 +364,10 @@ impl AccelerationStructures {
             stats.left_out += 1;
             stats.portable += u32::from(!entry.deforms);
         }
+        self.coverage = RayCoverage {
+            portable: stats.portable != 0,
+            masked_in_tlas: held[..kept].iter().any(|entry| entry.masked),
+        };
         self.hold(&held[..kept]);
         stats.hardware = kept as u32;
         self.frame = Some(FrameWork {
@@ -485,6 +505,10 @@ impl AccelerationStructures {
             self.blases.commit(builds.drain(..));
             self.spare_builds = builds;
         }
+    }
+
+    pub fn coverage(&self) -> RayCoverage {
+        self.coverage
     }
 
     /// The TLAS, which a tracing pass binds, and its generation, which

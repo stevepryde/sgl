@@ -371,7 +371,7 @@ impl Upsample {
 pub(crate) struct TracedShadows {
     /// The trace's programs, with its group 3.
     paths: TracePaths,
-    /// The trace's pipelines for each form a frame's rays took: `[all, directional_only]`.
+    /// The trace's pipelines for each program a frame's rays took: `[all, directional_only]`.
     trace: TracePipelines<(), [wgpu::ComputePipeline; 2]>,
     upsample: Compiled<Upsample>,
     /// AMD's shadow denoiser over the slots that hold a light.
@@ -681,7 +681,7 @@ impl TracedShadows {
         let previous = 1 - current;
         let shared = ctx.targets;
         let resource = wgpu::BindingResource::TextureView;
-        // The trace's pipelines for the device's form (general and
+        // The trace's pipelines for the frame's program (general and
         // directional-only), made through `TracePaths::pipeline`, so that a
         // candidate program that fails falls the device back to the baseline
         // before the group is made.
