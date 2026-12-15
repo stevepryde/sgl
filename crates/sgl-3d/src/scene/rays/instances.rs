@@ -60,14 +60,12 @@ pub(crate) struct InstanceLeaf {
 /// An instance an instance BVH bounds (`bounded`).
 pub(crate) type Bounded = Primitive<InstanceLeaf>;
 
-/// A static BVH to build: over `instances`, the scene's static instances
-/// after `edits` static edits (`StaticEdits::edits`), those the TLAS holds
-/// left out where a frame traces in hardware, as of its `holds` revision
-/// (`AccelerationStructures::holds_revision`).
+/// The static instances to bound after `edits` static edits, excluding
+/// those held by the TLAS at `static_coverage` on hardware frames.
 pub(crate) struct StaticBuild<'a> {
     pub instances: &'a mut [Bounded],
     pub edits: u64,
-    pub holds: Option<u64>,
+    pub static_coverage: Option<u64>,
 }
 
 /// What a frame gathers for `RayInstances::update`, kept between frames so
@@ -174,10 +172,8 @@ pub(crate) struct RayInstances {
     written: Vec<u32>,
     statics: InstanceBvh,
     moving: InstanceBvh,
-    /// The static edits the static BVH bounds the scene after (`StaticEdits::
-    /// edits`) and the TLAS's holds revision it left out, none where no
-    /// TLAS was traced; none until it is built in its current range, or
-    /// once what it covers may have changed otherwise (`rebuild_statics`).
+    /// Static edits and the optional TLAS static coverage revision at the
+    /// last build. Cleared on range growth or `rebuild_statics`.
     statics_built: Option<(u64, Option<u64>)>,
     /// The roots the source's header names.
     roots: [u32; 2],
@@ -303,13 +299,10 @@ impl RayInstances {
         self.statics_built = None;
     }
 
-    /// Whether the static BVH must be built again after `edits` static edits
-    /// (`StaticEdits::edits`), with the TLAS of `holds` revision traced: a
-    /// static instance changes what it covers only through a static edit,
-    /// a TLAS that holds it or not, or `rebuild_statics`, so a static scene
-    /// is never walked to find out (#1061).
-    pub fn statics_stale(&self, edits: u64, holds: Option<u64>) -> bool {
-        self.statics_built != Some((edits, holds))
+    /// Static edits (including slot reuse), changes to static TLAS coverage
+    /// and explicit invalidation suffice without walking the scene (#1061).
+    pub fn statics_stale(&self, edits: u64, static_coverage: Option<u64>) -> bool {
+        self.statics_built != Some((edits, static_coverage))
     }
 
     /// Before a traced frame: uploads the entries set since the last update,
@@ -337,7 +330,7 @@ impl RayInstances {
                     &mut self.leaf_words,
                 )
             });
-            self.statics_built = Some((statics.edits, statics.holds));
+            self.statics_built = Some((statics.edits, statics.static_coverage));
         }
         step(BuildStep::MovingInstanceBvh, || {
             self.moving

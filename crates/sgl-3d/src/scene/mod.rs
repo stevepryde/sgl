@@ -426,9 +426,9 @@ impl Scene {
         }
         self.rays.set_visibility_mask(queue, visibility_mask);
         let tlas = self.acceleration.as_ref().filter(|_| hardware);
-        let holds = tlas.map(rays::acceleration::AccelerationStructures::holds_revision);
+        let static_coverage = tlas.map(|tlas| tlas.static_coverage_revision());
         let edits = self.static_edits.edits();
-        let rebuild_statics = self.ray_instances.statics_stale(edits, holds);
+        let rebuild_statics = self.ray_instances.statics_stale(edits, static_coverage);
         // The lists of the last update, emptied: taken from the instances
         // for the gathering and handed back after.
         let mut gathered = std::mem::take(&mut self.ray_instances.gathered);
@@ -482,7 +482,7 @@ impl Scene {
             rebuild_statics.then_some(rays::instances::StaticBuild {
                 instances: statics.as_mut_slice(),
                 edits,
-                holds,
+                static_coverage,
             }),
             moving,
         );

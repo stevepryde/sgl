@@ -113,10 +113,10 @@ fn asset(meshes: Vec<CpuMesh>, materials: Vec<Material>) -> Asset {
     }
 }
 
-/// An instance the test placed: its entry's index, its model, its content,
+/// An instance the test placed: its identity, its model, its content,
 /// pose and kind, and the joint matrix that deforms it whole, if it deforms.
 struct Placed {
-    index: u32,
+    id: crate::InstanceId,
     model: crate::ModelId,
     asset: Asset,
     pose: Mat4,
@@ -163,7 +163,7 @@ fn place(
             .unwrap();
     }
     Placed {
-        index: Identity::index(id) as u32,
+        id,
         model,
         asset,
         pose,
@@ -229,7 +229,7 @@ fn triangles(placed: &[Placed], mask: u32) -> Vec<Triangle> {
                 });
                 let winding = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
                 triangles.push(Triangle {
-                    id: (instance.index, mesh_id as u32, triangle as u32),
+                    id: (instance.id.index() as u32, mesh_id as u32, triangle as u32),
                     corners,
                     alphas: vertices.map(|vertex| f64::from(vertex.color[3] * material.base[3])),
                     normals: vertices.map(|vertex| {
@@ -974,7 +974,7 @@ fn hardware_rays_match_the_oracle() {
         let gpu = (&device, &queue);
         let mut scene = Scene::new(&device, &queue);
         let placed = oracle_scene(gpu, &mut scene);
-        let deforming = placed.last().expect("the deforming instance").index;
+        let deforming = placed.last().expect("the deforming instance").id.index();
         let masked = placed
             .iter()
             .find(|placed| {
@@ -982,7 +982,8 @@ fn hardware_rays_match_the_oracle() {
                     && matches!(placed.asset.materials[0].alpha, AlphaMode::Mask { .. })
             })
             .expect("the masked square")
-            .index;
+            .id
+            .index();
         let query = Query::with_path(&device, Some(form));
         let mut deform = Deform::new(&device);
         let nearest = oracle_rays(|_| (0., 100.));
@@ -996,7 +997,8 @@ fn hardware_rays_match_the_oracle() {
         // word of its first index.
         let receiver = |placed: &Placed| {
             let indices = scene.models.get(placed.model).unwrap().ray_meshes[0].indices;
-            ([placed.index + 1, indices], Some((placed.index, 0, 0)))
+            let index = placed.id.index() as u32;
+            ([index + 1, indices], Some((index, 0, 0)))
         };
         let (moving, moving_id) = receiver(placed.last().unwrap());
         let (wall, wall_id) = receiver(&placed[0]);
@@ -1053,14 +1055,14 @@ fn hardware_rays_match_the_oracle() {
         );
         let acceleration = scene.acceleration_structures().expect("structures");
         assert!(
-            acceleration.holds(deforming as usize),
+            acceleration.holds(deforming),
             "the deforming instance, nearest the eye, is held"
         );
         if capacity.is_none() {
             // Only the candidate form's loop judges a masked model's
             // triangles in the TLAS; the baseline walks it.
             assert_eq!(
-                acceleration.holds(masked as usize),
+                acceleration.holds(masked),
                 form == RayQueryForm::Candidates,
                 "{form:?}: the masked square's instance in the TLAS"
             );
@@ -1075,4 +1077,107 @@ fn hardware_rays_match_the_oracle() {
             );
         }
     }
+}
+
+// A moving TLAS entry can displace the far static square, but while it
+// fits it must leave the masked square's portable tree untouched. Check
+// every square against the CPU triangles, including the skinned pose.
+#[test]
+fn only_static_coverage_changes_rebuild_the_static_walk() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
+        max_tlas_instance_count: 2,
+        ..limits
+    }) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let form = RayQueryForm::Baseline;
+    let query = Query::with_path(&device, Some(form));
+    let mut deform = Deform::new(&device);
+    let square = |scene: &mut Scene, x, material, mobility, joint| {
+        place(
+            gpu,
+            scene,
+            asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![material]),
+            Mat4::from_translation(Vec3::X * x),
+            mobility,
+            joint,
+        )
+    };
+    let mut placed = vec![
+        square(&mut scene, -4., masked(false), Mobility::Static, None),
+        square(&mut scene, 10., opaque(), Mobility::Static, None),
+    ];
+    let rays = [-4., 10., 0., 2., 8.].map(|x| [x + 0.125, 0., 5., 0., 0., 0., -1., 10.]);
+    let mut trace = |scene: &mut Scene, visible: &[Placed], builds| {
+        let before = crate::counters::snapshot();
+        let hits = frame(
+            gpu,
+            scene,
+            (&query, &mut deform, form),
+            0,
+            &[Batch {
+                function: Function::Nearest,
+                sides: AS_RASTER,
+                receiver: [0; 2],
+                rays: &rays,
+            }],
+        );
+        let counted = crate::counters::snapshot().since(&before);
+        let decided = check(
+            (&triangles(visible, 0), form),
+            (Function::Nearest, AS_RASTER, None),
+            &rays,
+            &hits[0],
+        );
+        assert_eq!(decided, rays.len());
+        assert_eq!(
+            counted
+                .step(crate::counters::BuildStep::StaticInstanceBvh)
+                .calls,
+            builds
+        );
+    };
+    trace(&mut scene, &placed, 1);
+    for joint in [None, Some(Mat4::from_translation(Vec3::Z))] {
+        let moving = square(&mut scene, 0., opaque(), Mobility::Moving, joint);
+        let id = moving.id;
+        placed.push(moving);
+        trace(&mut scene, &placed, 0);
+        let mut state = *scene.instance(id).unwrap();
+        state.capture_visible = false;
+        scene.set_instance(&queue, id, state).unwrap();
+        trace(&mut scene, &placed[..2], 0);
+        state.capture_visible = true;
+        scene.set_instance(&queue, id, state).unwrap();
+        trace(&mut scene, &placed, 0);
+
+        // A second mover takes the far square's slot, then gives it back.
+        placed.push(square(&mut scene, 2., opaque(), Mobility::Moving, None));
+        trace(&mut scene, &placed, 1);
+        scene.remove_instance(placed.pop().unwrap().id).unwrap();
+        trace(&mut scene, &placed, 1);
+        scene.remove_instance(placed.pop().unwrap().id).unwrap();
+        trace(&mut scene, &placed, 0);
+    }
+    // Reuse a portable slot elsewhere, then rebase both squares. Neither
+    // edit changes which static entry the TLAS holds.
+    scene.remove_instance(placed[0].id).unwrap();
+    placed[0] = square(&mut scene, 2., masked(false), Mobility::Static, None);
+    trace(&mut scene, &placed, 1);
+    let shift = Vec3::X * 2.;
+    scene.move_origin(&device, &queue, shift).unwrap();
+    for square in &mut placed {
+        square.pose = Mat4::from_translation(-shift) * square.pose;
+    }
+    trace(&mut scene, &placed, 1);
+
+    // The masked square stops blocking rays without a TLAS change.
+    let material = scene.drawn_model(placed[0].model).meshes[0].material;
+    let mut values = scene.material(material).unwrap();
+    values.alpha = blended().alpha;
+    scene.set_material(&queue, material, values).unwrap();
+    placed[0].asset.materials[0].alpha = values.alpha;
+    trace(&mut scene, &placed, 1);
 }

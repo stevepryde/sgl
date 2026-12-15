@@ -136,14 +136,13 @@ pub(crate) struct AccelerationStructures {
     capacity: usize,
     held: usize,
     coverage: RayCoverage,
-    /// Whether the last prepared frame's TLAS holds each entry, by index:
-    /// the portable walk covers the capture-visible instances it does not.
-    /// The last frame's, emptied, for the next frame to fill (AR-14).
-    holds: Vec<bool>,
-    spare_holds: Vec<bool>,
-    /// Changes whenever the entries `holds` names change, so the portable
-    /// static BVH is built again only then (`RayInstances::statics_stale`).
-    holds_revision: u64,
+    /// The last prepared TLAS's mask per entry, zero for an absent entry,
+    /// and scratch for the next frame (AR-14).
+    masks: Vec<u8>,
+    spare_masks: Vec<u8>,
+    held_statics: usize,
+    /// Changes only when the set of static entries in the TLAS changes.
+    static_coverage_revision: u64,
     frame: Option<FrameWork>,
     /// What `prepare` gathers, kept between frames so that it allocates
     /// nothing once they have grown (AR-14), and emptied after each: the
@@ -235,9 +234,10 @@ impl AccelerationStructures {
             capacity: 1,
             held: 0,
             coverage: RayCoverage::default(),
-            holds: Vec::new(),
-            spare_holds: Vec::new(),
-            holds_revision: crate::scene::next_generation(),
+            masks: Vec::new(),
+            spare_masks: Vec::new(),
+            held_statics: 0,
+            static_coverage_revision: crate::scene::next_generation(),
             frame: None,
             traced: Vec::new(),
             deforming: Vec::new(),
@@ -411,27 +411,19 @@ impl AccelerationStructures {
     /// Sets the TLAS's instances to `held`, each named by its entry's
     /// index, and clears the slots the last frame set beyond them.
     fn hold(&mut self, held: &[TlasEntry]) {
-        let mut holds = std::mem::take(&mut self.spare_holds);
-        holds.clear();
-        for entry in held {
-            if holds.len() <= entry.index {
-                holds.resize(entry.index + 1, false);
-            }
-            holds[entry.index] = true;
-        }
-        // The same entries, whatever falses trail either.
-        let (shorter, longer) = if holds.len() <= self.holds.len() {
-            (&holds, &self.holds)
-        } else {
-            (&self.holds, &holds)
-        };
-        let same = longer[..shorter.len()] == shorter[..]
-            && longer[shorter.len()..].iter().all(|&held| !held);
-        if !same {
-            self.holds_revision = crate::scene::next_generation();
-        }
-        self.spare_holds = std::mem::replace(&mut self.holds, holds);
+        let masks = &mut self.spare_masks;
+        masks.clear();
+        let mut statics = 0;
+        let mut added_static = false;
         for (slot, entry) in held.iter().enumerate() {
+            if masks.len() <= entry.index {
+                masks.resize(entry.index + 1, 0);
+            }
+            masks[entry.index] = entry.mask;
+            if entry.mask == MASK_STATIC {
+                statics += 1;
+                added_static |= self.masks.get(entry.index) != Some(&MASK_STATIC);
+            }
             self.tlas[slot] = Some(wgpu::TlasInstance::new(
                 &entry.blas,
                 tlas_transform(entry.pose),
@@ -443,6 +435,13 @@ impl AccelerationStructures {
             self.tlas[slot] = None;
         }
         self.held = held.len();
+        // Each index occurs once. With no addition, only a smaller set can
+        // have lost a static entry (including one displaced by a mover).
+        if added_static || statics != self.held_statics {
+            self.static_coverage_revision = crate::scene::next_generation();
+        }
+        self.held_statics = statics;
+        std::mem::swap(&mut self.masks, masks);
     }
 
     /// Records the frame's builds, after its deform pass: its BLASes over
@@ -517,16 +516,15 @@ impl AccelerationStructures {
         (&self.tlas, self.tlas_generation)
     }
 
-    /// Changes whenever the entries the last prepared frame's TLAS holds
-    /// change.
-    pub fn holds_revision(&self) -> u64 {
-        self.holds_revision
+    /// Revision of the static entries held after the budget and capacity cut.
+    pub fn static_coverage_revision(&self) -> u64 {
+        self.static_coverage_revision
     }
 
     /// Whether the last prepared frame's TLAS holds the instance whose
     /// entry is at `index`.
     pub fn holds(&self, index: usize) -> bool {
-        self.holds.get(index).copied().unwrap_or(false)
+        self.masks.get(index).is_some_and(|&mask| mask != 0)
     }
 
     /// The BLASes it holds and their triangles.
