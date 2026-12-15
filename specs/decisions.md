@@ -1142,9 +1142,17 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   on-screen hits too. Keep the hybrid path for blended receivers, which
   consume screen radiance, and for moving-only or portable tracing.
 - **D-214 — Stabilise recurring subpixel changes after FSR3 upscaling (2026-12-16, #1137).**
+  Superseded by D-215.
   A missed strip can leave no local contrast for the SDK's history box.
   A thin cage also changes the sampled depth, costing the light its lock.
   Carry colour across reversals in the antialiasing stage, limiting reuse
   by surface motion, temporal masks and sustained loss of colour support.
   Keep native AA unchanged. Accept one compute pass, 16 bytes per scene
   pixel and some lag on unmarked changes in exchange for steadier edges.
+- **D-215 — Use FSR3 output directly (2026-12-16).**
+  The second resolve paid for a full scene pass and two more colour images
+  while the discontinuity originates in FSR3 history rectification. Remove
+  that pass and its history. Keep one temporal reconstruction in the SDK,
+  with per-channel limits and protection for high-contrast edges when
+  the new sample has little weight (U-48). This reduces flashes without
+  extra textures or a camera-still branch. Thin edges can still alias.

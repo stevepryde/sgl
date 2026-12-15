@@ -7,8 +7,7 @@ Part of the [SGL3D temporal history register](../sgl3d-history.md).
 FSR3 keeps its history in AMD's context: the upscaled colour, per-pixel locks and
 accumulation counter, all reprojected by the surface depth and motion at the render size. SGL3D restarts it
 on the view's one reset, on any frame FSR3 did not see, and on a new render size or scene size;
-SGL3D also keeps the resolved output when upscaling (U-17). The SDK rules follow
-FidelityFX SDK 1.1.4 with the `sp-fidelity` correction to U-48. A
+the other rules follow FidelityFX SDK 1.1.4 with the `sp-fidelity` correction to U-48. A
 chase-camera racing game trips most: AMD's reconstructed previous depth marking the followed vehicle's lowest band
 disoccluded at speed (U-40), the motion weights that keep moving scenery on a few frames of history (U-47),
 FSR3's use of the reactive mask as shading change on glass and glow (U-43), and materials marked
@@ -161,29 +160,6 @@ View depth is in metres, SGL3D's world units, with `view_space_to_meters_factor`
 - **Guard.** For the exposure, none beyond every FSR scenario's fixed exposure; for the frame time,
   `fsr_dispatches_a_frame_time_that_is_no_time_as_a_60_hz_frames` and
   `fsrs_frame_time_is_finite_and_never_negative` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.
-- **Status.** Rule.
-
-#### U-17 Recurring subpixel changes after upscaling
-
-- **Rule.** After a successful upscale, keep the scene-linear colour in two alternating
-  RGBA16F images. Alpha tracks the last direction of luminance change, remaining
-  hold and consecutive misses on the same side of the source colour range. A reversal above 1/255 relative contrast
-  starts the hold. Blend in bounded HDR with Karis weights at the current exposure.
-  Reduce the nominal history share (at most 18/19) continuously by the same pixel's
-  overlap under dilated motion and the peak of both masks over the 3×3 source footprint.
-  Raise this remaining overlap to the eighth power (Quality's samples per pixel).
-  A full mask or a pixel of motion on either axis discards the history.
-- **Raised by.** Jitter alternately revealing and missing narrow details, including
-  disocclusion between a bar and the light behind it (U-41, U-48).
-- **Stays triggered while.** Each reversal renews one Quality cycle of support and
-  one of fade. When filtered luminance lies beyond the same side of the 3×3 source
-  box for four frames, constrain colour to the box extended by the current SDK result.
-  This preserves details FSR reconstructs between taps and clears departed details
-  even over a patterned backdrop. U-1 and U-2 reset both histories.
-  Planning advances neither. Native AA uses no extra history.
-- **Source.** SGL3D's own resolve in `stages/antialiasing/stability.wgsl` (D-214).
-- **Guard.** `fsr_quality_resolves_subpixel_strips_and_bars` in `screen_space_reflections`
-  and the motion, cut, quality change and unfinished-frame cases in `scenario_fsr_upscaling`.
 - **Status.** Rule.
 
 ### What the masks do in FSR3
@@ -442,16 +418,20 @@ displacement is zero; FSR3 uses it as U-45).
   `centre ± scale × σ` of the 3×3 current samples (weights
   `exp(−2.3 d²)`, luma axis × 1.7) with `scale = lerp(3, 1, T)`,
   `T = max(saturate(4K px / 20), saturate(0.75 − farthest depth / 20 m), 1 − counter, √reactive channel,
-  shading change)`; the history keeps `max(luma instability, lock contribution) × counter × (1 − disocclusion)` of
-  its own value.
+  shading change)`; the history keeps at least `max(luma instability, lock contribution) × counter × (1 − disocclusion)` of
+  its own value. With valid reprojected history, a second lower bound is the motion-limited history
+  weight times `1 − max(reactivity, disocclusion)`, the sample box's luma contrast and the history
+  share of the pending blend. This prevents a weak new sample clipping away a thin edge. New pixels
+  and uniform samples receive no extra protection.
 - **Raised by.** Motion, near depth, a low counter, marks.
 - **Stays triggered while.** Anything within 15 m is always clamped tighter than distant scenery (a vehicle 3 m
   ahead at about 1.8 σ at rest); moving content at 1 σ.
-- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`) with `sp-fidelity` SDK-P39.
+- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`) with `sp-fidelity` SDK-P39 and SDK-P40.
   A nearly constant colour component cannot pull a different component toward the current
   sample mean as jitter moves across a stationary edge.
 - **Guard.** `at_rest::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`
-  and `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` in `screen_space_reflections.rs`.
+  plus `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` and
+  `fsr_quality_resolves_subpixel_strips_and_bars` in `screen_space_reflections.rs`.
 - **Status.** Rule.
 
 #### U-49 Luma instability
