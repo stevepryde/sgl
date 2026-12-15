@@ -5001,3 +5001,103 @@ fn a_distant_shutter_exposes_half_the_sky_without_a_long_tail() {
         "closed {before}, half open {half}, closed {after}"
     );
 }
+
+// No surfaces, lights or emissive sampling. Every probe direction
+// escapes. Classification rays carry no light. A misplaced fixed ray
+// can leave a plausible mean while losing an individual sky sample.
+#[test]
+fn each_probe_ray_returns_sky_or_classification_only() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let sky = [0.5, 0.25, 0.125];
+    let environment = uniform_environment(&device, &queue, &mut scene, sky);
+    scene
+        .set_dynamic_gi_volumes(&device, &[PLATE_VOLUME])
+        .unwrap();
+    let mut input = input(Vec3::new(0., 0., 1.));
+    input.environment = crate::FrameEnvironment::Map(environment);
+    let settings = settings(DynamicGiQuality::Low);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut turns = Vec::new();
+    for tick in 0..4 {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        let gi = renderer.test_dynamic_gi();
+        let count = gi.test_traced_rays(&device, &queue, 0) as usize;
+        let rays = &gi.test_volume(0).unwrap().rays;
+        let list = test_support::read(&device, &queue, rays.list.texture(), 8);
+        let bytes = test_support::read(&device, &queue, rays.results.texture(), 16);
+        let budget = gi.test_probe_rays(&device, &queue, 0);
+        turns.resize(budget.len(), 0);
+        for (turn, &samples) in turns.iter_mut().zip(&budget) {
+            *turn += u32::from(samples > 0);
+        }
+        let mut assigned = std::collections::BTreeSet::new();
+        let mut seen = [0; 2];
+        for i in 0..count {
+            let words = bytemuck::cast_slice::<u8, u32>(&list[8 * i..8 * i + 8]);
+            let index = words[1] & 1023;
+            let probe = (words[0] & 0xffffff) as usize;
+            assert!(
+                assigned.insert((probe, index)),
+                "tick {tick}: duplicate probe {probe} ray {index}"
+            );
+            let fixed = index >= budget[probe];
+            let half = |off: usize| test_support::half(&bytes[i * 16 + off..]);
+            let dir = Vec3::from_array([0, 2, 4].map(half));
+            let label = format!(
+                "tick {tick}, probe {}, ray {index} at {i}: {dir}",
+                words[0] & 0xffffff
+            );
+            // A binary16 component is within 2^-10 relative error.
+            assert!((dir.length() - 1.).abs() <= 1. / 1024., "{label}");
+            assert_eq!(half(6), -1., "{label}");
+            if fixed {
+                // The second turn classifies from all 32 equal-area
+                // latitude bands. Their midpoints are exact binary16.
+                // Rotate clockwise by the golden angle per band.
+                let band = index - budget[probe];
+                assert!(
+                    band < 32 && turns[probe] == 2 && budget[probe] > 0,
+                    "{label}"
+                );
+                let z = (31. - 2. * band as f32) / 32.;
+                assert_eq!(dir.z, z, "{label}");
+                let angle = f64::from(band) * std::f64::consts::PI * (5f64.sqrt() - 3.);
+                let (sin, cos) = angle.sin_cos();
+                let tangent = Vec3::new(-sin as f32, cos as f32, 0.);
+                // Tangential projection rejects reversed handedness
+                // or a band swap. Allow a half step plus f32 reduction
+                // of the angle (under 32 turns).
+                let error = 1. / 1024. + 32. * std::f32::consts::TAU * f32::EPSILON;
+                assert!(
+                    dir.dot(tangent).abs() <= error && dir.x * cos as f32 + dir.y * sin as f32 > 0.,
+                    "{label}"
+                );
+            }
+            assert_eq!(
+                [10, 8, 12].map(half),
+                if fixed { [0.; 3] } else { sky },
+                "{label}"
+            );
+            seen[usize::from(fixed)] += 1;
+        }
+        assert_eq!(seen[0], budget.iter().sum::<u32>(), "tick {tick}");
+        assert!(seen[0] > 0, "tick {tick}: {seen:?}");
+        let second = budget
+            .iter()
+            .zip(&turns)
+            .filter(|&(&n, &t)| n > 0 && t == 2)
+            .count();
+        assert_eq!(seen[1] as usize, second * 32, "tick {tick}: {seen:?}");
+    }
+}

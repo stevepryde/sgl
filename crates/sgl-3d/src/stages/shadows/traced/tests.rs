@@ -3613,3 +3613,55 @@ fn step_sized_filter_lds_halos_are_tile_border_invariant() {
         );
     }
 }
+
+// Vertical hard sunlight projects a blocker above the camera onto
+// exactly its own footprint. The two edges split the middle 2x2 block,
+// exposing a swapped subpixel turn even if four-frame totals agree.
+#[test]
+fn each_shadow_ray_follows_its_floor_pixel() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|l| l) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let size = [18, 18];
+    let settings = settings(true);
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    let eye = 2. * Vec3::Y;
+    let cam = Camera {
+        eye,
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, -Vec3::Z),
+        projection: crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.1),
+    };
+    let sun = DirectionalLight {
+        direction: -Vec3::Y,
+        illuminance: 3.,
+        shadow: Some(DirectionalShadow::DEFAULT),
+        angular_diameter: 0.,
+        ..Default::default()
+    };
+    let input = input(cam, Some(sun));
+    let blocks = [Block::new(
+        Vec3::new(-2., 4., -2.),
+        Vec3::new(2., 0.25, 2.),
+        Mobility::Static,
+    )];
+    let (mut scene, _) = scene(gpu, 8., &blocks, &[]);
+    // The floor is one plane, all receivers eligible. The turn starts
+    // top left, visits its opposite, then the other diagonal.
+    for (tick, [dx, dy]) in [[0, 0], [1, 1], [1, 0], [0, 1]].into_iter().enumerate() {
+        let frame = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        let slot = frame.slot(SHADOW_MASK_DIRECTIONAL);
+        for y in (0..size[1]).step_by(2) {
+            for x in (0..size[0]).step_by(2) {
+                let clear = x + dx >= 9 || y + dy >= 9;
+                assert_eq!(
+                    frame.hit(slot, [x, y]),
+                    clear,
+                    "tick {tick} ray from ({},{})",
+                    x + dx,
+                    y + dy
+                );
+            }
+        }
+    }
+}

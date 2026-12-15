@@ -46,6 +46,11 @@ support (`D-51`); add no promises or process for outside users.
 
 ## Workflow, checks, and workspace rules
 
+- **Test each feature in layers.** Follow [independent checks](specs/testing.md#independent-checks).
+  Start with the smallest separately observable operation. For stateful
+  algorithms, check each transition and output one tick at a time. For
+  rendering, check individual rays and pixels before filtering or reduction.
+  Game captures help reproduce defects. Correctness must be testable without a game.
 - **Tiered checks (`D-54`, [Contributing](CONTRIBUTING.md#validate)):** run only
   checks that can fail from your change, by name (`cargo fmt --check`,
   `cargo clippy -p <crate> --all-targets -- -D warnings`, targeted module and

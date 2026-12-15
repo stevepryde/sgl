@@ -3199,3 +3199,142 @@ fn world_hits_filter_fine_stripes_and_preserve_broad_bands() {
         );
     }
 }
+
+// Before denoising. Swapping two rays preserves the image of a uniform
+// ceiling, but changes their directions. From the eye two metres above
+// a perfect mirror the virtual ceiling is six metres down. Unfold the
+// reflected path into the straight line to that image.
+#[test]
+fn each_mirror_ray_reaches_the_virtual_ceiling() {
+    for hardware in [false, true] {
+        let Some((device, queue)) = (if hardware {
+            test_support::ray_tracing_device(|l| l)
+        } else {
+            test_support::device()
+        }) else {
+            continue;
+        };
+        let gpu = (&device, &queue);
+        let size = [16, 16];
+        let mut options = mirror_settings(Moving);
+        options.hardware_ray_tracing = hardware;
+        options.diagnostics.ray_tracing = true;
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &options);
+        let mut scene = Scene::new(&device, &queue);
+        let model = scene
+            .add_asset(&device, &queue, plane([-8., 8.], [-8., 8.], 0., 1., 1., 0.))
+            .unwrap()
+            .model;
+        let mirror = scene
+            .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
+            .unwrap();
+        let mut ceiling = wall();
+        ceiling.materials[0].base = [0.25, 0.5, 1., 1.];
+        let model = scene.add_asset(&device, &queue, ceiling).unwrap().model;
+        let mut state = InstanceState::new(model);
+        state.pose =
+            Mat4::from_translation(Vec3::Y * 4.5) * Mat4::from_scale(Vec3::new(16., 1., 16.));
+        let id = scene
+            .add_instance(&device, &queue, state, Mobility::Moving)
+            .unwrap();
+        let eye = Vec3::Y * 2.;
+        let mut frame = MirrorScene {
+            scene,
+            mirror,
+            input: FrameInput::new(Camera {
+                eye,
+                view: glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, -Vec3::Z),
+                projection: crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.1),
+            }),
+        };
+        // First four base-two Sobol quadrants. Remove the ceiling in
+        // the second turn. Every direction stays valid but must miss.
+        for tick in 0..8 {
+            if tick == 4 {
+                state.visible = false;
+                state.capture_visible = false;
+                frame.scene.set_instance(&queue, id, state).unwrap();
+            }
+            render_mirror(gpu, &mut renderer, &mut frame, &options, size);
+            let world = renderer.world_reflections().unwrap();
+            let read =
+                |view: &wgpu::TextureView| test_support::read(&device, &queue, view.texture(), 8);
+            let directions = read(world.test_direction_pdf());
+            let (radiance, grid) = world.test_radiance();
+            assert_eq!(grid, [8, 8], "tick {tick}");
+            let colours = read(radiance);
+            let normals = read(&renderer.targets().normal);
+            let [dx, dy] = [
+                [0, 0],
+                [1, 1],
+                [0, 1],
+                [1, 0],
+                [1, 0],
+                [0, 0],
+                [1, 1],
+                [0, 1],
+            ][tick];
+            for i in 0..grid[0] * grid[1] {
+                let unpack = |bytes: &[u8]| {
+                    [0, 2, 4, 6].map(|offset| test_support::half(&bytes[i as usize * 8 + offset..]))
+                };
+                let [x, y] = [2 * (i % grid[0]) + dx, 2 * (i / grid[0]) + dy];
+                let label = format!("hardware {hardware}, tick {tick}, ray {i} from ({x},{y})");
+                let [u, v] = [x, y].map(|a| (a as f32 - 7.5) / 8.);
+                let start = (16 * y + x) as usize * 8;
+                let normal = [0, 2].map(|k| test_support::half(&normals[start + k..]));
+                // The packed vertex frame is accurate to 0.01 degrees
+                // (shared-contracts.md). Near +Y, x and z each contribute
+                // at most sin(0.01 degrees) to the octahedral denominator.
+                // The folded x can include both. The store adds at most
+                // one half step below 1 on y.
+                let [nx, ny] = normal;
+                let margin = 2. * 0.01_f32.to_radians().sin();
+                assert!(
+                    nx.abs() <= margin && (ny - 1.).abs() <= margin + 1. / 2048.,
+                    "{label} normal {normal:?}"
+                );
+                let nz = 1. - nx.abs() - ny;
+                let n = if nz >= 0. {
+                    Vec3::new(nx, ny, nz)
+                } else {
+                    Vec3::new(nx.signum() * (1. - ny), 1. - nx.abs(), nz)
+                }
+                .normalize();
+                // Plane reflection preserves the tangent component
+                // and reverses the signed normal component.
+                let incident = Vec3::new(u, -1., v).normalize();
+                let expected = incident - 2. * incident.project_onto_normalized(n);
+                let [a, b, c, pdf] = unpack(&directions);
+                let observed = Vec3::new(a, b, c);
+                assert_eq!(pdf, 1., "{label}");
+                // Each component stores a unit vector in binary16.
+                assert!(
+                    observed.abs_diff_eq(expected, 1. / 1024.),
+                    "{label}: expected {expected}, got {observed}"
+                );
+                let returned = unpack(&colours);
+                if tick < 4 {
+                    assert_eq!(returned[3], 1., "{label}");
+                    // Barycentric interpolation of white vertex colours can
+                    // land just either side of 1 in f32. The half store
+                    // may choose either neighbour. Alpha has no interpolation.
+                    for (channel, target) in [0.25, 0.5, 1.].into_iter().enumerate() {
+                        let bits = test_support::to_half(target);
+                        let actual = test_support::to_half(returned[channel]);
+                        assert!(
+                            actual.abs_diff(bits) <= 1,
+                            "{label} channel {channel}: {returned:?}, expected {target}"
+                        );
+                    }
+                } else {
+                    assert_eq!(returned, [0.; 4], "{label}");
+                }
+            }
+            let work = renderer.take_ray_reports(&device)[0]
+                .world_reflections
+                .unwrap();
+            assert_eq!(work.hardware_queries > 0, hardware, "tick {tick}: {work:?}");
+        }
+    }
+}

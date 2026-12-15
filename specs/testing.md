@@ -67,6 +67,31 @@ check, run once before a release or over a batch of landed changes
    (`LONG_TESTS_CAP_MINUTES`, `scripts/tasks.ts`). A test that needs more
    is split or shortened; the caps are not raised to fit one.
 
+## Independent checks
+
+For every feature, identify the inputs, intermediate results and state transitions
+that can fail independently. Start with the smallest example whose answer can
+be calculated without the implementation. Supply known inputs directly to each
+operation, then test the connections between operations and the public result.
+An error in one stage can cancel an error in another.
+
+- Derive expected results from geometry, conservation laws, hand calculations,
+  an independent solver or an authoritative reference. A second run of the
+  same code establishes repeatability alone.
+- Step a fixed script one tick at a time. Check the output and the state that
+  determines the next tick, including the transition into and out of a change.
+  Report the first discrepancy with its tick, input, expected and observed values.
+- Use small complete domains. Check every ray in a fixture before averaging
+  lighting, and each pixel and channel before reducing an image to a score.
+  Include misses, boundaries, occlusion, motion and removal where applicable.
+  For random sampling, test individual draws against their geometric contracts
+  separately from the estimator against its expected integral.
+- Use exact comparison where the result is representable. For rounding,
+  quantization or sampling error, derive the allowed interval independently
+  and state its units. Keep approximation error against the ideal separate
+  from disagreement with the algorithm. A mean, screenshot or visually
+  acceptable game run cannot establish individual correctness.
+
 ## SGL3D scenario harness
 
 `tests/sgl-3d` holds SGL3D's scenario harness (`tests/scenario/`): scripted,
