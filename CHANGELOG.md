@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Antialiasing::Taa` and `sgl-post-fx` adaptive TAA reduce
+  flashes on thin, bright geometry. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Fsr3` now reduces thin-edge flicker in FSR3's
   accumulator and removes the extra stability pass. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Fsr3` now limits colour history per channel to

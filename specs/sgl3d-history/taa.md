@@ -248,20 +248,24 @@ pixel's motion hold is set to 12.
   3×3 RGB min/max range after `YCoCgToRGB`. The adaptive path keeps Filament's `0.1`
   resting box strength for the tight variance box and applies a contrast-gated `0.50` outer
   3×3 RGB hull clamp when history sits more than `1.25×` the local RGB span outside
-  `[RGBMin, RGBMax]` (an exact no-op on stationary edges, silhouettes and specular peaks, while
-  clearing vacated flat background behind fast-moving surfaces); the legacy path uses the
+  `[RGBMin, RGBMax]`. The largest absolute RGB excursion gives its direction.
+  The clamp acts at the current adaptive strength until the two preceding
+  samples exceeded the full rounding margin on the same side as the
+  current excursion. Negative values in `ClosestMotion.w`
+  record one (−1 down, −2 up) or at least two (−3 down, −4 up) consecutive
+  excursions. An active mask hold takes priority. The legacy path uses the
   variance clip fully.
-- **Raised by.** Any neighbourhood variation; speed; a flat luma neighbourhood gives a
-  zero-width luma box while chroma keeps its `0.002` floor.
-- **Stays triggered while.** Sub-pixel features a whole 3×3 neighbourhood can miss are clipped
-  halfway at rest and fully whenever strength is full; vacated pixels behind fast-moving
-  surfaces converge within the 12-frame hold without a separate tile motion-reach pass.
+- **Raised by.** Any neighbourhood variation. A flat luma neighbourhood gives
+  a zero-width luma box while chroma keeps its floor.
+- **Stays triggered while.** A consistent excursion persists. Motion, masks
+  and disocclusion raise rejection immediately in proportion to strength.
 - **Source.** Filament `taa.mat` (jitter-aware reconstruction, min/max box intersection,
   `kMinBoxHalfWidth` on chroma), Karis 2014 (Blackman-Harris `r = 1.0` in tone-mapped space),
   and Godot `clip_aabb` (`D-151`, #1023).
   Code: `TAA_ComputeTemporalAccumulation.wgsl` (`BlackmanHarris1D`,
   `ComputePixelStatisticYCoCgSDR`, `ComputeVarianceGamma`, `ClipToAABB`).
 - **Guard.** `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`,
+  `taa_resolves_subpixel_strips_and_bars` in `screen_space_reflections.rs`,
   `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence`,
   `taa_ycocg_hdr_impulse_energy_and_flat_chroma_stability`
   (`tests/sgl-post-fx/tests/support/adaptive_taa.rs`);
@@ -496,7 +500,9 @@ pixel's motion hold is set to 12.
 - **Rule.** On pixels whose current `3×3` normalized depth neighbourhood lies on a
   continuous surface (`depth_max > 0` and `depth_min ≥ 0.75 × depth_max` in
   `AdaptiveDepth`, skipping sky pixels and silhouettes across depth discontinuities),
-  each adaptive resolve compares the current SDR RGB envelope (5-tap `+` cross with
+  each diameter's opposite depth samples must also average to the centre
+  within eight binary32 roundoff units, since raster depth varies linearly
+  across a planar surface. The adaptive resolve compares the SDR RGB envelope (5-tap `+` cross with
   second-derivative-gated linear-ramp jitter compensation, bounded outward by the full
   `3×3` `RGBMax` for darkening's upper bound and `RGBMin` for brightening's lower bound so
   tilted sub-pixel strips present in the `3×3` corners are not mistaken for a drop or rise)
@@ -506,8 +512,9 @@ pixel's motion hold is set to 12.
   darkening and brightening), the resolve sets `shading_down` / `shading_up` in `[0, 1]`.
   At rest (`hold == 0` and unmarked), confirmation requires two consecutive frames of
   the same sign (encoded in `ClosestMotion.z` as `[-2, -1)` for darkening and `[-3, -2)`
-  for brightening, disjoint from `[-1, 0)` `hull_outlier` so binary16 rounding never arms
-  shading rejection); during an active hold or on marked pixels confirmation is immediate.
+  for brightening). The resolve blends that confirmation toward the current
+  evidence in proportion to adaptive strength. Marked pixels respond immediately.
+  Colour excursions outside the neighbourhood have separate evidence (T-13).
   Where local texture contrast suppressed `hull_outlier` (`residual = max(confirmed_shading
   − confirmed_outlier, 0)`), history is pulled toward the reconstructed current pixel by
   `0.55 × residual` and temporal weight `Alpha` is scaled by `1 − 0.50 × residual`. Scope:

@@ -189,6 +189,8 @@ struct DepthNeighborhood
     // DFX-13: the texel of the depth closest to the camera, the pixel's own
     // where none is nearer than the far plane.
     ClosestCoord: vec2<i32>,
+    // Maximum centre-depth error across the four diameters.
+    PlaneError: f32,
 }
 
 fn RGBToYCoCg(RGB: vec3<f32>) -> vec3<f32>
@@ -310,7 +312,13 @@ fn LoadDepthNeighborhood(PixelCoord: vec2<i32>, Dimension: vec2<i32>, InvSize: v
     if (IsNearerDepth(d_p1_p1, ClosestDepth)) { ClosestDepth = d_p1_p1; ClosestOffset = vec2<i32>( 1,  1); }
 
     let ClosestCoord = ClampScreenCoord(PixelCoord + ClosestOffset, Dimension);
-    return DepthNeighborhood(d_0_0, MinDepth, MaxDepth, ClosestCoord);
+    // Device depth is affine on a planar surface, even in perspective.
+    // Opposite ends of each diameter must interpolate to the centre.
+    let a = vec4f(d_m1_0, d_0_m1, d_m1_m1, d_m1_p1);
+    let b = vec4f(d_p1_0, d_0_p1, d_p1_p1, d_p1_m1);
+    let err = abs(0.5 * (a + b) - vec4f(d_0_0));
+    let plane_error = max(max(err.x, err.y), max(err.z, err.w));
+    return DepthNeighborhood(d_0_0, MinDepth, MaxDepth, ClosestCoord, plane_error);
 }
 
 // PROVENANCE.md DFX-14: the previous frame's closest motion, NDC, in XY; its
@@ -875,15 +883,9 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let disocclusion = AdaptiveDisocclusion(PixelCoord, PrevPosition, motion_pixels, Depths, ClosestMotion4.zw, ViewportDim, InvSize);
     let previous_holds = PrevMotionAndHolds.zw;
     let prev_hold = max(previous_holds.x, 0.0);
-    // Pending confirmation encoded in ClosestMotion.z when hold == 0:
-    //   [-1.0,  0.0): hull_outlier only (f16-floor sensitive; never arms shading)
-    //   [-2.0, -1.0): coherent shading darkening (-1.0 - shading_down)
-    //   [-3.0, -2.0): coherent shading brightening (-2.0 - shading_up)
-    let prev_hull_outlier = select(
-        0.0,
-        select(1.0, clamp(-previous_holds.x, 0.0, 1.0), previous_holds.x >= -1.0),
-        previous_holds.x < 0.0,
-    );
+    // Negative motion-hold values encode the preceding lighting shift:
+    // [-2,-1) darkening or [-3,-2) brightening. Keep this evidence
+    // separate from the colour bounds, which can move the other way.
     let prev_shading_down = select(0.0, clamp(-(previous_holds.x + 1.0), 0.0, 1.0), previous_holds.x < -1.0 && previous_holds.x >= -2.0);
     let prev_shading_up = select(0.0, clamp(-(previous_holds.x + 2.0), 0.0, 1.0), previous_holds.x < -2.0);
     // Preserve continuous confidence: an arbitrarily small f32 depth
@@ -927,7 +929,11 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let depth_max = max(0.0, max(depth_bounds.x, depth_bounds.y));
     var shading_down = 0.0;
     var shading_up = 0.0;
-    if depth_max > 0.0 && depth_min >= TAA_SHADING_CHANGE_SURFACE_DEPTH_RATIO * depth_max {
+    // The depth range alone admits a wire and its background at similar
+    // distances. Allow rounding in the rasterised depths and their mean
+    // (two endpoints, addition and comparison with the rounded centre).
+    let same_surface = Depths.PlaneError <= 8.0 * FLT_EPS * abs(Depths.Center);
+    if same_surface && depth_max > 0.0 && depth_min >= TAA_SHADING_CHANGE_SURFACE_DEPTH_RATIO * depth_max {
         // Exact algebraic necessary condition (T-35): since PrevCrossMin <= PrevRGB
         // and PrevCrossMax >= PrevRGB, rel_drop_min is bounded above at
         // PrevCrossMin = PrevRGB and rel_rise_max is bounded above at
@@ -980,14 +986,31 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let local_span = length(PixelStat.RGBMax - PixelStat.RGBMin);
     let hull_span = local_span * TAA_ADAPTIVE_HULL_SPAN_SCALE;
     let hull_outlier = smoothstep(hull_span + TAA_ADAPTIVE_HULL_MARGIN_LOW, hull_span + TAA_ADAPTIVE_HULL_MARGIN_HIGH, hull_overshoot);
-    let confirmed_outlier = select(min(prev_hull_outlier, hull_outlier), hull_outlier, hold > 0.0);
-    let confirmed_shading = select(
+    // A thin object can miss the entire footprint on two successive
+    // jitter phases. Confirm the third excursion in the same direction.
+    // Use the dominant channel so an equal-luma hue change still counts.
+    // Negative mask-hold values are exact in f16: -1/-2 for one fall/rise,
+    // -3/-4 for two or more. A positive mask hold always wins.
+    let delta = PrevRGB - HullRGB;
+    let dominant = select(delta.g, delta.r, abs(delta.r) >= abs(delta.g));
+    let falling = select(delta.b, dominant, abs(dominant) >= abs(delta.b)) > 0.;
+    let prior = -previous_holds.y;
+    let previous_fall = prior == 1.0 || prior == 3.0;
+    let same_side = prior > 0.0 && previous_fall == falling;
+    // A fractional disocclusion must not turn an unconfirmed miss
+    // into full rejection. Retain fast response at full strength.
+    let confirmed_outlier = hull_outlier * select(strength, 1.0, prior > 2.0 && same_side);
+    // A partial result inside the rounding margin must not arm a
+    // subsequent unrelated change on a flat binary16 surface.
+    let pending_hull = select(0.0, select(-2.0, -1.0, falling) - select(0.0, 2.0, same_side), hull_outlier == 1.0);
+    let stored_mask = select(pending_hull, mask_hold, mask_hold > 0.0);
+    let confirmed_shading = mix(
         max(min(prev_shading_down, shading_down), min(prev_shading_up, shading_up)),
         max(shading_down, shading_up),
-        hold > 0.0 || marked,
+        select(strength, 1.0, marked),
     );
     // Apply coherent shading pull only where local contrast suppressed
-    // hull_outlier so flat regions keep exact D-151/D-159 behavior while dark
+    // hull_outlier so flat regions retain the outer clamp while dark
     // grout and textured edges track smooth tiles in lockstep.
     let shading_residual = max(confirmed_shading - confirmed_outlier, 0.0);
     let hull_history = mix(YCoCgSDRPrevColor, RGBToYCoCg(HullRGB), confirmed_outlier * TAA_ADAPTIVE_HULL_STRENGTH);
@@ -997,14 +1020,14 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let rejection = max(disocclusion, shading_residual * TAA_ADAPTIVE_SHADING_REJECTION);
     let Alpha = min(RGBHDRPrevColor.a, max(1.0 - current_weight - MotionDiffRejection, 0.0)) * (1.0 - rejection);
     let output = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, history, Alpha)));
-    var pending_code = -hull_outlier;
+    var pending_code = 0.0;
     if shading_down >= shading_up && shading_down > 0.0 {
         pending_code = -1.0 - shading_down;
     } else if shading_up > 0.0 {
         pending_code = -2.0 - shading_up;
     }
     let stored_hold = select(pending_code, hold, hold > 0.0);
-    return PSOutput(vec4<f32>(output, ComputeCorrectedAlpha(Alpha, false)), vec4<f32>(ClosestMotion, stored_hold, mask_hold));
+    return PSOutput(vec4<f32>(output, ComputeCorrectedAlpha(Alpha, false)), vec4<f32>(ClosestMotion, stored_hold, stored_mask));
 #else
     var DepthFactor = 1.0;
     if (!IsStill) {

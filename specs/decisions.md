@@ -1156,3 +1156,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   with per-channel limits and protection for high-contrast edges when
   the new sample has little weight (U-48). This reduces flashes without
   extra textures or a camera-still branch. Thin edges can still alias.
+
+- **D-216 — Distinguish lighting changes from thin geometry in adaptive TAA (2026-12-16).**
+  A wire and the light behind it can pass the depth range test together.
+  Check the four diameters of the existing depth gather for a common plane.
+  Confirm excursions outside the colour bounds independently of lighting,
+  using the sign of the dominant channel and the unused mask hold (T-13,
+  T-35). Retain proportional rejection under partial disocclusion. This
+  keeps the existing pass, bindings and history sizes.

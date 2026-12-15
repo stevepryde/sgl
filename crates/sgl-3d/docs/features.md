@@ -639,6 +639,8 @@ every one as a job for the game's worker threads
   search radius after clamping restart AO history.
 - **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
+  TAA checks surface continuity before responding to a lighting change
+  and confirms persistent colour changes across jittered samples.
   FSR3 limits colour history independently per channel and retains more
   detail on thin edges when the new sample has little weight. SGL uses
   this output directly on native and WebGPU.

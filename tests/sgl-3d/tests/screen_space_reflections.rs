@@ -2185,11 +2185,18 @@ fn fsr_quality_resolves_subpixel_strips_and_bars() {
     // A single missed bar in front of a very bright filament can
     // dominate a scene-linear average even at low feedback.
     for peak in [4., 40.] {
-        subpixel_strips_and_bars(peak);
+        subpixel_strips_and_bars(peak, settings::Antialiasing::Fsr3);
     }
 }
 
-fn subpixel_strips_and_bars(peak: f32) {
+#[test]
+fn taa_resolves_subpixel_strips_and_bars() {
+    for peak in [4., 40.] {
+        subpixel_strips_and_bars(peak, settings::Antialiasing::Taa);
+    }
+}
+
+fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
     let size = [288, 192];
     let mut dark = material([0.001, 0.001, 0.001, 1.], 0., 1.);
     dark.unlit = true;
@@ -2258,7 +2265,12 @@ fn subpixel_strips_and_bars(peak: f32) {
         }
     }
     let backdrop = asset(panels, materials);
-    let Some(mut f) = Frames::with_models_fsr(
+    let make = if aa == settings::Antialiasing::Fsr3 {
+        Frames::with_models_fsr
+    } else {
+        Frames::with_models
+    };
+    let Some(mut f) = make(
         backdrop,
         vec![features],
         environment(1. / 256.),
@@ -2272,12 +2284,12 @@ fn subpixel_strips_and_bars(peak: f32) {
         .scene
         .add_instance(&f.device, &f.queue, shown(model), Mobility::Static)
         .unwrap();
-    f.settings.antialiasing = settings::Antialiasing::Fsr3;
+    f.settings.antialiasing = aa;
     f.settings.fsr_quality = settings::FsrQuality::Quality;
     f.settings.sharpening = settings::Sharpening::On;
     f.settings.sharpness = 0.8;
     f.resize(size);
-    if f.view.antialiasing_in_effect(&f.settings) != settings::Antialiasing::Fsr3 {
+    if f.view.antialiasing_in_effect(&f.settings) != aa {
         return;
     }
     let eye = Vec3::new(0., 0., 2.);
@@ -2285,7 +2297,7 @@ fn subpixel_strips_and_bars(peak: f32) {
     f.input.camera.view = camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0., -6.), Vec3::Y);
     let read = |f: &Frames| {
         let hdr = f.texels::<4>(f.target(DiagnosticTarget::Antialiased));
-        // Work in FSR's bounded HDR blend space, before tone mapping and RCAS.
+        // Work in bounded red before tone mapping and RCAS.
         [15, 160].map(|left| {
             (70..122)
                 .flat_map(|y| (left..left + 113).map(move |x| y * 288 + x))
@@ -2296,7 +2308,7 @@ fn subpixel_strips_and_bars(peak: f32) {
     f.render(72, true);
     let mut previous = read(&f);
     let mut step = [0f32; 2];
-    // Two full Quality cycles. As for the warm pillars, no single
+    // At least two full jitter cycles. As for the warm pillars, no single
     // change should exceed one of eight samples' share of full contrast.
     for _ in 0..36 {
         f.render(1, false);

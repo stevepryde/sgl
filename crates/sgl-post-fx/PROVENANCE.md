@@ -596,16 +596,14 @@ plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
 - Keeps Filament's `TAA_ADAPTIVE_BOX_STRENGTH = 0.10` on the inner variance
   box (applied once, not twice) and adds a contrast-gated outer 3×3 RGB hull
   clamp (`TAA_ADAPTIVE_HULL_STRENGTH = 0.50` when history exceeds `1.25×` the
-  local RGB span outside `[RGBMin, RGBMax]`, requiring two consecutive outlier
-  frames at rest when `hold == 0` so a single-phase Halton miss on sub-pixel
-  HDR geometry keeps Filament's resting `0.10` pull while multi-frame
-  departures still clear within the 12-frame hold; immediate during active
-  holds), removing `RenderAttributes::neighborhood_motion` /
-  `NeighborhoodMotion` / `TAA_OPTION_NEIGHBORHOOD_MOTION_TILE`, allowing SGL3D
-  to delete its 3-pass `TAA motion reach` stage while every fast-departure
-  scenario clears to the binary16 floor (`<= 0.0000122` sky / `<= 0.0000855`
-  wall) and stationary silhouettes (`std_dev 0.00628`) and speculars (`0.27%`
-  rel std) stay rock solid.
+  local RGB span outside `[RGBMin, RGBMax]`). SGL's adaptive resolve requires
+  three consecutive excursions on the same side before full rejection at
+  low motion. A thin bar can miss two adjacent jitter phases, and opposite
+  misses around the running mean do not confirm a departure. The dominant
+  RGB component supplies the direction. Only samples beyond the full
+  rounding margin count as prior evidence. Negative values of the mask hold
+  encode the direction and count when no mask hold is active (T-13).
+  Until confirmation, rejection follows adaptive strength continuously.
 - Requires the whole current 3×3 depth neighbourhood to be sky
   (`current_max == 0. && history_min > 0.`) symmetrically with the arrival
   branch (`current_min > 0. && history_max == 0.`) in `AdaptiveDisocclusion`,
@@ -620,16 +618,24 @@ plus a coarse 32-pixel tile `neighborhood_motion` pass to clear vacated pixels.
   `taa_adaptive_single_frame_subpixel_miss_keeps_filament_box_and_departure_clears`.
 - Adds coherent SDR RGB envelope shift rejection (`T-35`, #1065, #1066) gated
   to continuous-depth surface neighbourhoods (`depth_max > 0` and
-  `depth_min >= 0.75 * depth_max`) with second-derivative-gated linear-ramp
+  `depth_min >= 0.75 * depth_max`). Each opposite pair of the existing
+  depth gather must also interpolate to the centre within raster rounding
+  error. A wire and a lamp can have very similar depth without lying on the
+  same plane. This uses the affine variation of raster depth, including on
+  tilted surfaces. Keep the second-derivative-gated linear-ramp
   jitter compensation, full `3×3` corner bounds (`max(RGBMax, CrossRGBMax)` for
   drops, `min(RGBMin, CrossRGBMin)` for rises), and signed two-frame
   confirmation at rest (disjointly encoded in `ClosestMotion.z` as `[-2, -1)`
-  darkening / `[-3, -2)` brightening vs `[-1, 0)` `hull_outlier`), applying
+  darkening / `[-3, -2)` brightening). A partial disocclusion now contributes
+  its strength instead of bypassing confirmation. The resolve applies
   `0.55` current-color contraction and `0.50` `Alpha` attenuation only where
   local contrast suppressed `hull_outlier` so flickering lights and moving
   shadows dim textured tile interiors and dark grout in lockstep without
   contrast inversion (`taa_adaptive_textured_tile_and_dark_grout_dim_and_flicker_without_contrast_inversion`)
   while stationary silhouettes and tilted sub-pixel strips keep resting stability.
+  In SGL3D's `taa_resolves_subpixel_strips_and_bars`, the peak frame step on
+  lit strips at radiance 4 fell from 0.629 to 0.091 in bounded red on M5 Metal.
+  The same test measures contrast after removal and reappearance.
 
 ### TAA resolve performance optimization (#1030)
 
