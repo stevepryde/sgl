@@ -433,7 +433,7 @@ fn wait(device: &wgpu::Device) {
         .expect("the GPU finished the frame");
 }
 
-/// One frame of `scene` seen from `eye` with the groups `mask` shows, as a
+/// One frame of `scene` seen from `eye` with group zero visible, as a
 /// renderer's prepare and deform pass run it while hardware ray tracing is
 /// in effect in `form`, then each of `batches` traced through `query`, the
 /// dispatch over that form: each batch's hits.
@@ -441,15 +441,14 @@ fn frame(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     scene: &mut Scene,
     (query, deform, form): (&Query, &mut Deform, RayQueryForm),
-    mask: u32,
+    eye: Vec3,
     batches: &[Batch<'_>],
 ) -> Vec<Vec<[u32; 8]>> {
-    let eye = Vec3::new(0., 0., 10.);
     scene.begin_frame(device, queue);
     scene
         .prepare_acceleration_structures(device, queue, eye, form)
         .expect("the device holds a TLAS");
-    scene.update_rays(queue, mask, true);
+    scene.update_rays(queue, 0, true);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     deform.dispatch(
@@ -596,7 +595,7 @@ fn one_ray_meets_one_triangle() {
             gpu,
             &mut scene,
             (&query, &mut deform, form),
-            0,
+            Vec3::Z * 10.,
             &[Batch {
                 function: Function::Nearest,
                 sides: AS_RASTER,
@@ -1045,7 +1044,7 @@ fn hardware_rays_match_the_oracle() {
             gpu,
             &mut scene,
             (&query, &mut deform, form),
-            0,
+            Vec3::Z * 10.,
             &batches.map(|(function, sides, (receiver, _), rays)| Batch {
                 function,
                 sides,
@@ -1116,7 +1115,7 @@ fn only_static_coverage_changes_rebuild_the_static_walk() {
             gpu,
             scene,
             (&query, &mut deform, form),
-            0,
+            Vec3::Z * 10.,
             &[Batch {
                 function: Function::Nearest,
                 sides: AS_RASTER,
@@ -1180,4 +1179,168 @@ fn only_static_coverage_changes_rebuild_the_static_walk() {
     scene.set_material(&queue, material, values).unwrap();
     placed[0].asset.materials[0].alpha = values.alpha;
     trace(&mut scene, &placed, 1);
+}
+
+// A stale TLAS can bind successfully yet still hit the old triangle. Probe
+// both positions and both mobility masks after each edit. With room for one
+// instance the eye can change admission without a scene edit, and the
+// excluded model's BLAS must build without rebuilding the TLAS.
+#[test]
+fn submitted_tlas_tracks_only_admitted_inputs() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
+        max_tlas_instance_count: 1,
+        ..limits
+    }) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let form = RayQueryForm::of_backend(device.adapter_info().backend);
+    let query = Query::with_path(&device, Some(form));
+    let mut deform = Deform::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let rays = [0., 2., 4.].map(|x| [x + 0.125, 0., 5., 0., 0., 0., -1., 10.]);
+    let batches = [Function::Nearest, Function::MovingNearest].map(|function| Batch {
+        function,
+        sides: AS_RASTER,
+        receiver: [0; 2],
+        rays: &rays,
+    });
+    let mut trace = |scene: &mut Scene, visible: &[Placed], x: f32| {
+        let before = crate::counters::snapshot();
+        let hits = frame(
+            gpu,
+            scene,
+            (&query, &mut deform, form),
+            Vec3::new(x, 0., 5.),
+            &batches,
+        );
+        let geometry = triangles(visible, 0);
+        for (batch, hits) in batches.iter().zip(&hits) {
+            let decided = check(
+                (&geometry, form),
+                (batch.function, AS_RASTER, None),
+                &rays,
+                hits,
+            );
+            assert_eq!(decided, rays.len());
+        }
+        crate::counters::snapshot().since(&before)
+    };
+    let square = || asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![opaque()]);
+    let mut placed = vec![place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::IDENTITY,
+        Mobility::Static,
+        None,
+    )];
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+    // With the GPU drained after each frame, the compacted copy becomes
+    // available during this run. Only its adoption warrants another build.
+    let mut builds = 0;
+    let mut copies = 0;
+    for _ in 0..6 {
+        let counts = trace(&mut scene, &placed, 0.);
+        copies += counts.blas_compactions;
+        builds += counts.tlas_builds;
+        if counts.blas_compactions != 0 {
+            assert_eq!(counts.tlas_builds, 0, "the copy is still in flight");
+        }
+    }
+    assert_eq!((copies, builds), (1, 1));
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 0);
+
+    // The transform alone changes. Drop the encoded frame and retry the
+    // same pose, even though the CPU descriptors already show it.
+    let id = placed[0].id;
+    let mut state = *scene.instance(id).unwrap();
+    state.pose = Mat4::from_translation(Vec3::X * 2.);
+    scene.set_instance(&queue, id, state).unwrap();
+    placed[0].pose = state.pose;
+    scene.begin_frame(&device, &queue);
+    scene
+        .prepare_acceleration_structures(&device, &queue, Vec3::Z * 5., form)
+        .unwrap();
+    let mut abandoned = device.create_command_encoder(&Default::default());
+    scene.encode_acceleration_structures(&mut abandoned);
+    drop(abandoned);
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 0);
+    scene.move_origin(&device, &queue, Vec3::X * 2.).unwrap();
+    placed[0].pose = Mat4::IDENTITY;
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+
+    // Reuse the same slot, pose and model under a new identity, then
+    // under a different mask. Moving-only rays now hit the square.
+    let state = *scene.instance(id).unwrap();
+    for mobility in [Mobility::Static, Mobility::Moving] {
+        scene.remove_instance(placed[0].id).unwrap();
+        placed[0].id = scene
+            .add_instance(&device, &queue, state, mobility)
+            .unwrap();
+        placed[0].moving = mobility == Mobility::Moving;
+        assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+    }
+
+    placed.push(place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::from_translation(Vec3::X * 4.),
+        Mobility::Static,
+        None,
+    ));
+    let outside = trace(&mut scene, &placed, 0.);
+    assert_eq!((outside.blas_builds, outside.tlas_builds), (1, 0));
+    assert_eq!(trace(&mut scene, &placed, 1.).tlas_builds, 0);
+    assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
+    assert!(
+        scene
+            .acceleration_structures()
+            .unwrap()
+            .holds(placed[1].id.index())
+    );
+
+    // Replace geometry without changing the instance or its transform.
+    let mesh = solid(Vec3::Z, 1., Vec3::Z, 0);
+    let model = placed[1].model;
+    let replacement = crate::PreparedModel::new(vec![crate::ModelMesh {
+        vertices: mesh.vertices.clone(),
+        indices: mesh.indices.clone(),
+        material: scene.drawn_model(model).meshes[0].material,
+        deformation: Default::default(),
+    }])
+    .unwrap();
+    scene
+        .set_model(&device, &queue, model, replacement)
+        .unwrap();
+    placed[1].asset.meshes[0] = mesh;
+    assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
+    scene.remove_instance(placed.pop().unwrap().id).unwrap();
+    assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
+    scene.remove_instance(placed.pop().unwrap().id).unwrap();
+    assert_eq!(trace(&mut scene, &[], 0.).tlas_builds, 1);
+    assert_eq!(trace(&mut scene, &[], 0.).tlas_builds, 0);
+
+    // The joint moves the square while its pose and BLAS handle stay put.
+    placed.push(place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::IDENTITY,
+        Mobility::Moving,
+        Some(Mat4::IDENTITY),
+    ));
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+    let joint = Mat4::from_translation(Vec3::X * 2.);
+    scene
+        .set_instance_deformation(&queue, placed[0].id, &[joint], &[])
+        .unwrap();
+    placed[0].joint = Some(joint);
+    let moved = trace(&mut scene, &placed, 0.);
+    assert_eq!((moved.deformed_blas_builds, moved.tlas_builds), (1, 1));
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 0);
+    scene.free_acceleration_structures();
+    assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
 }

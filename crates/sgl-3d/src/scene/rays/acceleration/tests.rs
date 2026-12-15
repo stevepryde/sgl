@@ -154,9 +154,35 @@ fn one_triangle_builds_and_binds() {
         .add_asset(&device, &queue, asset(vec![triangles(Vec3::ZERO, 1)]))
         .unwrap()
         .model;
-    place(gpu, &mut scene, model, Mat4::IDENTITY, Mobility::Static);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let stats = build(gpu, &mut scene, Vec3::Z * 5.);
+    let eye = Vec3::Z * 5.;
+    // Grow an empty TLAS. No descriptor changes can tell us the new
+    // allocation needs building. Finishing without encoding must leave it
+    // unbuilt, so the next frame still needs a build before binding it.
+    let hidden = InstanceState {
+        capture_visible: false,
+        ..InstanceState::new(model)
+    };
+    let id = scene
+        .add_instance(&device, &queue, hidden, Mobility::Static)
+        .unwrap();
+    build(gpu, &mut scene, eye);
+    scene
+        .add_instance(&device, &queue, hidden, Mobility::Static)
+        .unwrap();
+    scene.begin_frame(&device, &queue);
+    scene
+        .prepare_acceleration_structures(&device, &queue, eye, RayQueryForm::Baseline)
+        .unwrap();
+    scene.finish_open_frame();
+    let before = crate::counters::snapshot();
+    build(gpu, &mut scene, eye);
+    assert_eq!(crate::counters::snapshot().since(&before).tlas_builds, 1);
+    bind_tlas(gpu, &scene);
+    scene
+        .set_instance(&queue, id, InstanceState::new(model))
+        .unwrap();
+    let stats = build(gpu, &mut scene, eye);
     bind_tlas(gpu, &scene);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let error = pollster::block_on(validation.pop());
@@ -723,15 +749,21 @@ fn frames_build_the_structures_after_their_deformations() {
     assert_eq!(stats, held);
     assert_eq!(counts(&counted), [0, 1, 1]);
     compactions += counted.blas_compactions;
-    // A deformation unchanged since the last submitted frame keeps its
-    // BLAS.
+    // A settled deformation keeps its BLAS. The only TLAS rebuilds left
+    // are for completed copies, which can arrive together.
+    let mut rebuilds = 0;
     for _ in 0..6 {
         let (stats, counted) = frame(&mut renderer, &mut scene, &settings, false);
         assert_eq!(stats, held);
-        assert_eq!(counts(&counted), [0, 0, 1]);
+        assert_eq!(counted.blas_builds + counted.deformed_blas_builds, 0);
+        rebuilds += counted.tlas_builds;
         compactions += counted.blas_compactions;
     }
     assert_eq!(compactions, models);
+    assert!((1..=models).contains(&rebuilds));
+    let (stats, counted) = frame(&mut renderer, &mut scene, &settings, false);
+    assert_eq!(stats, held);
+    assert_eq!(counts(&counted), [0, 0, 0]);
     // Off frees the structures; on builds them again.
     settings.hardware_ray_tracing = false;
     let (stats, counted) = frame(&mut renderer, &mut scene, &settings, false);

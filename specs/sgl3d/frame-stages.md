@@ -20,7 +20,7 @@ the same last finished frame, whatever their order. The scene's frame work runs 
 stage order of the frame's primary view, the first listed: the mip chains of the decoded
 images added since the last frame ([Material mip chains](../sgl3d-architecture.md#designs-that-span-stages)),
 prepare's scene part (the scene's uploads, its ray instances under the primary view's
-visibility mask, the acceleration structures, ordered from its eye and built when any view
+visibility mask, the acceleration structures, prepared from its eye when any view
 of the frame traces), the deform pass and the dynamic GI update, which takes the primary
 view's lights, environment, time and frustum. The primary view's `Settings` decide what a
 scene has one of: `hardware_ray_tracing` , `dynamic_gi` , `anisotropic_filtering` and the
@@ -215,9 +215,11 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    GI probe rays' grid; deform, in the frame's primary view, in one compute pass before any pass draws scene
    geometry, the instances whose deformation changed since the last
    submitted frame; then, while hardware ray tracing is in effect, the
-   frame's acceleration-structure builds in the frame's primary view, the deforming instances' after
-   their deform ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)); then
-   the cull stage's early phase for every GPU-built view: its candidates,
+   primary view records required BLAS builds and builds the scene's TLAS
+   unless its allocation and admitted inputs still match a finished build.
+   All views share it. Retry abandoned builds on the next traced frame
+   ([Hardware ray tracing](rays-and-culling.md#hardware-ray-tracing)).
+   The cull stage's early phase follows for every GPU-built view: its candidates,
    then their sections, against its frustum and, the camera's while
    occlusion culling runs, the last submitted frame's depth pyramid,
    appended to the draws they pass

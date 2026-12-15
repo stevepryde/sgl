@@ -316,17 +316,22 @@ moving 2), where Wicked's masks select by purpose (`wiRenderer.h`
 even when it holds no instance (wgpu-core 30 sizes its scratch from the
 capacity, `device/ray_tracing.rs` 242–255, and skips only a build with
 nothing at all to build, `command/ray_tracing.rs` 303–308), and grown
-with the entry buffer. Builds are frame work: one
-`build_acceleration_structures` call in the frame's encoder, in prepare
-after the deform pass and before the cull stage's early phase, holds the
-frame's pending model BLASes, its deforming instances' BLASes and the
-TLAS, so the TLAS is rebuilt whole every hardware-traced frame, as Bevy
-(`binder.rs` 74–81, 265–267) and Wicked (`wiRenderer.cpp` 5809–5820)
-rebuild theirs, with Bevy's `PREFER_FAST_TRACE`: Wicked's
-`PREFER_FAST_BUILD` (`wiScene.cpp` 487) was measured on Metal and not
-taken (D-122); an abandoned frame marks nothing built in wgpu and the
-scene commits its bookkeeping at `finish_frame`, so the next frame builds
-the same again from the entries, which a render origin move has rewritten.
+with the entry buffer. After deformation and before early culling, prepare
+records at most one `build_acceleration_structures` call for the pending
+model and deformed BLASes and any required TLAS build. A BLAS outside
+the admitted set can build alone.
+*TLAS reuse (#1125).* Bevy (`binder.rs` 74–81, 265–267) and Wicked
+(`wiRenderer.cpp` 5809–5820) rebuild every frame. The scene instead
+reuses the last submitted TLAS while its allocation and all admitted
+inputs are unchanged. Apply the nearest-first capacity cut every traced
+frame. Compare the kept slots in order, including instance identity,
+custom index, mask, 3×4 transform (including render origin moves) and
+referenced BLAS. Rebuild on any change, including an in-place deformation
+build, replacement or adoption of a completed compacted copy. A new
+allocation needs a build even when empty. Keep `PREFER_FAST_TRACE`
+(D-122) and rebuild whole when needed (wgpu 30 implements `PreferUpdate`
+as a full build). Only `finish_frame` commits an encoded build for reuse.
+Retry abandoned work on the next hardware-traced frame.
 A model's BLAS is not built at placement but pending until a
 hardware-traced frame, under a budget of vertices a frame (Bevy's
 compaction budget of 400 000, `blas.rs` 19–21, serves the builds too),

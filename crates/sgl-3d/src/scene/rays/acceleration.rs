@@ -4,17 +4,14 @@
 //! class the form in effect traces (`RayClass::traced`: an opaque model's
 //! under either, a masked model's under the candidate form), one for each
 //! deforming instance over its deformed positions, and a TLAS over the
-//! instance entries. A frame's builds are one `build_acceleration_structures`
-//! call in its encoder, after the deform pass (`encode`); the scene commits
-//! what they built at `finish_frame`, so an abandoned frame leaves its work
-//! to the next. A model's BLAS waits, pending, for a frame that builds the
-//! structures, and is built under a budget of vertices a frame nearest the
-//! camera first (`blas`); the TLAS is rebuilt whole every such frame, as
-//! Bevy b56fc29 (`crates/bevy_solari/src/scene/binder.rs` 74–81, 265–267)
-//! and Wicked Engine (`wiRenderer.cpp`, `UpdateRaytracingAccelerationStructures`)
-//! rebuild theirs. What the device cannot hold (its limits, or memory) is
-//! left out and counted (`RayTracingStats`), never reaching wgpu's
-//! validation.
+//! instance entries. After deformation, `encode` records the required
+//! builds in one call. Like Bevy b56fc29
+//! (`crates/bevy_solari/src/scene/binder.rs` 74–81, 265–267)
+//! and Wicked Engine 2ff1d9e (`wiRenderer.cpp`,
+//! `UpdateRaytracingAccelerationStructures`), rebuild the TLAS whole, but
+//! skip that work when the admitted inputs still match the submitted build
+//! (#1125). Only `finish_frame` commits builds. The BLAS budget and
+//! compaction live in `blas`.
 use crate::content::identity::{Identity, InstanceId};
 use crate::content::instance::Mobility;
 use crate::scene::instances::Instances;
@@ -58,7 +55,7 @@ pub(crate) fn supported(device: &wgpu::Device) -> bool {
 /// What the last rendered frame's hardware ray tracing held
 /// (`Renderer::ray_tracing_stats`), counted over the capture-visible
 /// instances rays stop at (those whose model has a mesh that is not
-/// blended); zero for a frame that built no acceleration structures.
+/// blended); zero for a frame that traced no hardware rays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RayTracingStats {
     /// Instances the scene's TLAS held.
@@ -81,14 +78,20 @@ pub(crate) struct RayCoverage {
     pub masked_in_tlas: bool,
 }
 
-/// An instance the TLAS may hold this frame: its entry, its BLAS, its pose,
-/// its kind and whether it deforms.
-struct TlasEntry {
-    index: usize,
+/// Inputs wgpu's TLAS instance does not expose. Model builds and completed
+/// compactions replace the BLAS. Only a deformation can rebuild one in
+/// place, at a new revision.
+#[derive(Clone, PartialEq)]
+struct TlasSource {
+    id: InstanceId,
     blas: wgpu::Blas,
+    deformation: Option<u64>,
+}
+
+struct TlasEntry {
+    source: TlasSource,
     pose: Mat4,
     mask: u8,
-    deforms: bool,
     masked: bool,
 }
 
@@ -132,9 +135,11 @@ pub(crate) struct AccelerationStructures {
     /// Changes whenever `tlas` is replaced, so that a tracing pass's cached
     /// group binds the TLAS it holds (`CachedGroup::get_from`).
     tlas_generation: u64,
-    /// The instances `tlas` can hold, and how many the last frame set.
     capacity: usize,
-    held: usize,
+    /// Paired with the CPU descriptors in `tlas`, in slot order. Once any
+    /// input changes they stay uncommitted until a recorded build finishes.
+    sources: Vec<TlasSource>,
+    tlas_committed: bool,
     coverage: RayCoverage,
     /// The last prepared TLAS's mask per entry, zero for an absent entry,
     /// and scratch for the next frame (AR-14).
@@ -232,7 +237,8 @@ impl AccelerationStructures {
             tlas: tlas(device, 1)?,
             tlas_generation: crate::scene::next_generation(),
             capacity: 1,
-            held: 0,
+            sources: Vec::new(),
+            tlas_committed: false,
             coverage: RayCoverage::default(),
             masks: Vec::new(),
             spare_masks: Vec::new(),
@@ -313,14 +319,16 @@ impl AccelerationStructures {
                 continue;
             };
             held.push(TlasEntry {
-                index: id.index(),
-                blas: blas.clone(),
+                source: TlasSource {
+                    id,
+                    blas: blas.clone(),
+                    deformation: None,
+                },
                 pose: instance.state.pose,
                 mask: match instance.mobility {
                     Mobility::Static => MASK_STATIC,
                     Mobility::Moving => MASK_MOVING,
                 },
-                deforms: false,
                 masked: models.get(model).expect("a live model").ray_class == RayClass::Masked,
             });
         }
@@ -334,11 +342,13 @@ impl AccelerationStructures {
                 continue;
             };
             held.push(TlasEntry {
-                index: id.index(),
-                blas,
+                source: TlasSource {
+                    id,
+                    blas,
+                    deformation: instance.deformation.as_ref().map(|d| d.revision),
+                },
                 pose: instance.state.pose,
                 mask: MASK_MOVING,
-                deforms: true,
                 masked: models
                     .get(instance.state.model)
                     .expect("a live model")
@@ -350,9 +360,12 @@ impl AccelerationStructures {
         let kept = keep(
             &mut held,
             self.capacity,
-            |entry| entry.index,
+            |entry| entry.source.id.index(),
             |entry| {
-                let instance = instances.slots.at(entry.index).expect("a live instance");
+                let instance = instances
+                    .slots
+                    .at(entry.source.id.index())
+                    .expect("a live instance");
                 let model = models
                     .slots
                     .get(instance.state.model)
@@ -362,7 +375,7 @@ impl AccelerationStructures {
         );
         for entry in &held[kept..] {
             stats.left_out += 1;
-            stats.portable += u32::from(!entry.deforms);
+            stats.portable += u32::from(entry.source.deformation.is_none());
         }
         self.coverage = RayCoverage {
             portable: stats.portable != 0,
@@ -370,10 +383,14 @@ impl AccelerationStructures {
         };
         self.hold(&held[..kept]);
         stats.hardware = kept as u32;
-        self.frame = Some(FrameWork {
-            builds,
-            encoded: AtomicBool::new(false),
-        });
+        if self.tlas_committed && builds.is_empty() {
+            self.spare_builds = builds;
+        } else {
+            self.frame = Some(FrameWork {
+                builds,
+                encoded: AtomicBool::new(false),
+            });
+        }
         // Emptied, so that they hold no BLAS past the frame.
         traced.clear();
         deforming.clear();
@@ -393,7 +410,8 @@ impl AccelerationStructures {
             self.tlas = grown;
             self.tlas_generation = crate::scene::next_generation();
             self.capacity = capacity;
-            self.held = 0;
+            self.sources.clear();
+            self.tlas_committed = false;
         }
     }
 
@@ -409,32 +427,49 @@ impl AccelerationStructures {
     }
 
     /// Sets the TLAS's instances to `held`, each named by its entry's
-    /// index, and clears the slots the last frame set beyond them.
+    /// index (part of `TlasSource::id`), and clears any trailing slots.
     fn hold(&mut self, held: &[TlasEntry]) {
         let masks = &mut self.spare_masks;
         masks.clear();
         let mut statics = 0;
         let mut added_static = false;
         for (slot, entry) in held.iter().enumerate() {
-            if masks.len() <= entry.index {
-                masks.resize(entry.index + 1, 0);
+            let index = entry.source.id.index();
+            if masks.len() <= index {
+                masks.resize(index + 1, 0);
             }
-            masks[entry.index] = entry.mask;
+            masks[index] = entry.mask;
             if entry.mask == MASK_STATIC {
                 statics += 1;
-                added_static |= self.masks.get(entry.index) != Some(&MASK_STATIC);
+                added_static |= self.masks.get(index) != Some(&MASK_STATIC);
             }
+            let transform = tlas_transform(entry.pose);
+            let same_source = self.sources.get(slot) == Some(&entry.source);
+            if same_source
+                && self.tlas[slot].as_ref().is_some_and(|instance| {
+                    instance.transform == transform && instance.mask == entry.mask
+                })
+            {
+                continue;
+            }
+            self.tlas_committed = false;
             self.tlas[slot] = Some(wgpu::TlasInstance::new(
-                &entry.blas,
-                tlas_transform(entry.pose),
-                entry.index as u32,
+                &entry.source.blas,
+                transform,
+                index as u32,
                 entry.mask,
             ));
+            if slot == self.sources.len() {
+                self.sources.push(entry.source.clone());
+            } else if !same_source {
+                self.sources[slot] = entry.source.clone();
+            }
         }
-        for slot in held.len()..self.held {
+        for slot in held.len()..self.sources.len() {
             self.tlas[slot] = None;
+            self.tlas_committed = false;
         }
-        self.held = held.len();
+        self.sources.truncate(held.len());
         // Each index occurs once. With no addition, only a smaller set can
         // have lost a static entry (including one displaced by a mover).
         if added_static || statics != self.held_statics {
@@ -445,18 +480,21 @@ impl AccelerationStructures {
     }
 
     /// Records the frame's builds, after its deform pass: its BLASes over
-    /// `source`, the ray source, then the TLAS, in one call.
+    /// `source`, the ray source, then the TLAS if needed, in one call.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
         let Some(frame) = &self.frame else {
             return;
         };
+        let tlas = (!self.tlas_committed).then_some(&self.tlas);
         self.with_entries(frame, source, |entries| {
-            encoder.build_acceleration_structures(entries, [&self.tlas]);
+            encoder.build_acceleration_structures(entries, tlas);
         });
         for build in &frame.builds {
             build.count();
         }
-        crate::counters::tlas_build();
+        if tlas.is_some() {
+            crate::counters::tlas_build();
+        }
         frame.encoded.store(true, Ordering::Relaxed);
     }
 
@@ -502,6 +540,7 @@ impl AccelerationStructures {
         {
             let mut builds = frame.builds;
             self.blases.commit(builds.drain(..));
+            self.tlas_committed = true;
             self.spare_builds = builds;
         }
     }
