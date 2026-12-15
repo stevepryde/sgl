@@ -45,6 +45,8 @@ pub(crate) struct FrameContext<'a> {
     pub environment_revision: u64,
     /// The hardware path the frame's rays trace, if any.
     pub hardware_rays: Option<HardwareRays<'a>>,
+    #[cfg(feature = "diagnostics")]
+    pub ray_frames: &'a mut super::ray_observation::RayFrames,
 }
 
 /// The prepared TLAS and its actual coverage. The device's construction

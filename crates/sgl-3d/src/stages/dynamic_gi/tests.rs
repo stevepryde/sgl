@@ -3978,7 +3978,7 @@ fn a_material_that_does_not_emit_into_gi_gives_the_probes_none_of_its_light() {
 #[cfg(feature = "diagnostics")]
 #[test]
 fn reports_number_their_frames_and_count_those_skipped() {
-    let Some((device, queue)) = test_support::device() else {
+    let Some((device, queue)) = webgpu_floor_device() else {
         return;
     };
     let mut scene = Scene::new(&device, &queue);
@@ -4041,6 +4041,17 @@ fn reports_number_their_frames_and_count_those_skipped() {
     );
     assert_eq!(report.rays, rays.iter().sum::<u32>());
     assert_eq!(report.fixed_rays, fixed);
+    // The empty scene launches a portable query for each probe ray,
+    // without visiting a node or casting a lighting ray.
+    assert_eq!(
+        report.primary,
+        crate::diagnostics::RayWork {
+            rays: u64::from(rays.iter().sum::<u32>() + fixed),
+            portable_queries: u64::from(rays.iter().sum::<u32>() + fixed),
+            ..Default::default()
+        }
+    );
+    assert_eq!(report.visibility, crate::diagnostics::RayWork::default());
     assert_eq!(
         report.rays + report.fixed_rays,
         renderer

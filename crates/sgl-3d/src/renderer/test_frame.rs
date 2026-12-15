@@ -17,6 +17,8 @@ use crate::{FrameInput, Scene};
 macro_rules! context {
     ($renderer:expr, $device:expr, $queue:expr, $encoder:expr, $scene:expr, $frame:expr) => {
         FrameContext {
+            #[cfg(feature = "diagnostics")]
+            ray_frames: &mut $renderer.renderer.shared.ray_frames,
             device: $device,
             queue: $queue,
             encoder: $encoder,

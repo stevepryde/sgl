@@ -130,9 +130,13 @@ fn scene_hardware_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,s
  var accepted=RawSceneHit(vec4(0u),vec4(0.));
  var t_min=ray.origin.w;
  var first_hit=any_hit;
+ var queries=0u;
  loop {
   if t_min>ray.direction.w || !scene_hardware_step(steps) {
    break;
+  }
+  if ray_observation_enabled {
+   queries+=1u;
   }
   let hit=scene_hardware_query(ray,t_min,mask,first_hit,receiver,sides,open_end,steps);
   if hit.intersection.x==0u {
@@ -142,11 +146,20 @@ fn scene_hardware_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,s
    accepted=RawSceneHit(vec4(1u,hit.intersection.yzw),hit.coords);
    break;
   }
+  if ray_observation_enabled {
+   scene_ray_work.rejected_hits+=1u;
+  }
   if first_hit {
    first_hit=false;
   } else {
    t_min=scene_ray_after(hit.coords.x);
   }
+ }
+ if ray_observation_enabled {
+  scene_ray_work.hardware_queries+=queries;
+  scene_ray_work.retries+=queries-1u;
+  scene_ray_work.most_hardware_queries=max(scene_ray_work.most_hardware_queries,queries);
+  scene_ray_work.hardware_exhausted+=u32(scene_hardware_exhausted(*steps));
  }
  return accepted;
 }

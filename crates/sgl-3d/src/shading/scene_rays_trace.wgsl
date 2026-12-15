@@ -6,24 +6,33 @@ const SCENE_KIND_STATIC:u32=1u;
 const SCENE_KIND_MOVING:u32=2u;
 const SCENE_KINDS_ALL:u32=SCENE_KIND_STATIC|SCENE_KIND_MOVING;
 
-// What a pipeline that observes its rays (feature diagnostics: the dynamic
-// GI stage's observation) counts of its invocation's walks so far: the
-// queries, the nodes their walks visited, and those that stopped at
-// SCENE_BVH_MOST_VISITS or at a link that does not lead forward. Every
-// other pipeline leaves ray_observation_enabled off and counts nothing.
+// Only observed entry points consume this invocation's counters. The
+// ordinary pipelines specialise away every update.
 override ray_observation_enabled:bool=false;
-struct SceneRayWalks {
- queries:u32,
+struct SceneRayWork {
+ rays:u32,
+ hardware_queries:u32,
+ rejected_hits:u32,
+ retries:u32,
+ candidates:u32,
+ confirmed:u32,
+ hardware_exhausted:u32,
+ most_hardware_queries:u32,
+ portable_queries:u32,
  visits:u32,
- exhausted:u32,
+ walk_exhausted:u32,
+ most_visits:u32,
 }
-var<private> scene_ray_walks:SceneRayWalks;
+var<private> scene_ray_work:SceneRayWork;
 
 // All paths reject invalid rays before touching a structure. Each root
 // supplies scene_trace_valid for the coverage of this frame.
 fn scene_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool)->RawSceneHit {
  if !scene_ray_valid(ray) {
   return RawSceneHit(vec4(0u),vec4(0.));
+ }
+ if ray_observation_enabled {
+  scene_ray_work.rays+=1u;
  }
  return scene_trace_valid(ray,kinds,any_hit,receiver,sides,open_end);
 }

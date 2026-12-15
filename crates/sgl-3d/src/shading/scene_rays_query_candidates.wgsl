@@ -53,10 +53,16 @@ fn scene_hardware_query(ray:SceneRay,t_min:f32,mask:u32,first_hit:bool,receiver:
   if candidate.kind!=RAY_QUERY_INTERSECTION_TRIANGLE {
    continue;
   }
+  if ray_observation_enabled {
+   scene_ray_work.candidates+=1u;
+  }
   let triangle=scene_hardware_triangle(candidate.instance_custom_data,candidate.geometry_index,candidate.primitive_index);
   let hit=RawSceneHit(vec4(SCENE_HARDWARE_COMMITTED,triangle),vec4(candidate.t,candidate.barycentrics,0.));
   if scene_hardware_accepts(ray,hit,receiver,sides,open_end,true) {
    rayQueryConfirmIntersection(&query);
+   if ray_observation_enabled {
+    scene_ray_work.confirmed+=1u;
+   }
    confirmed=triangle;
   }
  }

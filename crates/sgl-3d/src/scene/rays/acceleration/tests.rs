@@ -3,7 +3,7 @@
 //! unsupported, never passed, where the adapter has no ray queries.
 use super::RayTracingStats;
 use crate::asset::{Asset, CpuMesh, Vertex};
-use crate::shading::{RayQueryForm, SCENE_RAYS_QUERY_OPAQUE, bind, compose};
+use crate::shading::{RayQueryForm, bind, compose};
 use crate::test_support;
 use crate::{InstanceState, Mobility, Scene};
 use glam::{Mat4, Vec3};
@@ -92,8 +92,8 @@ fn bind_tlas((device, queue): (&wgpu::Device, &wgpu::Queue), scene: &Scene) {
         label: Some("TLAS test"),
         entries: &[bind::tlas_entry()],
     });
-    let source =
-        compose(&[&SCENE_RAYS_QUERY_OPAQUE]) + "@compute @workgroup_size(1) fn bind_tlas() {}\n";
+    let source = compose(&[RayQueryForm::Baseline.tlas_root()])
+        + "@compute @workgroup_size(1) fn bind_tlas() {}\n";
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("TLAS test"),
         source: wgpu::ShaderSource::Wgsl(source.into()),

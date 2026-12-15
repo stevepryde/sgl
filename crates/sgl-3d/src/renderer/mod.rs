@@ -322,6 +322,8 @@ impl Renderer {
                 return;
             };
             self.shared.dynamic_gi.finish_frame();
+            #[cfg(feature = "diagnostics")]
+            self.shared.ray_frames.submitted();
             finished.store(true, Ordering::Release);
         }
     }

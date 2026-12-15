@@ -118,6 +118,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     name: "traced_shadows_trace",
     source: sgl_post_fx::embed_wgsl!("traced/traced_trace.wgsl"),
     deps: &[
+        &shading::SCENE_RAY_COSTS,
         &shading::BIND_LIT,
         &shading::GBUFFER,
         &shading::LIGHT_REACH,
@@ -129,6 +130,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     ],
 };
 /// The entry points the stage's pipelines are created with.
+pub(crate) const OBSERVED_ENTRY: &str = "traced_shadow_rays_observed";
 pub(crate) const TRACE_ENTRY: &str = "traced_shadow_rays";
 pub(crate) const UPSAMPLE_ENTRY: &str = "traced_shadow_upsample";
 pub(crate) static UPSAMPLE: shading::Module = shading::Module {
@@ -684,21 +686,33 @@ impl TracedShadows {
         // directional-only), made through `TracePaths::pipeline`, so that a
         // candidate program that fails falls the device back to the baseline
         // before the group is made.
+        #[cfg(feature = "diagnostics")]
+        self.paths.observe(
+            ctx.effective.ray_observation,
+            ctx.effective.ray_observation && ctx.ray_frames.ready(ctx.compiler),
+        );
         let form = self.paths.pipeline(
             (ctx.device, ctx.compiler),
             Some(hardware),
             (&mut self.trace, ()),
             "ray-traced shadow rays",
-            |creator: &Creator<'_>, shader, layout| {
+            |creator: &Creator<'_>, shader, layout, observed| {
                 let make = |label, dir_only: bool| {
                     creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some(label),
                         layout: Some(layout),
                         module: shader,
-                        entry_point: Some(TRACE_ENTRY),
+                        entry_point: Some(if observed {
+                            OBSERVED_ENTRY
+                        } else {
+                            TRACE_ENTRY
+                        }),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[("trace_directional_only", f64::from(u8::from(dir_only)))],
-                            zero_initialize_workgroup_memory: false,
+                            constants: &[
+                                ("ray_observation_enabled", f64::from(observed)),
+                                ("trace_directional_only", f64::from(u8::from(dir_only))),
+                            ],
+                            zero_initialize_workgroup_memory: observed,
                         },
                         cache: None,
                     })
@@ -721,6 +735,20 @@ impl TracedShadows {
                 slots: &self.slot_table,
             });
         };
+        let groups = [
+            targets.reduced[0].div_ceil(8),
+            targets.reduced[1].div_ceil(4),
+        ];
+        #[cfg(feature = "diagnostics")]
+        if form.observed {
+            self.paths.prepare_costs(
+                ctx.device,
+                ctx.ray_frames.pipeline(),
+                0,
+                groups[0] * groups[1],
+                1,
+            );
+        }
         let trace_group = self.paths.group(
             ctx.device,
             Some(hardware),
@@ -752,11 +780,7 @@ impl TracedShadows {
                 pass.set_bind_group(2, maps, &[]);
             }
             pass.set_bind_group(3, trace_group, &[]);
-            pass.dispatch_workgroups(
-                targets.reduced[0].div_ceil(8),
-                targets.reduced[1].div_ceil(4),
-                1,
-            );
+            pass.dispatch_workgroups(groups[0], groups[1], 1);
         }
         // Each word of the slot table that holds a light, its own chain;
         // a word that holds none is read by nothing, and a light that
@@ -803,6 +827,17 @@ impl TracedShadows {
             });
             pass.set_bind_group(0, upsample_group, &[]);
             pass.dispatch_workgroups(targets.full[0].div_ceil(8), targets.full[1].div_ceil(8), 1);
+        }
+        drop(passes);
+        #[cfg(feature = "diagnostics")]
+        if let Some(costs) = self.paths.costs(0) {
+            ctx.ray_frames.reduce(
+                ctx.device,
+                ctx.encoder,
+                costs,
+                |frame| &mut frame.shadows,
+                |pass| pass.dispatch_workgroups(groups[0], groups[1], 1),
+            );
         }
         self.written = current;
         self.ran = true;

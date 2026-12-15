@@ -17,8 +17,8 @@
 //! and `--edit N` moves the lamp at frame N, which starts it again.
 //! `--counters` observes the stage (`Diagnostics::dynamic_gi`), waiting for
 //! each frame so none is skipped, and prints each frame's probes, the
-//! stride its periods took, its rays and BVH node visits, which are
-//! deterministic; time it in a separate run, as observing adds work to the
+//! stride its periods took, its hardware queries and portable BVH visits.
+//! Time it in a separate run, as observing adds work to the
 //! frame.
 //! `--scroll` walks the camera along the room with a volume half as long
 //! that follows it, installed each frame with its origin moved by whole
@@ -578,13 +578,12 @@ fn report(times: &[FrameTime]) {
 /// volume, then each volume's medians over the second half of its frames
 /// and how many of those frames took each stride.
 fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
-    let per_ray = |visits: u64, rays: u32| visits as f64 / f64::from(rays.max(1));
     for r in reports {
         if r.skipped > 0 {
             println!("{} observed frames skipped", r.skipped);
         }
         println!(
-            "frame {} volume {}: probes {}/{} traced ({} unblended), blended asked {} rays, stride {}, by rays {:?}; rays {} + {} fixed, {} hits; visits/ray {:.1} (most {}); visibility rays {}, visits/ray {:.1} (most {}); exhausted {}; paused {}, converged {}, changes {:?}",
+            "frame {} volume {}: probes {}/{} traced ({} unblended), blended asked {} rays, stride {}, by rays {:?}; rays {} + {} fixed, {} hits; primary {:?}; visibility {:?}; paused {}, converged {}, changes {:?}",
             r.frame,
             r.cascade,
             r.traced_probes,
@@ -596,12 +595,8 @@ fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
             r.rays,
             r.fixed_rays,
             r.hits,
-            per_ray(r.ray_visits, r.rays + r.fixed_rays),
-            r.most_ray_visits,
-            r.visibility_rays,
-            per_ray(r.visibility_visits, r.visibility_rays),
-            r.most_visibility_visits,
-            r.exhausted_queries,
+            r.primary,
+            r.visibility,
             r.paused,
             r.converged,
             r.changes,
@@ -617,7 +612,7 @@ fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
 /// Prints the medians of volume `volume`'s reports `rest`, and how many of
 /// them took each stride.
 fn report_medians(volume: u32, rest: &[&sgl_3d::diagnostics::DynamicGiReport]) {
-    let per_ray = |visits: u64, rays: u32| visits as f64 / f64::from(rays.max(1));
+    let per_ray = |work: sgl_3d::diagnostics::RayWork| work.visits as f64 / work.rays.max(1) as f64;
     if rest.is_empty() {
         return;
     }
@@ -630,10 +625,10 @@ fn report_medians(volume: u32, rest: &[&sgl_3d::diagnostics::DynamicGiReport]) {
         median(&|r| f64::from(r.traced_probes)),
         median(&|r| f64::from(r.rays)),
         median(&|r| f64::from(r.fixed_rays)),
-        median(&|r| f64::from(r.visibility_rays)),
-        median(&|r| per_ray(r.ray_visits, r.rays + r.fixed_rays)),
-        median(&|r| per_ray(r.visibility_visits, r.visibility_rays)),
-        median(&|r| (r.ray_visits + r.visibility_visits) as f64),
+        median(&|r| r.visibility.rays as f64),
+        median(&|r| per_ray(r.primary)),
+        median(&|r| per_ray(r.visibility)),
+        median(&|r| (r.primary.visits + r.visibility.visits) as f64),
     );
     let mut strides = std::collections::BTreeMap::new();
     for r in rest {

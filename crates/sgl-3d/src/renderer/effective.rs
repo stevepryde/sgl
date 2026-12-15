@@ -542,7 +542,9 @@ pub(super) fn resolve(
         #[cfg(feature = "diagnostics")]
         frame_probe: diagnostics.frame_probe,
         #[cfg(feature = "diagnostics")]
-        dynamic_gi_observation: diagnostics.dynamic_gi,
+        dynamic_gi_observation: diagnostics.dynamic_gi || diagnostics.ray_tracing,
+        #[cfg(feature = "diagnostics")]
+        ray_observation: diagnostics.ray_tracing,
         capture_tone_target: diagnostics.frame_probe || diagnostics.capture_tone_target,
         capture_dynamic_gi_light: diagnostics.capture_dynamic_gi_light,
         source_id,

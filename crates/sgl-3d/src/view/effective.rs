@@ -280,6 +280,8 @@ pub(crate) struct Effective {
     /// The dynamic GI stage observes this frame, while it runs.
     #[cfg(feature = "diagnostics")]
     pub dynamic_gi_observation: bool,
+    #[cfg(feature = "diagnostics")]
+    pub ray_observation: bool,
     /// Tone mapping writes a target before presentation, for diagnostics.
     pub capture_tone_target: bool,
     /// Source completion keeps the deferred dynamic GI light, for

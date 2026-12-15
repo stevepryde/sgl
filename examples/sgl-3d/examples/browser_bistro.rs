@@ -221,9 +221,9 @@ fn limits(limits: &wgpu::Limits) -> Value {
 fn gi_report(report: &sgl_3d::diagnostics::DynamicGiReport) -> Value {
     json!({"frame":report.frame,"skipped":report.skipped,"probes":report.probes,"traced_probes":report.traced_probes,
         "unblended_probes":report.unblended_probes,"blended_requests":report.blended_requests,"stride":report.stride,"probes_by_rays":report.probes_by_rays,
-        "rays":report.rays,"fixed_rays":report.fixed_rays,"hits":report.hits,"visibility_rays":report.visibility_rays,
-        "ray_visits":report.ray_visits,"most_ray_visits":report.most_ray_visits,"visibility_visits":report.visibility_visits,
-        "most_visibility_visits":report.most_visibility_visits,"exhausted_queries":report.exhausted_queries,
+        "rays":report.rays,"fixed_rays":report.fixed_rays,"hits":report.hits,"visibility_rays":report.visibility.rays,
+        "ray_visits":report.primary.visits,"most_ray_visits":report.primary.most_visits,"visibility_visits":report.visibility.visits,
+        "most_visibility_visits":report.visibility.most_visits,"exhausted_queries":report.primary.walk_exhausted+report.visibility.walk_exhausted,
         "cascade":report.cascade,"paused":report.paused,"converged":report.converged,"changes":format!("{:?}",report.changes),"scrolled":report.scrolled,"moving_bounds":report.moving_bounds})
 }
 

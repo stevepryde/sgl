@@ -806,6 +806,7 @@ fn every_tracing_pixel_over_the_mirror_hits_and_every_mirror_pixel_reflects() {
     for reach in [settings::WorldSpaceReflections::Off, Moving] {
         let mut settings = mirror_settings(reach);
         settings.diagnostics.capture_source_id = true;
+        settings.diagnostics.ray_tracing = true;
         let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
         let mut frame = mirror_scene(gpu, size);
         frame.input.camera_cut = true;
@@ -824,6 +825,14 @@ fn every_tracing_pixel_over_the_mirror_hits_and_every_mirror_pixel_reflects() {
                 .chunks_exact(8)
                 .map(|texel| test_support::half(&texel[6..8]))
                 .collect();
+            // Every resolved moving hit used a nearest ray and a static
+            // visibility ray, including those beyond the first dispatch row.
+            let reports = renderer.take_ray_reports(&device);
+            let work = reports[0].world_reflections.unwrap();
+            let resolved = hits.iter().filter(|&&hit| hit > 0.5).count() as u64;
+            assert!(work.portable_queries >= 2 * resolved, "{work:?}");
+            assert_eq!(work.rays, work.portable_queries);
+            assert_eq!(work.hardware_queries, 0);
         }
     }
     let [width, height] = size.map(|side| side as i32);
@@ -1217,7 +1226,11 @@ fn world_trace_pipelines_retain_current_and_previous() {
             all,
         );
     }
-    let originals = [false, true].map(|all| stage.trace[&((a, all), None)].ready().cloned());
+    let originals = [false, true].map(|all| {
+        stage.trace[&((a, all), Default::default())]
+            .ready()
+            .cloned()
+    });
     stage.trace(
         (&device, &crate::view::compile::Compiler::new(&device)),
         b,
@@ -1238,7 +1251,9 @@ fn world_trace_pipelines_retain_current_and_previous() {
     );
     for (all, original) in [false, true].into_iter().zip(originals) {
         assert_eq!(
-            stage.trace[&((a, all), None)].ready().cloned(),
+            stage.trace[&((a, all), Default::default())]
+                .ready()
+                .cloned(),
             original,
             "returning to A reuses each reach's pipeline"
         );
@@ -1251,7 +1266,11 @@ fn world_trace_pipelines_retain_current_and_previous() {
             all,
         );
     }
-    let previous = [false, true].map(|all| stage.trace[&((b, all), None)].ready().cloned());
+    let previous = [false, true].map(|all| {
+        stage.trace[&((b, all), Default::default())]
+            .ready()
+            .cloned()
+    });
     stage.trace(
         (&device, &crate::view::compile::Compiler::new(&device)),
         c,
@@ -1264,13 +1283,15 @@ fn world_trace_pipelines_retain_current_and_previous() {
     );
     for (all, pipeline) in [false, true].into_iter().zip(previous) {
         assert_eq!(
-            stage.trace[&((b, all), None)].ready().cloned(),
+            stage.trace[&((b, all), Default::default())]
+                .ready()
+                .cloned(),
             pipeline,
             "C keeps every B reach"
         );
     }
     assert!(
-        stage.trace.contains_key(&((c, false), None)),
+        stage.trace.contains_key(&((c, false), Default::default())),
         "C is compiled"
     );
 }

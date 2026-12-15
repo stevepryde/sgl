@@ -131,10 +131,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 samples.push(pollster::block_on(stage.measure(frame))?);
             }
             for report in renderer.take_dynamic_gi_reports(&device) {
-                if report.exhausted_queries > 0 {
+                let exhausted = report.primary.hardware_exhausted
+                    + report.primary.walk_exhausted
+                    + report.visibility.hardware_exhausted
+                    + report.visibility.walk_exhausted;
+                if exhausted > 0 {
                     issues.push(format!(
                         "frame {} exhausted {} ray queries",
-                        report.frame, report.exhausted_queries
+                        report.frame, exhausted
                     ));
                 }
                 probes.push(json!({

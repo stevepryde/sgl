@@ -23,6 +23,8 @@ pub(super) struct Shared {
     /// planning pass queued (`view::compile`), which the geometry pipeline
     /// cache's slots follow.
     pub compiler: Compiler,
+    #[cfg(feature = "diagnostics")]
+    pub ray_frames: crate::view::ray_observation::RayFrames,
     pub layouts: Layouts,
     pub pipelines: GeometryPipelines,
     /// Prepare's scene part: the frame's acceleration structures.
@@ -72,6 +74,8 @@ impl Shared {
         });
         Self {
             compiler,
+            #[cfg(feature = "diagnostics")]
+            ray_frames: Default::default(),
             layouts,
             pipelines,
             prepare: Prepare::default(),

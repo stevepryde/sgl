@@ -118,6 +118,15 @@ impl View {
 
 #[cfg(feature = "diagnostics")]
 impl Renderer {
+    /// Completed world reflection and traced shadow counts across observed
+    /// views, oldest frame first. Never waits for GPU work.
+    pub fn take_ray_reports(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Vec<crate::diagnostics::RayReport> {
+        self.shared.ray_frames.take(device)
+    }
+
     /// The dynamic GI stage's observed frames (`Diagnostics::dynamic_gi`)
     /// read back since the last call, oldest first. Readback is
     /// asynchronous: a frame's report arrives once the device completed it,

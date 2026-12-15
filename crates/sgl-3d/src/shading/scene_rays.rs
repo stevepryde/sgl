@@ -57,6 +57,27 @@ static SCENE_RAYS_TRACE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("scene_rays_trace.wgsl"),
     deps: &[&SCENE_RAYS_PREDICATE],
 };
+pub(crate) static SCENE_RAY_COSTS: Module = Module {
+    name: "scene_ray_costs",
+    source: sgl_post_fx::embed_wgsl!("scene_rays_costs.wgsl"),
+    deps: &[],
+};
+#[cfg(feature = "diagnostics")]
+pub(crate) static SCENE_RAY_REDUCE: Module = Module {
+    name: "scene_ray_reduce",
+    source: sgl_post_fx::embed_wgsl!("scene_rays_reduce.wgsl"),
+    deps: &[],
+};
+#[cfg(feature = "diagnostics")]
+pub(crate) static SCREEN_RAY_REDUCE: Module = Module {
+    name: "ray_reduction",
+    source: "@compute @workgroup_size(1)
+fn reduce_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(num_workgroups) grid:vec3<u32>) {
+ scene_sum_costs(group.y*grid.x+group.x,0u);
+}",
+    deps: &[&SCENE_RAY_REDUCE],
+};
+
 static SCENE_RAYS_WALK: Module = Module {
     name: "scene_rays_walk",
     source: sgl_post_fx::embed_wgsl!("scene_rays_walk.wgsl"),
@@ -73,7 +94,7 @@ static SCENE_RAYS_HARDWARE: Module = Module {
     source: sgl_post_fx::embed_wgsl!("scene_rays_hardware.wgsl"),
     deps: &[&SCENE_RAYS_PREDICATE],
 };
-pub(crate) static SCENE_RAYS_QUERY_OPAQUE: Module = Module {
+static SCENE_RAYS_QUERY_OPAQUE: Module = Module {
     name: "scene_rays_query_opaque",
     source: sgl_post_fx::embed_wgsl!("scene_rays_query_opaque.wgsl"),
     deps: &[&SCENE_RAYS_HARDWARE],

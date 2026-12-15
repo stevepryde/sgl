@@ -746,13 +746,31 @@ size, and record counts must fit `u32`.
   among them), runs the frame probe and captures the tone-mapped target;
   `View::diagnostic_target` (among its targets `Antialiased`, the linear
   HDR scene as antialiasing leaves it), `take_frame_probe_reports`,
-  `diagnostic_draws` and `diagnostic_view_times`, and
-  `Renderer::take_dynamic_gi_reports` (`Diagnostics::dynamic_gi`: each dynamic GI
-  volume's probes, rays, BVH visits and budget stride, by frame) return what
-  they observed; `diagnostics::read_async` reads a target back (natively
+  `diagnostic_draws` and `diagnostic_view_times` expose view data.
+  `diagnostics::read_async` reads a target back (natively
   also blocking, `diagnostics::read`), and `diagnostics::read_map_async` a
   material map's raster and ray texels. Configuration only:
   no environment variables or files. Shipping builds leave it off.
+
+### Diagnostics
+
+Enable `settings.diagnostics.ray_tracing` and drain both queues after
+`finish_frame`. Each returns completed reports without waiting. Each holds
+eight frames and reports the number skipped when full. Match by `frame`.
+
+- `renderer.take_dynamic_gi_reports(device)` returns probe allocation and
+  convergence per cascade. `primary` includes fixed rays and coplanar
+  continuations. `visibility` counts the lighting rays. For GI alone use
+  `settings.diagnostics.dynamic_gi`.
+- `renderer.take_ray_reports(device)` sums observed views by pass.
+  `world_reflections` includes static visibility checks for moving hits.
+  `traced_shadows` includes all light slots. An absent pass returns `None`.
+
+`RayWork` separates logical rays, hardware queries, rejected committed hits,
+actual retries, masked candidates examined and confirmed, and hardware
+budget exhaustion from portable queries, node visits and exhausted walks.
+A hybrid ray can count in both paths. Maxima are per logical ray. WebGPU
+reports portable work only. Disable both switches for production timings.
 
 ## Not provided
 

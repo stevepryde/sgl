@@ -103,6 +103,8 @@ pub(super) fn render(
     views: &mut [ViewFrame<'_>],
     finished: &Arc<AtomicBool>,
 ) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    shared.ray_frames.begin();
     let planning = shared.compiler.planning();
     let attempt = scene.begin_frame(device, queue);
     let mut scratch = std::mem::take(&mut shared.frame);
@@ -115,6 +117,8 @@ pub(super) fn render(
         planning,
         &mut scratch,
     );
+    #[cfg(feature = "diagnostics")]
+    shared.ray_frames.copy(device, encoder);
     scratch.clear();
     shared.frame = scratch;
     attempt

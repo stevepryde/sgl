@@ -13,7 +13,7 @@ use crate::view::frame::HardwareRays;
 use crate::view::history::{HistoryFrame, Kept, StageRun};
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
 use crate::view::reflection_camera;
-use crate::view::trace_paths::{HardwareProgram, TracePaths, TracePipelines};
+use crate::view::trace_paths::{TracePaths, TracePipelines, TraceProgram};
 use std::collections::HashMap;
 
 pub(crate) mod classify;
@@ -318,7 +318,7 @@ impl Programs {
 pub(crate) struct WorldReflections {
     /// The trace's programs for each path its rays take, with its receivers
     /// at group 3.
-    paths: TracePaths,
+    pub(super) paths: TracePaths,
     /// The trace's pipelines for each set of lit constants, whether the
     /// rays reach static geometry (`world_reach_all`) and path, each
     /// created when a frame first needs it, as the geometry pipelines
@@ -363,6 +363,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     name: "world_reflections",
     source: sgl_post_fx::embed_wgsl!("world/world_reflections.wgsl"),
     deps: &[
+        &shading::SCENE_RAY_COSTS,
         &shading::BIND_LIT,
         &shading::SURFACE_RAY,
         &shading::SHADOW_MASK_NONE,
@@ -372,6 +373,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     ],
 };
 /// The entry point the trace's pipelines are created with.
+pub(crate) const OBSERVED_ENTRY: &str = "world_trace_observed";
 pub(crate) const WORLD_TRACE_ENTRY: &str = "world_trace";
 pub(crate) static DENOISE: shading::Module = shading::Module {
     name: "world_reflections_denoise",
@@ -501,7 +503,7 @@ impl WorldReflections {
         lit: LitConstants,
         hardware: Option<HardwareRays<'_>>,
         all: bool,
-    ) -> Option<Option<HardwareProgram>> {
+    ) -> Option<TraceProgram> {
         self.specialisations
             .retain(&mut self.trace, lit, |&((lit, _), _)| lit);
         self.paths.pipeline(
@@ -509,10 +511,11 @@ impl WorldReflections {
             hardware,
             (&mut self.trace, (lit, all)),
             "world-space reflection rays",
-            move |creator: &Creator<'_>, shader, layout| {
+            move |creator: &Creator<'_>, shader, layout, observed| {
                 let constants = [
                     lit.constants().as_slice(),
                     &[
+                        ("ray_observation_enabled", f64::from(observed)),
                         ("world_reach_all", f64::from(u8::from(all))),
                         ("soft_shadows_enabled", 0.0),
                     ],
@@ -522,7 +525,11 @@ impl WorldReflections {
                     label: Some("world-space reflection rays"),
                     layout: Some(layout),
                     module: shader,
-                    entry_point: Some(WORLD_TRACE_ENTRY),
+                    entry_point: Some(if observed {
+                        OBSERVED_ENTRY
+                    } else {
+                        WORLD_TRACE_ENTRY
+                    }),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
                         ..Default::default()
@@ -545,7 +552,7 @@ impl WorldReflections {
         lit_constants: LitConstants,
         hardware: Option<HardwareRays<'_>>,
         reach: WorldSpaceReflections,
-    ) -> Option<Option<HardwareProgram>> {
+    ) -> Option<TraceProgram> {
         let all = reach == WorldSpaceReflections::All;
         // Both are asked for before a planning pass that lacks one leaves
         // the stage out.
@@ -559,6 +566,7 @@ impl WorldReflections {
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
+        #[cfg(feature = "diagnostics")] ray_frames: &mut crate::view::ray_observation::RayFrames,
         encoder: &mut wgpu::CommandEncoder,
         (device, compiler): (&wgpu::Device, &Compiler),
         queue: &wgpu::Queue,
@@ -668,6 +676,14 @@ impl WorldReflections {
                 .cloned()
                 .chain([(7, view(input.surface_depth))]),
         );
+        #[cfg(feature = "diagnostics")]
+        if form.observed {
+            let groups = (t.reduced[0] * t.reduced[1])
+                .div_ceil(classify::TRACE_THREADS)
+                .next_multiple_of(classify::GROUP_ROW);
+            self.paths
+                .prepare_costs(device, ray_frames.pipeline(), 0, groups, 1);
+        }
         let trace_group = self.paths.group(device, hardware, &traced);
         // The rays and the denoiser's three dispatches, with no encoder
         // command between them.
@@ -765,6 +781,17 @@ impl WorldReflections {
             classify::UPSAMPLE_GROUPS_OFFSET,
             &mut passes,
         );
+        drop(passes);
+        #[cfg(feature = "diagnostics")]
+        if let Some(costs) = self.paths.costs(0) {
+            ray_frames.reduce(
+                device,
+                encoder,
+                costs,
+                |frame| &mut frame.world,
+                |pass| pass.dispatch_workgroups_indirect(&t.lists.count, classify::GROUPS_OFFSET),
+            );
+        }
     }
 }
 

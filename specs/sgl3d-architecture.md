@@ -303,7 +303,8 @@ Load only the subsystem file your change touches:
     text the closure owns. `sgl-post-fx`'s techniques compile through its
     own `PipelineCompiler`, which SGL3D's adapter implements over a slot.
     `sp-fidelity`'s pipelines are the one exception (Shape); the diagnostics
-    observers create theirs in place, and a probe capture's are slots that
+    frame probe creates its own in place. Observed ray passes use slots,
+    as do the programs of a probe capture that
     `compile`'s planning capture reaches for each live probe and a bake
     reaches in place (the Program compilation contract). The guard is
     `every_stage_compiles_in_jobs_*` (`renderer/compile_tests.rs`): over

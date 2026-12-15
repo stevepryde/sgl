@@ -314,6 +314,8 @@ pub(super) fn begin_view(
     );
     let environment_revision = sky.environment_revision();
     let mut ctx = FrameContext {
+        #[cfg(feature = "diagnostics")]
+        ray_frames: &mut shared.ray_frames,
         device,
         queue,
         encoder,
@@ -435,6 +437,8 @@ pub(super) fn finish_view(
     #[cfg(feature = "diagnostics")]
     let probe = probe.as_ref().filter(|_| effective.frame_probe);
     let mut ctx = FrameContext {
+        #[cfg(feature = "diagnostics")]
+        ray_frames: &mut shared.ray_frames,
         device,
         queue,
         encoder,

@@ -283,7 +283,10 @@ Run focused checks per [Contributing](../../CONTRIBUTING.md#validate)
 Cargo feature exposes non-serialized investigation controls on
 `Settings::diagnostics`, `View::diagnostic_target`, `take_frame_probe_reports`,
 `geometry_stats_by_model`, `diagnostic_draws`, `diagnostic_view_times`,
-`Renderer::take_dynamic_gi_reports`, `Scene::diagnostic_resources`, and
+`Renderer::take_dynamic_gi_reports`, `Renderer::take_ray_reports`,
+`Scene::diagnostic_resources`, and
 `diagnostics::{counters, read_async, read_map_async}`; leave it off in shipping
-games. First-party code is `MIT OR Apache-2.0`; bundled third-party notices
+games. Set `settings.diagnostics.ray_tracing` to count hardware queries and
+portable traversal separately [for each tracing pass](docs/features.md#diagnostics).
+First-party code is `MIT OR Apache-2.0`; bundled third-party notices
 live in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).

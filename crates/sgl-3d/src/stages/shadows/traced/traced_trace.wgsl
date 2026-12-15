@@ -554,7 +554,7 @@ var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
 
 // A workgroup is one 8×4 tile (32 threads = 1 SIMDgroup on Apple Silicon),
 // matching Wicked's 8×4 tile masks without cross-tile barrier stalls.
-@compute @workgroup_size(8,4) fn traced_shadow_rays(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+fn traced_shadow_rays_group(id:vec3<u32>,tile:vec3<u32>,lane:u32) {
  if trace_directional_only {
   if lane==0u {
    atomicStore(&traced_tile[0],0u);
@@ -634,4 +634,13 @@ var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
    ));
   }
  }
+}
+@compute @workgroup_size(8,4)
+fn traced_shadow_rays(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ traced_shadow_rays_group(id,tile,lane);
+}
+@compute @workgroup_size(8,4)
+fn traced_shadow_rays_observed(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32,@builtin(num_workgroups) grid:vec3<u32>) {
+ traced_shadow_rays_group(id,tile,lane);
+ scene_store_costs(tile.y*grid.x+tile.x,lane,0u,scene_ray_work);
 }

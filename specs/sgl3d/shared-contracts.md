@@ -776,8 +776,9 @@ buffer.
 Each material, texture and model owns ranges of the ray buffers. A material owns
 its record. On native devices with non-uniform texture and sampler binding arrays,
 the three tracing passes bind the scene's existing colour and data views and
-samplers at group 2, independently of traversal and binding tier. The diagnostic
-GI trace binds its costs with its other outputs at group 3. A bound image owns
+samplers at group 2, independently of traversal and binding tier. Observed
+traces bind one storage texture at group 3 beside their outputs, keeping both
+tiers within eight storage buffers. A bound image owns
 only its header in the ray source. A zero level count marks the two chain words
 as view indices. The registry releases the cached group when a bound slot
 changes. Cone LOD and the map's own filters select the level and sampler for
@@ -959,9 +960,10 @@ inside the port: Shape). A probe capture's programs are slots too: the geometry 
 variants it draws, and the prefilter's program set, one slot the renderer holds and every
 capture shares. A bake and a refresh create what is missing in place, as a frame does;
 `compile` 's planning capture (Shape) queues a live probe's, so its first refresh after the
-jobs creates none ([D-90](../decisions.md)). The diagnostics observers (the frame probe and
-dynamic GI's observer, under the `diagnostics` feature) create theirs in place, in the frame
-that first runs one. A slot's closure creates its pipelines only through the `Creator` it is
+jobs creates none ([D-90](../decisions.md)). The diagnostics frame probe creates
+its programs in place. Observed ray variants and reductions use the same
+compile jobs as other compute passes. A slot's closure creates its pipelines
+only through the `Creator` it is
 lent, and returns a `Creation` of its programs, which a closure that creates several
 pipelines combines (`map`, `zip` , `array` , `all` ); what else it makes (modules, layouts,
 buffers, samplers, and bind-group caches made from a pipeline's layout, inside `map` ) it
@@ -1278,14 +1280,29 @@ acceleration structure's size. `geometry_stats_for_model` reads back each candid
 visible sections under this feature. The `culling` layer makes both builders submit every
 level-selected draw, the GPU's cull accepting every candidate and section.
 `View::diagnostic_view_times` reports the CPU time each camera and cascade list took to
-build and to record. `Diagnostics::dynamic_gi` observes the dynamic GI stage: an observed
-frame traces through the trace's portable program with its BVH walks counted
-(`ray_observation_enabled`), a pass sums them, and `Renderer::take_dynamic_gi_reports`
-returns each observed frame's probes, rays, visits, budget stride and what kept the volume
-awake, numbered by the frames the renderer finished before it, read back without blocking;
-at most 8 readbacks wait, and the next report counts the observed frames skipped past them.
-Off, the stage runs its plain trace program and counts nothing.
-Hardware ray queries expose no software BVH walk and produce no such reports.
+build and to record.
+
+`Diagnostics::dynamic_gi` adds primary (including fixed rays) and visibility
+work to each cascade's `Renderer::take_dynamic_gi_reports` alongside allocation,
+hits, convergence and changes. `Diagnostics::ray_tracing` observes all three
+stages, with `Renderer::take_ray_reports` returning world reflection and traced
+shadow work separately, summed across observed views of a frame. A missing
+pass has no record. Both queues number by finished renderer frames and map
+only submitted copies, without waiting. Each holds at most eight frames.
+A full queue counts skipped submitted observations in its next report.
+An abandoned render or planning pass counts nothing.
+
+A logical ray is one valid scene trace (including a moving reflection's
+static visibility test and each coplanar probe continuation). Count actual
+query starts, the maximum per ray, retries, rejected committed hits, masked
+triangle candidates examined and confirmed, and hardware step exhaustion.
+Separately count portable queries actually entered, node visits, the maximum
+per walk and exhausted walks (including invalid links). A TLAS-only program
+never walks. A hybrid visibility hit can finish before the walk. The shared
+shading code records these events only under `ray_observation_enabled`.
+The same trace, acceptance predicate, budgets, coverage and specialisation
+run either way. Observed entry points store workgroup totals. Each stage
+reduces them outside its timed trace. Time production with observation off.
 
 ## Shader contract
 

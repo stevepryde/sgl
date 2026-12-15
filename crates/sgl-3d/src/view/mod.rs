@@ -35,6 +35,8 @@ pub(crate) mod motion_tiles;
 pub(crate) mod pipelines;
 pub(crate) mod population;
 pub(crate) mod post_fx;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod ray_observation;
 pub(crate) mod reflected_camera;
 pub(crate) mod reflection_camera;
 pub(crate) mod sequence;

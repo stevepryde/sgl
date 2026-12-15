@@ -161,14 +161,13 @@ fn ddgi_triangle(id:vec3<u32>)->array<vec3<f32>,3> {
   (pose*vec4(scene_vertex_position(v.y),1.)).xyz,
   (pose*vec4(scene_vertex_position(v.z),1.)).xyz);
 }
-// A traced ray: the result, and with ray observation what its walks cost
-// (ddgi_trace_ray).
-struct DdgiTraced {
- ray:DdgiRay,
- fixed:bool,
- // The probe ray's own query, and the visibility query its hit cast.
- nearest:SceneRayWalks,
- visibility:SceneRayWalks,
+// Snapshot the primary work before a probe starts a visibility ray.
+var<private> ddgi_primary:SceneRayWork;
+fn ddgi_finish_primary() {
+ if ray_observation_enabled {
+  ddgi_primary=scene_ray_work;
+  scene_ray_work=SceneRayWork();
+ }
 }
 // At most two `t = 0` coplanar single-sided backface escapes per primary probe
 // ray (enough for a quad diagonal seam or two-plane room edge; AR-12, D-197).
@@ -177,7 +176,7 @@ struct DdgiTraced {
 // miss it) and is never skipped, preventing exterior sky leaks on unbacked shells.
 const DDGI_MOST_COPLANAR_SKIPS:u32=2u;
 // Ray `id` of the frame's rays, traced.
-fn ddgi_trace_ray(id:u32)->DdgiTraced {
+fn ddgi_trace_ray(id:u32)->DdgiRay {
  let entry=ddgi_unpack_ray_entry(textureLoad(ray_list,ddgi_ray_texel(id),0).xy);
  let probe_index=entry.probe;
  let ray_index=entry.ray;
@@ -221,7 +220,6 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
   }
  }
  var ray=DdgiRay(direction,-1.,vec3(0.),0.);
- var nearest=scene_ray_walks;
  // One `scene_trace` call site for both the primary probe ray (including up to
  // DDGI_MOST_COPLANAR_SKIPS coplanar outgoing backface escapes) and its hit's
  // direct-light visibility ray, so the traversal and predicate are inlined
@@ -235,7 +233,6 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
  for (var step=0u;step<DDGI_MOST_COPLANAR_SKIPS+2u;step++) {
   let raw=scene_trace(trace_ray,SCENE_KINDS_ALL,any_hit,vec2(0u),sides,false);
   if primary {
-   nearest=scene_ray_walks;
    if raw.intersection.x==0u {
     if !fixed && !directed {
      ray.radiance=sample_environment(direction,0.)+pbr_hemisphere_radiance(direction,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity);
@@ -292,6 +289,7 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
     any_hit=true;
     sides=plan.sides;
     primary=false;
+    ddgi_finish_primary();
    } else {
     ray.radiance=max(vec3(0.),plan.base_color+probe_hit_light_finish(plan,true));
     break;
@@ -301,40 +299,23 @@ fn ddgi_trace_ray(id:u32)->DdgiTraced {
    break;
   }
  }
- let visibility=SceneRayWalks(scene_ray_walks.queries-nearest.queries,scene_ray_walks.visits-nearest.visits,scene_ray_walks.exhausted-nearest.exhausted);
- return DdgiTraced(ray,fixed,nearest,visibility);
+ if primary { ddgi_finish_primary(); }
+ return ray;
+}
+fn ddgi_store_ray(group:vec3<u32>,lane:u32) {
+ let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
+ if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
+  return;
+ }
+ textureStore(ray_results,ddgi_ray_texel(id),ddgi_pack_ray(ddgi_trace_ray(id)));
 }
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
- let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
- if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
-  return;
- }
- let traced=ddgi_trace_ray(id);
- textureStore(ray_results,ddgi_ray_texel(id),ddgi_pack_ray(traced.ray));
+ ddgi_store_ray(group,lane);
 }
-// A query's cost in a word of ray_costs (DDGI_COST_*).
-fn ddgi_pack_ray_cost(walks:SceneRayWalks,fixed:bool,hit:bool)->u32 {
- var word=min(walks.visits,DDGI_COST_VISITS);
- word|=select(0u,DDGI_COST_QUERIED,walks.queries>0u);
- word|=select(0u,DDGI_COST_EXHAUSTED,walks.exhausted>0u);
- word|=select(0u,DDGI_COST_HIT,hit);
- word|=select(0u,DDGI_COST_FIXED,fixed);
- return word;
-}
-// The trace observed (feature diagnostics), its pipeline with
-// ray_observation_enabled: each ray's texel of the ray list's size in
-// ray_costs also takes what its walks cost (ddgi_pack_ray_cost), which
-// observe.wgsl sums.
-@group(3) @binding(4) var ray_costs:texture_storage_2d<rg32uint,write>;
 @compute @workgroup_size(DDGI_TRACE_THREADS)
 fn trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
- let id=ddgi_group_probe(group)*DDGI_TRACE_THREADS+lane;
- if id>=ray_allocation[DDGI_ALLOCATION_RAYS] {
-  return;
- }
- let traced=ddgi_trace_ray(id);
- textureStore(ray_results,ddgi_ray_texel(id),ddgi_pack_ray(traced.ray));
- let hit=ddgi_ray_hit(traced.ray);
- textureStore(ray_costs,ddgi_ray_texel(id),vec4(ddgi_pack_ray_cost(traced.nearest,traced.fixed,hit),ddgi_pack_ray_cost(traced.visibility,false,false),0u,0u));
+ ddgi_store_ray(group,lane);
+ scene_store_costs(ddgi_group_probe(group),lane,0u,ddgi_primary);
+ scene_store_costs(ddgi_group_probe(group),lane,1u,scene_ray_work);
 }

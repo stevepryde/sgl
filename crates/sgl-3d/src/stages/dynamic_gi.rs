@@ -310,9 +310,12 @@ impl DynamicGi {
     pub fn prepare(&mut self, device: &wgpu::Device, scene: &Scene, effective: &Effective) {
         #[cfg(feature = "diagnostics")]
         if let Some(observer) = &mut self.observer {
-            observer.begin();
+            observer.queue.begin();
         }
         let (Some(max_rays), Some(key)) = (effective.dynamic_gi, Key::of(scene)) else {
+            if let Some(trace) = &mut self.trace {
+                trace.paths.forget_inputs();
+            }
             self.rendered = Some(Rendered::Off);
             return;
         };
@@ -344,7 +347,7 @@ impl DynamicGi {
         #[cfg(feature = "diagnostics")]
         {
             if let Some(observer) = &mut self.observer {
-                observer.submitted();
+                observer.queue.submitted();
             }
             self.finished += 1;
         }
@@ -405,18 +408,16 @@ impl DynamicGi {
         });
         let trace = trace
             .get_or_insert_with(|| Trace::new(layouts, &ctx.bindings.lit, &ctx.bindings.scene));
+        #[cfg(feature = "diagnostics")]
+        let observer = observe::Observer::for_frame(&mut self.observer, ctx);
+        #[cfg(feature = "diagnostics")]
+        trace
+            .paths
+            .observe(ctx.effective.dynamic_gi_observation, observer.is_some());
         let form = trace.pipeline((ctx.device, ctx.compiler), lit, ctx.hardware_rays);
         let (Some(pipelines), Some(form)) = (pipelines, form) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
-        let mut observer = observe::Observer::for_frame(
-            &mut self.observer,
-            &mut trace.paths,
-            &layouts.trace,
-            ctx,
-            (lit, form),
-        );
         let sources = self.sources.sources(ctx.scene, ctx.input.visibility_mask);
         let mut inputs = Inputs::of(ctx, max_rays, sources);
         // A stack made for this frame restarts every cascade's convergence:
@@ -536,9 +537,8 @@ impl DynamicGi {
                     ),
                 ];
                 #[cfg(feature = "diagnostics")]
-                if let Some(observer) = observer.as_deref_mut() {
-                    let group = observer.trace_group(ctx.device, cascade, &volume.rays, entries);
-                    return Some((volume, uniform, group.clone()));
+                if let Some(observer) = observer.as_deref() {
+                    observer.prepare(ctx.device, &mut trace.paths, cascade, &volume.rays);
                 }
                 let trace_group = trace
                     .paths
@@ -619,10 +619,6 @@ impl DynamicGi {
                     .ready()
                     .expect("the trace's pipeline was made above"),
             );
-            #[cfg(feature = "diagnostics")]
-            if let Some(observer) = observer.as_deref() {
-                pass.set_pipeline(observer.trace_pipeline_for(lit));
-            }
             pass.set_bind_group(0, ctx.bindings.volume_lit(), &[]);
             pass.set_bind_group(1, &ctx.scene.scene_group, &[]);
             if let Some(maps) = ctx.scene.materials.ray_maps() {
@@ -652,6 +648,7 @@ impl DynamicGi {
             observer.observe(
                 ctx.device,
                 encoder,
+                &mut trace.paths,
                 cascades.each_ref().map(|cascade| {
                     cascade.as_ref().map(|(volume, uniform, _)| {
                         (

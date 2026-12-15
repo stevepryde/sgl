@@ -702,11 +702,11 @@ mod diagnostics {
         /// world-space reflections nor `frame_probe` needs it. The image is
         /// identical.
         pub capture_source_id: bool,
-        /// Each software-traced dynamic GI frame counts its probes,
-        /// its rays and the BVH walks they and their visibility rays make,
-        /// read back without blocking: `Renderer::take_dynamic_gi_reports`.
-        /// The observed frame's trace writes each ray's costs, which a pass
-        /// sums, so observe separately from timing it.
+        /// Observe all tracing passes. Drain GI with `Renderer::take_dynamic_gi_reports`
+        /// and the two screen passes with `Renderer::take_ray_reports`.
+        /// Measure production timings with observation off.
+        pub ray_tracing: bool,
+        /// Observe only dynamic GI, including primary and visibility ray work.
         pub dynamic_gi: bool,
     }
 

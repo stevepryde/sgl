@@ -200,4 +200,4 @@ is done (its algorithm and internal parameters) is SGL3D's.
 
 With the `diagnostics` feature, `Settings::diagnostics` holds investigation
 switches (layers off, the frame probe, the tone-target and deferred dynamic
-GI light captures, the dynamic GI observer). It is not serialized and is never shown to players.
+GI light captures, [ray observations](features.md#diagnostics)). It is not serialized and is never shown to players.

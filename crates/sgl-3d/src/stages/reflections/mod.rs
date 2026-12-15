@@ -343,21 +343,25 @@ impl Reflections {
         // World-space rays are asked for before the screen-space method,
         // which a planning pass may end while Velvet's programs compile.
         if reach != WorldSpaceReflections::Off {
-            self.world
-                .get_or_insert_with(|| {
-                    world::WorldReflections::new(
-                        ctx.device,
-                        &ctx.bindings.lit,
-                        &ctx.bindings.scene,
-                        ctx.sizes.render,
-                    )
-                })
-                .programs(
-                    (ctx.device, ctx.compiler),
-                    LitConstants::of(ctx.scene),
-                    ctx.hardware_rays,
-                    reach,
-                );
+            let world = self.world.get_or_insert_with(|| {
+                world::WorldReflections::new(
+                    ctx.device,
+                    &ctx.bindings.lit,
+                    &ctx.bindings.scene,
+                    ctx.sizes.render,
+                )
+            });
+            #[cfg(feature = "diagnostics")]
+            world.paths.observe(
+                ctx.effective.ray_observation,
+                ctx.effective.ray_observation && ctx.ray_frames.ready(ctx.compiler),
+            );
+            world.programs(
+                (ctx.device, ctx.compiler),
+                LitConstants::of(ctx.scene),
+                ctx.hardware_rays,
+                reach,
+            );
         }
         let t = ctx.targets;
         let surface = ctx.surface;
@@ -435,6 +439,8 @@ impl Reflections {
         let world_space = if reach != WorldSpaceReflections::Off {
             let world = self.world.as_mut().expect("asked for its programs above");
             world.encode(
+                #[cfg(feature = "diagnostics")]
+                ctx.ray_frames,
                 ctx.encoder,
                 (ctx.device, ctx.compiler),
                 ctx.queue,

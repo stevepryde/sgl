@@ -73,6 +73,40 @@ pub struct ViewTime {
     pub encode_ms: f64,
 }
 
+/// Work actually performed by one tracing pass. A hybrid ray can use both
+/// structures. Hardware counters describe shader-visible queries and
+/// candidates, never the acceleration structure's internal node visits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RayWork {
+    /// Valid scene traces, including visibility and coplanar continuations.
+    pub rays: u64,
+    pub hardware_queries: u64,
+    pub rejected_hits: u64,
+    /// Hardware queries started after the first for the same ray.
+    pub retries: u64,
+    /// Masked triangle candidates examined and confirmed, respectively.
+    pub candidates: u64,
+    pub confirmed: u64,
+    pub hardware_exhausted: u64,
+    pub most_hardware_queries: u32,
+    pub portable_queries: u64,
+    /// Portable BVH nodes visited.
+    pub visits: u64,
+    /// Portable walks stopped by the visit budget or an invalid link.
+    pub walk_exhausted: u64,
+    pub most_visits: u32,
+}
+
+/// Work across the observed views of one finished renderer frame.
+/// An absent pass did not run. A pass can run and trace no rays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RayReport {
+    pub frame: u64,
+    pub skipped: u32,
+    pub world_reflections: Option<RayWork>,
+    pub traced_shadows: Option<RayWork>,
+}
+
 /// One cascade's frame of the dynamic GI stage, observed
 /// (`Diagnostics::dynamic_gi`, `Renderer::take_dynamic_gi_reports`): an
 /// observed frame brings one for each of the scene's dynamic GI volumes. A
@@ -106,19 +140,9 @@ pub struct DynamicGiReport {
     pub rays: u32,
     pub fixed_rays: u32,
     pub hits: u32,
-    /// The visibility rays the rays' hits cast toward the light each drew.
-    pub visibility_rays: u32,
-    /// The BVH nodes the rays and fixed rays visited, and the most one of
-    /// them visited.
-    pub ray_visits: u64,
-    pub most_ray_visits: u32,
-    /// The BVH nodes the visibility rays visited, and the most one visited.
-    pub visibility_visits: u64,
-    pub most_visibility_visits: u32,
-    /// The queries of either kind that stopped at the most nodes a ray
-    /// visits (AR-12), or at a link that does not lead forward, and so
-    /// reported a miss.
-    pub exhausted_queries: u32,
+    /// Primary (including fixed) and direct-light visibility work.
+    pub primary: RayWork,
+    pub visibility: RayWork,
     /// Whether the volume paused, tracing nothing, every volume having
     /// converged while what their light follows held still, and whether it
     /// has converged after the frame.

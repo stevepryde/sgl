@@ -836,6 +836,7 @@ fn portable_walk_corrupt_links_fail_safe_as_miss() {
     ];
     let range = scene.rays.allocate_bvh(&device, &queue, 16).unwrap();
     let base = range.start;
+    let observing = Query::observing(&device);
     let corrupt_cases = [
         // Self-cycle interior child.
         ("self-loop", node(box_all, base, box_all, 0, base + 16)),
@@ -868,11 +869,13 @@ fn portable_walk_corrupt_links_fail_safe_as_miss() {
             &device,
             &queue,
             &mut scene,
-            (None, Function::Nearest),
+            (Some(&observing), Function::NearestVisits),
             &poses,
             &rays,
         );
         for (i, hit) in nearest.iter().enumerate() {
+            // Instance leaf, model root, at most one invalid child.
+            assert!((2.0..=3.0).contains(&visits(hit)), "{name}: {hit:?}");
             assert_eq!(hit[0], 0, "{name} nearest ray {i} must fail safe as miss");
         }
         let visible = query_through(

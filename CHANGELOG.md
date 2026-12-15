@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` diagnostics now count hardware and portable ray work per pass.
+  Read `DynamicGiReport::{primary, visibility}` for GI traversal counts and
+  `Renderer::take_ray_reports` for reflections and shadows.
+
 - `sgl-3d` `graphics_device::{features, limits}` now request native texture and
   sampler arrays where available so ray hits share raster views. No game-code
   changes are needed.

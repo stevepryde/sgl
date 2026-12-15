@@ -1551,6 +1551,87 @@ fn every_stage_compiles_in_jobs_with_deferred_dynamic_gi() {
     compiles_in_jobs(&deferred_gi());
 }
 
+// Observing must preserve every output byte and keep compile planning
+// and abandoned encoders out of both queues. The lit masked cube supplies
+// candidate hits, the glossy cube reflections and the two lights shadows.
+#[cfg(feature = "diagnostics")]
+#[test]
+fn observed_ray_passes_match_ordinary_frames() {
+    let make = || {
+        let mut cube = test_support::cube();
+        cube.materials[0].roughness = 0.05;
+        let mut level = Level::on(Gpu::RayTracing, cube)?;
+        level.settings = hardware_rays().settings;
+        level
+            .scene
+            .set_dynamic_gi_volumes(
+                &level.device,
+                &[crate::DynamicGiVolume {
+                    origin: Vec3::splat(-1.2),
+                    spacing: Vec3::splat(0.8),
+                    probes: [4; 3],
+                }],
+            )
+            .unwrap();
+        Some(level)
+    };
+    let (Some(mut plain), Some(mut observed)) = (make(), make()) else {
+        return;
+    };
+    observed.settings.diagnostics.ray_tracing = true;
+    let input = Level::input(0.);
+    observed.compile_in_jobs("observed rays", &input);
+    let output = observed.output.create_view(&Default::default());
+    let mut abandoned = observed.device.create_command_encoder(&Default::default());
+    observed.renderer.render(
+        &observed.device,
+        &observed.queue,
+        &mut abandoned,
+        &mut observed.scene,
+        &mut Level::views(
+            &mut observed.view,
+            &mut observed.feed,
+            (&input, &observed.settings),
+            &output,
+        ),
+    );
+    drop(abandoned);
+    for frame in 0..2 {
+        let input = Level::input(frame as f32 * 0.25);
+        let expected = plain.render(&input);
+        let actual = observed.creates_nothing("observed ray frame", |level| level.render(&input));
+        assert!(actual == expected, "frame {frame} differs");
+        let reports = observed.renderer.take_ray_reports(&observed.device);
+        let cascades = observed.renderer.take_dynamic_gi_reports(&observed.device);
+        let ([report], [gi]) = (reports.as_slice(), cascades.as_slice()) else {
+            panic!("{reports:?} {cascades:?}")
+        };
+        assert_eq!(
+            (report.frame, gi.frame, report.skipped, gi.skipped),
+            (frame, frame, 0, 0)
+        );
+        for work in [
+            gi.primary,
+            gi.visibility,
+            report.world_reflections.unwrap(),
+            report.traced_shadows.unwrap(),
+        ] {
+            assert!(
+                work.rays > 0 && work.hardware_queries >= work.rays,
+                "{work:?}"
+            );
+        }
+        assert_eq!(gi.primary.rays, u64::from(gi.rays + gi.fixed_rays));
+        assert!(plain.renderer.take_ray_reports(&plain.device).is_empty());
+        assert!(
+            plain
+                .renderer
+                .take_dynamic_gi_reports(&plain.device)
+                .is_empty()
+        );
+    }
+}
+
 #[test]
 fn every_stage_compiles_in_jobs_with_hardware_rays() {
     compiles_in_jobs(&hardware_rays());

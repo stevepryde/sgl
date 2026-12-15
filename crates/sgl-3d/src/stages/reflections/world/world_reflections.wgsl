@@ -102,8 +102,7 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  output.length=hit.distance;
  return output;
 }
-@compute @workgroup_size(WORLD_TRACE_THREADS)
-fn world_trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+fn world_trace_group(group:vec3<u32>,lane:u32) {
  let index=(group.y*WORLD_GROUP_ROW+group.x)*WORLD_TRACE_THREADS+lane;
  // A ray a tracing pixel at most, whatever the count holds (AR-12).
  if index>=min(world.rays,u32(world.reduced.x)*u32(world.reduced.y)) {
@@ -114,4 +113,13 @@ fn world_trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_
  textureStore(world_indirect,tracing,ray.indirect);
  textureStore(world_direction_pdf,tracing,ray.direction_pdf);
  textureStore(world_length,tracing,vec4(ray.length));
+}
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ world_trace_group(group,lane);
+}
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ world_trace_group(group,lane);
+ scene_store_costs(group.y*WORLD_GROUP_ROW+group.x,lane,0u,scene_ray_work);
 }

@@ -60,6 +60,9 @@ fn scene_bvh_v3(at:u32)->vec3<f32> {
  return bitcast<vec3<f32>>(vec3(scene_instances[at],scene_instances[at+1u],scene_instances[at+2u]));
 }
 
+// Invalid links overwrite the budget with its exhaustion sentinel. Keep
+// the actual number of visited nodes for the observed query in that case.
+var<private> scene_walk_nodes:u32;
 // Counts one more node visit of a ray's `visits`, false once the ray has
 // made SCENE_BVH_MOST_VISITS, after which it stays exhausted.
 fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
@@ -68,6 +71,7 @@ fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
   return false;
  }
  *visits+=1u;
+ if ray_observation_enabled { scene_walk_nodes+=1u; }
  return true;
 }
 // Whether a ray's walks stopped at SCENE_BVH_MOST_VISITS or at a link that
@@ -75,12 +79,15 @@ fn scene_bvh_visit(visits:ptr<function,u32>)->bool {
 fn scene_bvh_exhausted(visits:u32)->bool {
  return visits>SCENE_BVH_MOST_VISITS;
 }
-// Counts one query whose walks visited `visits` nodes.
+// Counts one query across all of its walks.
 fn scene_observe_walks(visits:u32) {
  if ray_observation_enabled {
-  scene_ray_walks.queries+=1u;
-  scene_ray_walks.visits+=min(visits,SCENE_BVH_MOST_VISITS);
-  scene_ray_walks.exhausted+=select(0u,1u,scene_bvh_exhausted(visits));
+  scene_ray_work.portable_queries+=1u;
+  let nodes=scene_walk_nodes;
+  scene_walk_nodes=0u;
+  scene_ray_work.visits+=nodes;
+  scene_ray_work.most_visits=max(scene_ray_work.most_visits,nodes);
+  scene_ray_work.walk_exhausted+=select(0u,1u,scene_bvh_exhausted(visits));
  }
 }
 

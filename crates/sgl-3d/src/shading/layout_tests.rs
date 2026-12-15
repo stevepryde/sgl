@@ -229,6 +229,10 @@ fn programs() -> Vec<(&'static str, String)> {
             compose(&[&crate::stages::frame_probe::COVERAGE]),
         ),
         (
+            "ray_reduction",
+            compose(&[&crate::shading::SCREEN_RAY_REDUCE]),
+        ),
+        (
             "dynamic_gi_observe",
             compose(&[&crate::stages::dynamic_gi::observe::OBSERVE]),
         ),
@@ -611,12 +615,14 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             .iter()
             .map(|&(root, names)| (root.name, names.to_vec())),
     );
-    // The dynamic GI stage's observed trace (feature `diagnostics`) is
-    // created from its portable program alone, but every path's holds it.
     for (label, _, points) in traced_programs(None).into_iter().chain(hardware_programs()) {
         let mut names: Vec<_> = points.into_iter().map(|(_, name)| name).collect();
-        if label.starts_with(gi::TRACE.name) {
-            names.push(gi::TRACE_OBSERVED_ENTRY);
+        use crate::stages::{reflections::world, shadows::traced};
+        match names[0] {
+            gi::TRACE_ENTRY => names.push(gi::TRACE_OBSERVED_ENTRY),
+            world::WORLD_TRACE_ENTRY => names.push(world::OBSERVED_ENTRY),
+            traced::TRACE_ENTRY => names.push(traced::OBSERVED_ENTRY),
+            _ => {}
         }
         entries.push((label, names));
     }
@@ -627,6 +633,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ("frame_probe", vec![frame_probe::MAIN_ENTRY]),
             ("frame_probe_coverage", vec![frame_probe::MAIN_ENTRY]),
             ("dynamic_gi_observe", vec![observe::OBSERVE_ENTRY]),
+            ("ray_reduction", vec!["reduce_rays"]),
         ]);
     }
     entries
@@ -850,6 +857,8 @@ fn wgsl_constant(module: &naga::Module, name: &str) -> Option<naga::Literal> {
 fn rust_mirrors_match_wgsl_layouts() {
     use super::uniforms::*;
     let mirrors = [
+        #[cfg(feature = "diagnostics")]
+        crate::view::ray_observation::mirror(),
         mirror!(
             "geometry",
             "View",
@@ -1502,7 +1511,7 @@ fn rust_binding_names_match_wgsl_bindings() {
         ),
         (
             "scene_rays_hardware",
-            &[&super::SCENE_RAYS_QUERY_OPAQUE],
+            &[super::RayQueryForm::Baseline.tlas_root()],
             3,
             numbers(&[bind::tlas_entry()]),
         ),

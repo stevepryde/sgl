@@ -5,7 +5,7 @@ use crate::shading;
 use crate::view::compile::{Compiler, Creation, Creator};
 use crate::view::frame::HardwareRays;
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
-use crate::view::trace_paths::{HardwareProgram, TracePaths, TracePipelines};
+use crate::view::trace_paths::{TracePaths, TracePipelines, TraceProgram};
 use std::collections::HashMap;
 
 /// What the stage's passes share.
@@ -36,6 +36,7 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     name: "dynamic_gi_trace",
     source: sgl_post_fx::embed_wgsl!("trace.wgsl"),
     deps: &[
+        &shading::SCENE_RAY_COSTS,
         &shading::BIND_LIT,
         &shading::SURFACE_RAY,
         &shading::SHADOW_MASK_NONE,
@@ -44,10 +45,9 @@ pub(crate) static TRACE: shading::Module = shading::Module {
     ],
 };
 /// The entry points the trace's pipelines are created with: the trace's,
-/// and the observed trace's from the portable program (feature
+/// and the observed trace's (feature
 /// `diagnostics`), which every path's program holds.
 pub(crate) const TRACE_ENTRY: &str = "trace";
-#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) const TRACE_OBSERVED_ENTRY: &str = "trace_observed";
 /// The irradiance and depth blends, at the stage's own group 0.
 pub(crate) static UPDATE: shading::Module = shading::Module {
@@ -247,7 +247,7 @@ impl Trace {
         gpu: (&wgpu::Device, &Compiler),
         lit: LitConstants,
         hardware: Option<HardwareRays<'_>>,
-    ) -> Option<Option<HardwareProgram>> {
+    ) -> Option<TraceProgram> {
         self.specialisations
             .retain(&mut self.pipelines, lit, |&(lit, _)| lit);
         self.paths.pipeline(
@@ -255,14 +255,24 @@ impl Trace {
             hardware,
             (&mut self.pipelines, lit),
             "dynamic GI rays",
-            move |creator: &Creator<'_>, shader, layout| {
-                let constants =
-                    [lit.constants().as_slice(), &[("soft_shadows_enabled", 0.0)]].concat();
+            move |creator: &Creator<'_>, shader, layout, observed| {
+                let constants = [
+                    lit.constants().as_slice(),
+                    &[
+                        ("soft_shadows_enabled", 0.0),
+                        ("ray_observation_enabled", f64::from(observed)),
+                    ],
+                ]
+                .concat();
                 creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("dynamic GI rays"),
                     layout: Some(layout),
                     module: shader,
-                    entry_point: Some(TRACE_ENTRY),
+                    entry_point: Some(if observed {
+                        TRACE_OBSERVED_ENTRY
+                    } else {
+                        TRACE_ENTRY
+                    }),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
                         ..Default::default()
@@ -301,24 +311,38 @@ mod specialisation_tests {
             ..a
         };
         trace.pipeline(gpu, a, None);
-        let original = trace.pipelines[&(a, None)].ready().cloned();
+        let original = trace.pipelines[&(a, TraceProgram::default())]
+            .ready()
+            .cloned();
         trace.pipeline(gpu, b, None);
         trace.pipeline(gpu, b, None);
         trace.pipeline(gpu, a, None);
         assert_eq!(
-            trace.pipelines[&(a, None)].ready().cloned(),
+            trace.pipelines[&(a, TraceProgram::default())]
+                .ready()
+                .cloned(),
             original,
             "returning to A reuses its pipeline"
         );
         trace.pipeline(gpu, b, None);
-        let previous = trace.pipelines[&(b, None)].ready().cloned();
+        let previous = trace.pipelines[&(b, TraceProgram::default())]
+            .ready()
+            .cloned();
         trace.pipeline(gpu, c, None);
-        assert!(!trace.pipelines.contains_key(&(a, None)), "C drops A");
+        assert!(
+            !trace.pipelines.contains_key(&(a, TraceProgram::default())),
+            "C drops A"
+        );
         assert_eq!(
-            trace.pipelines[&(b, None)].ready().cloned(),
+            trace.pipelines[&(b, TraceProgram::default())]
+                .ready()
+                .cloned(),
             previous,
             "C keeps B's pipeline"
         );
-        assert!(trace.pipelines.contains_key(&(c, None)), "C is compiled");
+        assert!(
+            trace.pipelines.contains_key(&(c, TraceProgram::default())),
+            "C is compiled"
+        );
     }
 }
