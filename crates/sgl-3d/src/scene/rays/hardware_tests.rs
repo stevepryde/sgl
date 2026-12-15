@@ -289,7 +289,6 @@ const MARGIN: f64 = 1e-4;
 /// by the ray's `sides` (AS_RASTER rejects a single-sided back face, SHADOW
 /// a single-sided front face, BOTH neither, DIRECTIONAL_BOTH what BOTH does
 /// while passing every face of a material that casts no directional shadow),
-/// that casts no directional shadow);
 /// none for a ray whose meetings f32 arithmetic could decide otherwise
 /// (near an edge, a cut-out boundary or grazing).
 fn meet(
@@ -1091,6 +1090,8 @@ fn hardware_rays_match_the_oracle() {
 // A material edit can change BLAS membership without changing the model
 // class, the number of descriptors or the pose. Trace immediately and
 // again after compaction, comparing both stacks to their authored planes.
+// Only the front two layers can cast directional shadows. Alpha and
+// transmission edits remove and restore the last caster in each stack.
 #[test]
 fn hardware_rays_match_the_oracle_after_material_edits() {
     let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
@@ -1107,9 +1108,9 @@ fn hardware_rays_match_the_oracle_after_material_edits() {
                 solid(Vec3::ZERO, 2., Vec3::Z, 1),
                 solid(Vec3::Z, 2., Vec3::Z, 2),
             ],
-            vec![blended(), opaque(), glass()],
+            vec![blended(), uncast(true), glass()],
         );
-        let mut placed = [
+        let mut placed = vec![
             place(
                 gpu,
                 &mut scene,
@@ -1122,7 +1123,7 @@ fn hardware_rays_match_the_oracle_after_material_edits() {
                 gpu,
                 &mut scene,
                 stack,
-                Mat4::from_translation(2. * Vec3::X),
+                Mat4::from_translation(2. * Vec3::X) * Mat4::from_scale(Vec3::new(-1., 1., 1.)),
                 Mobility::Moving,
                 Some(Mat4::IDENTITY),
             ),
@@ -1145,15 +1146,26 @@ fn hardware_rays_match_the_oracle_after_material_edits() {
             ray[7] = 4.5;
             ray
         });
-        let batches =
-            [(Function::Nearest, &rays), (Function::Visible, &segments)].map(|(function, rays)| {
-                Batch {
-                    function,
-                    sides: BOTH,
-                    receiver: [0; 2],
-                    rays,
-                }
-            });
+        let directional = rays.map(|mut ray| {
+            ray[2] = 9.;
+            ray
+        });
+        let batches = [
+            (Function::Nearest, BOTH, &rays),
+            (Function::Visible, BOTH, &segments),
+            (Function::Visible, SHADOW, &rays),
+            (Function::Visible, DIRECTIONAL_BOTH, &directional),
+            (Function::Nearest, DIRECTIONAL_BOTH, &directional),
+            (Function::NearestExceptReceiver, AS_RASTER, &rays),
+            (Function::MovingNearest, AS_RASTER, &rays),
+            (Function::StaticVisible, AS_RASTER, &rays),
+        ]
+        .map(|(function, sides, rays)| Batch {
+            function,
+            sides,
+            receiver: [0; 2],
+            rays,
+        });
         let mut trace = |scene: &mut Scene, placed: &[Placed]| {
             let hits = frame(
                 gpu,
@@ -1167,7 +1179,7 @@ fn hardware_rays_match_the_oracle_after_material_edits() {
                 assert_eq!(
                     check(
                         (&geometry, form),
-                        (batch.function, BOTH, None),
+                        (batch.function, batch.sides, None),
                         batch.rays,
                         hits
                     ),
@@ -1216,6 +1228,29 @@ fn hardware_rays_match_the_oracle_after_material_edits() {
         for _ in 0..5 {
             assert!(trace(&mut scene, &placed));
         }
+
+        // Re-enable a caster behind more non-casting layers than the
+        // hardware retry budget can cross. Only the directional rays
+        // start above them. A predicate-only implementation misses.
+        edit(&mut scene, &mut placed, 2, opaque());
+        let layers = (0..260)
+            .map(|i| solid(Vec3::Z * (6. + i as f32 * 0.01), 6., Vec3::Z, 0))
+            .collect();
+        placed.push(place(
+            gpu,
+            &mut scene,
+            asset(layers, vec![uncast(false)]),
+            Mat4::IDENTITY,
+            Mobility::Moving,
+            None,
+        ));
+        trace(&mut scene, &placed);
+        assert!(
+            scene
+                .acceleration_structures()
+                .unwrap()
+                .holds(placed[2].id.index())
+        );
     }
 }
 
@@ -1340,9 +1375,14 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
     let mut deform = Deform::new(&device);
     let mut scene = Scene::new(&device, &queue);
     let rays = [0., 2., 4.].map(|x| [x + 0.125, 0., 5., 0., 0., 0., -1., 10.]);
-    let batches = [Function::Nearest, Function::MovingNearest].map(|function| Batch {
+    let batches = [
+        (Function::Nearest, AS_RASTER),
+        (Function::MovingNearest, AS_RASTER),
+        (Function::Visible, DIRECTIONAL_BOTH),
+    ]
+    .map(|(function, sides)| Batch {
         function,
-        sides: AS_RASTER,
+        sides,
         receiver: [0; 2],
         rays: &rays,
     });
@@ -1359,7 +1399,7 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
         for (batch, hits) in batches.iter().zip(&hits) {
             let decided = check(
                 (&geometry, form),
-                (batch.function, AS_RASTER, None),
+                (batch.function, batch.sides, None),
                 &rays,
                 hits,
             );
@@ -1427,7 +1467,7 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
     placed.push(place(
         gpu,
         &mut scene,
-        square(),
+        asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![uncast(false)]),
         Mat4::from_translation(Vec3::X * 4.),
         Mobility::Static,
         None,
@@ -1443,21 +1483,31 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
             .holds(placed[1].id.index())
     );
 
-    // Replace geometry without changing the instance or its transform.
+    // Replace geometry alone, then swap authored casting policies in
+    // both directions without changing the instance or its transform.
     let mesh = solid(Vec3::Z, 1., Vec3::Z, 0);
     let model = placed[1].model;
-    let replacement = crate::PreparedModel::new(vec![crate::ModelMesh {
-        vertices: mesh.vertices.clone(),
-        indices: mesh.indices.clone(),
-        material: scene.drawn_model(model).meshes[0].material,
-        deformation: Default::default(),
-    }])
-    .unwrap();
-    scene
-        .set_model(&device, &queue, model, replacement)
+    let caster = scene.drawn_model(placed[0].model).meshes[0].material;
+    let non_caster = scene.drawn_model(model).meshes[0].material;
+    for (material, authored) in [
+        (non_caster, uncast(false)),
+        (caster, opaque()),
+        (non_caster, uncast(false)),
+    ] {
+        let replacement = crate::PreparedModel::new(vec![crate::ModelMesh {
+            vertices: mesh.vertices.clone(),
+            indices: mesh.indices.clone(),
+            material,
+            deformation: Default::default(),
+        }])
         .unwrap();
-    placed[1].asset.meshes[0] = mesh;
-    assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
+        scene
+            .set_model(&device, &queue, model, replacement)
+            .unwrap();
+        placed[1].asset.meshes[0] = mesh.clone();
+        placed[1].asset.materials[0] = authored;
+        assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
+    }
     scene.remove_instance(placed.pop().unwrap().id).unwrap();
     assert_eq!(trace(&mut scene, &placed, 4.).tlas_builds, 1);
     scene.remove_instance(placed.pop().unwrap().id).unwrap();

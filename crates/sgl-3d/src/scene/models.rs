@@ -64,6 +64,8 @@ pub(crate) struct Model {
     /// What rays see of it, from its meshes' alpha modes, kept through its
     /// materials' use lists (`Models::classify_users`).
     pub ray_class: RayClass,
+    /// At least one ray-eligible mesh casts directional shadows.
+    pub ray_directional_caster: bool,
     /// Original mesh indices in BLAS geometry order.
     pub blas_meshes: Vec<u32>,
     /// Changes on replacement and when any mesh changes ray class.
@@ -348,6 +350,7 @@ impl Models {
             ray_range: words.range,
             ray_meshes: words.meshes,
             ray_class: RayClass::None,
+            ray_directional_caster: false,
             blas_meshes: Vec::new(),
             blas_revision: 0,
             deformation: deformation.map(|(deformation, _)| deformation),
@@ -515,6 +518,7 @@ impl Scene {
         model.ray = built.ray;
         model.ray_meshes = built.ray_meshes;
         model.ray_class = built.ray_class;
+        model.ray_directional_caster = built.ray_directional_caster;
         model.blas_meshes = built.blas_meshes;
         model.blas_revision = built.blas_revision;
         let previous_range = std::mem::replace(&mut model.ray_range, built.ray_range);

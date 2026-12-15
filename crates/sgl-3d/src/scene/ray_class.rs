@@ -45,6 +45,7 @@ impl Model {
         queue: &wgpu::Queue,
     ) {
         self.ray_class = RayClass::None;
+        self.ray_directional_caster = false;
         self.blas_meshes.clear();
         let hardware = rays
             .source()
@@ -52,10 +53,10 @@ impl Model {
             .contains(wgpu::BufferUsages::BLAS_INPUT);
         let mut changed = false;
         for (index, mesh) in self.meshes.iter_mut().enumerate() {
-            let values = &materials
+            let material = materials
                 .get(mesh.material)
-                .expect("a mesh's material lives")
-                .values;
+                .expect("a mesh's material lives");
+            let values = &material.values;
             let class = if mesh.count < 3 || values.blended() {
                 RayClass::None
             } else if matches!(values.alpha, AlphaMode::Mask { .. }) {
@@ -66,6 +67,8 @@ impl Model {
             changed |= mesh.ray_class != class;
             mesh.ray_class = class;
             if class != RayClass::None {
+                // Fades, cut-outs and disabled groups can only remove hits.
+                self.ray_directional_caster |= material.casts_directional_shadows();
                 if self.ray_class != RayClass::Masked {
                     self.ray_class = class;
                 }

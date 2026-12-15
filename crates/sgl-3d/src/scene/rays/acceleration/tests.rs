@@ -247,13 +247,18 @@ fn what_the_device_cannot_hold_is_left_out_and_counted() {
     dangling.indices.push(0);
     let mut empty = triangles(Vec3::X, 1);
     empty.indices.truncate(2);
+    empty.material = 2;
     let mut glass = triangles(Vec3::Z, 1);
     glass.material = 1;
     let mut mixed = asset(vec![dangling, empty, glass]);
+    // Neither the empty mesh nor the glass can enable directional rays
+    // for the one non-casting triangle in either admitted instance.
+    mixed.materials[0].casts_directional_shadow = false;
     mixed.materials.push(crate::asset::Material {
         transmission: 1.,
         ..Default::default()
     });
+    mixed.materials.push(Default::default());
     let small = scene.add_asset(&device, &queue, mixed).unwrap();
     // Five triangles: one more than a BLAS holds.
     let large = scene

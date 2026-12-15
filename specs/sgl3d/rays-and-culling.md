@@ -117,7 +117,7 @@ compaction, the shared predicate, the settings and reporting, and the
 stage placements. Per form, one function, the query itself, which the
 shared module calls: `scene_rays_query_opaque.wgsl` (baseline) and
 `scene_rays_query_candidates.wgsl` (candidates). It takes the ray, the
-interval's current start, the kinds, whether it asks for any hit, the
+interval's current start, the cull mask, whether it asks for any hit, the
 predicate's inputs (receiver, side policy, open end) and the ray's
 budget, and returns a miss, a committed hit for the shared predicate
 and re-trace (`SCENE_HARDWARE_COMMITTED`), or one it accepted itself
@@ -165,7 +165,7 @@ first hit is the exit face and three when it is the entry face, two on
 average, what nearest queries from the start would cost it; under
 `SCENE_SIDES_BOTH` and `SCENE_SIDES_DIRECTIONAL_BOTH` (dynamic GI visibility rays
 and directional ray-traced shadow rays) a rejection is rare (a hidden group
-or a material that casts no directional shadow),
+or a non-casting mesh of a mixed model),
 so those visibility rays are one any-hit query almost always, where an
 all-nearest form would make them a slower nearest
 query; hence the two steps. The two steps lose where an unoccluded ray
@@ -312,10 +312,8 @@ built over the capture-visible instances the forms admit (every
 non-deforming instance whose model has a BLAS, less the predicate
 instances under the baseline form and the all-blended ones, plus the
 deforming instances), from their entries: the entry index as the 24-bit
-custom index, the pose as the transform, the kind as the mask (static 1,
-moving 2), where Wicked's masks select by purpose (`wiRenderer.h`
-38–40; `wiScene.cpp` 4749–4794) and Bevy's take every ray (`binder.rs`
-171–176); created with a capacity of at least one, so wgpu builds it
+custom index, the pose as the transform and the mask below. The TLAS
+is created with a capacity of at least one, so wgpu builds it
 even when it holds no instance (wgpu-core 30 sizes its scratch from the
 capacity, `device/ray_tracing.rs` 242–255, and skips only a build with
 nothing at all to build, `command/ray_tracing.rs` 303–308), and grown
@@ -323,6 +321,23 @@ with the entry buffer. After deformation and before early culling, prepare
 records at most one `build_acceleration_structures` call for the pending
 model and deformed BLASes and any required TLAS build. A BLAS outside
 the admitted set can build alone.
+*Directional casters (#1122).* Follow Wicked's purpose masks
+(`wiRenderer.h` 38–40, `wiScene.cpp` 4749–4794) to avoid intersections
+and re-traces through whole non-casters. Each instance carries its
+mobility bit (static 1, moving 2). If any eligible mesh's material casts
+directional shadows, it also carries the corresponding directional bit
+(static 4, moving 8). A query selects just one pair because any overlap
+admits an instance. Only `SCENE_SIDES_DIRECTIONAL_BOTH` shifts the requested
+kinds left by two, for both query forms and every retry. The portable walk
+always takes the original kinds.
+Classify this property with the model's eligible meshes on placement,
+replacement and alpha or transmission changes. Casting policy belongs
+to the authored material. Visibility groups, fades and cut-outs can
+remove hits but cannot turn a non-caster into a caster. Keep these
+checks and the per-mesh casting test in the shared predicate. Only
+mobility counts for static BVH coverage. Keep first-hit termination
+(D-160) and judge authored sides in the predicate, including mirrored
+and double-sided geometry.
 *TLAS reuse (#1125).* Bevy (`binder.rs` 74–81, 265–267) and Wicked
 (`wiRenderer.cpp` 5809–5820) rebuild every frame. The scene instead
 reuses the last submitted TLAS while its allocation and all admitted

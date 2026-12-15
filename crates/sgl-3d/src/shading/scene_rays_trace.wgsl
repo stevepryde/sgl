@@ -1,6 +1,7 @@
 // A ray's kinds of instance, as bits: the instance BVHs the walk takes
-// and, on the hardware path, the TLAS instance masks its cull mask selects
-// (`scene::rays::acceleration`, `MASK_STATIC` and `MASK_MOVING`).
+// and the mobility bits of a TLAS mask (`scene::rays::acceleration`,
+// `MASK_STATIC` and `MASK_MOVING`). Only scene_hardware_trace maps them
+// to the directional caster bits.
 const SCENE_KIND_STATIC:u32=1u;
 const SCENE_KIND_MOVING:u32=2u;
 const SCENE_KINDS_ALL:u32=SCENE_KIND_STATIC|SCENE_KIND_MOVING;

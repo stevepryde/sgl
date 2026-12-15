@@ -853,7 +853,10 @@ rewrites every entry and rebuilds both BVHs, never a static edit per instance no
 per frame. The hardware path ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)) builds its
 TLAS over the same entries. A rigid instance names its model's BLAS and a
 deforming instance names its own. The entry index is the instance's custom
-index and its kind is its mask bit, selected by the ray's cull mask. The same
+index. Its TLAS mask encodes mobility for every ray and separately for
+directional visibility when any ray-eligible mesh can cast that shadow.
+The hardware query selects the requested mobility within one of these
+sets. Mixed models still require per-triangle casting decisions. The same
 predicate judges hardware hits, so both paths share one list and one hit:
 the instance index, original mesh index, triangle (its primitive index),
 distance and barycentrics. Hardware geometries omit blended, transmissive

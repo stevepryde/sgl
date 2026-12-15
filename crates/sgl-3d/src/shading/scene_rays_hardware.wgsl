@@ -8,8 +8,8 @@
 // `steps` (scene_hardware_step); it returns a miss, a committed hit for
 // the re-trace to judge (SCENE_HARDWARE_COMMITTED), or one it already
 // accepted (SCENE_HARDWARE_ACCEPTED).
-// Each instance's custom index is its entry's index, and its mask its kind
-// (`scene::rays::acceleration`, `MASK_STATIC` and `MASK_MOVING`), as Wicked
+// Each instance's custom index is its entry's index, and its mask selects
+// mobility and purpose (`scene::rays::acceleration::instance_mask`), as Wicked
 // Engine 2ff1d9e (`raytracingHF.hlsli`; `rtreflectionCS.hlsl` 74–147) and
 // Bevy Solari b56fc29 (`raytracing_scene_bindings.wgsl` 96–104, 159–162)
 // trace their scenes through one query and resolve a hit by instance and
@@ -107,8 +107,8 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
  return scene_accepts_hit(ray,candidate,mesh,ray.direction.w,sides,open_end,check_mask,true);
 }
 
-// The nearest hit of valid `ray` in the TLAS's instances of kinds `mask`
-// (SCENE_KIND_*, their instance masks) that the predicate accepts, or with `any_hit` any one,
+// The nearest hit of valid `ray` in the requested TLAS instance kinds
+// (SCENE_KIND_*) that the predicate accepts, or with `any_hit` any one,
 // leaving `receiver`, accepting `sides`, its interval's end excluded when
 // `open_end`; a miss once `steps` is exhausted. The predicate judges each
 // committed hit the query has not accepted already (a confirmed candidate,
@@ -123,7 +123,10 @@ fn scene_hardware_accepts(ray:SceneRay,hit:RawSceneHit,receiver:vec2<u32>,sides:
 // rejected one carries no order, so the ray then asks nearest queries from
 // its interval's start, stepping past each rejected nearest hit, so that
 // no nearer occluder is skipped.
-fn scene_hardware_trace(ray:SceneRay,mask:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,steps:ptr<function,u32>)->RawSceneHit {
+fn scene_hardware_trace(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,open_end:bool,steps:ptr<function,u32>)->RawSceneHit {
+ // Any bit in common admits an instance. Select only the caster pair
+ // for directional rays. Mixed models still need the triangle predicate.
+ let mask=select(kinds,kinds<<2u,sides==SCENE_SIDES_DIRECTIONAL_BOTH);
  var accepted=RawSceneHit(vec4(0u),vec4(0.));
  var t_min=ray.origin.w;
  var first_hit=any_hit;

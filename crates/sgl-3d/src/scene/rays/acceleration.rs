@@ -29,11 +29,24 @@ pub(super) use blas::MOST_VERTICES_PER_FRAME;
 
 use blas::{BlasBuild, Blases};
 
-/// The TLAS instance mask of a static instance, which a ray's cull mask
-/// selects as the portable path selects the static instance BVH.
+/// Mobility bits, selected as the portable path selects its instance BVHs.
 pub(crate) const MASK_STATIC: u8 = 1;
-/// The TLAS instance mask of a moving instance, deforming ones among them.
 pub(crate) const MASK_MOVING: u8 = 2;
+
+/// Wicked's purpose masks (2ff1d9e, wiRenderer.h 38–40), preserving
+/// mobility within each purpose. Any overlap admits an instance, so
+/// directional rays select only the second pair (scene_hardware_trace).
+fn instance_mask(mobility: Mobility, directional_caster: bool) -> u8 {
+    let kind = match mobility {
+        Mobility::Static => MASK_STATIC,
+        Mobility::Moving => MASK_MOVING,
+    };
+    if directional_caster {
+        kind | (kind << 2)
+    } else {
+        kind
+    }
+}
 
 /// Instances a TLAS instance's 24-bit custom index can name: an entry at a
 /// higher index is left out (wgpu 30 refuses a larger custom index,
@@ -143,7 +156,7 @@ pub(crate) struct AccelerationStructures {
     sources: Vec<TlasSource>,
     tlas_committed: bool,
     coverage: RayCoverage,
-    /// The last prepared TLAS's mask per entry, zero for an absent entry,
+    /// The last prepared TLAS's mobility per entry, zero for an absent entry,
     /// and scratch for the next frame (AR-14).
     masks: Vec<u8>,
     spare_masks: Vec<u8>,
@@ -321,6 +334,7 @@ impl AccelerationStructures {
                 stats.left_out += u32::from(self.blases.left_out(models, model));
                 continue;
             };
+            let model = models.get(model).expect("a live model");
             held.push(TlasEntry {
                 source: TlasSource {
                     id,
@@ -328,11 +342,8 @@ impl AccelerationStructures {
                     deformation: None,
                 },
                 pose: instance.state.pose,
-                mask: match instance.mobility {
-                    Mobility::Static => MASK_STATIC,
-                    Mobility::Moving => MASK_MOVING,
-                },
-                masked: models.get(model).expect("a live model").ray_class == RayClass::Masked,
+                mask: instance_mask(instance.mobility, model.ray_directional_caster),
+                masked: model.ray_class == RayClass::Masked,
             });
         }
         for &id in &deforming {
@@ -344,6 +355,7 @@ impl AccelerationStructures {
                 stats.left_out += 1;
                 continue;
             };
+            let model = models.get(instance.state.model).expect("a live model");
             held.push(TlasEntry {
                 source: TlasSource {
                     id,
@@ -351,12 +363,8 @@ impl AccelerationStructures {
                     deformation: instance.deformation.as_ref().map(|d| d.revision),
                 },
                 pose: instance.state.pose,
-                mask: MASK_MOVING,
-                masked: models
-                    .get(instance.state.model)
-                    .expect("a live model")
-                    .ray_class
-                    == RayClass::Masked,
+                mask: instance_mask(Mobility::Moving, model.ray_directional_caster),
+                masked: model.ray_class == RayClass::Masked,
             });
         }
         self.reserve(device, &limits, entries.capacity());
@@ -441,8 +449,8 @@ impl AccelerationStructures {
             if masks.len() <= index {
                 masks.resize(index + 1, 0);
             }
-            masks[index] = entry.mask;
-            if entry.mask == MASK_STATIC {
+            masks[index] = entry.mask & (MASK_STATIC | MASK_MOVING);
+            if masks[index] == MASK_STATIC {
                 statics += 1;
                 added_static |= self.masks.get(index) != Some(&MASK_STATIC);
             }
