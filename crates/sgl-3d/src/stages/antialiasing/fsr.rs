@@ -224,6 +224,7 @@ fn frame_time_delta(frame_time_ms: f32) -> f32 {
 /// What FSR's accumulation continues from: the render size of a frame it
 /// ran in.
 struct FsrRun {
+    run: crate::view::history::StageRun,
     render_size: [u32; 2],
 }
 
@@ -408,6 +409,16 @@ impl Fsr {
         self.backend.borrow_mut().set_job_observer(Some(observer));
     }
 
+    pub(super) fn run(&self) -> crate::view::history::StageRun {
+        self.history.left().unwrap().run
+    }
+    pub(super) fn jitter(&self) -> [f32; 2] {
+        self.jitter
+    }
+    pub(super) fn dilated_motion(&self) -> &wgpu::Texture {
+        &self.shared.as_ref().unwrap().motion.texture
+    }
+
     /// The upscaled frame of the last successful `dispatch`.
     pub fn output(&self) -> &wgpu::TextureView {
         &self.output
@@ -451,7 +462,11 @@ impl Fsr {
                     .history
                     .last()
                     .is_none_or(|history| history.render_size != render_size);
-            self.history.leave(FsrRun { render_size });
+            let run = crate::view::history::StageRun::after(
+                self.history.last().map(|v| &v.run),
+                !self.reset,
+            );
+            self.history.leave(FsrRun { render_size, run });
         }
         let [width, height] = render_size.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
         let display_width = i32::try_from(self.display_size[0]).unwrap_or(i32::MAX);

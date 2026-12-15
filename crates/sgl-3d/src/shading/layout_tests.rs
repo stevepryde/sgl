@@ -44,7 +44,7 @@ const SOURCE_DEFERRED_GI: &str = "reflection_source_deferred_gi";
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 44] = [
+    let roots: [&'static super::Module; 45] = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -70,6 +70,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::post::tone_map::TONE_MAP,
         &crate::stages::post::local_exposure::LOCAL_EXPOSURE_PASSES,
         &crate::stages::exposure::EXPOSURE,
+        &crate::stages::antialiasing::stability::SHADER,
         &crate::stages::deform::DEFORM,
         &crate::stages::mip_chains::MIP_CHAIN,
         &crate::stages::cull::CULL,
@@ -518,6 +519,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 exposure::COMPUTE_HISTOGRAM_ENTRY,
                 exposure::COMPUTE_AVERAGE_ENTRY,
             ],
+        ),
+        (
+            crate::stages::antialiasing::stability::SHADER.name,
+            vec!["resolve"],
         ),
         (deform::DEFORM.name, vec![deform::DEFORM_ENTRY]),
         (
@@ -1025,6 +1030,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::reflections::planar::mirrors())
     .chain(crate::stages::opaque::ambient_occlusion::mirrors())
     .chain(crate::stages::exposure::mirrors())
+    .chain(crate::stages::antialiasing::stability::mirrors())
     .chain(super::hdr_effect::mirrors())
     .chain(crate::stages::depth_of_field::mirrors())
     .chain(crate::stages::outline::mirrors())

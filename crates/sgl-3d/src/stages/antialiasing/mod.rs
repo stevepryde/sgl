@@ -18,6 +18,7 @@
 //! a frame it ran in that was not finished (U-2); TAA's lives in the
 //! post-effect context.
 pub(crate) mod fsr;
+pub(crate) mod stability;
 
 use crate::settings::FsrQuality;
 use crate::view::Jitter;
@@ -31,6 +32,7 @@ use crate::view::targets::Sizes;
 pub(crate) struct Antialiasing {
     /// Present while FSR3 is chosen and its context runs on this device.
     fsr: Option<fsr::Fsr>,
+    stability: stability::Stability,
     /// Why FSR3 could not run; it is not retried.
     error: Option<String>,
     selected: bool,
@@ -60,6 +62,9 @@ impl Antialiasing {
         self.selected = selection.is_some();
         let Some(quality) = selection.filter(|_| self.error.is_none()) else {
             let dropped = self.fsr.take().is_some();
+            if dropped {
+                self.stability.release();
+            }
             return (scene_size, dropped);
         };
         let render_size = fsr::render_size(scene_size, quality);
@@ -70,6 +75,7 @@ impl Antialiasing {
             .is_none_or(|fsr| fsr.display_size() != scene_size || fsr.render_size() != render_size)
         {
             self.fsr = None;
+            self.stability.release();
             restarted = true;
             match fsr::Fsr::new(device, scene_size, render_size) {
                 Ok(fsr) => self.fsr = Some(fsr),
@@ -132,6 +138,11 @@ impl Antialiasing {
         post_fx: Option<&mut PostFx>,
         exposure: &wgpu::Texture,
     ) -> Completed {
+        if !ctx.compiler.planning() && !ctx.effective.fsr && !ctx.effective.taa {
+            // SharedTargets releases the masks here. Keep the colours in
+            // case this frame is abandoned before settling history.
+            self.stability.forget_masks();
+        }
         let color = &ctx.targets.composite;
         if ctx.effective.taa {
             let post_fx = post_fx.unwrap();
@@ -157,11 +168,12 @@ impl Antialiasing {
             // frame state where a dispatch is recorded and cannot take it
             // back (`Fsr::settle`), so one recorded here would end the
             // view's accumulation and shift its jitter sequence.
+            let upscaler = self.fsr.as_mut().unwrap();
             if ctx.compiler.planning() {
+                self.stability.encode(ctx, upscaler, exposure);
                 return Completed::Fsr;
             }
             // FSR upscales the same linear HDR frame (AMD's FSR placement).
-            let upscaler = self.fsr.as_mut().unwrap();
             let inputs = fsr::Inputs {
                 color,
                 depth: ctx.surface.depth,
@@ -172,11 +184,15 @@ impl Antialiasing {
                 exposure,
             };
             match upscaler.dispatch(ctx.device, ctx.encoder, &inputs, ctx.timing) {
-                Ok(()) => Completed::Fsr,
+                Ok(()) => {
+                    self.stability.encode(ctx, upscaler, exposure);
+                    Completed::Fsr
+                }
                 // TAA, the antialiasing in effect without FSR, takes over.
                 Err(error) => {
                     self.error = Some(error);
                     self.fsr = None;
+                    self.stability.release();
                     self.failed = true;
                     Completed::Composite
                 }
@@ -193,7 +209,9 @@ impl Antialiasing {
 
     /// FSR's output of the last successful frame.
     pub fn output(&self) -> &wgpu::TextureView {
-        self.fsr.as_ref().expect("FSR ran").output()
+        self.stability
+            .output()
+            .unwrap_or_else(|| self.fsr.as_ref().expect("FSR ran").output())
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

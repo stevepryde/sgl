@@ -1141,3 +1141,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Keep the finite sky reprojection distance. Ray visibility now governs
   on-screen hits too. Keep the hybrid path for blended receivers, which
   consume screen radiance, and for moving-only or portable tracing.
+- **D-214 — Stabilise recurring subpixel changes after FSR3 upscaling (2026-12-16, #1137).**
+  A missed strip can leave no local contrast for the SDK's history box.
+  A thin cage also changes the sampled depth, costing the light its lock.
+  Carry colour across reversals in the antialiasing stage, limiting reuse
+  by surface motion, temporal masks and sustained loss of colour support.
+  Keep native AA unchanged. Accept one compute pass, 16 bytes per scene
+  pixel and some lag on unmarked changes in exchange for steadier edges.

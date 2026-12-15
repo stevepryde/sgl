@@ -485,6 +485,10 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    HDR frame at the render size, before both of its readers.
 11. **Antialiasing**: TAA or FSR, from render size to scene size, reprojected
    by the surface's depth and motion. FSR reads the exposure.
+   When FSR enlarges the frame, the stage reduces recurring changes at
+   subpixel edges in bounded HDR (U-17), using the composite, exposure,
+   masks and the SDK's dilated motion. Both passes count under `FSR3`.
+   Native AA takes the SDK result directly.
    SGL3D's TAA opts into `sgl-post-fx`'s `MOTION_ADAPTIVE_HISTORY` with
    `TemporalStabilityFactor = 0.88`: Filament's motion-adaptive history
    rectification and feedback (revision

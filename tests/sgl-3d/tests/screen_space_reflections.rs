@@ -2176,3 +2176,179 @@ fn stationary_velvet_floor_and_warm_edges_under_fsr3_quality() {
         );
     }
 }
+
+// A comb of luminous trim over dark posts and its inverse, a cage in
+// front of a bright lamp. Both leading edges are narrower than one
+// Quality input sample. The slight lean sweeps through subpixel phases.
+#[test]
+fn fsr_quality_resolves_subpixel_strips_and_bars() {
+    // A single missed bar in front of a very bright filament can
+    // dominate a scene-linear average even at low feedback.
+    for peak in [4., 40.] {
+        subpixel_strips_and_bars(peak);
+    }
+}
+
+fn subpixel_strips_and_bars(peak: f32) {
+    let size = [288, 192];
+    let mut dark = material([0.001, 0.001, 0.001, 1.], 0., 1.);
+    dark.unlit = true;
+    let mut light = dark.clone();
+    light.base = [peak, peak * 0.5, peak * 0.1125, 1.];
+    let mut medium = dark.clone();
+    medium.base = [0.4, 0.22, 0.13, 1.];
+    let asset = |meshes, materials| Asset {
+        materials,
+        meshes,
+        images: Vec::new(),
+        rig: Default::default(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+        ignored: Vec::new(),
+    };
+    let mut features = asset(Vec::new(), vec![light, dark, medium]);
+    // One display pixel at the front face, 8 m from the eye.
+    let pixel = 16. * 0.5f32.tan() / size[1] as f32;
+    let rect = |x: f32, width: f32, depth: f32, mat: usize| {
+        let h = 4.;
+        let left = (x - width * 0.5) * pixel;
+        let right = (x + width * 0.5) * pixel;
+        quad(
+            [(left, -h), (right, -h), (right, h), (left, h)]
+                .map(|(u, v)| Vec3::new(u + v * 0.005, v, depth)),
+            Vec3::Z,
+            mat,
+        )
+    };
+    for i in 0..34 {
+        let x = -111.0 + i as f32 * 2.73;
+        features.meshes.push(rect(x, 0.75, -6., 0));
+        features.meshes.push(rect(-x, 1.0, -6., 1));
+        for side in [x, -x] {
+            features.meshes.push(rect(side - 1.2, 0.45, -6.02, 2));
+            features.meshes.push(rect(side + 1.2, 1.5, -6.02, 2));
+        }
+    }
+    // Fine horizontal shading remains after the instance disappears.
+    // An empty, flat backdrop would hide ghosts on textured surfaces.
+    let mut materials = features.materials.clone();
+    for (index, scale) in [(0, 0.9), (1, 2.)] {
+        let mut stripe = materials[index].clone();
+        for channel in &mut stripe.base[..3] {
+            *channel *= scale;
+        }
+        materials.push(stripe);
+    }
+    let mut panels = vec![rect(70., 138., -6.1, 0), rect(-70., 138., -6.1, 1)];
+    for i in -12..12 {
+        let y = i as f32 * 3. * pixel;
+        for (side, mat) in [(1., 3), (-1., 4)] {
+            let x = side * 70.;
+            panels.push(quad(
+                [
+                    (x - 69., y),
+                    (x + 69., y),
+                    (x + 69., y + 1.5 * pixel),
+                    (x - 69., y + 1.5 * pixel),
+                ]
+                .map(|(u, v)| Vec3::new(u * pixel, v, -6.09)),
+                Vec3::Z,
+                mat,
+            ));
+        }
+    }
+    let backdrop = asset(panels, materials);
+    let Some(mut f) = Frames::with_models_fsr(
+        backdrop,
+        vec![features],
+        environment(1. / 256.),
+        false,
+        size,
+    ) else {
+        return;
+    };
+    let model = f.models[0];
+    let id = f
+        .scene
+        .add_instance(&f.device, &f.queue, shown(model), Mobility::Static)
+        .unwrap();
+    f.settings.antialiasing = settings::Antialiasing::Fsr3;
+    f.settings.fsr_quality = settings::FsrQuality::Quality;
+    f.settings.sharpening = settings::Sharpening::On;
+    f.settings.sharpness = 0.8;
+    f.resize(size);
+    if f.view.antialiasing_in_effect(&f.settings) != settings::Antialiasing::Fsr3 {
+        return;
+    }
+    let eye = Vec3::new(0., 0., 2.);
+    f.input.camera.eye = eye;
+    f.input.camera.view = camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0., -6.), Vec3::Y);
+    let read = |f: &Frames| {
+        let hdr = f.texels::<4>(f.target(DiagnosticTarget::Antialiased));
+        // Work in FSR's bounded HDR blend space, before tone mapping and RCAS.
+        [15, 160].map(|left| {
+            (70..122)
+                .flat_map(|y| (left..left + 113).map(move |x| y * 288 + x))
+                .map(|i| hdr[i][0] / (1. + hdr[i][0]))
+                .collect::<Vec<_>>()
+        })
+    };
+    f.render(72, true);
+    let mut previous = read(&f);
+    let mut step = [0f32; 2];
+    // Two full Quality cycles. As for the warm pillars, no single
+    // change should exceed one of eight samples' share of full contrast.
+    for _ in 0..36 {
+        f.render(1, false);
+        let now = read(&f);
+        for j in 0..2 {
+            for (x, y) in now[j].iter().zip(&previous[j]) {
+                step[j] = step[j].max((x - y).abs());
+            }
+        }
+        previous = now;
+    }
+    eprintln!("strip/bar peak {peak}, step {step:?}");
+    assert!(
+        step.into_iter().all(|s| s < 1. / 8.),
+        "subpixel flash: {step:?}"
+    );
+    f.scene
+        .set_instance(
+            &f.queue,
+            id,
+            InstanceState {
+                visible: false,
+                capture_visible: false,
+                ..shown(model)
+            },
+        )
+        .unwrap();
+    f.render(6, false);
+    let gone = read(&f);
+    f.scene.set_instance(&f.queue, id, shown(model)).unwrap();
+    f.render(6, false);
+    let back = read(&f);
+
+    // Integrate the front faces analytically across each scanline. All
+    // 34 strips are wholly inside the crop, independent of lean. Rear
+    // bevels only add contrast. Require at least half the ideal signal
+    // even on reappearance, and less than a quarter after removal.
+    let white = peak / (1. + peak);
+    let black = 0.001 / 1.001;
+    for (j, width) in [0.75, 1.].into_iter().enumerate() {
+        let ideal = (white - black) * 34. * width / 113.;
+        let contrast = |samples: &[f32]| {
+            let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+            if j == 0 { mean - black } else { white - mean }
+        };
+        let settled = contrast(&previous[j]);
+        let removed = contrast(&gone[j]);
+        let restored = contrast(&back[j]);
+        eprintln!("band {j}: settled {settled}, removed {removed}, restored {restored}");
+        assert!(
+            settled > ideal / 2. && restored > ideal / 2. && removed.abs() < ideal / 4.,
+            "band {j}: ideal {ideal}, settled {settled}, removed {removed}, restored {restored}"
+        );
+    }
+}

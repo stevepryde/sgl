@@ -810,6 +810,7 @@ fn compiling_leaves_an_fsr_views_accumulation_and_jitter_alone() {
     let level = || {
         let mut level = Level::on(Gpu::Fsr, test_support::cube())?;
         level.settings.antialiasing = crate::settings::Antialiasing::Fsr3;
+        level.settings.fsr_quality = crate::settings::FsrQuality::Quality;
         level.view.resize(&level.device, SIZE, 1., &level.settings);
         Some(level)
     };
@@ -828,6 +829,13 @@ fn compiling_leaves_an_fsr_views_accumulation_and_jitter_alone() {
             "frame {frame} differs from an ordinary FSR level's"
         );
     }
+    // Resizing rebuilds the SDK context. The separate stability job
+    // must stay ready even though all its target bindings are replaced.
+    let resized = [SIZE[0] * 2, SIZE[1] * 2];
+    compiled
+        .view
+        .resize(&compiled.device, resized, 1., &compiled.settings);
+    assert!(compiled.compile(&inputs[2]).ready());
 }
 
 /// One of the guard's configurations: what it turns on, which exclude
@@ -1021,7 +1029,7 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &[],
+        reaches: &["FSR3 stability"],
     }
 }
 

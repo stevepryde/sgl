@@ -150,7 +150,10 @@ and Off. `FsrQuality` and `fsr_quality` select its render size. FSR3 does not
 sharpen: post sharpens an FSR frame as it does any other (Frame item 15).
 Presets keep their existing TAA/SMAA choices. The adapter owns FSR3 dispatch
 and its three shared scratch textures; the renderer only orders the existing
-stage. Masks, exposure, jitter, history, completion and fallback have one owner
+stage. For upscaling, the stage follows a successful dispatch with its own
+scene-size stability resolve (U-17). Its pipeline uses a normal `Compiled`
+job. Planning requests the job without dispatching either pass. The SDK
+exception above applies only to the port. Masks, exposure, jitter, history, completion and fallback have one owner
 and one path. A failure is remembered for the view's life.
 `graphics_device::fsr_features` requests the port's features for the first of
 its resource sets the adapter has: the SDK's own, as native adapters do; the

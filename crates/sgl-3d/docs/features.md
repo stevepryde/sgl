@@ -641,6 +641,9 @@ every one as a job for the game's worker threads
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
   FSR3 limits colour history independently per channel to keep stationary
   edges and their reflections stable as the sampling pattern changes.
+  When upscaling, it also reduces shimmer on thin highlights and grilles.
+  This uses 16 extra bytes per scene pixel. Surface motion and the temporal
+  masks reduce history reuse.
 - **Sharpening**: AMD's RCAS over the displayed image after tone mapping,
   once, under every antialiasing mode and spatial upscaling; the game turns
   it on or off and sets its strength.
