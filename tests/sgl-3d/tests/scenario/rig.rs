@@ -1188,6 +1188,17 @@ impl Dump {
             .expect("a dumped frame");
     }
 
+    /// Exact row-major values before any display mapping.
+    pub fn floats(&self, label: &str, values: &[f32]) {
+        if let Some(directory) = &self.directory {
+            std::fs::write(
+                directory.join(format!("{label}.f32")),
+                bytemuck::cast_slice(values),
+            )
+            .expect("a dumped float plane");
+        }
+    }
+
     /// Records `value` under `key` in the scenario's `metrics.json`.
     pub fn metric(&mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) {
         self.metrics.insert(key.into(), value.into());

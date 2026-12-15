@@ -92,6 +92,34 @@ An error in one stage can cancel an error in another.
   from disagreement with the algorithm. A mean, screenshot or visually
   acceptable game run cannot establish individual correctness.
 
+### Temporal accuracy
+
+Run `SGL_REQUIRE_GPU=1 cargo test -p sgl-3d-tests --test scenario_temporal_accuracy -- --include-ignored --test-threads=1 --nocapture`
+for the full acceptance check. The named `convergence` tests reproduce
+open #1138. They require zero change in each resolved RGB channel over
+two complete jitter cycles, apparent strip width within one sample of
+its geometric width, and a uniform wall after removal to half precision.
+The regular suite alone does **not** establish convergence.
+
+The script draws unlit wires and slats at sixteen subpixel offsets,
+pans a quarter pixel per frame, reverses, then hides the strips.
+Every tick checks each sample's colour and reverse depth, and after
+the first frame, its motion. Check the reset resolve separately against
+point sampling (TAA) or a Gaussian integral (FSR3 Quality), and the TAA
+wall's confidence against effective sample count. Later frames measure
+each channel against exact area in the bounded blend space. The regular
+tests require less error than centre sampling in every settled scanline,
+bound the largest step, and distinguish a moving centroid from frozen
+history. These tests complement the isolated effect and SDK pass tests.
+
+Set `SGL_SCENARIO_DUMP=target/results` to inspect any tick under
+`tests/sgl-3d/target/results/temporal_accuracy_*`. Each entry in
+`metrics.json` names the tick and phase. Its matching `.f32` files are
+row-major native-endian floats. Depth (R), motion and composite each
+have four values per render pixel (192×12 or 128×8 at Quality). Resolved
+colour has four per display pixel (192×12). The ideal is one 192-value
+row repeated vertically, in the grey fixture's `c / (1 + c)` space.
+
 ## SGL3D scenario harness
 
 `tests/sgl-3d` holds SGL3D's scenario harness (`tests/scenario/`): scripted,
