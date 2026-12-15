@@ -557,13 +557,17 @@ Environment and probe specular always apply. On top of them:
   the reflection. Velvet fades the contribution of its single mirror ray
   between perceptual roughness 0.3 and 0.4. Rougher surfaces keep filtered
   probe and sky reflections.
-- **World-space reflections**: rays up to 1000 m from the reflecting
-  surface where screen-space reflections miss, through a software BVH or,
-  with hardware ray tracing, the scene's acceleration structures. They
-  reach moving objects (`Moving`), or everything (`All`), which shows
-  static surfaces as they stand rather than as their probes recorded them,
-  resolves escaped full-scene rays directly against the sharp reflection
-  environment, and is meant for hardware ray tracing. Glossy hits select
+- **World-space reflections** require screen-space reflections enabled.
+  With `All` and hardware rays active, a view without blended reflection
+  receivers traces opaque reflections directly, including geometry beyond
+  1 km. Planar pictures still take priority. The selected method still sets
+  the roughness cutoff and fade. Instances with `capture_visible = false`
+  stay out of direct reflections even on screen.
+  With `Moving`, software rays or a blended receiver in view, screen-space
+  hits come first and may include camera-only objects. World rays fill
+  opaque misses up to 1 km, reaching moving instances (`Moving`) or both
+  static and moving instances (`All`). In either path, `All` resolves
+  escaped rays against the sharp reflection environment. Glossy hits select
   material mips from the reflecting surface's roughness and the footprint
   at the hit. Mirrors (roughness up to 0.05) and cut-out tests use level zero.
 - **Hardware ray tracing** (opt-in): on a device with ray queries and with

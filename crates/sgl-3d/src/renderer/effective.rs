@@ -269,12 +269,26 @@ pub(super) fn first_frame(settings: &Settings, device: Device) -> Effective {
         projection: crate::perspective(1., 1., 0.1),
         eye: glam::Vec3::ZERO,
     };
-    resolve(
+    let effective = resolve(
         settings,
         &FrameInput::new(camera),
         SceneContent::default(),
         device,
+    );
+    without_blended_receivers(
+        effective,
+        matches!(effective.hardware_ray_tracing, HardwareRayTracing::On(_)),
     )
+}
+
+/// The view's configuration if its blended list holds no reflection receiver.
+/// Keep the selected lobe cutoff and fade, world reach and source identity.
+pub(super) fn without_blended_receivers(mut effective: Effective, hardware: bool) -> Effective {
+    if hardware && effective.world_space == WorldSpaceReflections::All {
+        effective.screen_space = None;
+        effective.post_fx = effective.taa;
+    }
+    effective
 }
 
 /// What the renderer's device runs that the effective configuration

@@ -45,8 +45,9 @@ rejection repeats (R-16, R-29).
   one (`last_frame_idx`, `None` before the first execution), except that a repeated index
   repeats that frame, its reset included. A frame rendered again reads and writes the same
   halves: its index is the first rendering's.
-- **Raised by.** A frame without Crystal (F-4, F-6), a render that rebuilt the post-effect context
-  because its TAA flag changed (F-5), the view's reset (F-1).
+- **Raised by.** A frame without Crystal (including direct hardware reflections, D-213, F-4, F-6),
+  a render that rebuilt the post-effect context because its TAA flag changed (F-5),
+  the view's reset (F-1).
 - **Stays triggered while.** Nothing: it lasts one frame.
 - **Source.** SGL3D's own (DFX-12, DFX-49). Code: `sgl-3d/src/view/post_fx.rs`
   (`PostFx::prepare`, `PostFx::settle`), `sgl-post-fx/src/screen_space_reflection.rs` (`reset_history`).
@@ -507,8 +508,9 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** When Velvet's targets are reallocated (render size or half resolution changed),
   when `HistoryFrame::valid` is false, when the stage did not run in the view's last finished
-  frame, or after the stage was dropped (method not Velvet, SSR off), its count is 0 and the
-  temporal pass writes this frame's trace to its history. Whole stage; accumulation
+  frame, or after the stage was dropped (method not Velvet, SSR off or direct hardware
+  reflections, D-213), its count is 0 and the temporal pass writes this frame's trace
+  to its history. Whole stage; accumulation
   resumes the next frame at 0.95. A frame rendered again reads and writes the same halves.
   The history is the first level of the mip chain the roughness filter builds and the resolve
   reads: each half of the pair holds the chain in the frame that writes it, and the next frame
@@ -591,19 +593,21 @@ rejection repeats (R-16, R-29).
 #### R-27 World-ray restarts, and settings that do not restart them
 
 - **Rule.** When the render size changes, `HistoryFrame::valid` is false, the stage did not run
-  in the view's last finished frame (including frames in which the screen-space method was off,
-  which skip the stage), or `Settings::world_space_reflections` was Off, the stage's count is 0: its
+  in the view's last finished frame (including frames with screen-space reflections disabled
+  in settings), or `Settings::world_space_reflections` was Off, the stage's count is 0: its
   temporal pass stores this frame's resolve and its current variance, and its jitter and hashes
-  restart. A `Moving` <-> `All` change, the hardware or portable path, and a Crystal <-> Velvet
-  switch restart nothing: earlier accumulation (including `Moving`'s `a = 0` misses vs `All`'s
-  `a = 1` resolved sky escapes at `world.range`, D-186) blends into the new configuration over about
-  20 frames. A frame rendered again reads and writes the same halves.
-- **Raised by.** The view's reset, resizes, toggling SSR or world rays.
+  restart. A change in reach (`Moving` / `All`), hardware availability or direct versus
+  hybrid tracing since the last finished frame also restarts accumulation (D-213).
+  A Crystal / Velvet change alone retains world history, subject to R-28.
+  Even on a restart the write goes to the other half, so an unfinished switch
+  leaves the last finished frame's mode and samples intact.
+- **Raised by.** The view's reset, resizes, changing ray reach or backend, toggling
+  SSR or world rays, or a blended receiver entering or leaving a direct view.
 - **Stays triggered while.** Nothing: it lasts one frame.
 - **Source.** SGL3D's own; Wicked writes only colour on its first frame. Code:
   `sgl-3d/src/stages/reflections/world.rs` (`WorldReflections::encode`),
   `world/world_reflections_denoise.wgsl` (`world_temporal`).
-- **Guard.** `world_history_restarts_after_discontinuities`,
+- **Guard.** `world_history_restarts_after_discontinuities`, `world_history_restarts_when_ray_sources_change`,
   `world_frames_after_a_resize_equal_a_new_effect`, `consecutive_world_frames_keep_accumulation`,
   `world_reflections_keep_their_history_across_an_unfinished_frame`
   (`tests/sgl-3d/tests/world_reflections.rs`).
@@ -641,7 +645,9 @@ rejection repeats (R-16, R-29).
 #### R-30 Traced texels without a listed ray accumulate what their resolve borrows
 
 - **Rule.** The classification lists a ray only where the screen-space result leaves the
-  fallback a share above 0.001 and no receiver covers the pixel; every texel starts unresolved
+  fallback a share above 0.001 and no receiver covers the pixel. Direct hardware rays
+  take zero screen confidence except where a planar picture contributes (D-213).
+  Finite hits use the actual ray length even beyond 1000 m (R-21). Every texel starts unresolved
   (`a = 0`, length `0`), whereas listed rays that miss every scene triangle keep `a = 0` under
   `Moving` and resolve sharp sky radiance (`a = 1`, length `world.range`) under `All` (D-186).
   The resolve gives neighbours without a ray no weight, so a texel without its own ray takes the

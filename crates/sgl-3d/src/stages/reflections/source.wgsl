@@ -316,7 +316,11 @@ struct CompletionOutput {
  if gbuffer_under_receiver(textureLoad(source_surface_depth,p,0),z) {
   return vec4(fallback.rgb,0.);
  }
- let reflected=textureLoad(screen_space,p,0);
+ // Either input can be the single zero texel.
+ var reflected=vec4(0.);
+ if all(vec2<u32>(p)<textureDimensions(screen_space)) {
+  reflected=textureLoad(screen_space,p,0);
+ }
  var world_hit=vec4(0.);
  if all(vec2<u32>(p)<textureDimensions(world_space)) {
   world_hit=textureLoad(world_space,p,0);

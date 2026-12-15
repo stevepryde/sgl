@@ -1,5 +1,6 @@
 //! Opaque blockers of supplemental moving-object rays through the Ultra frame path.
 #![cfg(not(target_arch = "wasm32"))]
+mod scenario;
 use sgl_3d::glam::camera;
 use sgl_3d::{
     Camera, FrameInput, InstanceId, InstanceState, Mobility, Renderer, Scene, View, ViewFrame,
@@ -194,7 +195,7 @@ impl Frames {
         roughness: f32,
         offscreen_model: Material,
     ) -> Option<Self> {
-        let (device, queue) = device()?;
+        let scenario::rig::Gpu { device, queue } = scenario::rig::ray_gpu()?;
         let panel = |z, material| {
             quad(
                 [
@@ -652,6 +653,42 @@ fn world_history_restarts_after_discontinuities() {
     );
 }
 
+// Reusing the last mode's jitter sequence or radiance leaves a different
+// glossy edge than a camera cut at the same pose. Exercise both directions
+// and a hardware toggle that keeps the same reach.
+#[test]
+fn world_history_restarts_when_ray_sources_change() {
+    use settings::WorldSpaceReflections::{All, Moving};
+    let Some(mut frames) = Frames::history() else {
+        return;
+    };
+    let switches: &[_] = if frames
+        .device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        &[(true, All), (false, All), (true, All), (true, Moving)]
+    } else {
+        &[(false, All), (false, Moving)]
+    };
+    frames.settings.hardware_ray_tracing = true;
+    for &(hardware, reach) in switches {
+        for _ in 0..5 {
+            frames.frame(false);
+        }
+        frames.settings.hardware_ray_tracing = hardware;
+        frames.settings.world_space_reflections = reach;
+        frames.frame(false);
+        let switched = frames.composite();
+        frames.frame(true);
+        let difference = max_difference(&switched, &frames.composite());
+        assert!(
+            difference < 0.001,
+            "{reach:?}, hardware {hardware}: switched vs cut={difference}"
+        );
+    }
+}
+
 // Plausible defects (B-4 of the 2026-11-18 history audit, R-27): a frame
 // rendered and not finished, its encoder dropped or its commands submitted,
 // restarts the world rays' history, leaves its own as the next frame's
@@ -664,6 +701,8 @@ fn world_history_restarts_after_discontinuities() {
 fn world_reflections_keep_their_history_across_an_unfinished_frame() {
     let run = |attempt: Option<bool>| {
         let mut frames = Frames::history()?;
+        frames.settings.hardware_ray_tracing = true;
+        frames.settings.world_space_reflections = settings::WorldSpaceReflections::All;
         let mut composites = Vec::new();
         for frame in 0..11 {
             let x = 0.02 * frame as f32;
@@ -672,7 +711,9 @@ fn world_reflections_keep_their_history_across_an_unfinished_frame() {
                 && let Some(submitted) = attempt
             {
                 frames.move_camera(x + 1.);
+                frames.settings.world_space_reflections = settings::WorldSpaceReflections::Moving;
                 let encoder = frames.encode_frame(false);
+                frames.settings.world_space_reflections = settings::WorldSpaceReflections::All;
                 if submitted {
                     frames.queue.submit([encoder.finish()]);
                 }
@@ -707,10 +748,13 @@ fn world_frames_after_a_resize_equal_a_new_effect() {
     let Some(mut resized) = Frames::history() else {
         return;
     };
+    resized.settings.hardware_ray_tracing = true;
+    resized.settings.world_space_reflections = settings::WorldSpaceReflections::All;
     for i in 0..8 {
         resized.frame(i == 0);
     }
     let mut fresh = Frames::history().unwrap();
+    fresh.settings = resized.settings;
     let size = [144, 112];
     resized.resize(size);
     fresh.resize(size);

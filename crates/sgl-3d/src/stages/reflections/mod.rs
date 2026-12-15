@@ -40,7 +40,8 @@ static TEMPORAL_REPROJECTION: crate::shading::Module = crate::shading::Module {
 /// each receiver's ambient light its ambient visibility hides out of the
 /// opaque beauty, and adds its environment and probe specular, writing the
 /// composite and, while a screen-space method runs, the incident
-/// radiance. `resolve` runs the screen-space method over the surface and
+/// radiance. Direct hardware rays omit that method and its incident draw.
+/// Otherwise `resolve` runs the screen-space method over the surface and
 /// the incident radiance, which returns premultiplied radiance and
 /// confidence (Crystal through the lent post-effect context, or Velvet);
 /// the planar method writes each reflector's picture over its surfaces,
@@ -234,12 +235,20 @@ impl Reflections {
             .specular_probes()
             .unwrap_or(&ctx.bindings.empty_probes);
         let variant = source_variant(ctx.effective);
+        if !variant.incident
+            && self.source.incident().is_some()
+            && let Some(world) = &mut self.world
+        {
+            // Both cached depth parities can bind the old screen result.
+            world.forget_inputs();
+        }
         self.source.use_variant(ctx.device, variant);
         // While the view shows a planar reflector it composes with a
         // variant of its own; the one it takes when the reflector leaves
         // is asked for with it, so turning away creates nothing.
         let without_planar = source::Variant {
-            composition: ctx.effective.screen_space.is_some(),
+            composition: ctx.effective.screen_space.is_some()
+                || ctx.effective.world_space != WorldSpaceReflections::Off,
             ..variant
         };
         if without_planar != variant {
@@ -409,14 +418,20 @@ impl Reflections {
         // The frame's method result: the screen-space method's, with each
         // planar reflector's picture written over its surfaces in it.
         let reflected = if pictures.is_empty() {
-            traced_screen?
+            traced_screen
         } else {
-            self.planar
-                .as_mut()
-                .expect("`mark` made the planar method")
-                .encode(ctx, pictures, traced_screen.as_ref())
+            Some(
+                self.planar
+                    .as_mut()
+                    .expect("`mark` made the planar method")
+                    .encode(ctx, pictures, traced_screen.as_ref()),
+            )
         };
-        let reflected = &reflected;
+        if reflected.is_none() && reach == WorldSpaceReflections::Off {
+            return None;
+        }
+        // Direct rays have no screen contribution outside planar pictures.
+        let screen = reflected.as_ref().unwrap_or(&self.source.empty).clone();
         let world_space = if reach != WorldSpaceReflections::Off {
             let world = self.world.as_mut().expect("asked for its programs above");
             world.encode(
@@ -438,7 +453,8 @@ impl Reflections {
                     anisotropy: &t.anisotropy,
                     motion: &t.motion,
                     source_id: &t.source_id,
-                    screen_space: reflected,
+                    screen_space: &screen,
+                    direct: screen_space.is_none(),
                     camera,
                     traced,
                     fade,
@@ -472,11 +488,11 @@ impl Reflections {
             ctx.device,
             inputs,
             surface.depth,
-            reflected,
+            &screen,
             world_space,
             ctx.timing,
         );
-        Some(reflected.clone())
+        reflected
     }
 }
 
@@ -484,7 +500,7 @@ impl Reflections {
 fn source_variant(effective: &Effective) -> source::Variant {
     source::Variant {
         environment: effective.source_environment,
-        // Only the method reads it; world-space rays run only with one.
+        // Only screen-space traversal reads the incident radiance.
         incident: effective.screen_space.is_some(),
         composition: effective.trace.is_some(),
         deferred_gi: effective.deferred_gi,

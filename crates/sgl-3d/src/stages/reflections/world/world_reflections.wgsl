@@ -57,7 +57,10 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  let ggx=world_reflection_ggx(v,receiver.normal,receiver.roughness,world_random(tracing,world.ray_sequence));
  let direction=normalize(ggx.xyz);
  output.direction_pdf=vec4(direction,ggx.w);
- let ray=SceneRay(vec4(p,.01),vec4(direction,world.range));
+ // Like DDGI, direct queries must reach distant geometry. Keep real hit
+ // distances in R32Float for virtual depth, and world.range for sky alone.
+ let limit=select(world.range,WORLD_FLT_MAX,world.direct!=0u);
+ let ray=SceneRay(vec4(p,.01),vec4(direction,limit));
  let receiver_id=textureLoad(world_source_id,pixel,0).xy;
  // One trace call site for both `All` (one nearest query) and `Moving`
  // (nearest moving hit followed by static any-hit visibility to that hit), so

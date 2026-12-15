@@ -373,8 +373,8 @@ pub(crate) struct ReflectionSource {
     /// specular: at the render size while completion writes it, else a 1x1
     /// stand-in that completion binds and does not write.
     pub(super) incident: wgpu::TextureView,
-    /// Bound as world-space reflections while none are traced.
-    no_world: wgpu::TextureView,
+    /// Zero radiance and coverage for either absent reflection input.
+    pub(super) empty: wgpu::TextureView,
     /// The deferred light completion keeps for diagnostics: at the render
     /// size while its variant keeps it, else a 1×1 stand-in it binds and
     /// does not write.
@@ -409,7 +409,7 @@ impl ReflectionSource {
             ),
             size,
             incident: Self::target(device, [1, 1], "incident radiance"),
-            no_world: Self::target(device, [1, 1], "no world-space reflections"),
+            empty: Self::target(device, [1, 1], "no reflections"),
             deferred_light: deferred_target(device, [1, 1], DEFERRED_LIGHT_FORMAT),
             light_kept: false,
             traced_fallback: Self::target(device, [1, 1], "traced lobe fallback"),
@@ -448,7 +448,7 @@ impl ReflectionSource {
             {
                 old.forget();
             }
-            if !variant.composition {
+            if !variant.composition || self.variant.incident != variant.incident {
                 self.forget_composition();
             }
             self.variant = variant;
@@ -690,7 +690,7 @@ impl ReflectionSource {
         world_space: Option<&wgpu::TextureView>,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
-        let world_space = world_space.unwrap_or(&self.no_world);
+        let world_space = world_space.unwrap_or(&self.empty);
         let texture = wgpu::BindingResource::TextureView;
         let resources = [
             (3, texture(input.normal)),

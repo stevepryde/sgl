@@ -23,7 +23,7 @@ struct WorldParams {
  rays:u32,
  // Alpha roughness below which the screen-space method traces a lobe.
  traced:f32,
- // Ray range in metres.
+ // Hybrid query limit and virtual distance of escaped sky, in metres.
  range:f32,
  // The previous frame's near plane, which wrote the depth history.
  previous_near:f32,
@@ -41,7 +41,8 @@ struct WorldParams {
  resolve_sequence:vec2<u32>,
  // The half of the history pair this frame writes.
  half:u32,
- padding:u32,
+ // Tracing the opaque lobe directly in hardware, without screen-space rays.
+ direct:u32,
 }
 @group(3) @binding(0) var world_depth:texture_depth_2d;
 @group(3) @binding(1) var world_normal:texture_2d<f32>;

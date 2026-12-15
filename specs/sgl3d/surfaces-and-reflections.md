@@ -365,6 +365,19 @@ multiple-scattering and rectangle-light terms (`PhysicalLightingModel`);
 direct and rectangle lights take it too; the G-buffer's material target records it for
 completion and composition ([G-buffer](shared-contracts.md)). The coat's is
 1.
+With reflections enabled, a view with prepared hardware rays, `All` and
+no blended receiver in its draw list traces opaque lobes directly (D-213).
+It omits screen-space traversal, reconstruction, history and incident
+radiance. Classification and composition take zero screen radiance and
+confidence outside planar pictures. Direct rays retain the selected
+method's cutoff and fade their premultiplied radiance and coverage
+together into the probe and environment fallback. A camera-visible
+instance with `capture_visible = false` is absent from those rays, even
+on screen. The hybrid path can still see it through the camera buffer.
+`Moving`, portable tracing and views with blended receivers keep the
+64-step screen-space path and its world fallback. Turning screen-space
+reflections off still turns world rays off.
+
 World-space rays reach what `Settings::world_space_reflections` says:
 `Moving`, the moving instances alone (a nearest hit among them, then
 static visibility to it, so a static blocker leaves the probes and sky in
@@ -381,7 +394,9 @@ the cost its BVH walk takes, every ray walking the static BVH where
 world-ray workload: the
 trace 2.2 times `Moving`'s on the portable path, 1.2 times on the
 hardware path). Under `All`, a listed ray that misses every scene triangle
-up to `world.range` escaped the represented scene: `world_trace_ray` samples
+within its reach escaped the represented scene. Direct rays query to
+the largest finite f32 distance, hybrid rays to `world.range` (1000 m).
+Finite hits keep their actual distance for reprojection. On escape, `world_trace_ray` samples
 the reflection environment along the ray direction at sharp LOD (`0.0`),
 scaled by the receiver's `environment_scale`, and
 stores full coverage (`a = 1`) with ray length `world.range`, so virtual hit

@@ -120,48 +120,41 @@ pub(super) fn begin_view(
         let metadata = crate::stages::frame_probe::metadata(*sizes, input, history);
         probe.begin(device, encoder, metadata);
     }
-    // DiligentFX's effects share one post-effect context, as in Hydrogent.
-    let crystal = effective
-        .screen_space
-        .is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal);
-    if !effective.post_fx {
-        if post_fx.take().is_some() {
+    let hardware = HardwareRays::of(
+        &effective,
+        scene,
+        prepare.hardware_rays(),
+        ray_form.as_ref(),
+    );
+    // TAA needs its context for jitter before prepare builds the draw lists.
+    // Only a Crystal-only context that could be bypassed waits for the list.
+    let without_receivers =
+        super::effective::without_blended_receivers(effective, hardware.is_some());
+    let defer = effective.receivers && effective.post_fx != without_receivers.post_fx;
+    let mut prepare_context = |effective: &Effective, post_fx: &mut Option<Box<PostFx>>| {
+        let needed = effective.post_fx.then_some(effective.taa);
+        if post_fx.as_deref().map(PostFx::taa) != needed {
+            *post_fx = needed.map(|taa| Box::new(PostFx::new(device, queue, taa, compiler)));
             // Cached presentation groups may hold TAA's outputs.
             post.forget_inputs();
             hdr_effect.forget_inputs();
             depth_of_field.forget_inputs();
             motion_blur.forget_inputs();
         }
-    } else if post_fx
-        .as_ref()
-        .is_none_or(|post_fx| post_fx.taa() != effective.taa)
-    {
-        *post_fx = Some(Box::new(PostFx::new(
-            device,
-            queue,
-            effective.taa,
-            compiler,
-        )));
-        post.forget_inputs();
-        hdr_effect.forget_inputs();
-        depth_of_field.forget_inputs();
-        motion_blur.forget_inputs();
-    }
-    // The effects read the last finished frame's depth.
-    targets.begin_depth(device, post_fx.is_some());
-    if let Some(post_fx) = post_fx.as_mut()
-        && !crystal
-    {
-        post_fx.release_screen_space_reflections();
-    }
-    let context_jitter = post_fx.as_mut().map(|post_fx| {
-        post_fx.prepare(device, encoder, sizes.render, history.frames, history.valid)
-    });
+        post_fx
+            .as_mut()
+            .map(|fx| fx.prepare(device, encoder, sizes.render, history.frames, history.valid))
+    };
+    let context_jitter = if defer {
+        None
+    } else {
+        prepare_context(&without_receivers, post_fx)
+    };
     let jitter = antialiasing.prepare(
         &effective,
         *sizes,
         history,
-        post_fx.as_deref_mut(),
+        if defer { None } else { post_fx.as_deref_mut() },
         (context_jitter, compiler.planning()),
     );
     // The camera history commits the jitter this frame applies.
@@ -188,6 +181,28 @@ pub(super) fn begin_view(
         views,
         &bindings.frame,
     );
+    let effective = if effective.receivers
+        && effective.screen_space != without_receivers.screen_space
+        && views.blended.holds_receivers(scene)
+    {
+        effective
+    } else {
+        without_receivers
+    };
+    if defer {
+        prepare_context(&effective, post_fx);
+        if let (Some(fx), Some(jitter)) = (post_fx.as_mut(), jitter) {
+            fx.set_jitter(jitter.ndc);
+        }
+    }
+    targets.begin_depth(device, post_fx.is_some());
+    if let Some(fx) = post_fx.as_mut()
+        && !effective
+            .screen_space
+            .is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal)
+    {
+        fx.release_screen_space_reflections();
+    }
     // What marks the temporal masks in the view's frame, from the lists
     // prepare built, and so whether the frame binds them, where its
     // antialiasing reads them; the targets stay made, unbound, while TAA or
@@ -227,11 +242,9 @@ pub(super) fn begin_view(
     slot_lights.fill(input, &values, scene, shadows.local.ranking());
     let narrowed =
         super::effective::shadow_stages(effective, prepare.hardware_rays(), &slot_lights);
-    let traced =
-        HardwareRays::of(&narrowed, scene, prepare.hardware_rays(), ray_form.as_ref()).is_some();
     let narrowed = super::effective::shadow_maps(
         narrowed,
-        traced,
+        hardware.is_some(),
         &slot_lights,
         super::effective::MapReaders {
             fog_cascades: slot_lights
@@ -318,12 +331,7 @@ pub(super) fn begin_view(
         compiler,
         history,
         environment_revision,
-        hardware_rays: HardwareRays::of(
-            &effective,
-            scene,
-            prepare.hardware_rays(),
-            ray_form.as_ref(),
-        ),
+        hardware_rays: hardware,
     };
     // Prepare's GPU steps, before any pass draws scene geometry or traces:
     // the deformations, then the acceleration structures over them, in the
@@ -493,6 +501,10 @@ pub(super) fn finish_view(
     // Masked sprites' depth and motion, over the opaque depth, which
     // everything after sees them in.
     transparent.encode_sprite_depth(&mut ctx);
+    if effective.screen_space.is_none() && reflections.incident().is_some() {
+        // The blended draw's cached groups may still bind the previous SSR result.
+        transparent.resize();
+    }
     // The surface reflections and the temporal consumers read from here on:
     // the nearest receiver's over the opaque depth.
     let receivers = transparent.encode_receivers(&mut ctx);

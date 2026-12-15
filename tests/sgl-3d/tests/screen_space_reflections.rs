@@ -1,5 +1,6 @@
 //! Crystal and Velvet SSR through SGL3D's public Scene and Renderer API.
 #![cfg(not(target_arch = "wasm32"))]
+mod scenario;
 use sgl_3d::glam::camera;
 use sgl_3d::{
     Backdrop, Camera, FrameInput, InstanceState, Mobility, ModelId, Renderer, Scene,
@@ -532,6 +533,114 @@ fn reflects_an_emitter_where_the_mirror_puts_it() {
     }
 }
 
+// A camera-only emitter distinguishes screen hits from scene hits. A blended
+// mirror above the opaque one needs that screen image even with All enabled.
+// Removing it must immediately restore the opaque mirror's black sky.
+#[test]
+fn a_camera_only_emitter_reflects_in_a_blended_mirror_but_not_in_direct_rays() {
+    let Some(gpu) = scenario::rig::ray_gpu() else {
+        return;
+    };
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        eprintln!("unsupported: no hardware ray queries");
+        return;
+    }
+    let mut water = smooth_metal();
+    water.alpha = sgl_3d::AlphaMode::Blend {
+        receives_screen_space_reflections: true,
+        keeps_specular: true,
+    };
+    let mut panel = world(smooth_metal(), 4.);
+    panel.meshes.remove(0);
+    let mut frames = Frames::with_models_device(
+        (gpu.device, gpu.queue),
+        world(smooth_metal(), 0.),
+        vec![panel, world(water, 0.)],
+        environment(0.),
+        true,
+        SIZE,
+    )
+    .unwrap();
+    frames.settings.hardware_ray_tracing = true;
+    frames.settings.world_space_reflections = settings::WorldSpaceReflections::All;
+    frames.settings.antialiasing = settings::Antialiasing::Off;
+    let emitter = shown(frames.models[0]);
+    let panel = frames
+        .scene
+        .add_instance(&frames.device, &frames.queue, emitter, Mobility::Moving)
+        .unwrap();
+    let water = InstanceState {
+        pose: Mat4::from_translation(Vec3::Y * 0.01),
+        ..shown(frames.models[1])
+    };
+    let receiver = frames
+        .scene
+        .add_instance(
+            &frames.device,
+            &frames.queue,
+            InstanceState {
+                visible: false,
+                ..water
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+    let camera = frames.input.camera;
+    for method in METHODS {
+        frames.settings.reflection_method = method;
+        let mut state = emitter;
+        for (capture_visible, visible, bright) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            state.capture_visible = capture_visible;
+            frames
+                .scene
+                .set_instance(&frames.queue, panel, state)
+                .unwrap();
+            frames
+                .scene
+                .set_instance(&frames.queue, receiver, InstanceState { visible, ..water })
+                .unwrap();
+            frames.render(if visible { FRAMES } else { 1 }, capture_visible);
+            let pixels = frames.composite();
+            let reflected = frames.luminance_at(&pixels, PANEL_MIRROR);
+            let actual = frames.luminance_at(&pixels, Vec3::new(0., -0.4, -6.));
+            assert!(actual > 3.9, "camera lost the emitter: {actual}");
+            assert!(
+                if bright {
+                    reflected > 2.
+                } else {
+                    reflected < 0.2
+                },
+                "{method:?}, capture={capture_visible}, water={visible}: reflection={reflected}"
+            );
+            if capture_visible {
+                // Tilt down until the upper half of the panel leaves the
+                // viewport. Its mirror image must keep the same radiance.
+                frames.input.camera.view = camera::rh::view::look_at_mat4(
+                    camera.eye,
+                    camera.eye + Vec3::new(0., -0.65, -1.),
+                    Vec3::Y,
+                );
+                frames.render(1, false);
+                let partial = frames.luminance_at(&frames.composite(), PANEL_MIRROR);
+                assert!(
+                    (partial - reflected).abs() < 0.01,
+                    "{method:?}: {reflected} to {partial}"
+                );
+                frames.input.camera = camera;
+            }
+        }
+    }
+}
+
 /// The effect camera's far plane, 10 km, past which surfaces are background
 /// to Crystal (`ReflectionMethod::Crystal`, sgl-post-fx PROVENANCE.md DFX-33).
 const CRYSTAL_FAR_PLANE: f32 = 10_000.;
@@ -902,24 +1011,40 @@ fn environment_is_reflected_once_on_smooth_and_rough_receivers() {
 #[test]
 fn partly_covered_reflections_keep_the_environment_energy() {
     let floor = || material([0.9, 0.9, 0.9, 1.], 1., 0.1);
-    let Some(mut ssr) = Frames::new(world(floor(), 2.), environment(2.), true, SIZE) else {
+    let Some(gpu) = scenario::rig::ray_gpu() else {
         return;
     };
+    let mut ssr = Frames::with_models_device(
+        (gpu.device, gpu.queue),
+        world(floor(), 2.),
+        vec![],
+        environment(2.),
+        true,
+        SIZE,
+    )
+    .unwrap();
     let mut reference = Frames::new(world(floor(), 2.), environment(2.), false, SIZE).unwrap();
-    for frame in 0..FRAMES {
-        ssr.render(1, frame == 0);
-        reference.render(1, frame == 0);
-        let (composite, expected) = (ssr.composite(), reference.composite());
-        let worst = composite
-            .iter()
-            .zip(&expected)
-            .filter(|(_, e)| luminance(**e) > 0.1)
-            .map(|(c, e)| (luminance(*c) / luminance(*e) - 1.).abs())
-            .fold(0., f32::max);
-        assert!(
-            worst < 5e-3,
-            "frame {frame}: a pixel differs from the environment-only frame by {worst}"
-        );
+    for reach in [
+        settings::WorldSpaceReflections::Off,
+        settings::WorldSpaceReflections::All,
+    ] {
+        ssr.settings.hardware_ray_tracing = true;
+        ssr.settings.world_space_reflections = reach;
+        for frame in 0..FRAMES {
+            ssr.render(1, frame == 0);
+            reference.render(1, frame == 0);
+            let (composite, expected) = (ssr.composite(), reference.composite());
+            let worst = composite
+                .iter()
+                .zip(&expected)
+                .filter(|(_, e)| luminance(**e) > 0.1)
+                .map(|(c, e)| (luminance(*c) / luminance(*e) - 1.).abs())
+                .fold(0., f32::max);
+            assert!(
+                worst < 5e-3,
+                "{reach:?}, frame {frame}: a pixel differs from the environment-only frame by {worst}"
+            );
+        }
     }
 }
 
@@ -929,25 +1054,48 @@ fn partly_covered_reflections_keep_the_environment_energy() {
 // the panel to the black environment there.
 #[test]
 fn reflections_are_continuous_across_the_roughness_cutoff() {
-    let at = |roughness: f32| {
-        let floor = material([0.9, 0.9, 0.9, 1.], 1., roughness);
-        let mut frames = Frames::new(world(floor, 40.), environment(0.), true, SIZE)?;
-        frames.render(FRAMES, true);
-        Some(frames.luminance_at(&frames.composite(), PANEL_MIRROR))
-    };
-    let cutoff = sgl_3d::diagnostics::crystal_roughness_threshold();
-    let Some(traced) = at(cutoff - 0.06) else {
+    let Some(gpu) = scenario::rig::ray_gpu() else {
         return;
     };
-    assert!(
-        traced > 2.,
-        "a floor well below the cutoff reflects the panel: luminance {traced}"
-    );
-    let (below, above) = (at(cutoff - 0.002).unwrap(), at(cutoff + 0.002).unwrap());
-    assert!(
-        (below - above).abs() < 0.02 * traced,
-        "across the cutoff the reflection jumps from {below} to {above} (traced floor {traced})"
-    );
+    let cutoff = sgl_3d::diagnostics::crystal_roughness_threshold();
+    for direct in [false, true] {
+        if direct
+            && !gpu
+                .device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
+            continue;
+        }
+        let at = |roughness: f32| {
+            let floor = material([0.9, 0.9, 0.9, 1.], 1., roughness);
+            let mut frames = Frames::with_models_device(
+                (gpu.device.clone(), gpu.queue.clone()),
+                world(floor, 40.),
+                vec![],
+                environment(0.),
+                true,
+                SIZE,
+            )
+            .unwrap();
+            if direct {
+                frames.settings.hardware_ray_tracing = true;
+                frames.settings.world_space_reflections = settings::WorldSpaceReflections::All;
+            }
+            frames.render(FRAMES, true);
+            frames.luminance_at(&frames.composite(), PANEL_MIRROR)
+        };
+        let traced = at(cutoff - 0.06);
+        assert!(
+            traced > 2.,
+            "a floor well below the cutoff reflects the panel: luminance {traced}"
+        );
+        let (below, above) = (at(cutoff - 0.002), at(cutoff + 0.002));
+        assert!(
+            (below - above).abs() < 0.02 * traced,
+            "direct={direct}: across the cutoff the reflection jumps from {below} to {above} (traced floor {traced})"
+        );
+    }
 }
 
 fn max_difference(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {

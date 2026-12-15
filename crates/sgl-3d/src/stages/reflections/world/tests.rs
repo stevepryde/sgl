@@ -35,7 +35,7 @@ const SIZE: [u32; 2] = [64, 64];
 
 // Plausible defect: the world resolve adds a Euclidean hit length to axial
 // view depth, so off-axis virtual points gain too much distance. Dispatch
-// the production resolve over a plane 10m away with confirmed 10m rays;
+// the production resolve over a plane 10m away with confirmed 2.1 km rays;
 // reconstruct its exported reprojection point and measure the extension in
 // world metres. This geometric oracle is independent of the depth formula.
 #[test]
@@ -77,7 +77,7 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
     let length = r32("reflection lengths", wgpu::TextureUsages::COPY_DST);
     queue.write_texture(
         length.texture().as_image_copy(),
-        bytemuck::cast_slice(&vec![10f32; rays]),
+        bytemuck::cast_slice(&vec![2100f32; rays]),
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(reduced[0] * 4),
@@ -203,8 +203,8 @@ fn resolved_virtual_points_preserve_reflected_ray_length() {
         ));
         let extension = virtual_point.distance(receiver);
         assert!(
-            (extension - 10.).abs() < 1e-4,
-            "({x},{y}): 10m ray resolved to {extension}m"
+            (extension - 2100.).abs() < 0.01,
+            "({x},{y}): 2100m ray resolved to {extension}m"
         );
     }
 }
@@ -299,7 +299,7 @@ const MASKED: Wall = Wall {
 /// The reflection composite's red at every pixel of frames on `device`
 /// with the hardware path as `hardware` says: a camera 2 m above a mirror
 /// floor looking down 45° at an unlit white `wall` 300 m ahead, one frame
-/// for each of `reaches`, then one more with the last 1.1 km ahead, with an
+/// for each of `reaches`, then one more with the last 2.1 km ahead, with an
 /// instance out of sight added before it, which grows the instance entries
 /// and so replaces the hardware path's TLAS. Each frame is a camera cut, so
 /// each is the same first frame of the effect: frames that take the same
@@ -332,18 +332,18 @@ fn reflected_wall(
         asset
     };
     let model = scene.add_asset(device, queue, asset).unwrap().model;
-    let wall_at = |z: f32| InstanceState {
+    let wall_at = |z: f32, height: f32| InstanceState {
         model,
         pose: Mat4::from_scale_rotation_translation(
-            Vec3::new(1200., 1100., 10.),
+            Vec3::new(1200., height, 10.),
             glam::Quat::IDENTITY,
-            Vec3::new(0., 560., z),
+            Vec3::new(0., 10. + height / 2., z),
         ),
         visible: true,
         capture_visible: true,
     };
     let instance = scene
-        .add_instance(device, queue, wall_at(-300.), wall.mobility)
+        .add_instance(device, queue, wall_at(-300., 640.), wall.mobility)
         .unwrap();
     let eye = Vec3::new(0., 2., 0.);
     let mut input = FrameInput::new(Camera {
@@ -408,7 +408,7 @@ fn reflected_wall(
         composites.push(composite);
     }
     scene
-        .set_instance(queue, instance, wall_at(-1100.))
+        .set_instance(queue, instance, wall_at(-2100., 1100.))
         .unwrap();
     let cube = scene
         .add_asset(device, queue, test_support::cube())
@@ -426,14 +426,23 @@ fn reflected_wall(
 }
 
 /// Whether the floor reflects the wall in each of `near`: at more than a
-/// quarter of the pixels; and nowhere in `far`, the wall beyond the rays'
-/// 1000 m.
-fn reflects(composites: &[Vec<f32>], label: &str) -> Vec<bool> {
+/// quarter of the pixels. At 2.1 km the top of the wall is 28° above
+/// the horizon. Only a direct ray reaches it, near the top of the frame
+/// (23°) but never at the centre (45°). A stale TLAS still hits both.
+fn reflects(composites: &[Vec<f32>], label: &str, distant: bool) -> Vec<bool> {
     let (far, near) = composites.split_last().unwrap();
-    assert!(
-        far.iter().all(|&red| red < 0.01),
-        "{label}: the floor reflects the wall 1.1 km away, beyond the rays' 1000 m"
-    );
+    if distant {
+        let [w, h] = SIZE.map(|side| side as usize);
+        let wall = far[(h / 8) * w + w / 2];
+        let sky = far[(h / 2) * w + w / 2];
+        eprintln!("{label} at 2.1 km: wall={wall}, sky={sky}");
+        assert!(wall > 0.9 && sky < 0.01, "{label}: {wall}, {sky}");
+    } else {
+        assert!(
+            far.iter().all(|&red| red < 0.01),
+            "{label}: hybrid rays exceeded 1000 m"
+        );
+    }
     near.iter()
         .map(|near| near.iter().filter(|&&red| red > 0.25).count() > near.len() / 4)
         .collect()
@@ -453,10 +462,10 @@ fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
 // is geometric: a camera 2 m above a mirror floor looks down 45°, so the
 // floor it sees reflects directions 16° to 74° above the horizon, which the
 // frame does not show and screen-space reflections cannot trace. A moving
-// unlit white wall 300 m ahead spans those directions up to about 1000 m
-// away, so the floor reflects it through world-space rays. Moved 1.1 km
+// unlit white wall 300 m ahead extends to y=650 m and x=±600 m, so even
+// its corners lie within hybrid reach. Extended to y=1110 m and moved 2.1 km
 // away it still spans some of those directions, but every ray to it is longer
-// than 1100 m, so a range of 1000 m reflects nothing there and the floor shows
+// than 2000 m, so a range of 1000 m reflects nothing there and the floor shows
 // only the black backdrop; an unlimited trace would still reflect it. The
 // wall does not emit into GI, which keeps its light out of the dynamic GI
 // probes alone: a reflection ray's hit that dropped it would show it black.
@@ -468,7 +477,8 @@ fn world_space_rays_reflect_a_moving_wall_300_metres_away() {
     assert_eq!(
         reflects(
             &reflected_wall((&device, &queue), false, MOVING, &[Moving]),
-            "portable"
+            "portable",
+            false
         ),
         [true],
         "the floor reflects the wall 300 m away"
@@ -495,13 +505,13 @@ fn the_all_reach_reflects_a_static_wall_that_moving_does_not() {
     let gpu = (&device, &queue);
     let still = reflected_wall(gpu, false, STATIC, &[Moving, All]);
     assert_eq!(
-        reflects(&still, "static wall"),
+        reflects(&still, "static wall", false),
         [false, true],
         "the floor reflects the static wall under All alone"
     );
     let moving = reflected_wall(gpu, false, MOVING, &[All, Moving]);
     assert_eq!(
-        reflects(&moving, "moving wall"),
+        reflects(&moving, "moving wall", false),
         [true, true],
         "the floor reflects the moving wall under both reaches"
     );
@@ -539,7 +549,8 @@ fn world_space_rays_on_the_hardware_path_reflect_deforming_instances() {
         assert_eq!(
             reflects(
                 &reflected_wall((&device, &queue), hardware, wall, &[Moving]),
-                &label
+                &label,
+                false
             ),
             [reflected],
             "{label}"
@@ -565,14 +576,15 @@ fn the_all_reach_on_the_hardware_path_matches_the_portable_path() {
     let gpu = (&device, &queue);
     let hardware = reflected_wall(gpu, true, STATIC, &[Moving, All]);
     assert_eq!(
-        reflects(&hardware, "hardware, static wall"),
+        reflects(&hardware, "hardware, static wall", true),
         [false, true],
         "the floor reflects the static wall under All alone"
     );
     assert_eq!(
         reflects(
             &reflected_wall(gpu, true, DEFORMING, &[All]),
-            "hardware, deforming wall"
+            "hardware, deforming wall",
+            true
         ),
         [true],
         "the floor reflects the deforming wall under All"

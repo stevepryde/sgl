@@ -1,4 +1,4 @@
-//! World-space reflection rays for screen-space misses on moving objects or
+//! World-space reflection rays, direct or for screen-space misses, on moving objects or
 //! everything, and their denoiser, as Wicked Engine's RT reflections run them
 //! (`Postprocess_RTReflection`, wiRenderer.cpp): trace at half resolution,
 //! spatial resolve, temporal accumulation, bilateral upsample; the tracing
@@ -10,7 +10,7 @@ use crate::view::cached_group::{CachedGroup, joined};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::compute_groups::ComputeGroups;
 use crate::view::frame::HardwareRays;
-use crate::view::history::{HistoryFrame, StageHistory};
+use crate::view::history::{HistoryFrame, Kept, StageRun};
 use crate::view::pipelines::{LitConstants, PipelineSpecialisations};
 use crate::view::reflection_camera;
 use crate::view::trace_paths::{HardwareProgram, TracePaths, TracePipelines};
@@ -20,7 +20,7 @@ pub(crate) mod classify;
 
 /// Wicked's default RT reflection downscale.
 const DOWNSCALE: u32 = 2;
-/// How far a reflection ray looks, in metres: Wicked's default RT
+/// Hybrid ray limit and escaped-sky reprojection distance, in metres: Wicked's default RT
 /// reflection range (4323a33 `Postprocess_RTReflection`,
 /// wiRenderer.h).
 const RANGE: f32 = 1000.;
@@ -38,6 +38,8 @@ pub(crate) struct Inputs<'a> {
     pub motion: &'a wgpu::TextureView,
     pub source_id: &'a wgpu::TextureView,
     pub screen_space: &'a wgpu::TextureView,
+    /// World rays supply the traced lobe directly, without a screen trace.
+    pub direct: bool,
     pub camera: reflection_camera::Camera,
     /// Alpha roughness below which screen-space reflections trace a lobe,
     /// and the width of their fade below that in perceptual roughness.
@@ -65,7 +67,7 @@ struct Params {
     ray_sequence: [u32; 2],
     resolve_sequence: [u32; 2],
     half: u32,
-    padding: u32,
+    direct: u32,
 }
 
 /// The terms of the stage's spatio-temporal sequence that are the same at
@@ -139,7 +141,7 @@ impl Params {
             ray_sequence: sequence.ray,
             resolve_sequence: sequence.resolve,
             half,
-            padding: 0,
+            direct: 0,
         }
     }
 }
@@ -328,9 +330,16 @@ pub(crate) struct WorldReflections {
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     targets: Targets,
-    /// Frames since history last reset (0 resets it), and the half written,
-    /// as the last finished frame left them.
-    history: StageHistory,
+    /// Keep the sampling mode with the history half it produced. An abandoned
+    /// switch must neither continue nor overwrite that half.
+    history: Kept<(StageRun, RayMode)>,
+}
+
+#[derive(PartialEq)]
+struct RayMode {
+    reach: WorldSpaceReflections,
+    hardware: bool,
+    direct: bool,
 }
 
 pub(crate) static COMMON: shading::Module = shading::Module {
@@ -467,7 +476,7 @@ impl WorldReflections {
                 },
             ),
             targets: Targets::new(device, size),
-            history: StageHistory::default(),
+            history: Kept::default(),
         }
     }
 
@@ -567,8 +576,7 @@ impl WorldReflections {
         };
         let programs = self.programs.ready_mut().expect("asked for above");
         let all = reach == WorldSpaceReflections::All;
-        let resized = self.targets.full != size;
-        if resized {
+        if self.targets.full != size {
             self.targets = Targets::new(device, size);
             self.history.forget();
         }
@@ -576,19 +584,32 @@ impl WorldReflections {
         // and PostFx::prepare: use history only across valid frames. A camera
         // cut makes receiver motion insufficient; history continues from the
         // last finished frame where the stage ran in it (F-4).
-        let run = self.history.begin(&history, resized);
+        let mode = RayMode {
+            reach,
+            hardware: hardware.is_some(),
+            direct: input.direct,
+        };
+        let last = self.history.last();
+        let run = StageRun::after(
+            last.map(|(run, _)| run),
+            history.valid && last.is_some_and(|(_, previous)| *previous == mode),
+        );
+        self.history.leave((run, mode));
         let t = &self.targets;
         crate::counters::write_buffer(
             queue,
             &self.params,
             0,
-            bytemuck::bytes_of(&Params::new(
-                &input.camera,
-                &history,
-                [run.count, run.current as u32],
-                [t.full, t.reduced],
-                [input.traced, input.fade],
-            )),
+            bytemuck::bytes_of(&Params {
+                direct: u32::from(input.direct),
+                ..Params::new(
+                    &input.camera,
+                    &history,
+                    [run.count, run.current as u32],
+                    [t.full, t.reduced],
+                    [input.traced, input.fade],
+                )
+            }),
         );
         let current = run.current;
         let history = 1 - current;
@@ -783,7 +804,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             ray_sequence,
             resolve_sequence,
             half,
-            padding,
+            direct,
         ]
     )]
 }

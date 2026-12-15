@@ -51,7 +51,11 @@ struct WorldRayCount {
 // Whether tracing pixel `tracing` traces a ray this frame.
 fn world_needs_ray(tracing:vec2<u32>)->bool {
  let pixel=world_traced_pixel(tracing);
- if world_fallback_share(pixel,textureLoad(world_screen_space,pixel,0).a)<=0.001 {
+ var confidence=0.;
+ if all(vec2<u32>(pixel)<textureDimensions(world_screen_space)) {
+  confidence=textureLoad(world_screen_space,pixel,0).a;
+ }
+ if world_fallback_share(pixel,confidence)<=0.001 {
   return false;
  }
  return !world_under_receiver(pixel,textureLoad(world_depth,pixel,0));

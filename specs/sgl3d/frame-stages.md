@@ -377,6 +377,9 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    everything the setting reaches), and their one composition of
    the opaque lobes over the traced lobe's environment and probe specular,
    which completion evaluated. Completion fogs the opaque surfaces and the sky.
+   With hardware rays, `All` and no blended receiver in the view, omit the
+   screen-space method and its incident draw, keeping planar pictures and
+   tracing the remaining opaque reflections directly (D-213).
 9. **Transparent**: blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It
    is drawn onto the composed frame and, while a screen-space method traces,

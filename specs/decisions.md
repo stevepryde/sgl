@@ -1133,3 +1133,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   mirrors sharp. A full lobe footprint would blur the sampled directions
   again. Accept the cost of mip filtering for glossy hits. Masked visibility,
   escaped sky (D-186) and the independent GI cone are unchanged.
+- **D-213 — Trace full-scene hardware reflections directly (2026-12-15, #1129).**
+  On M5 Metal skipping Crystal or Velvet saved 1.65–3.12 ms per frame
+  even with lit walls entirely on screen. Use Wicked's direct reflection
+  approach with the existing classifier and denoiser. Remove the 1 km
+  query limit here so distant geometry survives the loss of screen hits.
+  Keep the finite sky reprojection distance. Ray visibility now governs
+  on-screen hits too. Keep the hybrid path for blended receivers, which
+  consume screen radiance, and for moving-only or portable tracing.

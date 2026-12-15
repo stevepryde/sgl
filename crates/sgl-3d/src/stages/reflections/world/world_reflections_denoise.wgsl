@@ -586,5 +586,10 @@ fn world_upsample(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocati
   }
   output=result/weight_sum;
  }
+ // Direct rays replace the screen method. Fade their premultiplied
+ // radiance and coverage together so probes take the remaining share.
+ if world.direct!=0u {
+  output*=specular_trace_fade(receiver.roughness,sqrt(world.traced),world.fade);
+ }
  textureStore(upsample_output,p,output);
 }

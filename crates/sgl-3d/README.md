@@ -204,6 +204,13 @@ handle all shadows. Query effective state
 with `Renderer::ray_tracing_in_effect`, `ray_tracing_error`, and
 `ray_traced_shadows_in_effect`.
 
+With hardware rays active and screen-space reflections enabled,
+`WorldSpaceReflections::All` traces directly unless the view draws a
+blended reflection receiver.
+Direct reflections reach beyond 1 km and exclude `capture_visible = false`
+instances even on screen. Other views keep screen-space hits first and
+world rays for misses. See [reflections](docs/features.md#reflections).
+
 On both paths, glossy world reflections filter material maps by receiver
 roughness, hit distance, incidence and UV scale. Mirrors and masked visibility
 tests sample level 0.
