@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Antialiasing::Fsr3` now limits colour history per channel to
+  prevent flashes on stationary edges and reflections. No game-code changes are needed.
+
 - `sgl-3d` diagnostics now count hardware and portable ray work per pass.
   Read `DynamicGiReport::{primary, visibility}` for GI traversal counts and
   `Renderer::take_ray_reports` for reflections and shadows.

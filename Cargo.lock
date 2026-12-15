@@ -3017,15 +3017,15 @@ dependencies = [
 
 [[package]]
 name = "sp-fidelity"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a454dddce664e9a4379ffc29f42c910bd72ddcaa0c5115951a143f97f850ce8"
+checksum = "4a5142bd6bf74db06b6a904579848f69ed4f1525d3b62adf3836d51e44d3830b"
 
 [[package]]
 name = "sp-fidelity-wgpu"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8513d52014970a49a58ce455cbb8203fd6a0260b418983911e01169e9dd927c0"
+checksum = "29e461a560003002c4e3b1a1d83764337fec5c61d769ab54c9170cc3aa5d428f"
 dependencies = [
  "bytemuck",
  "naga",

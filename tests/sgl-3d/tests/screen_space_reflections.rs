@@ -1432,6 +1432,57 @@ fn sky_motion_follows_camera_rotation() {
 #[path = "support/coated_normals.rs"]
 mod coated_normals;
 
+fn glossy_floor(floor_roughness: f32) -> Asset {
+    let floor_mat = material([0.9, 0.9, 0.9, 1.], 1., floor_roughness);
+    Asset {
+        materials: vec![floor_mat],
+        meshes: vec![quad(
+            [
+                Vec3::new(-12., 0., 2.),
+                Vec3::new(12., 0., 2.),
+                Vec3::new(12., 0., -30.),
+                Vec3::new(-12., 0., -30.),
+            ],
+            Vec3::Y,
+            0,
+        )],
+        images: Vec::new(),
+        rig: Default::default(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+        ignored: Vec::new(),
+    }
+}
+
+fn warm_pillars() -> Asset {
+    let mut wall_mat = material([4.0, 3.0, 2.0, 1.], 0., 1.);
+    wall_mat.unlit = true;
+    let meshes = [-1.8f32, 0.0, 1.8]
+        .into_iter()
+        .map(|x| {
+            quad(
+                [
+                    Vec3::new(x - 0.35, 0., -6.),
+                    Vec3::new(x + 0.35, 0., -6.),
+                    Vec3::new(x + 0.35, 3.0, -6.),
+                    Vec3::new(x - 0.35, 3.0, -6.),
+                ],
+                Vec3::Z,
+                0,
+            )
+        })
+        .collect();
+    Asset {
+        materials: vec![wall_mat],
+        meshes,
+        images: Vec::new(),
+        rig: Default::default(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+        ignored: Vec::new(),
+    }
+}
+
 // Mathematical stationary stability + step-change departure test for Crystal SSR
 // (specs/testing.md §Mathematical and signal-processing oracles #3 & #5).
 // Reads `DiagnosticTarget::Composite` (pre-TAA) so TAA cannot mask SSR flicker.
@@ -1446,64 +1497,15 @@ mod coated_normals;
 #[test]
 fn crystal_stationary_floor_stability_and_departure_under_taa_jitter() {
     let size = [192, 128];
-    let make_floor = |floor_roughness: f32| -> Asset {
-        let floor_mat = material([0.9, 0.9, 0.9, 1.], 1., floor_roughness);
-        Asset {
-            materials: vec![floor_mat],
-            meshes: vec![quad(
-                [
-                    Vec3::new(-12., 0., 2.),
-                    Vec3::new(12., 0., 2.),
-                    Vec3::new(12., 0., -30.),
-                    Vec3::new(-12., 0., -30.),
-                ],
-                Vec3::Y,
-                0,
-            )],
-            images: Vec::new(),
-            rig: Default::default(),
-            lights: Default::default(),
-            instanced: Vec::new(),
-            ignored: Vec::new(),
-        }
-    };
-    let make_pillars = || -> Asset {
-        let mut wall_mat = material([4.0, 3.0, 2.0, 1.], 0., 1.);
-        wall_mat.unlit = true;
-        let meshes = [-1.8f32, 0.0, 1.8]
-            .into_iter()
-            .map(|x| {
-                quad(
-                    [
-                        Vec3::new(x - 0.35, 0., -6.),
-                        Vec3::new(x + 0.35, 0., -6.),
-                        Vec3::new(x + 0.35, 3.0, -6.),
-                        Vec3::new(x - 0.35, 3.0, -6.),
-                    ],
-                    Vec3::Z,
-                    0,
-                )
-            })
-            .collect();
-        Asset {
-            materials: vec![wall_mat],
-            meshes,
-            images: Vec::new(),
-            rig: Default::default(),
-            lights: Default::default(),
-            instanced: Vec::new(),
-            ignored: Vec::new(),
-        }
-    };
-
     // Part 1: Unjittered glossy floor (r = 0.12) must be strictly temporally invariant.
     {
-        let Some(mut frames) = Frames::new(make_floor(0.12), environment(0.125), true, size) else {
+        let Some(mut frames) = Frames::new(glossy_floor(0.12), environment(0.125), true, size)
+        else {
             return;
         };
         let pillars = frames
             .scene
-            .add_asset(&frames.device, &frames.queue, make_pillars())
+            .add_asset(&frames.device, &frames.queue, warm_pillars())
             .unwrap();
         frames
             .scene
@@ -1552,14 +1554,17 @@ fn crystal_stationary_floor_stability_and_departure_under_taa_jitter() {
     // Part 2: Grazing floor under TAA (16 Halton jitter phases) at r = 0.0 and r = 0.12,
     // paired with Part 3 (instant pillar removal convergence so stability is not freezing).
     for floor_roughness in [0.0f32, 0.12] {
-        let Some(mut frames) =
-            Frames::new(make_floor(floor_roughness), environment(0.125), true, size)
-        else {
+        let Some(mut frames) = Frames::new(
+            glossy_floor(floor_roughness),
+            environment(0.125),
+            true,
+            size,
+        ) else {
             return;
         };
         let pillars = frames
             .scene
-            .add_asset(&frames.device, &frames.queue, make_pillars())
+            .add_asset(&frames.device, &frames.queue, warm_pillars())
             .unwrap();
         let pillar_instance = frames
             .scene
@@ -2056,6 +2061,118 @@ fn rough_wall_keeps_its_light_as_a_bright_opening_leaves_the_screen() {
         assert!(
             gloss > 1. && end < 0.5 * gloss,
             "{method:?} bright opening must be reflected by glossy wall before leaving the view: {gloss} -> {end}"
+        );
+    }
+}
+
+// An unlit warm edge against black has no Cg variation but high Co contrast.
+// SDK-P39's old chroma disk let a rounding error in Cg drag Co to the
+// jittered neighbourhood mean, flashing red on the stationary silhouette.
+// Measure the presented edges and their reflections over a Quality cycle.
+#[test]
+fn stationary_velvet_floor_and_warm_edges_under_fsr3_quality() {
+    let size = [288, 192];
+    let Some(mut frames) = Frames::with_models_fsr(
+        glossy_floor(0.12),
+        vec![warm_pillars()],
+        environment(1. / 256.),
+        true,
+        size,
+    ) else {
+        return;
+    };
+    let pillars = frames.models[0];
+    let instance = frames
+        .scene
+        .add_instance(
+            &frames.device,
+            &frames.queue,
+            shown(pillars),
+            Mobility::Static,
+        )
+        .unwrap();
+    frames.settings.reflection_method = settings::ReflectionMethod::Velvet;
+    frames.settings.screen_space_reflections = settings::ScreenSpaceReflections::Half;
+    frames.settings.antialiasing = settings::Antialiasing::Fsr3;
+    frames.settings.fsr_quality = settings::FsrQuality::Quality;
+    frames.settings.sharpening = settings::Sharpening::On;
+    frames.settings.sharpness = 0.8;
+    frames.resize(size);
+    if frames.view.antialiasing_in_effect(&frames.settings) != settings::Antialiasing::Fsr3 {
+        eprintln!("skipping: FSR3 does not run on this adapter");
+        return;
+    }
+    let eye = Vec3::new(0., 0.65, 2.);
+    frames.input.camera.eye = eye;
+    frames.input.camera.view =
+        camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0.45, -6.), Vec3::Y);
+    // The top band crosses the pillars, the bottom one their reflected images.
+    // Leave the horizon and the contact edge out of both.
+    let w = size[0] as usize;
+    let regions = [34 * w..86 * w, 112 * w..180 * w];
+    let phases = 18;
+    frames.render(4 * phases, true);
+    let mut previous = frames.output_rgba();
+    let mut peak = [0; 2];
+    let mut step = [0; 2];
+    let mut peak_sdr = [0f32; 2];
+    let mut last_hdr = frames.texels::<4>(frames.target(DiagnosticTarget::Antialiased));
+    for _ in 0..phases {
+        frames.render(1, false);
+        let current = frames.output_rgba();
+        let hdr = frames.texels::<4>(frames.target(DiagnosticTarget::Antialiased));
+        for (j, region) in regions.iter().enumerate() {
+            for i in region.clone() {
+                peak[j] = peak[j].max(current[i][0]);
+                step[j] = step[j].max(current[i][0].abs_diff(previous[i][0]));
+                let sdr = |v: f32| v / (1. + v);
+                peak_sdr[j] = peak_sdr[j].max((sdr(hdr[i][0]) - sdr(last_hdr[i][0])).abs());
+            }
+        }
+        previous = current;
+        last_hdr = hdr;
+    }
+    frames
+        .scene
+        .set_instance(
+            &frames.queue,
+            instance,
+            InstanceState {
+                visible: false,
+                capture_visible: false,
+                ..shown(pillars)
+            },
+        )
+        .unwrap();
+    frames.render(6, false);
+    let gone = frames.output_rgba();
+    // Measure energy over the same lit footprint before and after departure,
+    // as in the Crystal case above.
+    let residual = regions.map(|region| {
+        let mut before = 0u64;
+        let mut after = 0u64;
+        for i in region {
+            before += u64::from(previous[i][0]);
+            after += u64::from(gone[i][0]);
+        }
+        after as f64 / before as f64
+    });
+    eprintln!(
+        "stationary warm pillars and floor: {peak:?}, max step {step:?}, sdr {peak_sdr:?}, residual {residual:?}"
+    );
+    // One Quality cycle samples each output pixel eight times on average
+    // (18 / 1.5²). A single settled step in the HDR blend space must stay
+    // below a full-contrast sample's share of that cycle.
+    assert!(
+        peak_sdr.into_iter().all(|x| x < 1. / 8.),
+        "warm-edge flash: {peak_sdr:?}"
+    );
+    // Both the pillars and their reflections must be bright, then leave
+    // the dark background visible without resetting the camera.
+    for j in 0..2 {
+        assert!(
+            peak[j] > 128 && residual[j] < 0.25,
+            "band {j}: {peak:?}, residual {residual:?}"
         );
     }
 }

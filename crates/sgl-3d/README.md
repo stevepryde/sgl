@@ -72,7 +72,9 @@ per camera image (targets, stages, and screen-space histories), and
    `compilation.ready()` ([guide](docs/README.md#compiling-ahead)). Note:
    `sp-fidelity` creates FSR3 pipelines on the calling thread during the
    `View::new` / `View::resize` that selects FSR3 (or changes its quality or
-   scene size) and its first dispatch.
+   scene size) and its first dispatch. FSR3 uses the
+   [per-channel history correction](../../specs/sgl3d-history/fsr3.md#u-48-rectification)
+   on native and WebGPU.
 4. **Render & commit:** each frame, update moving/deforming instances, call
    `View::resize` per view, call `Renderer::render` once with all `ViewFrame`s
    (primary view first; in-world `ViewOutput::RenderTexture` feeds and

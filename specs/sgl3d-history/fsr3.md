@@ -7,7 +7,7 @@ Part of the [SGL3D temporal history register](../sgl3d-history.md).
 FSR3 keeps its history in AMD's context: the upscaled colour, per-pixel locks and
 accumulation counter, all reprojected by the surface depth and motion at the render size. SGL3D restarts it
 on the view's one reset, on any frame FSR3 did not see, and on a new render size or scene size;
-everything else is AMD's own rejection, shipped as a faithful port (`sp-fidelity`, FidelityFX SDK 1.1.4). A
+the other rules follow FidelityFX SDK 1.1.4 with the `sp-fidelity` correction to U-48. A
 chase-camera racing game trips most: AMD's reconstructed previous depth marking the followed vehicle's lowest band
 disoccluded at speed (U-40), the motion weights that keep moving scenery on a few frames of history (U-47),
 FSR3's use of the reactive mask as shading change on glass and glow (U-43), and materials marked
@@ -414,7 +414,8 @@ displacement is zero; FSR3 uses it as U-45).
 
 #### U-48 Rectification
 
-- **Rule.** FSR3 clamps history onto the ellipsoid `centre ± scale × σ` of the 3×3 current samples (weights
+- **Rule.** FSR3 clamps each YCoCg component of history independently to
+  `centre ± scale × σ` of the 3×3 current samples (weights
   `exp(−2.3 d²)`, luma axis × 1.7) with `scale = lerp(3, 1, T)`,
   `T = max(saturate(4K px / 20), saturate(0.75 − farthest depth / 20 m), 1 − counter, √reactive channel,
   shading change)`; the history keeps `max(luma instability, lock contribution) × counter × (1 − disocclusion)` of
@@ -422,8 +423,11 @@ displacement is zero; FSR3 uses it as U-45).
 - **Raised by.** Motion, near depth, a low counter, marks.
 - **Stays triggered while.** Anything within 15 m is always clamped tighter than distant scenery (a vehicle 3 m
   ahead at about 1.8 σ at rest); moving content at 1 σ.
-- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`); faithful port (`sp-fidelity`).
-- **Guard.** `at_rest::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
+- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`) with `sp-fidelity` SDK-P39.
+  A nearly constant colour component cannot pull a different component toward the current
+  sample mean as jitter moves across a stationary edge.
+- **Guard.** `at_rest::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`
+  and `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` in `screen_space_reflections.rs`.
 - **Status.** Rule.
 
 #### U-49 Luma instability
