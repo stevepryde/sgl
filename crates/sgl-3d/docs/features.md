@@ -642,6 +642,8 @@ every one as a job for the game's worker threads
   TAA checks surface continuity before responding to a lighting change
   and confirms persistent colour changes across jittered samples.
   A constant HDR channel stays unchanged even as the other channels vary.
+  TAA and FSR3 both measure motion between unjittered positions. A stationary
+  surface writes zero motion even when its depth varies across the screen.
   For both TAA and FSR3, hiding or removing an instance marks its vacated
   mesh bounds for a frame, including gaps within each projected rectangle.
   Changing a material’s base RGB, emission or unlit mode marks those

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` now writes zero motion for identical clip positions even at varying depths. No game-code changes are needed.
+
 - `sgl-3d` TAA and `sgl-post-fx` adaptive TAA preserve constant HDR channels at contrasting edges. No game-code changes are needed.
 
 - `sgl-3d` `Scene::set_material` clears stale TAA and FSR3 colour after base RGB, emission or unlit mode edits. No game-code changes are needed.

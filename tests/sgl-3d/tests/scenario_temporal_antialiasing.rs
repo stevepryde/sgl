@@ -353,6 +353,33 @@ fn a_still_scene_far_from_the_origin_writes_no_motion() {
     }
 }
 
+// With an oblique wall, depth varies across the frame. Perspective
+// division followed by multiplication by the same w can round away from
+// the original clip position. A front-facing wall at w=4 hides that error.
+#[test]
+fn oblique_wall_writes_exactly_zero_motion_through_a_jitter_cycle() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+    let mut pose = Pose::at(Vec3::NEG_Z * DEPTH);
+    pose.yaw = 0.25;
+    rig.add_static(&Shape::card(Vec2::splat(16.), 0., CARD), pose, 0);
+    for tick in 0..=JITTER_CYCLE {
+        rig.render(tick);
+        if tick == 0 {
+            continue;
+        }
+        let depth = rig.read(DiagnosticTarget::Depth);
+        let motion = rig.read(DiagnosticTarget::Motion);
+        // Both ends of the scanline must be on the wall, at different depths.
+        let left = depth.texels[0][0];
+        let right = depth.texels[VIEW.size[0] as usize - 1][0];
+        assert!(left > 0. && right > 0. && left != right);
+        for (pixel, v) in motion.texels.iter().enumerate() {
+            assert_eq!(&v[..3], &[0.; 3], "tick {tick}, pixel {pixel}");
+        }
+    }
+}
+
 /// Case 2. Plausible defects: jitter of a pixel or more, no jitter (no
 /// resolve converges on coverage), or jitter leaking into the motion
 /// target, which the resolve would read as motion. The oracles: the

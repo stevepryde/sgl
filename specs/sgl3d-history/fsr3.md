@@ -433,7 +433,8 @@ displacement is zero; FSR3 uses it as U-45).
   plus `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` and
   `fsr_quality_resolves_subpixel_strips_and_bars` in `screen_space_reflections.rs`.
   `fsr_keeps_the_hue_of_hdr_filaments` checks every output pixel over two jitter cycles
-  with a fixed RGB ratio and varying radiance.
+  with a fixed RGB ratio and varying radiance. It separately integrates the light across
+  each filament on every frame of the second cycle, so dimming both cannot pass.
 - **Status.** Open #1138. Independent clipping with a wider luma radius can change the
   hue of a single-colour light even when all inputs share its chromaticity.
 

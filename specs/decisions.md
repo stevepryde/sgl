@@ -1189,3 +1189,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   current channel directly when the entire RGB neighbourhood and
   history agree on that channel. Keep the other channels' feedback,
   confidence and rejection unchanged.
+
+- **D-220 — Subtract projected positions in the motion encoder (#1138).**
+  Multiplying a projected position back by clip w before subtraction
+  wrote a nonzero half-float velocity on a stationary sloped wall.
+  As in Wicked Engine's `visibility_velocityCS.hlsl`, divide each
+  position by its own w before subtracting. Keep the homogeneous
+  calculation for M-1's limit and for points behind the previous camera.

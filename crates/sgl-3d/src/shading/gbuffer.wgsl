@@ -183,7 +183,9 @@ fn gbuffer_encode_motion(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec2<f
  let scaled=current*previous_w-previous_clip.xy*vec2(0.5,-0.5);
  let longest=max(abs(scaled.x),abs(scaled.y));
  if previous_w>0. && longest<=GBUFFER_MOTION_LIMIT*previous_w {
-  return scaled/previous_w;
+  // Subtract in the same space. Scaling current back up by w can leave
+  // a rounding remainder even when both clip positions are identical.
+  return current-previous_clip.xy/previous_w*vec2(0.5,-0.5);
  }
  // Directly behind the previous camera no direction remains.
  if longest==0. {

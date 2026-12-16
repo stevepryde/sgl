@@ -984,7 +984,7 @@ fn fsr_prior_luma_reconstructs_the_affine_ramp() {
 // mapping and its inverse all preserve this ratio. A different scale on
 // the Y and chroma axes of an independently clamped box can break it.
 #[test]
-#[ignore = "open #1138: FSR3 clips proportional HDR colours to a different hue"]
+#[ignore = "open #1138: FSR3 changes the hue and apparent width of HDR filaments"]
 fn fsr_keeps_the_hue_of_hdr_filaments() {
     let Some(captures) = quality_sequence("rw_upscaled_output", |x, y| {
         let red = if (y - 6.75).abs() < 0.125 || (x - 10.5).abs() < 0.25 {
@@ -996,8 +996,12 @@ fn fsr_keeps_the_hue_of_hdr_filaments() {
     }) else {
         return;
     };
+    let mut first_hue_error = None;
+    let mut worst_width_error = [0_f32; 2];
+    let mut worst_tick = [0; 2];
     for (tick, frame) in captures.iter().enumerate() {
         assert_eq!(frame.len(), 24 * 18 * 8);
+        let mut width = [0.; 2];
         for (i, texel) in frame.chunks_exact(8).enumerate() {
             let [r, g, b] = [0, 2, 4].map(|start| test_support::half(&texel[start..start + 2]));
             // The two powers of two are exact in binary16. Compare in
@@ -1005,17 +1009,41 @@ fn fsr_keeps_the_hue_of_hdr_filaments() {
             // each channel's store and reconstruction.
             let error = (g - 0.5 * r).abs().max((b - 0.125 * r).abs()) / (1. + r);
             assert!(
-                r.is_finite()
-                    && g.is_finite()
-                    && b.is_finite()
-                    && r > 0.
-                    && g > 0.
-                    && b > 0.
-                    && error <= 1. / 1024.,
-                "tick {tick}, ({},{}): {r}, {g}, {b}, expected 8:4:1, bounded error {error}",
+                [r, g, b].into_iter().all(|v| v.is_finite() && v >= 0.),
+                "tick {tick}, ({},{}): {r}, {g}, {b}",
                 i % 24,
                 i / 24
             );
+            if error > 1. / 1024. || r.min(g).min(b) == 0. {
+                first_hue_error.get_or_insert((tick, i % 24, i / 24, [r, g, b], error));
+            }
+            // The first row and column each cross only one filament.
+            // Subtract the wall and divide by the contrast in the SDK's
+            // bounded RGB space. The integral then measures display pixels
+            // of light, independent of how the resolve spreads the edge.
+            let red = r / (1. + r.max(g).max(b));
+            let coverage = (red - 1. / 65.) / (256. / 257. - 1. / 65.);
+            if i < 24 {
+                width[0] += coverage;
+            }
+            if i % 24 == 0 {
+                width[1] += coverage;
+            }
+        }
+        if tick >= 18 {
+            // Quality projects 1/2 and 1/4 render pixel to 3/4 and 3/8.
+            for (axis, expected) in [0.75, 0.375].into_iter().enumerate() {
+                let error = (width[axis] - expected).abs();
+                if error > worst_width_error[axis] {
+                    worst_width_error[axis] = error;
+                    worst_tick[axis] = tick;
+                }
+            }
         }
     }
+    // Same one-sample budget as scenario_temporal_accuracy's strips.
+    assert!(
+        first_hue_error.is_none() && worst_width_error.into_iter().all(|v| v <= 1.5 / 18.),
+        "first 8:4:1 failure {first_hue_error:?}, width errors {worst_width_error:?} px at ticks {worst_tick:?}"
+    );
 }

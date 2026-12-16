@@ -589,7 +589,10 @@ M-17a–c).
   `(previous view-projection × previous model) × position` , which wrote 1.9e-4 px of motion
   100 m sideways of the origin. Both reach the fragment as x, y and w, all the motion reads
   (`fragment_velocity`), so it encodes the values the vertex stage computed
-  ([D-180](../decisions.md)). Motion goes through a precomposed projection-times-view while
+  ([D-180](../decisions.md)). Subtract the two projected coordinates directly for
+  motion within M-1's limit. Multiplying a projected coordinate back by clip w
+  can leave a nonzero remainder even for identical positions.
+  Motion goes through a precomposed projection-times-view while
   raster positions apply view then projection, so the raster position and the motion differ
   by rounding far from the origin.
 -  **Source.** Diligent `TemporalAntiAliasing::GetJitteredProjMatrix` and AMD's FSR jitter
@@ -598,6 +601,7 @@ M-17a–c).
   (`fragment_velocity`).
 -  **Guard.** `motion_vectors_match_the_script` ,
   `a_still_scene_far_from_the_origin_writes_no_motion` ,
+  `oblique_wall_writes_exactly_zero_motion_through_a_jitter_cycle` ,
   `jitter_is_sub_pixel_and_never_in_the_motion`
   (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
 - **Status.** Rule.

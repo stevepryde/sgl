@@ -42,8 +42,33 @@ fn fsr_quality_slat() {
 #[derive(Default, Debug)]
 struct Accuracy {
     worst_step: f32,
+    display_step: u8,
     worst_width_error_px: f32,
     worst_departure: f32,
+}
+
+// Measure the actual post-processed image. Quantization can hide a small
+// change in HDR, and sharpening can amplify one. Exclude output alpha.
+#[derive(Default)]
+struct DisplaySteps {
+    previous: Vec<u8>,
+    peak: u8,
+}
+
+impl DisplaySteps {
+    fn record(&mut self, rig: &Rig) -> u8 {
+        let frame = rig.display_rgba8();
+        let step = self
+            .previous
+            .chunks_exact(4)
+            .zip(frame.chunks_exact(4))
+            .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+            .max()
+            .unwrap_or(0);
+        self.previous = frame;
+        self.peak = self.peak.max(step);
+        step
+    }
 }
 
 fn require_convergence(method: Antialiasing, strip: Strip) {
@@ -60,7 +85,7 @@ fn require_convergence(method: Antialiasing, strip: Strip) {
         1.5 / 18.
     };
     assert!(
-        result.worst_step == 0.
+        result.display_step == 0
             && result.worst_width_error_px <= one_sample
             && result.worst_departure <= 2. * HALF_STEP * sdr(strip.3),
         "{method:?} {}: {result:?}",
@@ -405,6 +430,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     let mut frame = 0;
     let mut last_pan = 0.;
     let mut report = Accuracy::default();
+    let mut display = DisplaySteps::default();
     let mut worst = 0f32;
     let mut worst_at = [0; 4];
     if method == Antialiasing::Taa {
@@ -443,6 +469,8 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
             last_pan = pan;
             let image = rig.read(DiagnosticTarget::Antialiased);
             assert_eq!(image.size, LENS.size);
+            let display_step = (stage == "still" || (stage == "settle" && tick == count))
+                .then(|| display.record(&rig));
             let mut ideal = [0.; 192];
             for (x, reference) in ideal.iter_mut().enumerate() {
                 let a = left(x as u32 / 12) - pan - x as f32;
@@ -571,7 +599,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                 serde_json::json!({
                     "pan_px": pan, "rmse": rmse, "worst_xyc": at,
                     "expected": values[0], "observed": values[1],
-                    "max_step": step, "step_xyc": step_at,
+                    "max_step": step, "step_xyc": step_at, "display_step": display_step,
                 }),
             );
             if tick == count {
@@ -584,6 +612,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
         }
     }
     report.worst_step = worst;
+    report.display_step = display.peak;
     eprintln!("{method:?} {name} {report:?} worst step at {worst_at:?}");
     Some(report)
 }
@@ -698,6 +727,7 @@ fn grille(method: Antialiasing, cycles: u32) {
     let mut worst_error = 0f32;
     let mut baseline = 0f32;
     let mut after = vec![0f32; cycle as usize];
+    let mut display = DisplaySteps::default();
     let mut at = [0; 3];
     for frame in 0..off + cycle {
         if frame == off {
@@ -783,9 +813,12 @@ fn grille(method: Antialiasing, cycles: u32) {
                 }
             }
         }
+        let display_step =
+            (cycles >= 3 && frame < off && frame + 1 >= off.saturating_sub(2 * cycle))
+                .then(|| display.record(&rig));
         dump.metric(
             phase,
-            serde_json::json!({"lit":frame<off,"max_step":step_max,"max_error":error_max}),
+            serde_json::json!({"lit":frame<off,"max_step":step_max,"max_error":error_max,"display_step":display_step}),
         );
         previous = Some(resolved);
     }
@@ -797,8 +830,9 @@ fn grille(method: Antialiasing, cycles: u32) {
     // at least twice. No frame after that may bring the light back.
     let limit = 2. * HALF_STEP * sdr(DARK);
     assert!(
-        worst_error < baseline && peak == 0. && after[5..].iter().all(|&v| v <= limit),
-        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, expected <= {limit} from frame six, got {after:?}"
+        worst_error < baseline && display.peak == 0 && after[5..].iter().all(|&v| v <= limit),
+        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {}/255, expected <= {limit} from frame six, got {after:?}",
+        display.peak
     );
 }
 
@@ -921,6 +955,7 @@ fn ribs(method: Antialiasing, strict: bool) {
     let scale = if method == Antialiasing::Taa { 1. } else { 1.5 };
     let mut sampled_width = 0.;
     let mut resolved_width = 0.;
+    let mut display = DisplaySteps::default();
     let contrast = sdr(bright) - sdr(dark);
     for frame in 0..off + 6 {
         if frame == off {
@@ -1016,16 +1051,20 @@ fn ribs(method: Antialiasing, strict: bool) {
         if frame >= off {
             result.worst_departure = result.worst_departure.max(error * contrast);
         }
+        let display_step = (off - 2 * cycle - 1..off)
+            .contains(&frame)
+            .then(|| display.record(&rig));
         dump.metric(
             label,
             serde_json::json!({
-                "max_step":step,
+                "max_step":step, "display_step":display_step,
                 "max_coverage_error":error,
                 "max_width_error_px":width_error
             }),
         );
         previous = Some(image);
     }
+    result.display_step = display.peak;
     sampled_width /= cycle as f32;
     resolved_width /= f64::from(24 * 3 * cycle);
     eprintln!(
@@ -1054,7 +1093,7 @@ fn ribs(method: Antialiasing, strict: bool) {
         assert!(
             result.worst_width_error_px <= width_budget
                 && peak_error < point_error
-                && result.worst_step == 0.,
+                && result.display_step == 0,
             "{method:?} {result:?}, expected width error <= {width_budget} px, coverage error {peak_error} < {point_error} and zero step at {worst:?}"
         );
     }

@@ -986,6 +986,18 @@ impl Rig {
         encoder
     }
 
+    /// View 0's final RGBA8 pixels after post-processing.
+    pub fn display_rgba8(&self) -> Vec<u8> {
+        let view = &self.views[0];
+        assert!(view.produces.is_none());
+        diagnostics::read(
+            &self.gpu.device,
+            &self.gpu.queue,
+            view.output.0.texture(),
+            4,
+        )
+    }
+
     /// `target` of view 0's last frame, decoded.
     pub fn read(&self, target: DiagnosticTarget) -> Image {
         self.read_view(0, target)
