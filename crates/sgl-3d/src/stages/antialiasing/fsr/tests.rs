@@ -227,7 +227,7 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only() {
         let masks = targets
             .temporal_masks()
             .cloned()
-            .map(|masks| masks.map(|mask| test_support::read(&device, &queue, mask.texture(), 1)));
+            .map(|masks| masks.map(|mask| test_support::mask_red(&device, &queue, mask.texture())));
         (masks, targets.held_temporal_masks().is_some())
     };
     let at = |x: u32, y: u32| (y * SIZE[0] + x) as usize;
@@ -806,7 +806,7 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
                 .temporal_masks()
                 .into_iter()
                 .flatten()
-                .map(|mask| test_support::read(&device, &queue, mask.texture(), 1))
+                .map(|mask| test_support::mask_red(&device, &queue, mask.texture()))
             {
                 assert!(texels.iter().all(|&v| v == 0), "{what}: a mask is marked");
             }

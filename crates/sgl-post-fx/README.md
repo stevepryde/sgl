@@ -67,6 +67,9 @@ licences, source revisions and the blue-noise table source from which
 - Native TAA integrates one jittered observation per pixel per frame.
   A complete 16-sample estimate remains visible while the next period
   accumulates. Fractional motion uses a bounded, reprojected estimate.
+  The bound applies only to inherited colour. An individual sample
+  switching sides of a silhouette can contribute without discarding the
+  rest of a pixel's coverage.
   [The derivation](PROVENANCE.md#native-taa) explains the sampling,
   visibility tests and response to changes.
 - Both effects read colour at most 65504, binary16's largest finite value,
@@ -204,6 +207,10 @@ to convert the motion texture's XY units to NDC.
 
 Supply zero, one or two `responsive_masks` at the render size. Their red
 channels give fractional coverage where ordinary motion is unreliable.
+With two masks the first can also supply green. Set it to one where a
+layer without its own velocity contributes to the pixel. TAA then keeps
+that layer from moving with the opaque background. When unused, leave
+green zero or bind a single-channel texture.
 Use `background_changed` for an edit to the sky and `rigid_object_motion`
 only for changes with neither motion nor a footprint. The latter
 invalidates the whole image. Reserve `reset_accumulation` for a cut.

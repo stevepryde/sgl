@@ -77,6 +77,8 @@ per camera image (targets, stages, and screen-space histories), and
    on native and WebGPU. Native TAA integrates a 16-sample period in
    bounded HDR. Repeating identical observations on the same surface
    gives a steady image. Changing the sky refreshes the background.
+   TAA integrates ordinary alpha layers and marks both their old
+   and new coverage on movement. Animated material shaders and refraction keep per-frame masks.
    Both methods use unjittered motion. Identical clip positions give zero
    motion even on sloped surfaces. Both mark the space vacated by hidden and removed meshes
    and invalidate old colour on base RGB, emission and unlit mode edits.

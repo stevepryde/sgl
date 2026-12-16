@@ -45,6 +45,20 @@ pub(crate) fn read(
     }
     pixels
 }
+/// Read the unorm8 channel shared by both temporal effects. Native
+/// TAA also reads a separate coverage signal in the reactive map.
+pub(crate) fn mask_red(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Vec<u8> {
+    let bytes = texture.format().block_copy_size(None).unwrap();
+    read(device, queue, texture, bytes)
+        .into_iter()
+        .step_by(bytes as usize)
+        .collect()
+}
+
 /// The texels of `source`, `size` texels of a float format that a pass may
 /// sample but nothing can copy from, as a compute pass loads them: linear
 /// f32, rows from the top.

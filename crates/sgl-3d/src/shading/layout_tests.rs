@@ -44,7 +44,7 @@ const SOURCE_DEFERRED_GI: &str = "reflection_source_deferred_gi";
 
 /// Every program the crate composes, by its root module's name.
 fn programs() -> Vec<(&'static str, String)> {
-    let roots: [&'static super::Module; 44] = [
+    let roots = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
         &crate::stages::opaque::backdrop::BACKDROP,
@@ -56,6 +56,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::effects::GLOW,
         &crate::stages::transparent::mist::MIST,
         &crate::stages::transparent::sprites::SPRITES,
+        &crate::stages::transparent::footprints::FOOTPRINTS,
         &crate::stages::fog::VOLUMETRIC_FOG,
         &crate::stages::transparent::heat::HEAT,
         &crate::stages::transparent::transmission::COPY,
@@ -258,7 +259,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
     use crate::stages::reflections::{probe_culling, source, velvet, world};
     use crate::stages::shadows::{contact, local, traced, traced::denoise};
     use crate::stages::sky;
-    use crate::stages::transparent::{effects, heat, mist, sprites, transmission};
+    use crate::stages::transparent::{effects, footprints, heat, mist, sprites, transmission};
     use crate::stages::{deform, exposure, fog, mip_chains, motion_blur, probe_prefilter};
     use crate::view::post_fx;
     let geometry = vec![
@@ -358,6 +359,17 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 mist::MIST_VS_ENTRY,
                 mist::MIST_FS_ENTRY,
                 mist::MIST_MASKED_FS_ENTRY,
+            ],
+        ),
+        (
+            footprints::FOOTPRINTS.name,
+            vec![
+                "footprint_vs",
+                "footprint_fs",
+                "departed_vs",
+                "departed_fs",
+                "moving_alpha_vs",
+                "moving_alpha_fs",
             ],
         ),
         (

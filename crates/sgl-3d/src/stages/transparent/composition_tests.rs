@@ -190,7 +190,7 @@ fn exposed_masks(
         return [vec![0.; texels], vec![0.; texels]];
     };
     masks.each_ref().map(|mask| {
-        test_support::read(device, queue, mask.texture(), 1)
+        test_support::mask_red(device, queue, mask.texture())
             .into_iter()
             .map(|byte| f32::from(byte) / 255.)
             .collect()
@@ -475,8 +475,8 @@ fn removing_the_last_moving_material_renders_on() {
 // reads (0, 0.6) over the floor and over a blended square of alpha 0.4
 // (0.4, 0.4 + 0.6 (1 - 0.4) = 0.76), above both; the square beside it
 // (0.4, 0.4); heat behind an opaque square, heat of weight 0 and the floor
-// beside both (0, 0). Under TAA too, which reads the same masks (#795):
-// heat is what marks them there, under the condition every draw follows.
+// beside both (0, 0). Under TAA the steady square has no motion of its
+// own, so the heat contributes its full 0.6 in both places.
 //
 // The camera at the origin looks down -Z with cot(0.5) = 1.830, so at 3 m
 // a metre spans 19.5 of the 64 texels: the heat of weight 0.6, corners
@@ -535,14 +535,19 @@ fn heat_distortion_marks_the_composition_mask_under(
     scene
         .update_heat_distortion(&queue, &[marked, unweighted].concat())
         .unwrap();
+    let (over, beside) = if antialiasing == settings::Antialiasing::Taa {
+        ([0., 0.6], [0., 0.])
+    } else {
+        ([0.4, 0.76], [0.4, 0.4])
+    };
     let masks = masks(&device, &queue, (&mut renderer, &settings), &mut scene, 1.);
     assert_masks(
         &masks,
         &[
             ((14, 30), [0., 0.6], "heat over the floor"),
             ((40, 14), [0., 0.6], "heat over the floor"),
-            ((29, 29), [0.4, 0.76], "heat over a blended square"),
-            ((34, 34), [0.4, 0.4], "a blended square beside the heat"),
+            ((29, 29), over, "heat over a blended square"),
+            ((34, 34), beside, "a blended square beside the heat"),
             ((22, 22), [0., 0.], "heat an opaque square hides"),
             ((48, 48), [0., 0.], "heat of weight 0"),
             ((4, 32), [0., 0.], "the floor beside the heat"),
@@ -966,29 +971,22 @@ fn overlapping_reactive_writers_stay_within_amds_cap() {
     };
     let mut scene = Scene::new(&device, &queue);
     test_support::add_static(&device, &queue, &mut scene, square(-6., 8.));
+    // Timed materials always write their shares, even without motion.
+    let shader = add_shader(&mut scene, TIMED_SHADER);
+    let mut layer = |z, half, alpha, x, y| {
+        shaded(
+            (&device, &queue),
+            &mut scene,
+            (pane(z, half, alpha), Vec3::new(x, y, 0.)),
+            shader,
+            [0.; 4],
+        );
+    };
     for (x, y, alpha) in [(-0.6, 0.4, 0.9), (0.6, 0.4, 0.5)] {
-        place(
-            &device,
-            &queue,
-            &mut scene,
-            pane(-2., 0.2, alpha),
-            Vec3::new(x, y, 0.),
-        );
-        place(
-            &device,
-            &queue,
-            &mut scene,
-            pane(-2.5, 0.25, alpha),
-            Vec3::new(1.25 * x, 1.25 * y, 0.),
-        );
+        layer(-2., 0.2, alpha, x, y);
+        layer(-2.5, 0.25, alpha, 1.25 * x, 1.25 * y);
     }
-    place(
-        &device,
-        &queue,
-        &mut scene,
-        pane(-2., 0.2, 0.9),
-        Vec3::new(0., -0.5, 0.),
-    );
+    layer(-2., 0.2, 0.9, 0., -0.5);
     let glow = [
         (-0.3, -1.2),
         (0.3, -1.2),
@@ -1035,8 +1033,8 @@ fn overlapping_reactive_writers_stay_within_amds_cap() {
 // Geometry as in `overlapping_reactive_writers_stay_within_amds_cap`:
 // - Left (-0.6, 0.4): a single receiver at z=-2 (alpha 0.4) -> owns surface,
 //   reads (0.0, 0.0) at (14, 20).
-// - Right (0.6, 0.4): a plain non-receiver blended square at z=-2 (alpha 0.4)
-//   -> writes no motion, reads (0.4, 0.4) at (50, 20).
+// - Right (0.6, 0.4): a non-receiver with a timed shader at z=-2 (alpha
+//   0.4) writes no motion and reads (0.4, 0.4) at (50, 20).
 // - Bottom (0.0, -0.5): a nearest receiver at z=-2 (alpha 0.4) in front of a
 //   second receiver at z=-2.5 (alpha 0.4, scaled 1.25x to cover the same
 //   texels): the nearest owns the surface and contributes (0, 0), while the
@@ -1069,12 +1067,13 @@ fn a_surface_owning_receiver_leaves_masks_clear_while_receivers_behind_it_mark_t
         make_pane(-2., 0.2, true),
         Vec3::new(-0.6, 0.4, 0.),
     );
-    place(
-        &device,
-        &queue,
+    let shader = add_shader(&mut scene, TIMED_SHADER);
+    shaded(
+        (&device, &queue),
         &mut scene,
-        make_pane(-2., 0.2, false),
-        Vec3::new(0.6, 0.4, 0.),
+        (make_pane(-2., 0.2, false), Vec3::new(0.6, 0.4, 0.)),
+        shader,
+        [0.; 4],
     );
     place(
         &device,
@@ -1095,7 +1094,7 @@ fn a_surface_owning_receiver_leaves_masks_clear_while_receivers_behind_it_mark_t
         &masks,
         &[
             ((14, 20), [0., 0.], "a surface-owning receiver of alpha 0.4"),
-            ((50, 20), [0.4, 0.4], "a plain blended square of alpha 0.4"),
+            ((50, 20), [0.4, 0.4], "a timed blended square of alpha 0.4"),
             (
                 (32, 46),
                 [0.4, 0.4],

@@ -94,19 +94,26 @@ An error in one stage can cancel an error in another.
 
 ### Temporal accuracy
 
-Run `SGL_REQUIRE_GPU=1 cargo test -p sgl-3d-tests --test scenario_temporal_accuracy -- --include-ignored --test-threads=1 --nocapture`
-for the full acceptance check. The ignored convergence and light-change
-cases reproduce open #1138. They require zero change in each resolved RGB channel over
-two complete jitter cycles, apparent strip width within one sample of
-its geometric width, and a uniform wall after removal to half precision.
-The regular suite alone does **not** establish convergence.
+Run the GPU regressions for native TAA without a game or its assets.
+
+```sh
+SGL_REQUIRE_GPU=1 cargo test --locked -p sgl-post-fx-tests --test execute -- temporal_aa:: --test-threads=1
+SGL_REQUIRE_GPU=1 cargo test --locked -p sgl-3d --lib -- stages::transparent::footprints_tests:: --test-threads=1
+SGL_REQUIRE_GPU=1 cargo test --locked -p sgl-3d-tests --test scenario_temporal_accuracy -- taa_ --test-threads=1
+```
+
+The effect tests supply textures directly. Check individual sites,
+including a half-float change on a high-contrast edge, adjacent depth
+layers, a silhouette crossing one sampling site, motion stopping between
+pixels and genuine lighting changes. Inspect a moving alpha layer's masks
+before dilation. The scenario tests then exercise projection through
+display encoding. The ignored FSR3 convergence cases reproduce #1138.
 
 The script draws unlit wires and slats at sixteen subpixel offsets,
 pans a quarter pixel per frame, reverses, then hides the strips.
 Every tick checks each sample's colour and reverse depth, and after
 the first frame, its motion. Check the reset resolve separately against
-point sampling (TAA) or a Gaussian integral (FSR3 Quality), and the TAA
-wall's confidence against effective sample count. Later frames measure
+point sampling (TAA) or a Gaussian integral (FSR3 Quality). Later frames measure
 each channel against exact area in the bounded blend space. The regular
 tests require less error than centre sampling in every settled scanline,
 bound the largest step, and distinguish a moving centroid from frozen
@@ -120,13 +127,20 @@ have four values per render pixel (192×12 or 128×8 at Quality). Resolved
 colour has four per display pixel (192×12). The ideal is one 192-value
 row repeated vertically, in the grey fixture's `c / (1 + c)` space.
 
-For TAA, `phase-mean.f32` and `phase-NN-ema.f32` give two independent
-controls over those same 192 columns. Both integrate the Blackman-Harris
-sample footprints directly from geometry. One weights the 16 phases
-equally. The other solves the periodic steady state of an exponential
-blend at resting confidence with no clipping or rejection. A nonzero
-step there measures variation intrinsic to that blend. Compare the
-actual resolve against both controls and the geometric ideal separately.
+On the lit panel, verify the point samples against projected paint
+boundaries, require zero motion, and integrate pre-AA radiance separately
+in double precision. Compare every displayed RGB channel on consecutive
+frames, including the transition between periods. After the first period,
+require zero change under fixed illumination and at most one display code
+as direct light varies by 1/512. The layered transparency case checks
+source-over colour, integrated area and departures for rigid and deformed
+geometry. A separate quarter-pixel strand stays put while a wall behind
+it moves. Verify its area at every tick, including the edit and each
+recovery sample. The strand then moves on a phase missing both its old
+and new positions, including a quarter-pixel departure. A striped wall
+puts the strand's colour inside the clipping box during a fractional
+pan. Check the wall for any transferred colour. A frozen frame or a
+missing stroke fails these checks.
 
 The diagonal case uses a 24×12 view of a three-quarter-pixel opening.
 Its input oracle intersects each jittered point with the two sloping

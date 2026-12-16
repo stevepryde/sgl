@@ -1223,6 +1223,70 @@ fn noisy_illumination_retains_the_energy_of_each_period() {
     }
 }
 
+// A stationary stroke ends halfway through a pixel. A one-ULP variation
+// of its dark backing cannot expose a whole bright or dark sample. The
+// flat-field test below never mixes two surfaces. The noisy stripe test
+// uses much lower contrast, where loss of support is harder to detect.
+#[test]
+fn a_one_ulp_light_change_keeps_a_half_covered_stroke() {
+    let Some((d, q)) = device() else { return };
+    let mut r = Resolve::new(&d, &q, ODD, true);
+    let dark = 1. / 16.;
+    let bright = 0.75;
+    // The adjacent binary16 value below 2^-4 is 2^-15 lower.
+    let dimmed = dark - 1. / 32768.;
+    let mut first = Vec::new();
+    for t in 0..=64 {
+        let [dx, _] = sample_offset(&mut r, t);
+        let out = r.tick(t, |x, y| {
+            let background = if t > 16 && (t + y) % 3 == 0 {
+                dimmed
+            } else {
+                dark
+            };
+            let v = if (x % 4) as f32 + dx < 1. {
+                bright
+            } else {
+                background
+            };
+            [v * 0.25, v * 0.75, v]
+        });
+        if t < 16 {
+            continue;
+        }
+        if t == 16 {
+            first.clone_from(&out);
+        }
+        for (i, rgb) in out.iter().enumerate() {
+            let (x, y) = (i as u32 % ODD[0], i as u32 / ODD[0]);
+            // Invert the area integral of the two bounded endpoints.
+            let area = match x % 4 {
+                0 => 1.,
+                1 => 0.5,
+                _ => 0.,
+            };
+            let expected = area * bright / (1. + bright) + (1. - area) * dark / (1. + dark);
+            for (channel, tint) in [0.25, 0.75, 1.].into_iter().enumerate() {
+                let observed = rgb[channel] / (1. + rgb[2]);
+                let ideal = expected * tint;
+                // At most one half rounding of the partial mean and one
+                // of its mass at each site, plus the input perturbation.
+                let error = ideal * 16. / 1024. + (dark - dimmed) * tint;
+                assert!(
+                    (observed - ideal).abs() <= error,
+                    "tick {t} ({x},{y}) channel {channel}: bounded {observed}, expected {ideal} ±{error}, RGB {rgb:?}"
+                );
+            }
+            if t < 32 {
+                assert_eq!(
+                    *rgb, first[i],
+                    "discarded complete coverage at tick {t} ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
 // One binary16 step in a previously uniform field cannot invalidate
 // the period, including when the perturbation changes sign every frame.
 #[test]
@@ -1301,6 +1365,309 @@ fn staggered_depth_layers_contribute_even_without_an_adjacent_common_surface() {
                     assert_eq!(v, *full.get_or_insert(v));
                 }
             }
+        }
+    }
+}
+
+// The paint under test is on a flat panel. Jitter can put shallow trim
+// under its left neighbour or a recess under its right. Neither is the
+// foreground of the other. The single-depth wire and departure cases
+// never replace one neighbour with an unrelated layer on the other side.
+#[test]
+fn a_recess_and_a_raised_edge_do_not_erase_paint_between_them() {
+    let Some((d, q)) = device() else { return };
+    for reversed in [false, true] {
+        let mut r = Resolve::new(&d, &q, SIZE, reversed);
+        let mut encoder = d.create_command_encoder(&Default::default());
+        let [trim, recess] = [(30, 1.), (32, 3.)].map(|(column, z)| {
+            let depths = grid(SIZE, |x, _| at(r.camera, if x == column { z } else { 2. }));
+            depth_values(&d, &q, &mut encoder, &depths)
+        });
+        q.submit([encoder.finish()]);
+        let panel = r.depth.clone();
+        let mut hits = [0u32; 3];
+        let mut settled = Vec::new();
+        for t in 0..=48 {
+            let [dx, _] = sample_offset(&mut r, t);
+            let covered = [dx < -0.125, dx < 0., dx > 0.25];
+            r.previous_depth = r.depth.clone();
+            r.depth = if covered[0] {
+                trim.clone()
+            } else if covered[2] {
+                recess.clone()
+            } else {
+                panel.clone()
+            };
+            let image = r.tick(t, |x, _| {
+                let green = match x {
+                    30..=32 if covered[(x - 30) as usize] => 1.,
+                    _ => 0.,
+                };
+                [3., green, 0.]
+            });
+            if t == 0 {
+                continue;
+            }
+            if t <= 16 {
+                for (n, hit) in hits.iter_mut().zip(covered) {
+                    *n += u32::from(hit);
+                }
+            }
+            // With constant peak radiance the green channel is area.
+            // The full widths are known without reading any jitter.
+            let n = t.min(16) as f32;
+            let area = if t >= 16 {
+                [0.375, 0.5, 0.25]
+            } else {
+                hits.map(|k| k as f32 / n)
+            };
+            for (i, rgb) in image.iter().enumerate() {
+                let x = i % SIZE[0] as usize;
+                let expected = if (30..=32).contains(&x) {
+                    area[x - 30]
+                } else {
+                    0.
+                };
+                // Sum of the k/n weighted binary16 half steps up to n.
+                assert!(
+                    (rgb[1] - expected).abs() <= (n + 1.) / 4096.,
+                    "reversed={reversed}, tick {t}, pixel {i}: green {} expected {expected}",
+                    rgb[1]
+                );
+                if t > 16 {
+                    assert_eq!(rgb, &settled[i], "tick {t}, pixel {i}");
+                }
+            }
+            if t == 16 {
+                settled = image;
+            }
+        }
+    }
+}
+
+// The Fourier stop test never has a final reconstruction footprint
+// lying entirely to one side of the mean. Here each fourth pixel is
+// half painted. Its last dark site cannot veto the other fifteen.
+#[test]
+fn the_last_site_after_motion_cannot_discard_the_new_integral() {
+    let Some((d, q)) = device() else { return };
+    let mut r = Resolve::new(&d, &q, ODD, true);
+    let stripe = |x: u32, dx: f32| match x % 4 {
+        1 => {
+            if dx > 0. {
+                1.
+            } else {
+                0.
+            }
+        }
+        0 => 0.125,
+        _ => 0.0625,
+    };
+    let mut first = Vec::new();
+    for t in 0..=49 {
+        let [dx, _] = sample_offset(&mut r, t);
+        let step = if t == 1 { 0.25 } else { 0. };
+        r.velocity(|_, _| [2. * step / ODD[0] as f32, 0., 0., 1.]);
+        let out = r.tick(t, |x, _| {
+            [3., stripe(x, if t == 0 { 0.25 } else { dx }), 0.]
+        });
+        if t < 17 {
+            continue;
+        }
+        if t == 17 {
+            first.clone_from(&out);
+        }
+        for (i, c) in out.iter().enumerate() {
+            let x = i as u32 % ODD[0];
+            let expected = (stripe(x, -0.25) + stripe(x, 0.25)) * 0.5;
+            assert!(
+                (c[1] - expected).abs() <= 17. / 4096.,
+                "tick {t} pixel {i}: green {}, area {expected}",
+                c[1]
+            );
+            assert_eq!(*c, first[i], "tick {t} pixel {i}");
+        }
+    }
+}
+
+// A narrow dark groove beside a half-lit stripe moves one stratum into
+// the pixel. One site seeing the groove is not a change of illumination
+// over the whole pixel. A subsequent blackout or flash, however, is.
+#[test]
+fn a_new_extreme_at_one_site_changes_only_its_share_of_the_pixel() {
+    let Some((d, q)) = device() else { return };
+    let mut r = Resolve::new(&d, &q, ODD, true);
+    let bounded = |x: f64| x / (1. + x);
+    // The corner must not count its own clamped reads as neighbours.
+    let ink = |x, y| x % 4 == 2 || (x == 0 && y == 0);
+    for t in 0..=80 {
+        let [dx, _] = sample_offset(&mut r, t);
+        let replaced = |y| if y < 4 { 0. } else { 8. };
+        let out = r.tick(t, |x, y| {
+            let c = if t >= 49 {
+                replaced(y)
+            } else if !ink(x, y) {
+                0.125
+            } else if dx >= 0. {
+                0.5
+            } else if t > 16 && dx < -7. / 16. {
+                1. / 512.
+            } else {
+                0.0625
+            };
+            [c; 3]
+        });
+        if t < 16 {
+            continue;
+        }
+        for (i, rgb) in out.iter().enumerate() {
+            let (x, y) = (i as u32 % ODD[0], i as u32 / ODD[0]);
+            if t >= 49 {
+                assert_eq!(*rgb, [replaced(y); 3], "tick {t}, pixel {i}");
+                continue;
+            }
+            let groove = if t >= 32 { 1. } else { 0. };
+            let expected = if ink(x, y) {
+                (8. * bounded(0.5) + (8. - groove) * bounded(0.0625) + groove * bounded(1. / 512.))
+                    / 16.
+            } else {
+                bounded(0.125)
+            };
+            for &c in rgb {
+                let observed = bounded(f64::from(c));
+                assert!(
+                    (observed - expected).abs() <= expected * 16. / 1024.,
+                    "tick {t}, pixel {i}: bounded {observed}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+// One silhouette enters a formerly background-only pixel while the
+// opposite one uncovers the backdrop through a textured surface. The previous period
+// saw a single surface at both centres. Only one of the 16 sites changes
+// sides, even though this phase alone is entirely different.
+#[test]
+fn creeping_silhouettes_change_one_site_instead_of_a_whole_pixel() {
+    let Some((d, q)) = device() else { return };
+    for (reversed, wall) in [(true, false), (true, true), (false, true)] {
+        let mut r = Resolve::new(&d, &q, SIZE, reversed);
+        let back = if wall {
+            at(r.camera, 2.05)
+        } else {
+            r.camera.f_far_plane_depth
+        };
+        let mut encoder = d.create_command_encoder(&Default::default());
+        let layers = [17..49, 16..48].map(|span| {
+            let z = grid(SIZE, |x, _| {
+                if span.contains(&x) {
+                    at(r.camera, 2.)
+                } else {
+                    back
+                }
+            });
+            depth_values(&d, &q, &mut encoder, &z)
+        });
+        q.submit([encoder.finish()]);
+        let background = 0.125;
+        let dim = 1. / 64.;
+        let lit = 1. / 32.;
+        let bounded = |x: f32| f64::from(x) / (1. + f64::from(x));
+        for t in 0..=64 {
+            let [dx, _] = sample_offset(&mut r, t);
+            // Edges are just beyond the rightmost stratum centre. A step
+            // of 1/1024 pixel crosses it and no other.
+            let shift = if t >= 17 { 1. / 1024. } else { 0. };
+            let left = 16. + 15. / 32. + 1. / 2048.;
+            let hit = |x: u32| (left..left + 32.).contains(&(x as f32 + dx + shift));
+            r.previous_depth = r.depth.clone();
+            r.depth = layers[usize::from(hit(16))].clone();
+            r.velocity(|x, _| {
+                if hit(x) {
+                    [
+                        if t == 17 {
+                            -2. / (1024. * SIZE[0] as f32)
+                        } else {
+                            0.
+                        },
+                        0.,
+                        0.,
+                        1.,
+                    ]
+                } else {
+                    [0., 0., 0., f32::from(wall)]
+                }
+            });
+            let out = r.tick(t, |x, _| {
+                [if !hit(x) {
+                    background
+                } else if dx + shift < 0. {
+                    dim
+                } else {
+                    lit
+                }; 3]
+            });
+            if t < 16 {
+                continue;
+            }
+            let paint = (bounded(lit) + bounded(dim)) * 0.5;
+            let delta = if t >= 32 {
+                (bounded(background) - bounded(lit)) / 16.
+            } else {
+                0.
+            };
+            for (i, c) in out.iter().enumerate() {
+                let expected = match i as u32 % SIZE[0] {
+                    16 => bounded(background) - delta,
+                    48 => paint + delta,
+                    17..48 => paint,
+                    _ => bounded(background),
+                };
+                for &v in c {
+                    assert!(
+                        (bounded(v) - expected).abs() <= expected * 16. / 1024.,
+                        "reversed {reversed} wall {wall} tick {t} pixel {i}: bounded {}, expected {expected}",
+                        bounded(v)
+                    );
+                }
+            }
+        }
+    }
+}
+
+// A painted edge moves half a pixel left and stops, covering the right
+// quarter of column 8. At the stop the centre tap and the two taps used
+// to undo horizontal jitter are dark, but the right neighbour stays lit.
+// A one-sided bound would erase the edge for this frame only.
+#[test]
+fn stopping_at_quarter_coverage_keeps_the_lit_neighbour() {
+    let Some((d, q)) = device() else { return };
+    let mut r = Resolve::new(&d, &q, ODD, true);
+    for t in 0..=33 {
+        let [mut dx, _] = sample_offset(&mut r, t);
+        if t <= 1 {
+            dx = if t == 0 { 0. } else { -0.25 };
+            r.camera.f2_jitter = [-2. * dx / ODD[0] as f32, 0.];
+        }
+        let step = if t == 1 { -0.5 } else { 0. };
+        r.velocity(|_, _| [2. * step / ODD[0] as f32, 0., 0., 1.]);
+        let boundary = if t == 0 { 8.75 } else { 8.25 };
+        let out = r.tick(t, |x, _| [3., f32::from(x as f32 + dx >= boundary), 0.]);
+        for (i, c) in out.iter().enumerate() {
+            let x = i as u32 % ODD[0];
+            let want = match (x, t) {
+                (8, 1) => 0.375,             // halfway between the old half-step and a quarter
+                (8, 2) => 0.375 * 15. / 16., // one new dark site
+                (8, 3..=16) => continue,
+                (8, 17..) => 0.25,
+                _ => f32::from(x >= 9),
+            };
+            assert!(
+                (c[1] - want).abs() <= 17. / 4096.,
+                "tick {t} pixel {i}: green {} expected {want}",
+                c[1]
+            );
         }
     }
 }

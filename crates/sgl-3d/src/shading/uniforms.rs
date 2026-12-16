@@ -3,6 +3,7 @@
 
 /// `View::flags`: a static specular probe capture face.
 pub(crate) const VIEW_PROBE_CAPTURE: u32 = 1;
+pub(crate) const VIEW_TAA: u32 = 2;
 /// `DirectionalLight::flags`: the light has the frame's shadow cascades.
 pub(crate) const DIRECTIONAL_LIGHT_SHADOW: u32 = 1;
 /// `Frame::flags`: the frame has a fog volume to sample (its volumetric fog

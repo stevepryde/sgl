@@ -424,7 +424,9 @@ material override edit on a live opaque/masked instance) leaves its stand
 footprint (`scene::footprints`, the history register's M-23, [D-157](../decisions.md)):
 its `InstanceId`, retired when a frame begun after the edit is finished.
 Base RGB, emission and unlit mode edits also invalidate the submitted
-bounds of the meshes using that material (D-218). They share the same
+bounds of the meshes using that material (D-218). For ordinary
+alpha layers native TAA tracks both placements on edits and reads
+the previous vertices on continuous moves (M-11, M-23). They share the same
 budget as departures. Hiding, removal and emptying a model keep only the vacated meshes'
 bounds, poses and groups for the same frame window (D-217), with their
 own 1024-draw budget and one full-view mark on overflow. Geometry is freed
