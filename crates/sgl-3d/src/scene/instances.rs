@@ -332,6 +332,11 @@ impl Instances {
             .filter(|(_, i)| i.coverage.edited)
             .flat_map(|(_, i)| i.departures(None))
             .filter(|mark| mark.plain_alpha)
+            .chain(
+                self.rendered_instances()
+                    .filter(|(_, i)| !i.coverage.edited)
+                    .flat_map(|(_, i)| i.alpha_arrivals()),
+            )
     }
 
     /// Rigid or deformed vertices can leave pixels with no new fragment.

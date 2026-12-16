@@ -122,6 +122,25 @@ impl Instance {
             .map(|m| (m.mesh, m.bounds))
     }
 
+    /// Meshes newly eligible for accumulation after a material edit.
+    /// The old snapshot omits non-integrated layers. Ordinary edits
+    /// already mark both placements and need no extra arrival.
+    pub(super) fn alpha_arrivals(&self) -> impl Iterator<Item = Departure> {
+        let history = &self.coverage;
+        let (previous, current) = history.meshes.split_at(history.finished);
+        current
+            .iter()
+            .filter(|m| {
+                m.plain_alpha && previous.binary_search_by_key(&m.mesh, |p| p.mesh).is_err()
+            })
+            .map(|m| Departure {
+                bounds: m.bounds,
+                group: m.group,
+                pose: self.state.pose,
+                plain_alpha: true,
+            })
+    }
+
     pub(super) fn prepare_coverage(
         &mut self,
         model: &super::models::Model,
@@ -400,14 +419,15 @@ impl Scene {
     /// Entering or leaving continuous alpha accumulation changes only
     /// TAA's coverage tracking. Leave opaque siblings' history alone.
     pub(super) fn refresh_alpha(&mut self, model: ModelId) {
-        let count = self.drawn_model(model).meshes.len();
         for id in self.instances.showing(model) {
             let instance = self
                 .instances
                 .slots
                 .get_mut(id)
                 .expect("a visible instance");
-            instance.coverage.changed(count);
+            // The mesh list is unchanged and has space for two full
+            // snapshots. The edit already queued the old layer's bounds.
+            instance.coverage.dirty = true;
             self.instances.activate(id);
         }
     }

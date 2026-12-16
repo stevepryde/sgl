@@ -23,5 +23,8 @@ fn temporal_alpha_change(now:vec3f, prior:vec3f, size:vec2f)->f32 {
  if min(now.z,prior.z)<=0. { return 1.; }
  let displacement=abs(now.xy/now.z-prior.xy/prior.z)*(.5*size);
  let overlap=max(vec2f(0.),vec2f(1.)-displacement);
- return 1.-overlap.x*overlap.y;
+ // One unorm8 code corresponds to a sampling stratum of motion per
+ // period. Apply this precision limit before combining separate draws.
+ let change=1.-overlap.x*overlap.y;
+ return select(change,0.,change<=1./255.);
 }

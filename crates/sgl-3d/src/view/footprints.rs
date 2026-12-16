@@ -149,7 +149,9 @@ impl FootprintList {
                 let after = stable * instance.state.pose;
                 for (index, prior) in instance.previous_alpha() {
                     let mesh = &model.meshes[index];
-                    if !scene.drawn_material(mesh.material).enabled(Some(mask))
+                    let material = scene.drawn_material(mesh.material);
+                    if !material.values.plain_alpha()
+                        || !material.enabled(Some(mask))
                         || !(clip_intersects(prior, before)
                             || instance
                                 .mesh_bounds(model, index)

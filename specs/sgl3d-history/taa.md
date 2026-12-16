@@ -80,7 +80,11 @@ supplies the [frame and surface inputs](frame-and-motion.md). FSR3 has a
   establish that the whole pixel changed illumination.
 * Keep track of whether a plain alpha layer contributed to a pixel's
   history. Its colour cannot move to another pixel with the opaque
-  surface behind it. An optional second channel of the reactive mask
+  surface behind it. Check the support of fractional reprojection
+  before sampling. If it includes a foreground layer, reuse only
+  history from the same pixel. If a marked aligned sample sees a
+  uniform replacement, begin the new integral without inherited colour.
+  With two masks, an optional second channel of the reactive mask
   supplies this information (M-11). It does not increase reactivity.
   Motion within one sampling stratum over the whole period preserves
   the sample track, subject to the precision of the motion input.

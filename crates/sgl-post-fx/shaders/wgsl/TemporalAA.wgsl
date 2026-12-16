@@ -379,6 +379,18 @@ fn update(f:Footprint, p:vec2i, limit:vec2i, rgb:vec3f, old:vec4f, pixel:vec2i, 
         vec4f(next.rgb,select(next.a,-next.a,across_edge || (inherited && !publish))),vec4u((events & ~bit) | select(0u,bit,edge),select(info.y,range,publish),range,tag));
 }
 
+// Filtering RGB before inspecting the centre tag loses the provenance
+// of the other samples. Gather the tags across the cubic support first.
+// Tags without a layer occupy 0..31 and survive a binary16 store exactly.
+fn layer_in_filter(p: vec2i, delta: vec2f, size: vec2f) -> bool {
+    let uv = (vec2f(p) + floor(delta) + 1.) / size;
+    let a = textureGather(3,history,history_clamp,uv,vec2i(-1,-1));
+    let b = textureGather(3,history,history_clamp,uv,vec2i( 1,-1));
+    let c = textureGather(3,history,history_clamp,uv,vec2i(-1, 1));
+    let d = textureGather(3,history,history_clamp,uv,vec2i( 1, 1));
+    return max4(max(max(a,b),max(c,d))) >= f32(ALPHA_LAYER);
+}
+
 fn reproject(q:vec2i,delta:vec2f,limit:vec2i)->vec3f {
     let t=fract(delta);
     let o=1.-t;
@@ -433,10 +445,28 @@ fn resolve_sample(vertex: FullScreenTriangleVSOutput, layer: bool) -> Estimate {
         response=coverage(p,limit);
     }
     let taps = support(p, limit, rgb);
-    if all(taps.lo==taps.hi) {return resampled(rgb);}
+    if all(taps.lo==taps.hi) {
+        // On a marked, aligned track a uniform footprint leaves no
+        // reusable colour. Do not carry it as an estimate into the
+        // next period when a thin arrival first becomes visible.
+        if aligned {return restart(rgb);}
+        return resampled(rgb);
+    }
     let current = reconstruct(rgb, taps.x, taps.y, taps.xy);
     if response >= 1. {return resampled(current);}
-    let h = clamp(reproject(q,offset,limit),taps.lo,taps.hi);
+    var previous: vec3f;
+#if MASKS > 1
+    if !aligned && (layer || layer_in_filter(q,offset,size)) {
+        // The underlying velocity belongs to another layer. On a
+        // subpixel shift keep only the local sample, never its neighbours.
+        if any(p!=q) { return resampled(current); }
+        previous = textureLoad(history,p,0).rgb;
+    } else
+#endif
+    {
+        previous = reproject(q,offset,limit);
+    }
+    let h = clamp(previous,taps.lo,taps.hi);
     let overlap_area = (1.-abs(offset.x))*(1.-abs(offset.y));
     let current_share = max(2./(1.+f32(PERIOD)),1.-overlap_area);
     let share = mix(current_share,1.,response);

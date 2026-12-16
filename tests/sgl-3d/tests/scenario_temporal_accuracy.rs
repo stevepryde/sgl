@@ -1534,13 +1534,16 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
     let strand = Shape::card(Vec2::new(0.25, 18.) * px, 0., 0.).blended(0.75);
     let at = |x: f32| Pose::at(Vec3::new((x - 32.) * px, 0., -4.));
     let (layer, _) = rig.add_editable(&strand, at(6.125), 0);
-    for t in 0..=100 {
+    for t in 0..=121 {
         match t {
             33 => rig.place(
                 wall,
                 Pose::at(Vec3::new(4. * lens.pixel_metres(5.), 0., -5.)),
             ),
             65 => rig.place(layer, at(22.125)),
+            // Even a quarter-pixel shift can vacate a complete pixel.
+            // Both ends again fall between the current sampling sites.
+            97 => rig.place(layer, at(21.875)),
             _ => {}
         }
         rig.render(t);
@@ -1548,13 +1551,25 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
         let raw = rig.read(DiagnosticTarget::Composite);
         let output = rig.read(DiagnosticTarget::Antialiased);
         let motion = rig.read(DiagnosticTarget::Motion);
-        let column = if t < 65 { 6 } else { 22 };
+        let column = match t {
+            97.. => 21,
+            65.. => 22,
+            _ => 6,
+        };
         let reset = match t {
+            97.. => 97,
             65.. => 65,
             33.. => 33,
             _ => 0,
         };
-        let colour = |x: f32| if x < 0.25 { 0.125 } else { 0.5 };
+        let start = if t >= 97 { 0.75 } else { 0. };
+        let colour = |x: f32| {
+            if (start..start + 0.25).contains(&x) {
+                0.125
+            } else {
+                0.5
+            }
+        };
         let point = colour(0.5 - screen_jitter(aa, t).x) as f32;
         let strand = alpha_integral(0., colour, reset, t - reset);
         for (i, c) in output.texels.iter().enumerate() {
@@ -1576,5 +1591,58 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
                 );
             }
         }
+    }
+}
+
+// A contrast edge below the probe row puts the old strand's dark colour
+// inside the wall's support. Clipping alone cannot reject transport by
+// a bilinear or cubic history tap. The stripe has no horizontal variation,
+// so a horizontal translation cannot change its reconstructed colour.
+#[test]
+fn taa_fractional_wall_motion_cannot_pick_up_a_foreground_strand() {
+    let aa = Antialiasing::Taa;
+    let Some(gpu) = device(aa) else {
+        return;
+    };
+    let lens = View {
+        size: [64, 12],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, aa, 0.);
+    let mut wall = Shape::card(Vec2::splat(64.), 0., 0.5);
+    let mut dark = Shape::card(Vec2::splat(64.), 0., 0.125).quads[0];
+    for p in &mut wall.quads[0].corners {
+        p.y += 32.;
+    }
+    for p in &mut dark.corners {
+        p.y -= 32.;
+    }
+    wall.quads.push(dark);
+    let (wall, _) = rig.add_editable(&wall, Pose::at(-Vec3::Z * 5.), 0);
+    let px = lens.pixel_metres(4.);
+    let strand = Shape::card(Vec2::new(0.25, 18.) * px, 0., 0.).blended(0.75);
+    rig.add(&strand, Pose::at(Vec3::new((6.125 - 32.) * px, 0., -4.)), 0);
+    for tick in 0..=33 {
+        if tick == 33 {
+            rig.place(
+                wall,
+                Pose::at(Vec3::new(4.25 * lens.pixel_metres(5.), 0., -5.)),
+            );
+        }
+        rig.render(tick);
+    }
+    let raw = rig.read(DiagnosticTarget::Composite);
+    let motion = rig.read(DiagnosticTarget::Motion);
+    let output = rig.read(DiagnosticTarget::Antialiased);
+    for x in 8..62 {
+        let i = 5 * 64 + x;
+        assert_eq!(&raw.texels[i][..3], &[0.5; 3]);
+        assert_eq!(&raw.texels[i + 64][..3], &[0.125; 3]);
+        let expected = 4.25 / 64.;
+        assert!(
+            (motion.texels[i][0] - expected).abs() <= expected * HALF_STEP,
+            "wall velocity at {i}"
+        );
+        assert_eq!(&output.texels[i][..3], &[0.5; 3], "wall at ({x},5)");
     }
 }

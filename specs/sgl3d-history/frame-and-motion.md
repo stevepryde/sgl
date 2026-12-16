@@ -1107,15 +1107,22 @@ the movement of a translucent layer.
   removal. For continuous movement or deformation, draw both poses of
   each displaced triangle in the current unjittered camera. Cull against
   both submitted and current bounds before charging the draw and both
-  triangles to the budget. Mark every overlapping pixel square at each
-  endpoint against the nearest triangle depth, even if this jitter site
-  missed the triangle. Do not mark the space swept between endpoints.
-  Mark displacements reaching one pixel on either axis. Below this distance the current
-  coverage and TAA's one-pixel mask dilation cover the move. A newly
+  triangles to the budget. Use pixel-square overlap at the nearest
+  clipped depth, excluding edge-on triangles and the area cut away
+  by the near plane. Do not mark the space swept between endpoints.
+  At a displacement of one pixel or more on either axis, mark both
+  endpoints fully. Even a smaller displacement can move a strand
+  entirely out of one pixel into another without hitting either pixel's
+  jitter site. On the difference of the two footprints, mark the largest
+  displaced fraction of the vertices, taking the maximum across triangles.
+  The blended draw supplies its own displacement on shared coverage.
+  Changing a layer's eligibility for accumulation marks only the
+  affected material, once per distinct placement. A newly
   uncovered pixel has no new fragment to invalidate its history, and
   the opaque velocity behind the mesh describes a different object.
   Reusing the same joints and weights changes no coverage. These extra
-  marks apply only to native TAA.
+  marks apply only to native TAA. If continuous alpha draws exceed the
+  remaining stand budget, use a full-view mark for that TAA view.
   These changes can occur without a depth or motion change. A repeated
   write of the same values marks nothing.
   Publishing a live reflection cube can also replace a receiver's light at
@@ -1181,11 +1188,15 @@ the movement of a translucent layer.
   `offscreen_alpha_motion_keeps_the_last_visible_footprint_local` ,
   `changing_alpha_tracking_spares_opaque_siblings_in_fsr` ,
   `plain_alpha_marks_displaced_area_and_retires_the_last_layer` ,
+  `changing_alpha_tracking_marks_only_the_changed_mesh_once`,
+  `moving_alpha_excludes_the_clipped_corner_and_edge_on_geometry`,
+  `a_missed_strand_marks_the_fraction_displaced_at_both_ends`,
   `an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage` ,
   `footprints_follow_depth_cut_outs_and_deformation_where_instances_stand`
   (`stages/transparent/footprints_tests.rs`);
   `taa_layered_alpha_settles_and_vacates_the_previous_silhouette`,
   `taa_thin_alpha_does_not_follow_the_opaque_layer`,
+  `taa_fractional_wall_motion_cannot_pick_up_a_foreground_strand`,
   `taa_extinguished_strips` and `fsr_quality_extinguished_strips`
   (`scenario_temporal_accuracy.rs`),
   `an_override_edit_marks_where_its_instance_stands_and_updates_casters`

@@ -500,10 +500,6 @@ struct BlendedMasked {
  let layer=(view.flags&VIEW_TAA)!=0u && (material.flags&MATERIAL_PLAIN_ALPHA)!=0u;
  if layer {
   change=temporal_alpha_change(i.current_clip,i.previous_clip,view.viewport);
-  // One mask code is a single stratum of motion per 16-sample
-  // period. Apply the precision limit here, before unrelated draws
-  // contribute their own reactivity to the shared mask.
-  if change<=1./255. {change=0.;}
   // The composite already includes the transmitted background. A
   // disjoint layer has no sample of that composite at the old location.
   composition=select(0.,change,blended.coverage>0.);

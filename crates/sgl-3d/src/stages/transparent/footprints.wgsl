@@ -20,21 +20,91 @@
 // A displaced layer may be narrower than a pixel and miss this
 // jitter site in both poses. Rasterize a conservative footprint of
 // each endpoint, never the swept area between them (M-23).
+const TRI_CORNERS=3u; // Exactly the three edges of one authored triangle.
+alias AlphaPose=array<vec4f,TRI_CORNERS>;
+struct Extent {
+ lower:vec2f, upper:vec2f, nearest:f32,
+ edges:mat4x3f,
+}
+
+fn extent(triangle:AlphaPose)->Extent {
+ var bounds:Extent;
+ bounds.nearest=-1.;
+ let a=triangle[0].xyw;
+ let b=triangle[1].xyw;
+ let c=triangle[2].xyw;
+ let ab=cross(a,b);
+ let bc=cross(b,c);
+ let ca=cross(c,a);
+ // A fused cross product can leave a residual even for an edge-on
+ // triangle. Each determinant term passes through at most five rounded
+ // operations. Six binary32 unit roundoffs bound their relative error.
+ let det=dot(ab,c);
+ let scale=dot(abs(a.yzx*b.zxy)+abs(a.zxy*b.yzx),abs(c));
+ if abs(det)<=(6./16777216.)*scale {return bounds;}
+ let winding=sign(det);
+
+ // Bound the near-clipped triangle, matching the mesh bounds path.
+ var lo=vec2f(1.);
+ var hi=vec2f(-1.);
+ var nearest=-1.;
+ for(var i=0u;i<TRI_CORNERS;i++) {
+  let p=triangle[i];
+  let q=triangle[(i+1u)%TRI_CORNERS];
+  let dp=p.w-p.z;
+  let dq=q.w-q.z;
+  if dp>=0. && p.w>0. {
+   lo=min(lo,p.xy/p.w);
+   hi=max(hi,p.xy/p.w);
+   nearest=max(nearest,p.z/p.w);
+  }
+  if (dp>=0.)!=(dq>=0.) {
+   let cut=mix(p,q,dp/(dp-dq));
+   if cut.w>0. {
+    lo=min(lo,cut.xy/cut.w);
+    hi=max(hi,cut.xy/cut.w);
+    nearest=1.;
+   }
+  }
+ }
+ if nearest<0. || any(lo>=hi) {return bounds;}
+ let half_size=.5*view.viewport;
+ bounds.lower=floor((lo+1.)*half_size);
+ bounds.upper=ceil((hi+1.)*half_size);
+ bounds.nearest=min(1.,nearest);
+
+ // The three homogeneous edge functions are proportional to the
+ // barycentric weights opposite them. Interpolate w-z with those
+ // weights for the fourth edge introduced by near clipping.
+ let near=bc*(a.z-triangle[0].z)+ca*(b.z-triangle[1].z)+ab*(c.z-triangle[2].z);
+ bounds.edges=mat4x3f(ab,bc,ca,near)*winding;
+ return bounds;
+}
+
+// Triangle vs unit pixel: X and Y are handled by the rectangle. Expand
+// the directed edges by the support of a half-pixel square in NDC.
+fn sides(bounds:Extent,ndc:vec2f)->vec4f {
+ let rows=transpose(bounds.edges);
+ return rows*vec3(ndc,1.)+abs(rows[0])/view.viewport.x+abs(rows[1])/view.viewport.y;
+}
+
 struct AlphaMove {
  @builtin(position) clip:vec4f,
  @location(0) @interpolate(flat) upper:vec2f,
- @location(1) @interpolate(linear) sides:vec3f,
+ @location(1) @interpolate(linear) edges:vec4f,
+ @location(2) @interpolate(flat) other:vec4f,
+ @location(3) @interpolate(linear) other_edges:vec4f,
+ @location(4) @interpolate(flat) change:f32,
 }
-
-const TRI_CORNERS=3u; // Exactly the three edges of one authored triangle.
 @vertex fn moving_alpha_vs(@builtin(vertex_index) vertex:u32,drawn:DrawInstance)->AlphaMove {
  var out:AlphaMove;
  out.clip=SCENE_DUMMY_CLIP;
  let object=objects[drawn.object];
  let base=vertex/(2u*TRI_CORNERS)*TRI_CORNERS;
  let previous=vertex%(2u*TRI_CORNERS)<TRI_CORNERS;
- var triangle:array<vec4f,TRI_CORNERS>;
- var displaced=false;
+ var here:AlphaPose;
+ var there:AlphaPose;
+ var change=0.;
  for(var i=0u;i<TRI_CORNERS;i++) {
   let index=scene_pulled_vertex(drawn.mesh,drawn_index(drawn,base+i));
   let position=scene_shown_position(drawn.object,drawn.mesh,index);
@@ -45,60 +115,34 @@ const TRI_CORNERS=3u; // Exactly the three edges of one authored triangle.
   // Compare the object's two poses through the same unjittered camera.
   let before=view.stable_view_projection*(object.previous_model*vec4(prior,1.));
   let now=view.stable_view_projection*(object.model*vec4(position,1.));
-  displaced=displaced || temporal_alpha_change(now.xyw,before.xyw,view.viewport)>=1.;
-  triangle[i]=select(now,before,previous);
+  change=max(change,temporal_alpha_change(now.xyw,before.xyw,view.viewport));
+  here[i]=select(now,before,previous);
+  there[i]=select(before,now,previous);
  }
- if !displaced {return out;}
-
- // Bound the near-clipped triangle, matching the mesh bounds path.
- var lo=vec2f(1.);
- var hi=vec2f(-1.);
- var nearest=-1.;
- for(var i=0u;i<TRI_CORNERS;i++) {
-  let a=triangle[i];
-  let b=triangle[(i+1u)%TRI_CORNERS];
-  let da=a.w-a.z;
-  let db=b.w-b.z;
-  if da>=0. && a.w>0. {
-   lo=min(lo,a.xy/a.w);
-   hi=max(hi,a.xy/a.w);
-   nearest=max(nearest,a.z/a.w);
-  }
-  if (da>=0.)!=(db>=0.) {
-   let cut=mix(a,b,da/(da-db));
-   if cut.w>0. {
-    lo=min(lo,cut.xy/cut.w);
-    hi=max(hi,cut.xy/cut.w);
-    nearest=1.;
-   }
-  }
- }
- if nearest<0. || any(lo>=hi) {return out;}
- let half_size=.5*view.viewport;
- let lower=floor((lo+1.)*half_size);
- out.upper=ceil((hi+1.)*half_size);
+ if change==0. {return out;}
+ let bounds=extent(here);
+ if bounds.nearest<0. {return out;}
+ out.upper=bounds.upper;
+ out.change=change;
  let corner=vertex%TRI_CORNERS;
- let pixel=lower+2.*(out.upper-lower)*vec2f(vec2(corner==1u,corner==2u));
- let ndc=pixel/half_size-1.;
- out.clip=vec4(ndc,min(1.,nearest),1.);
-
- // Triangle vs unit pixel: the bounding rectangle handles X and Y.
- // Expand each directed edge by the support of a half-pixel square.
- // Homogeneous lines still work when a vertex crosses the eye plane.
- let a=triangle[0].xyw;
- let b=triangle[1].xyw;
- let c=triangle[2].xyw;
- let lines=mat3x3f(cross(a,b),cross(b,c),cross(c,a));
- let winding=sign(dot(lines[0],c));
- let dx=abs(vec3f(lines[0].x,lines[1].x,lines[2].x));
- let dy=abs(vec3f(lines[0].y,lines[1].y,lines[2].y));
- out.sides=winding*(vec3(ndc,1.)*lines)+dx/view.viewport.x+dy/view.viewport.y;
+ let pixel=bounds.lower+2.*(bounds.upper-bounds.lower)*vec2f(vec2(corner==1u,corner==2u));
+ let ndc=pixel*2./view.viewport-1.;
+ out.clip=vec4(ndc,bounds.nearest,1.);
+ out.edges=sides(bounds,ndc);
+ // A subpixel move keeps fractional reactivity on common coverage.
+ // It can still leave a thin strand wholly outside its former pixel.
+ if change<1. {
+  let other=extent(there);
+  out.other=vec4(other.lower,other.upper);
+  out.other_edges=sides(other,ndc);
+ }
  return out;
 }
 @fragment fn moving_alpha_fs(i:AlphaMove)->@location(1) f32 {
  let pixel=vec2(i.clip.x,view.viewport.y-i.clip.y);
- if any(pixel>=i.upper) || any(i.sides<vec3f(0.)) { discard; }
- return 1.;
+ if any(pixel>=i.upper) || any(i.edges<vec4f(0.)) { discard; }
+ if all(pixel>=i.other.xy) && all(pixel<i.other.zw) && all(i.other_edges>=vec4f(0.)) { discard; }
+ return i.change;
 }
 
 // A full triangle in the projected viewport. Its farthest viewport

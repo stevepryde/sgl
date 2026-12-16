@@ -212,6 +212,9 @@ mask's green channel identifies foreground that must not follow an opaque
 background. SGL3D marks the pixel squares intersecting each displaced
 triangle using its bounding box and expanded edge equations, following
 the geometric construction in [GPU Gems 2, chapter 42](https://developer.nvidia.com/gpugems/gpugems2/part-v-image-oriented-computing/chapter-42-conservative-rasterization).
+For near-degenerate triangles the orientation check uses the forward error
+of the determinant, following [Shewchuk's discussion of robust predicates](https://www.cs.cmu.edu/~quake/robust.html).
+We omit indistinguishable edge-on coverage instead of refining the sign.
 The implementations are SGL's own.
 
 The release `streaming` example with `walk --frames 192 --hardware-ray-tracing`

@@ -85,6 +85,19 @@ impl Programs {
         desc.label = Some("displaced alpha surfaces");
         desc.vertex.entry_point = Some("moving_alpha_vs");
         desc.fragment.as_mut().unwrap().entry_point = Some("moving_alpha_fs");
+        // Multiple triangles can touch a pixel in both poses. Preserve
+        // the largest displacement and any existing composition mark.
+        let mut moved = composition_targets();
+        let maximum = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        moved[1].as_mut().unwrap().blend = Some(wgpu::BlendState {
+            color: maximum,
+            alpha: maximum,
+        });
+        desc.fragment.as_mut().unwrap().targets = &moved;
         let moving_alpha = creator.render_pipeline(&desc);
         let both = crate::view::targets::mask_targets();
         desc.label = Some("vacated instance bounds");

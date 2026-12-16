@@ -873,3 +873,160 @@ fn changing_alpha_tracking_spares_opaque_siblings_in_fsr() {
         assert_eq!(at(&marks, RIGHT), 102); // 40% covered
     }
 }
+
+// A quarter-pixel move across a pixel boundary. Neither end has a
+// fragment at this jitter site. A binary mark would expose unfiltered
+// colour on every slight movement of an animated translucent silhouette.
+#[test]
+fn a_missed_strand_marks_the_fraction_displaced_at_both_ends() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let metres = 10. * (0.5_f32).tan() / 64.;
+    let mut strand = super::composition_tests::glass();
+    let mut strip = square(Vec3::new(0., 0., -5.), 1.);
+    for v in &mut strip.vertices {
+        v.position[0] = (v.position[0] + 1.) * metres / 8.;
+    }
+    strand.meshes = vec![strip];
+    let model = scene.add_asset(&device, &queue, strand).unwrap().model;
+    let id = place(
+        &device,
+        &queue,
+        &mut scene,
+        model,
+        Mat4::IDENTITY,
+        Mobility::Moving,
+    );
+    frame(&device, &queue, &mut frames, &mut scene);
+    scene
+        .set_instance(
+            &queue,
+            id,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::NEG_X * metres / 4.),
+                ..InstanceState::new(model)
+            },
+        )
+        .unwrap();
+    let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    for (x, &mark) in marks.chunks_exact(64).nth(32).unwrap().iter().enumerate() {
+        let expected = if (31..=32).contains(&x) { 0.25 } else { 0. };
+        assert!(
+            (f32::from(mark) / 255. - expected).abs() <= 0.5 / 255.,
+            "column {x}, mask {mark}"
+        );
+    }
+}
+
+// The near plane cuts the corner of the projected triangle, leaving
+// 0 <= x+y <= 0.6 in NDC. The second triangle is edge-on along x=y.
+// Neither its rectangle nor the missing corner can change a pixel.
+#[test]
+fn moving_alpha_excludes_the_clipped_corner_and_edge_on_geometry() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut glass = super::composition_tests::glass();
+    let mut triangles = square(LEFT, 0.5);
+    triangles.vertices = [
+        (0.9, 0.9, 0.05),
+        (-0.9, 0.9, 0.2),
+        (0.9, -0.9, 0.2),
+        (-0.8, -0.8, 1.),
+        (0., 0., 2.),
+        (0.8, 0.8, 1.),
+    ]
+    .map(|(x, y, z)| {
+        let h = z * (0.5_f32).tan();
+        Vertex {
+            position: [x * h, y * h, -z],
+            ..triangles.vertices[0]
+        }
+    })
+    .to_vec();
+    triangles.indices = vec![0, 1, 2, 3, 4, 5];
+    glass.meshes = vec![triangles];
+    let model = scene.add_asset(&device, &queue, glass).unwrap().model;
+    let id = place(
+        &device,
+        &queue,
+        &mut scene,
+        model,
+        Mat4::IDENTITY,
+        Mobility::Moving,
+    );
+    frame(&device, &queue, &mut frames, &mut scene);
+    scene
+        .set_instance(
+            &queue,
+            id,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::Z * 10.),
+                ..InstanceState::new(model)
+            },
+        )
+        .unwrap();
+    let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    for (i, &mark) in marks.iter().enumerate() {
+        let x = (i % 64) as f32;
+        let y = (i / 64) as f32;
+        // Ignore exact tangencies at x+y=0. The visible portion is
+        // bounded by x<=0.9 and y<=0.9, including the two short edges.
+        let lo = (x - y - 1.) / 32.;
+        let hi = (x - y + 1.) / 32.;
+        if hi == 0. {
+            continue;
+        }
+        let visible = hi > 0. && lo < 0.6 && x < 60.8 && y + 1. > 3.2;
+        assert_eq!(mark, if visible { 255 } else { 0 }, "pixel {x},{y}");
+    }
+}
+
+// Only the right mesh starts and stops using normal layers. Counting its
+// departure twice exceeds the budget with just 513 unchanged placements.
+// Marking every translucent sibling also invalidates LEFT.
+#[test]
+fn changing_alpha_tracking_marks_only_the_changed_mesh_once() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut mixed = super::composition_tests::glass();
+    let mut glass = square(RIGHT, 0.2);
+    glass.material = 1;
+    mixed.materials.push(mixed.materials[0].clone());
+    mixed.meshes = vec![square(LEFT, 0.2), glass];
+    let ids = scene.add_asset(&device, &queue, mixed).unwrap();
+    for _ in 0..513 {
+        place(
+            &device,
+            &queue,
+            &mut scene,
+            ids.model,
+            Mat4::IDENTITY,
+            Mobility::Static,
+        );
+    }
+    frame(&device, &queue, &mut frames, &mut scene);
+    frame(&device, &queue, &mut frames, &mut scene);
+    let material = ids.materials[1];
+    let mut values = scene.material(material).unwrap();
+    for layers in [Some(super::composition_tests::STILL), None] {
+        values.normal_layers = layers;
+        scene.set_material(&queue, material, values).unwrap();
+        let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+        assert_eq!([FAR, LEFT, RIGHT].map(|p| at(&marks, p)), [0, 0, 255]);
+    }
+}

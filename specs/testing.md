@@ -137,7 +137,10 @@ source-over colour, integrated area and departures for rigid and deformed
 geometry. A separate quarter-pixel strand stays put while a wall behind
 it moves. Verify its area at every tick, including the edit and each
 recovery sample. The strand then moves on a phase missing both its old
-and new positions. A frozen frame or a missing stroke fails these checks.
+and new positions, including a quarter-pixel departure. A striped wall
+puts the strand's colour inside the clipping box during a fractional
+pan. Check the wall for any transferred colour. A frozen frame or a
+missing stroke fails these checks.
 
 The diagonal case uses a 24×12 view of a three-quarter-pixel opening.
 Its input oracle intersects each jittered point with the two sloping
