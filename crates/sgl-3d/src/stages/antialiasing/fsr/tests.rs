@@ -849,19 +849,16 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
     }
 }
 
-// The jittered point samples of an affine grey ramp differ each frame.
-// At an unjittered pixel centre bilinear interpolation reconstructs
-// the same grey on every frame. With unit exposure, no motion and no
-// disocclusion, each of the four luma history entries therefore has a
-// known value. Offsetting a stored entry by the previous jitter a
-// second time moves the ramp even though its current entry is correct.
-fn affine_luma_history(lags: usize) {
+// Run two full jitter cycles on a plane, with the physical sample
+// positions computed independently of the SDK's jitter helper.
+fn quality_sequence(
+    binding: &'static str,
+    sample: impl Fn(f32, f32) -> [f32; 4],
+) -> Option<Vec<Vec<u8>>> {
     use sp_fidelity_wgpu::{FfxWgpuObject, readback::Readback};
     use std::{cell::RefCell, rc::Rc};
     use wgpu::util::DeviceExt;
-    let Some((device, queue)) = test_support::fsr_device() else {
-        return;
-    };
+    let (device, queue) = test_support::fsr_device()?;
     const SIZE: [u32; 2] = [16, 12];
     let mut fsr = super::Fsr::new(&device, [24, 18], SIZE).unwrap();
     let depth = test_support::depth_texture(&device, &queue, SIZE, &[0.025; 192]);
@@ -890,7 +887,7 @@ fn affine_luma_history(lags: usize) {
     fsr.observe_jobs(Box::new(move |job| {
         if job.after {
             for r in &job.resources {
-                if r.binding == "rw_luma_history"
+                if r.binding == binding
                     && let FfxWgpuObject::Texture(t) = r.object
                 {
                     sink.borrow_mut()
@@ -903,11 +900,11 @@ fn affine_luma_history(lags: usize) {
     // to check, including the transition across the phase wrap.
     for tick in 0..36u32 {
         fsr.prepare(SIZE, tick != 0, false);
-        let x_offset = (tick % 18 + 1).reverse_bits() as f32 / 4294967296. - 0.5;
-        let samples: [[f32; 4]; 192] = std::array::from_fn(|i| {
-            let v = 0.0625 + (i % 16) as f32 / 64. + (0.5 - x_offset) / 64.;
-            [v, v, v, 1.]
-        });
+        let n = tick % 18 + 1;
+        let dx = n.reverse_bits() as f32 / 4294967296. - 0.5;
+        let dy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
+        let samples: [[f32; 4]; 192] =
+            std::array::from_fn(|i| sample((i % 16) as f32 + 0.5 - dx, (i / 16) as f32 + 0.5 - dy));
         let color = test_support::hdr_texture(&device, &queue, SIZE, &samples);
         let mut encoder = device.create_command_encoder(&Default::default());
         fsr.dispatch(
@@ -930,6 +927,22 @@ fn affine_luma_history(lags: usize) {
     }
     let captures = Readback::read_all(&device, captured.take());
     assert_eq!(captures.len(), 36);
+    Some(captures)
+}
+
+// The jittered point samples of an affine grey ramp differ each frame.
+// At an unjittered pixel centre bilinear interpolation reconstructs
+// the same grey on every frame. With unit exposure, no motion and no
+// disocclusion, each of the four luma history entries therefore has a
+// known value. Offsetting a stored entry by the previous jitter a
+// second time moves the ramp even though its current entry is correct.
+fn affine_luma_history(lags: usize) {
+    let Some(captures) = quality_sequence("rw_luma_history", |x, _| {
+        let v = 0.0625 + x / 64.;
+        [v, v, v, 1.]
+    }) else {
+        return;
+    };
     for (tick, frame) in captures.iter().enumerate().skip(18) {
         // All samples are multiples of 1/2048, exactly representable
         // in this range. Allow one binary16 step for the luma store.
@@ -964,4 +977,45 @@ fn fsr_current_luma_reconstructs_the_affine_ramp() {
 #[ignore = "open #1138: retained luma drifts by the previous jitter"]
 fn fsr_prior_luma_reconstructs_the_affine_ramp() {
     affine_luma_history(4);
+}
+
+// All samples lie on one RGB ray, even as the two filaments pass
+// between samples. Scalar exposure, linear filters, max-channel tone
+// mapping and its inverse all preserve this ratio. A different scale on
+// the Y and chroma axes of an independently clamped box can break it.
+#[test]
+#[ignore = "open #1138: FSR3 clips proportional HDR colours to a different hue"]
+fn fsr_keeps_the_hue_of_hdr_filaments() {
+    let Some(captures) = quality_sequence("rw_upscaled_output", |x, y| {
+        let red = if (y - 6.75).abs() < 0.125 || (x - 10.5).abs() < 0.25 {
+            256.
+        } else {
+            1. / 64.
+        };
+        [red, red * 0.5, red * 0.125, 1.]
+    }) else {
+        return;
+    };
+    for (tick, frame) in captures.iter().enumerate() {
+        assert_eq!(frame.len(), 24 * 18 * 8);
+        for (i, texel) in frame.chunks_exact(8).enumerate() {
+            let [r, g, b] = [0, 2, 4].map(|start| test_support::half(&texel[start..start + 2]));
+            // The two powers of two are exact in binary16. Compare in
+            // FSR's bounded blend space with one half step at unity for
+            // each channel's store and reconstruction.
+            let error = (g - 0.5 * r).abs().max((b - 0.125 * r).abs()) / (1. + r);
+            assert!(
+                r.is_finite()
+                    && g.is_finite()
+                    && b.is_finite()
+                    && r > 0.
+                    && g > 0.
+                    && b > 0.
+                    && error <= 1. / 1024.,
+                "tick {tick}, ({},{}): {r}, {g}, {b}, expected 8:4:1, bounded error {error}",
+                i % 24,
+                i / 24
+            );
+        }
+    }
 }
