@@ -491,6 +491,11 @@ impl Scene {
         });
         self.refresh_scene_group(device);
         let (built, posed) = posed?;
+        if built.meshes.iter().all(|mesh| mesh.count == 0) {
+            for instance in self.instances.showing(id) {
+                self.footprint_departure(instance);
+            }
+        }
         for (_, instance) in self.instances.slots.iter_mut() {
             if instance.state.model == id
                 && let Some(previous) = instance.deformation.take()

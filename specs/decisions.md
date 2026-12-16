@@ -1164,3 +1164,12 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   using the sign of the dominant channel and the unused mask hold (T-13,
   T-35). Retain proportional rejection under partial disocclusion. This
   keeps the existing pass, bindings and history sizes.
+
+- **D-217 — Mark vacated mesh bounds in temporal masks (#1138).**
+  Amend D-157. A wire can miss a whole jittered footprint, including
+  its final draw. FSR retained 0.211 of full scale 12 ticks after removal
+  in `scenario_temporal_accuracy`. Retain bounds only, project the
+  unjittered rectangle and test its nearest depth in temporal composition.
+  Write both masks there. This cleared the residual on every pixel without
+  retaining geometry or adding a pass. Empty space within a mesh's box
+  can also lose history for a frame. Overflow marks the full view once.

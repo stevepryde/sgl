@@ -721,7 +721,8 @@ M-17a–c).
 -  **Source.** Filament's global rigid-object signal (`PostProcessManager.cpp` `taa` ,
   re-arm when objects moved), narrowed by SGL3D to changes without a motion vector
   (2026-11-18 history audit, B-1), to those its footprints cannot mark (#892), and to live
-  stands ([D-157](../decisions.md)). Code: `scene/footprints.rs` (`Scene::footprint_stands`,
+  stands ([D-157](../decisions.md)). Departures use their own bounded mask
+  fallback for both resolves (D-217). Code: `scene/footprints.rs` (`Scene::footprint_stands`,
   `Scene::need` ), `scene/instances.rs` (`Instances::raise_view_wide`,
   `Scene::rigid_objects_changed` ), `stages/antialiasing/mod.rs` (`Antialiasing::encode`).
 -  **Guard.** `past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view` ,
@@ -1074,7 +1075,7 @@ M-17a–c).
   (`tests/sgl-3d/tests/scenario_sprites.rs`).
 - **Status.** Rule.
 
-#### M-23 Changed live instances mark where they stand
+#### M-23 Changed instances mark live and vacated coverage
 
 -  **Rule.** A change of a live visible instance that no motion vector describes leaves a
   stand footprint ([D-157](../decisions.md)): an instance added visible, shown, given another
@@ -1084,11 +1085,17 @@ M-17a–c).
   (`SurfaceMaterial::draws_other_geometry`), or its material override set, changed or
   cleared (`Scene::set_instance_material_override`), which changes its shading at identical
   depth (hit flashes, equal-luminance hue swaps, patterned tint edits) or returns its opaque
-  meshes to opaque depth when a fade ends. Departures (removing or hiding an instance,
-  emptying a model, or starting an override fade) leave no stood-state copy and defer no
-  scene-source freeing: post-D-151 TAA neighborhood/hull clipping + depth disocclusion and
-  FSR3's depth/shading-change disocclusion handle departures natively, and faded opaque
-  meshes mark their own coverage as blended surfaces (M-11). Every view whose antialiasing
+  meshes to opaque depth when a fade ends. Hiding or removing a visible instance and replacing its model with
+  empty geometry also mark the vacated opaque and masked bounds (D-217).
+  Sample bounds and visibility groups with the submitted and in-flight poses,
+  so an intervening material, model or deformation edit cannot redirect an old
+  footprint. Keep the vacated mesh bounds, transform and group until a frame
+  begun after the change finishes. In temporal composition, mark the outward
+  rounded stable projection at its nearest reversed depth where it passes
+  the opaque depth test, with composition 1 and maximum reactive weight.
+  Keep up to 1024 such marks per frame window. On overflow one full-view
+  mark invalidates both masks, including for FSR which does not read M-9. Faded meshes
+  mark themselves as blended surfaces (M-11). Every view whose antialiasing
   reads the masks (TAA or FSR) and whose frame continues its history lists the pending
   stands, which gives its frame the masks (F-15), and draws them in the transparent stage's
   temporal composition pass, beside M-16's marks (a frame that restarts the view's history,
@@ -1105,19 +1112,18 @@ M-17a–c).
   2²¹ triangles, or of a live instance drawn with a shader that displaces its vertices and
   is not marked every frame, leaves none and raises the view-wide signal instead (M-9). Each
   stand is kept once per frame window and retired when a frame begun after the edit is
-  finished. Scope: the live instance's pixels where it stands, and TAA's 3x3 neighbourhood
+  finished. Scope: the live or vacated pixels and TAA's 3x3 neighbourhood
   of them. Recovery: TAA's mask hold, 12 frames after the frame that marked them (T-25); FSR
   removes its locks and tightens its box there in that frame (U-26, U-45).
--  **Raised by.** Spawns, showings, model swaps, moving a static instance, geometry
+-  **Raised by.** Spawns, showings, hidings, removals, model swaps, moving a static instance, geometry
   replacement, drawing-changing material edits, and material override edits (hit flashes,
   team colours, fade ends).
 -  **Stays triggered while.** The game changes the same live instance every frame: its
   pixels stay at full strength while the rest of the view rests.
 -  **Known limits.** Where an instance stands is marked whatever lies in front of it, so one
-  that appears behind a surface marks that surface's pixels it projects to. Departures over
-  a high-contrast patterned background at sub-threshold depth separation (`Δd < 0.001`) rely
-  on neighborhood/hull clipping and shading-change disocclusion rather than a stood-state
-  mask. A moving instance moved from its submitted pose leaves none: its motion vectors arm
+  that appears behind a surface marks that surface's pixels it projects to. A vacated
+  mesh marks the whole projected rectangle, including holes and gaps, but
+  skips pixels in front of its nearest depth. A moving instance moved from its submitted pose leaves none: its motion vectors arm
   the pixels it covers and leaves (T-22, T-9, T-23). FSR3 reads the mask undilated (U-45).
 -  **Source.** SGL3D's own (simplified to live `stands` only in [D-157](../decisions.md) after
   D-151's TAA reconstruction/YCoCg variance + hull clipping removed the need for the
@@ -1130,12 +1136,16 @@ M-17a–c).
   (`Scene::set_material`), `view/footprints.rs` (`FootprintList::build`),
   `stages/transparent/footprints.rs` , `stages/transparent/footprints.wgsl` .
 -  **Guard.** `a_changed_instance_marks_where_it_stands_and_nothing_else` ,
+  `a_departure_marks_both_masks_except_in_front_of_the_card` ,
+  `departures_use_submitted_geometry_after_intervening_edits` ,
+  `departure_overflow_marks_one_fsr_frame` ,
   `an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage` ,
   `footprints_follow_depth_cut_outs_and_deformation_where_instances_stand`
   (`stages/transparent/footprints_tests.rs`);
   `an_override_edit_marks_where_its_instance_stands_and_updates_casters`
   (`scene/material_override_tests.rs`);
   `footprints_track_stands_until_a_frame_is_finished_and_ignore_unchanged_poses` ,
+  `static_departure_follows_the_last_completed_frame` ,
   `footprints_leave_moves_with_motion_to_the_pixels` ,
   `material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_finished` ,
   `past_the_cap_or_under_a_displacing_shader_a_change_rearms_the_view` ,

@@ -30,6 +30,7 @@ pub(crate) struct Instance {
     /// Its pose and model in the last submitted frame, when it was visible
     /// in it: a moving instance's motion is measured from it.
     drawn: Option<(Mat4, ModelId)>,
+    pub(super) coverage: super::footprints::CoverageHistory,
     /// Its written record's motion is from before the last submitted frame.
     stale: bool,
     /// Its pose of its model's deformation, when the model deforms.
@@ -75,6 +76,7 @@ impl Instance {
             mobility,
             casters: Vec::new(),
             drawn: None,
+            coverage: Default::default(),
             stale: false,
             deformation,
             material_override: None,
@@ -168,6 +170,17 @@ impl Instance {
         }
     }
 
+    /// A frame already submitted can still finish after a hide or
+    /// removal. Cover both possible histories, once per distinct pose.
+    pub(super) fn departures(&self) -> impl Iterator<Item = super::footprints::Departure> {
+        self.coverage.marks(
+            self.drawn.map(|(pose, _)| pose),
+            self.rendered
+                .filter(|shown| shown.visible)
+                .map(|shown| shown.pose),
+        )
+    }
+
     /// Its object record.
     fn record(&self) -> ObjectUniform {
         let [deformed_positions, previous_positions, deformed_normals] = self
@@ -202,24 +215,19 @@ impl Instance {
 
     /// Whether a frame would neither write nor commit anything of it: its
     /// record's motion and its shader data are as the last submitted frame
-    /// left them, a moving instance was drawn where it stands, as it is
+    /// left them, the instance was drawn where it stands, as it is
     /// shown, and its deformation (of `model`'s rig) is written and shown as
     /// the next frame would show it. Such an instance leaves the active
     /// set: `prepare_frame` and `finish_frame` pass it by until it is
     /// edited.
     fn settled(&self, model: Option<&super::deformation::ModelDeformation>) -> bool {
-        let drawn_as_shown = match self.mobility {
-            Mobility::Moving => {
-                self.drawn
-                    == self
-                        .state
-                        .visible
-                        .then_some((self.state.pose, self.state.model))
-            }
-            // Its motion is never measured from where it was drawn.
-            Mobility::Static => true,
-        };
+        let drawn_as_shown = self.drawn
+            == self
+                .state
+                .visible
+                .then_some((self.state.pose, self.state.model));
         !self.stale
+            && !self.coverage.dirty
             && !self.shader_stale
             && self.rendered.is_none()
             && self.submitted_shader_data == Some(self.shader_data)
@@ -520,6 +528,7 @@ impl Instances {
                     deformation.finish(shown.visible);
                 }
                 let on_gpu = instance.previous_pose();
+                instance.coverage.finish();
                 instance.drawn = shown.visible.then_some((shown.pose, shown.model));
                 instance.stale |= instance.previous_pose() != on_gpu;
             }
@@ -547,6 +556,7 @@ impl Instances {
         &mut self,
         queue: &wgpu::Queue,
         models: &super::models::Models,
+        materials: &super::materials::Materials,
         work: &mut Vec<crate::shading::deformation::DeformDispatch>,
     ) {
         work.clear();
@@ -579,6 +589,10 @@ impl Instances {
                 instance.shader_stale = false;
                 objects.set_shader_data(id.index(), &instance.shader_record());
             }
+            instance.prepare_coverage(
+                models.get(instance.state.model).expect("a live model"),
+                materials,
+            );
             instance.rendered = Some(Shown {
                 pose: instance.state.pose,
                 model: instance.state.model,
@@ -788,6 +802,9 @@ impl Scene {
         let motion_describes_it = state.visible && instance.last_pose_applies(state.model);
         let unmoving =
             state.visible && (old.visible != state.visible || (placed && !motion_describes_it));
+        if old.visible && !state.visible {
+            self.footprint_departure(id);
+        }
         let instance = self.instances.slots.get_mut(id).unwrap();
         instance.state = state;
         instance.stale = false;
@@ -807,6 +824,7 @@ impl Scene {
     /// Removes an instance. Its index is reused under a new identity.
     pub fn remove_instance(&mut self, id: InstanceId) -> Result<(), SceneError> {
         self.instances.get(id)?;
+        self.footprint_departure(id);
         self.footprints.remove(id);
         let mut instance = self
             .instances

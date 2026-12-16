@@ -113,9 +113,20 @@ pub(crate) fn image_bounds(
     view_projection: Mat4,
     boxes: impl Iterator<Item = (Mat4, [Vec3; 2])>,
 ) -> Option<Rect> {
+    projected_bounds(view_projection, boxes).map(|(rect, _)| rect)
+}
+
+/// As `image_bounds`, also returning the nearest reverse depth for
+/// rejecting temporal marks behind a foreground occluder.
+pub(super) fn projected_bounds(
+    view_projection: Mat4,
+    boxes: impl Iterator<Item = (Mat4, [Vec3; 2])>,
+) -> Option<(Rect, f32)> {
+    let mut nearest = f32::NEG_INFINITY;
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
     let mut take = |clip: Vec4| {
+        nearest = nearest.max(clip.z / clip.w);
         let ndc = clip.truncate().truncate() / clip.w;
         min = min.min(ndc);
         max = max.max(ndc);
@@ -156,13 +167,13 @@ pub(crate) fn image_bounds(
     }
     let min = min.max(Vec2::splat(-1.));
     let max = max.min(Vec2::splat(1.));
-    (min.x < max.x && min.y < max.y).then_some(Rect { min, max })
+    (min.x < max.x && min.y < max.y).then_some((Rect { min, max }, nearest))
 }
 
 /// The texels of an image of `full` texels a side that hold `rect` of it,
 /// as (first texel, count) per axis, rows from the top: padded by `pad`
 /// texels on each side, within the image, and at least one texel.
-fn padded(rect: Rect, full: [u32; 2], pad: [u32; 2]) -> [(u32, u32); 2] {
+pub(super) fn padded(rect: Rect, full: [u32; 2], pad: [u32; 2]) -> [(u32, u32); 2] {
     let span = |low: f32, high: f32, side: u32, pad: u32| {
         let (side_f, pad) = (side as f32, pad as f32);
         let first = ((low * 0.5 + 0.5) * side_f - pad).floor().max(0.) as u32;

@@ -387,7 +387,7 @@ impl Scene {
         self.candidates.upload(device, queue);
         self.materials.prepare_frame(queue, &self.rays);
         self.instances
-            .prepare_frame(queue, &self.models, &mut self.deformations);
+            .prepare_frame(queue, &self.models, &self.materials, &mut self.deformations);
         self.static_edits.begin_frame();
         self.sprites.begin_frame();
         self.footprints.begin_frame();

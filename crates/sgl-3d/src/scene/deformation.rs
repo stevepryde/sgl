@@ -552,6 +552,7 @@ impl Scene {
         deformation.set(queue, &self.rays, model, joints, morph_weights)?;
         // Its candidates take its deformed bounds.
         self.candidates.deformed(id.index(), deformation);
+        instance.coverage.dirty = true;
         self.instances.activate(id);
         if seen {
             self.deformation_edited();

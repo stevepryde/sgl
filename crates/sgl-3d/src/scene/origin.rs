@@ -44,6 +44,9 @@ impl Scene {
         self.instances
             .move_origin(to, &self.models, &mut self.ray_instances);
         self.ray_instances.rebuild_statics();
+        for mark in &mut self.footprints.departures {
+            mark.pose = translated(mark.pose, to);
+        }
         self.static_edits.move_origin(to);
         self.gi_edits.move_origin(to);
         let decals = &self.decals;
@@ -68,6 +71,11 @@ impl Scene {
         self.light_grid()
             .is_none_or(|grid| (grid.origin - to).is_finite())
             && self.instances.moves_finitely(to)
+            && self
+                .footprints
+                .departures
+                .iter()
+                .all(|mark| translated(mark.pose, to).is_finite())
             && self.static_edits.moves_finitely(to)
             && self.lights.moves_finitely(to)
             && self.decals.moves_finitely(to)

@@ -799,8 +799,8 @@ pixel's motion hold is set to 12.
 - T-22 makes T-24's gradual sub-pixel response moot; T-22, T-9 and T-23 together cover
   what anything with a motion vector leaves, up to about 32 pixels a frame.
 - T-17 cannot see disocclusions among distant scenery, while identical-depth edits and live
-  arrivals mark where the instance stands (M-23, D-157) and departures resolve through
-  neighborhood/hull clipping and depth disocclusion; T-21 stays view-wide for live changes
+  arrivals mark where the instance stands (M-23, D-157) and departures also mark
+  the vacated bounds (M-23, D-217); T-21 stays view-wide for live changes
   footprints cannot mark; what moves faster than T-23's reach shares that limit.
 - T-25's dilation keeps the jittered edges of still marked content at `m`; only content
   narrower than a pixel that a whole neighbourhood misses on some phases still meets

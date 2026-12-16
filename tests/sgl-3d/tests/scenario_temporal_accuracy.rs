@@ -441,9 +441,8 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                         }
                     }
                     let error = (actual - expected).abs();
-                    if method == Antialiasing::Taa
-                        && ((settled && !(2..10).contains(&(x % 12)))
-                            || (stage == "gone" && tick == count))
+                    if (method == Antialiasing::Taa && settled && !(2..10).contains(&(x % 12)))
+                        || (stage == "gone" && tick == count)
                     {
                         assert!(
                             error <= 2. * HALF_STEP * expected,

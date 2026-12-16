@@ -193,8 +193,7 @@ fn card_below() -> Asset {
 // view-wide signal as before. Each edit is made at rest on a scene holding no
 // other mask writer. The oracle is M-23 (D-157): in the frame after the edit
 // the transparency and composition mask is 255 where the changed live card
-// stands, hand-projected, and 0 far from it; departures (removed, hidden)
-// bind no masks at all (handled natively by TAA/FSR); the scene raises nothing
+// stands, hand-projected, and 0 far from it. The scene raises nothing
 // view-wide; a frame later nothing is marked or pending and the frame binds no
 // masks (F-15). FSR runs the addition where the device has it.
 #[test]
@@ -292,20 +291,71 @@ fn a_changed_instance_marks_where_it_stands_and_nothing_else() {
             );
         }
     }
-    // Departures (removed, hidden) bind no masks when nothing else writes them (D-157).
+}
+
+// A vacated 1 m square at z=-5 is 64/(10 tan(0.5)) pixels across.
+// The steady projection determines the outward integer rectangle even on
+// a jittered frame. Only the smaller square in front can write depth.
+#[test]
+fn a_departure_marks_both_masks_except_in_front_of_the_card() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
     let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
         return;
     };
     let mut scene = Scene::new(&device, &queue);
     let f = fixture(&device, &queue, &mut scene);
-    for _ in 0..2 {
-        frame(&device, &queue, &mut frames, &mut scene);
-    }
-    scene.remove_instance(f.card).unwrap();
-    assert!(
-        frame(&device, &queue, &mut frames, &mut scene).is_none(),
-        "removal binds no temporal masks (D-157)"
+    let cover = scene
+        .add_asset(&device, &queue, card(LEFT * 0.5, 0.10))
+        .unwrap()
+        .model;
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        cover,
+        Mat4::IDENTITY,
+        Mobility::Static,
     );
+    frame(&device, &queue, &mut frames, &mut scene);
+    scene.remove_instance(f.card).unwrap();
+    let composition = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    let targets = frames.0.targets();
+    let reactive = test_support::read(
+        &device,
+        &queue,
+        targets.temporal_masks().unwrap()[0].texture(),
+        1,
+    );
+    let depth = test_support::read(&device, &queue, targets.depth.texture(), 4);
+    let metres = 32. / (5. * 0.5_f32.tan());
+    let centre = Vec2::new(32. + LEFT.x * metres, 32.);
+    let low = (centre - 0.5 * metres).floor();
+    let high = (centre + 0.5 * metres).ceil();
+    let mut blocked = 0;
+    let mut marked = 0;
+    for (i, &value) in composition.iter().enumerate() {
+        let p = Vec2::new((i % 64) as f32, (i / 64) as f32);
+        let inside = p.cmpge(low).all() && p.cmplt(high).all();
+        let covered = f32::from_ne_bytes(depth[i * 4..i * 4 + 4].try_into().unwrap()) > 0.1 / 5.;
+        let mark = inside && !covered;
+        blocked += usize::from(inside && covered);
+        marked += usize::from(mark);
+        assert_eq!(value, if mark { 255 } else { 0 }, "composition {p}");
+        // 0.9 in R8Unorm lies halfway between codes 229 and 230.
+        if mark {
+            assert!(
+                [229, 230].contains(&reactive[i]),
+                "reactive {p}: {}",
+                reactive[i]
+            );
+        } else {
+            assert_eq!(reactive[i], 0, "reactive {p}");
+        }
+    }
+    assert!(blocked > 0 && marked > 0);
+    assert!(frame(&device, &queue, &mut frames, &mut scene).is_none());
 }
 
 // Plausible defects (sgl#945; M-23, M-11): an edit of an instance's
@@ -517,4 +567,95 @@ fn footprints_follow_depth_cut_outs_and_deformation_where_instances_stand() {
     let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
     assert_eq!(at(&marks, RIGHT), 255, "where the joint put it");
     assert_eq!(at(&marks, LEFT), 0, "its bind pose");
+
+    // An edit after the last submitted pose must not redirect its departure.
+    scene
+        .set_instance_deformation(&queue, id, &[Mat4::IDENTITY], &[])
+        .unwrap();
+    scene.remove_instance(id).unwrap();
+    let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    assert_eq!(at(&marks, RIGHT), 255, "the last submitted joint");
+    assert_eq!(at(&marks, LEFT), 0, "the unseen joint edit");
+}
+
+// The old mesh can no longer be looked up after a model swap, or be
+// mistaken for blended if a fade started before the hide. Only LEFT
+// reached the camera. Geometry with no indices must also vacate LEFT.
+#[test]
+fn departures_use_submitted_geometry_after_intervening_edits() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    for swap in [true, false] {
+        let mut scene = Scene::new(&device, &queue);
+        let f = fixture(&device, &queue, &mut scene);
+        frame(&device, &queue, &mut frames, &mut scene);
+        if swap {
+            scene
+                .set_instance(&queue, f.card, InstanceState::new(f.right))
+                .unwrap();
+            scene
+                .set_instance_material_override(
+                    &queue,
+                    f.card,
+                    Some(crate::MaterialOverride {
+                        alpha: 0.5,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            scene.remove_instance(f.card).unwrap();
+        } else {
+            let empty = crate::PreparedModel::new(vec![crate::ModelMesh {
+                vertices: square(RIGHT, 0.5).vertices,
+                indices: vec![],
+                material: f.material,
+                deformation: Default::default(),
+            }])
+            .unwrap();
+            scene.set_model(&device, &queue, f.model, empty).unwrap();
+        }
+        let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+        assert_eq!(at(&marks, LEFT), 255, "submitted card, swap={swap}");
+        assert_eq!(at(&marks, RIGHT), 0, "unsubmitted card, swap={swap}");
+    }
+}
+
+// M-9 alone never reaches FSR. Fill the window entirely off screen,
+// then remove the only visible card. A dropped overflow loses its mask.
+#[test]
+fn departure_overflow_marks_one_fsr_frame() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Fsr3) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let f = fixture(&device, &queue, &mut scene);
+    let offscreen = Mat4::from_translation(Vec3::X * 100.);
+    let others: Vec<_> = (0..1024)
+        .map(|_| {
+            place(
+                &device,
+                &queue,
+                &mut scene,
+                f.right,
+                offscreen,
+                Mobility::Moving,
+            )
+        })
+        .collect();
+    frame(&device, &queue, &mut frames, &mut scene);
+    for id in others {
+        scene.remove_instance(id).unwrap();
+    }
+    scene.remove_instance(f.card).unwrap();
+    let marks = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    assert!(marks.iter().all(|&m| m == 255));
+    let next = frame(&device, &queue, &mut frames, &mut scene);
+    assert!(next.iter().flatten().all(|&m| m == 0));
 }

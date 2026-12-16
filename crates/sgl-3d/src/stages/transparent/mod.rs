@@ -590,6 +590,10 @@ impl Transparent {
             footprints::Footprints::draw(
                 programs,
                 (ctx.scene, ctx.views, ctx.bindings.camera_unlit()),
+                [
+                    ctx.targets.depth.texture().width(),
+                    ctx.targets.depth.texture().height(),
+                ],
                 &mut pass,
             );
         }

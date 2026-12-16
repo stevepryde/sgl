@@ -475,6 +475,10 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    edits) and live arrivals without maintaining a second stood-state geometry
    pipeline; AMD gives this mask to content motion vectors do not describe
    (`super-resolution-upscaler.md` 131, 192–194).
+   Hidden or removed instances and emptied models mark both masks over
+   their previous mesh bounds (D-217). The same pass draws a triangle
+   per visible rectangle with a viewport at its nearest depth. The view
+   uses its stable projection so no jitter phase can miss a thin strip.
    Distortion, last, changes what its pixels show while their motion stays
    the surface's behind, so under the draws' condition it marks its weight,
    where it lies in front of the opaque depth, in the transparency and
@@ -522,9 +526,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    frame's `FrameInput::visibility_mask` sets it too where it differs from
    the last submitted frame's (the camera history's), whichever materials use
    the groups it switched. Every other live change without a motion vector
-   marks where the instance stands through the masks, while departures
-   resolve natively through neighborhood/hull clipping and depth disocclusion
-   ([D-157](../decisions.md)). A moving
+   marks where the instance stands through the masks, while hiding, removal and
+   emptying a model mark its vacated mesh bounds ([D-217](../decisions.md)). A moving
    instance moved from its submitted pose, identical state writes and
    procedural material deformation do not set it: their motion vectors arm
    the pixels they cover and leave (the pixel's own motion, the

@@ -16,3 +16,11 @@
 @fragment fn footprint_fs()->@location(1) f32 {
  return 1.;
 }
+
+// A full triangle in the projected viewport. Its farthest viewport
+// coordinate (z=1) maps to the vacated mesh's nearest reversed depth.
+@vertex fn departed_vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
+ return vec4<f32>(select(-1.,3.,i==1u),select(-1.,3.,i==2u),1.,1.);
+}
+struct Departed { @location(0) reactive:vec4<f32>,@location(1) composition:f32 }
+@fragment fn departed_fs()->Departed { return Departed(temporal_reactive(1.),1.); }

@@ -423,11 +423,10 @@ of a model it shows, a material edit that changes what its model draws, or a
 material override edit on a live opaque/masked instance) leaves its stand
 footprint (`scene::footprints`, the history register's M-23, [D-157](../decisions.md)):
 its `InstanceId`, retired when a frame begun after the edit is finished.
-Departures (removing or hiding an instance, or emptying a model's geometry)
-leave no stood-state copy and defer no scene-source freeing; post-D-151 TAA
-neighborhood/hull clipping + depth disocclusion and FSR3's depth/shading-change
-disocclusion handle departures natively. A frame without a pending stand
-footprint holds and does none of it. Past 1024 footprint draws (one a marked
+Hiding, removal and emptying a model keep only the vacated meshes'
+bounds, poses and groups for the same frame window (D-217), with their
+own 1024-draw budget and one full-view mark on overflow. Geometry is freed
+immediately. Past 1024 footprint draws (one a marked
 mesh) or 2²¹ of their triangles, and for a live instance drawn with a shader
 that displaces its vertices and is not marked every frame, the edit raises the
 rigid-change signal instead (Frame item 11). A frame draws the edited

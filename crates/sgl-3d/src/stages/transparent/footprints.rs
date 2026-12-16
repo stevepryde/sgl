@@ -1,8 +1,8 @@
 //! The transparent stage's instance footprints (the register's M-23): in
 //! the temporal composition pass, the view's footprint draws
 //! (`view::footprints`), marking transparency and composition 1 where
-//! changed live instances stand, whatever lies in front of them. One
-//! pipeline in a `Compiled` slot (AR-13), made in the first frame of a
+//! changed live instances stand, whatever lies in front of them. Both
+//! pipelines in a `Compiled` slot (AR-13), made in the first frame of a
 //! view whose antialiasing reads the masks, planned or not, so the first
 //! instance edit creates nothing.
 use crate::shading::gbuffer::DEPTH;
@@ -16,7 +16,11 @@ use crate::view::targets::composition_targets;
 pub(crate) static FOOTPRINTS: crate::shading::Module = crate::shading::Module {
     name: "footprints",
     source: sgl_post_fx::embed_wgsl!("footprints.wgsl"),
-    deps: &[&crate::shading::BIND_UNLIT, &crate::shading::VERTEX_PULL],
+    deps: &[
+        &crate::shading::BIND_UNLIT,
+        &crate::shading::VERTEX_PULL,
+        &crate::shading::TEMPORAL_MASKS,
+    ],
 };
 
 /// The footprint pipeline.
@@ -25,6 +29,7 @@ pub(crate) struct Programs {
     /// camera's cull may draw a coarser level whose surface lies on either
     /// side of the base level's.
     stands: wgpu::RenderPipeline,
+    vacated: wgpu::RenderPipeline,
 }
 
 impl Programs {
@@ -44,37 +49,47 @@ impl Programs {
             immediate_size: 0,
         });
         let targets = composition_targets();
-        creator
-            .render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("where instances stand"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("footprint_vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(DRAW_INSTANCE_LAYOUT.buffer.clone())],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("footprint_fs"),
-                    compilation_options: Default::default(),
-                    targets: &targets,
-                }),
-                // Both faces: what a frame draws of a single-sided mesh lies
-                // within them.
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-            .map(|stands| Self { stands })
+        let mut desc = wgpu::RenderPipelineDescriptor {
+            label: Some("where instances stand"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("footprint_vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(DRAW_INSTANCE_LAYOUT.buffer.clone())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("footprint_fs"),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            // Both faces: what a frame draws of a single-sided mesh lies
+            // within them.
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        };
+        let stands = creator.render_pipeline(&desc);
+        let both = crate::view::targets::mask_targets();
+        desc.label = Some("vacated instance bounds");
+        desc.vertex.buffers = &[];
+        desc.vertex.entry_point = Some("departed_vs");
+        desc.fragment.as_mut().unwrap().entry_point = Some("departed_fs");
+        desc.fragment.as_mut().unwrap().targets = &both;
+        desc.depth_stencil.as_mut().unwrap().depth_compare =
+            Some(wgpu::CompareFunction::GreaterEqual);
+        stands
+            .zip(creator.render_pipeline(&desc))
+            .map(|(stands, vacated)| Self { stands, vacated })
     }
 }
 
@@ -101,9 +116,21 @@ impl Footprints {
     pub fn draw(
         programs: &Programs,
         (scene, views, camera_unlit): (&crate::Scene, &FrameViews, &wgpu::BindGroup),
+        size: [u32; 2],
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let list = &views.footprints;
+        if !list.vacated.is_empty() {
+            pass.set_pipeline(&programs.vacated);
+            pass.set_bind_group(0, camera_unlit, &[]);
+            pass.set_bind_group(1, &scene.scene_group, &[]);
+            for bounds in &list.vacated {
+                let [(x, w), (y, h)] = bounds.pixels;
+                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., bounds.nearest);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_viewport(0., 0., size[0] as f32, size[1] as f32, 0., 1.);
+        }
         if list.stands.is_empty() {
             return;
         }

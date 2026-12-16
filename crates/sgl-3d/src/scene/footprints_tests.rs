@@ -31,7 +31,7 @@ fn at(x: f32) -> Mat4 {
 // anything. The oracle is M-23: live visible changes no motion vector
 // describes mark where the instance stands until a frame begun after the edit
 // is finished, departures (hiding, removal, empty geometry replacement) leave
-// no footprint (handled natively by TAA/FSR), and none raises the view-wide
+// no live stand (vacated bounds are separate, D-217), and none raises the view-wide
 // signal.
 #[test]
 fn footprints_track_stands_until_a_frame_is_finished_and_ignore_unchanged_poses() {
@@ -110,7 +110,7 @@ fn footprints_track_stands_until_a_frame_is_finished_and_ignore_unchanged_poses(
 // leaves none, wherever it moves; every visible change M-5 and M-4 give no
 // motion (another model, shown after a hidden frame, a hidden new instance
 // shown and moved before its first submitted frame, a static instance moved)
-// leaves a stand footprint until a frame is submitted; hiding leaves none;
+// leaves a stand footprint until a frame is submitted; hiding leaves no stand;
 // none raises the view-wide signal.
 #[test]
 fn footprints_leave_moves_with_motion_to_the_pixels() {
@@ -557,4 +557,39 @@ fn follow_up_edits_escalate_deduplicate_and_release_cap_on_removal() {
         !scene.rigid_objects_changed(),
         "dead stands must not consume cap budget"
     );
+}
+
+// A static pose changed between submission and finish has no motion
+// vector, but the next completed frame still has to commit its new pose.
+#[test]
+fn static_departure_follows_the_last_completed_frame() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let id = scene
+        .add_instance(&device, &queue, shown(model), Mobility::Static)
+        .unwrap();
+    let first = scene.begin_frame(&device, &queue);
+    scene
+        .set_instance(
+            &queue,
+            id,
+            InstanceState {
+                pose: at(4.),
+                ..shown(model)
+            },
+        )
+        .unwrap();
+    assert!(scene.finish_frame(first));
+    scene.test_frame(&device, &queue);
+    scene.remove_instance(id).unwrap();
+    let [departed] = scene.footprints.departures.as_slice() else {
+        panic!("one vacated cube");
+    };
+    assert_eq!(departed.pose.transform_point3(Vec3::ZERO), Vec3::X * 4.);
 }

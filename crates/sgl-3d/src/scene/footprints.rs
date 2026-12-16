@@ -2,15 +2,16 @@
 //! by an edit no motion vector describes stands, which every view whose frame
 //! has the temporal masks marks in its transparency and composition mask until
 //! a frame begun after the edit is finished (`view::footprints`,
-//! `stages::transparent::footprints`). Departures need no stood-state copy or
-//! deferred scene-source freeing: post-#1023 TAA neighborhood/hull clipping +
-//! depth disocclusion and FSR3's depth/shading-change disocclusion handle them
-//! natively (D-157). A change footprints cannot mark raises the view-wide
+//! `stages::transparent::footprints`). Departures keep only
+//! the bounds to mark, never the old geometry (D-217). A change footprints
+//! cannot mark raises the view-wide
 //! signal instead (M-9): one past their cap, or one of an instance drawn with
 //! a shader that displaces its vertices and is not marked every frame.
 use super::Scene;
+use super::instances::Instance;
 use super::materials::Material;
 use crate::content::identity::{InstanceId, ModelId};
+use glam::{Mat4, Vec3};
 
 /// The most footprint draws pending at once, one for each marked mesh of each
 /// stand, which bounds the draws in a view that sees them all. A change that
@@ -32,6 +33,109 @@ pub(crate) struct Stand {
     triangles: u64,
 }
 
+/// The geometry the camera could see at a particular submission. A later
+/// edit can change even a static mesh's bounds, group or opacity.
+#[derive(Clone, Copy, PartialEq)]
+struct Coverage {
+    bounds: [Vec3; 2],
+    group: u32,
+}
+
+/// Reuse one allocation. The finished frame occupies the prefix, a changed
+/// frame being rendered the tail. Rigid movement changes only the pose.
+#[derive(Default)]
+pub(super) struct CoverageHistory {
+    meshes: Vec<Coverage>,
+    finished: usize,
+    pending: bool,
+    pub dirty: bool,
+}
+
+impl CoverageHistory {
+    /// Allocate on the edit. Keep room for both the finished frame and
+    /// its replacement, even if an earlier model had more meshes.
+    fn changed(&mut self, count: usize) {
+        let capacity = self.meshes.len().max(count) + count;
+        self.meshes.reserve_exact(capacity - self.meshes.len());
+        self.dirty = true;
+    }
+
+    fn prepare(&mut self, meshes: impl Iterator<Item = Coverage>) {
+        self.meshes.truncate(self.finished);
+        self.meshes.extend(meshes);
+        self.pending = true;
+        self.dirty = false;
+    }
+
+    pub(super) fn finish(&mut self) {
+        if self.pending {
+            self.meshes.drain(..self.finished);
+            self.finished = self.meshes.len();
+            self.pending = false;
+        }
+    }
+
+    pub(super) fn marks(
+        &self,
+        last: Option<Mat4>,
+        next: Option<Mat4>,
+    ) -> impl Iterator<Item = Departure> {
+        let (old, new) = self.meshes.split_at(self.finished);
+        let new = if self.pending { new } else { old };
+        let next = next.filter(|pose| Some(*pose) != last || old != new);
+        [(last, old), (next, new)]
+            .into_iter()
+            .flat_map(|(pose, meshes)| {
+                pose.into_iter().flat_map(move |pose| {
+                    meshes.iter().map(move |m| Departure {
+                        bounds: m.bounds,
+                        group: m.group,
+                        pose,
+                    })
+                })
+            })
+    }
+}
+
+impl Instance {
+    pub(super) fn prepare_coverage(
+        &mut self,
+        model: &super::models::Model,
+        materials: &super::materials::Materials,
+    ) {
+        if !self.coverage.dirty && !self.coverage.pending {
+            return;
+        }
+        let mut history = std::mem::take(&mut self.coverage);
+        history.prepare(model.meshes.iter().enumerate().filter_map(|(index, mesh)| {
+            if !self.state.visible || mesh.count == 0 {
+                return None;
+            }
+            let material = materials
+                .get(mesh.material)
+                .expect("a mesh's material lives");
+            if self.draws_blended(&material.values) {
+                return None;
+            }
+            Some(Coverage {
+                bounds: super::static_edits::grown(
+                    self.mesh_bounds(model, index)?,
+                    material.displacement_bound(),
+                ),
+                group: material.values.visibility_group,
+            })
+        }));
+        self.coverage = history;
+    }
+}
+
+/// Enough to reproject a vacated mesh even after its slot is reused.
+pub(crate) struct Departure {
+    pub bounds: [Vec3; 2],
+    pub pose: Mat4,
+    pub group: u32,
+}
+
 /// The scene's pending footprints. Each entry carries whether a frame begun
 /// since it was made rendered it, which retires it when that frame is
 /// finished, as `Sprites::departed` does.
@@ -39,6 +143,11 @@ pub(crate) struct Stand {
 pub(crate) struct Footprints {
     /// Where changed live instances stand (at most one entry per live id).
     pub stands: Vec<(Stand, bool)>,
+    pub departures: Vec<Departure>,
+    submitted: usize,
+    /// The two windows can overlap when an edit follows frame submission.
+    overflow: bool,
+    submitted_overflow: bool,
     /// The pending footprints' draws and triangles.
     draws: usize,
     triangles: u64,
@@ -47,7 +156,11 @@ pub(crate) struct Footprints {
 impl Footprints {
     /// Whether no footprint is pending: a frame then draws none.
     pub fn is_empty(&self) -> bool {
-        self.stands.is_empty()
+        self.stands.is_empty() && self.departures.is_empty() && !self.overflowed()
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflow || self.submitted_overflow
     }
 
     /// Whether `draws` more footprint draws of `triangles` more triangles fit.
@@ -69,6 +182,8 @@ impl Footprints {
 
     /// Begins a frame: each pending footprint is the frame's.
     pub fn begin_frame(&mut self) {
+        self.submitted = self.departures.len();
+        self.submitted_overflow |= std::mem::take(&mut self.overflow);
         for (_, rendered) in &mut self.stands {
             *rendered = true;
         }
@@ -76,6 +191,8 @@ impl Footprints {
 
     /// Finishes the frame last begun: the footprints it rendered retire.
     pub fn finish_frame(&mut self) {
+        self.departures.drain(..std::mem::take(&mut self.submitted));
+        self.submitted_overflow = false;
         if self.stands.is_empty() {
             return;
         }
@@ -123,6 +240,24 @@ impl Scene {
         }
     }
 
+    /// Hiding/removing an instance has no motion vector. Mark the whole
+    /// projected mesh bound, including samples missed by its last jitter.
+    pub(crate) fn footprint_departure(&mut self, id: InstanceId) {
+        let Some(instance) = self.instances.slots.get(id) else {
+            return;
+        };
+        if !instance.state.visible {
+            return;
+        }
+        for mark in instance.departures() {
+            if self.footprints.departures.len() >= MAX_FOOTPRINT_DRAWS {
+                self.footprints.overflow = true;
+                return;
+            }
+            self.footprints.departures.push(mark);
+        }
+    }
+
     /// Marks where instance `id` stands (M-23), after an edit no motion
     /// vector describes: at most one pending entry per live instance,
     /// refreshed in place on follow-up edits so displacing-shader and cap
@@ -131,7 +266,7 @@ impl Scene {
     /// shader, removes any prior stand for `id` and raises the view-wide
     /// signal (M-9).
     pub(crate) fn footprint_stands(&mut self, id: InstanceId) {
-        let Some(instance) = self.instances.slots.get(id) else {
+        let Some(instance) = self.instances.slots.get_mut(id) else {
             self.footprints.remove(id);
             return;
         };
@@ -139,11 +274,17 @@ impl Scene {
             self.footprints.remove(id);
             return;
         }
-        let model = self.drawn_model(instance.state.model);
+        let model = self
+            .models
+            .get(instance.state.model)
+            .expect("a visible model");
+        instance.coverage.changed(model.meshes.len());
+        let faded = instance.fades();
+        self.instances.activate(id);
         let (mut draws, mut triangles) = (0, 0);
         let mut view_wide = false;
         for mesh in &model.meshes {
-            match self.need(self.drawn_material(mesh.material), instance.fades()) {
+            match self.need(self.drawn_material(mesh.material), faded) {
                 Need::Footprint if mesh.count > 0 => {
                     draws += 1;
                     triangles += u64::from(mesh.count / 3);

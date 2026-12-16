@@ -20,10 +20,17 @@ pub(crate) struct FootprintDraw {
     pub vertices: u32,
 }
 
+/// Integral render-pixel rectangle with a constant reverse depth.
+pub(crate) struct Vacated {
+    pub pixels: [(u32, u32); 2],
+    pub nearest: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct FootprintList {
     /// Where changed live instances stand.
     pub stands: Vec<FootprintDraw>,
+    pub vacated: Vec<Vacated>,
     /// The draws' instances, kept for their capacity.
     entries: Vec<DrawInstance>,
 }
@@ -31,12 +38,13 @@ pub(crate) struct FootprintList {
 impl FootprintList {
     /// Whether the view draws no footprint.
     pub fn is_empty(&self) -> bool {
-        self.stands.is_empty()
+        self.stands.is_empty() && self.vacated.is_empty()
     }
 
     /// Draws nothing.
     pub fn clear(&mut self) {
         self.stands.clear();
+        self.vacated.clear();
     }
 
     /// Replaces the list with the footprints of `scene` that `view`'s clip
@@ -49,6 +57,32 @@ impl FootprintList {
         let footprints = &scene.footprints;
         if footprints.is_empty() {
             return;
+        }
+        if footprints.overflowed() {
+            self.vacated.push(Vacated {
+                pixels: view.uniform.viewport.map(|d| (0, d as u32)),
+                nearest: 1.,
+            });
+            return;
+        }
+        let stable = glam::Mat4::from_cols_array_2d(&view.uniform.stable_view_projection);
+        for mark in &footprints.departures {
+            if crate::scene::materials::group_enabled(mark.group, Some(mask))
+                && let Some((rect, nearest)) = super::reflected_camera::projected_bounds(
+                    stable,
+                    std::iter::once((mark.pose, mark.bounds)),
+                )
+                && nearest >= 0.
+            {
+                self.vacated.push(Vacated {
+                    pixels: super::reflected_camera::padded(
+                        rect,
+                        view.uniform.viewport.map(|d| d as u32),
+                        [0; 2],
+                    ),
+                    nearest: nearest.min(1.),
+                });
+            }
         }
         self.entries.clear();
         let clip_from_world = view.view_projection();
