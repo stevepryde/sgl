@@ -42,33 +42,109 @@ fn fsr_quality_slat() {
 #[derive(Default, Debug)]
 struct Accuracy {
     worst_step: f32,
-    display_step: u8,
+    display: DisplayChange,
     worst_width_error_px: f32,
     worst_departure: f32,
 }
 
-// Measure the actual post-processed image. Quantization can hide a small
-// change in HDR, and sharpening can amplify one. Exclude output alpha.
+// A single large step could be a fade. At each fixed pixel and channel,
+// measure a rise AND a fall in each complete cycle, including the wrap.
+// Separately compare like phases, since a repeating pattern can have
+// perfectly stable phase history and still be visibly flickering.
+#[derive(Default, Debug)]
+struct DisplayChange {
+    step: u8,
+    repeated_swing: u8,
+    phase_drift: u8,
+}
+
+impl DisplayChange {
+    fn settled(&self) -> bool {
+        self.repeated_swing == 0 && self.phase_drift == 0
+    }
+}
+
 #[derive(Default)]
 struct DisplaySteps {
-    previous: Vec<u8>,
+    frames: Vec<Vec<u8>>,
     peak: u8,
 }
 
 impl DisplaySteps {
-    fn record(&mut self, rig: &Rig) -> u8 {
-        let frame = rig.display_rgba8();
-        let step = self
-            .previous
-            .chunks_exact(4)
-            .zip(frame.chunks_exact(4))
-            .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
-            .max()
-            .unwrap_or(0);
-        self.previous = frame;
+    fn record(&mut self, frame: Vec<u8>) -> u8 {
+        let step = self.frames.last().map_or(0, |prev| {
+            prev.chunks_exact(4)
+                .zip(frame.chunks_exact(4))
+                .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+                .max()
+                .unwrap()
+        });
         self.peak = self.peak.max(step);
+        self.frames.push(frame);
         step
     }
+
+    fn measure(&self, cycle: u32) -> DisplayChange {
+        let period = cycle as usize;
+        let mut result = DisplayChange {
+            step: self.peak,
+            ..Default::default()
+        };
+        assert_eq!(self.frames.len(), 2 * period + 1);
+        for i in (0..self.frames[0].len()).filter(|i| i % 4 != 3) {
+            let mut repeated = u8::MAX;
+            for start in [0, period] {
+                let mut low = self.frames[start][i];
+                let mut high = low;
+                let (mut rise, mut fall) = (0, 0);
+                for t in start + 1..=start + period {
+                    let v = self.frames[t][i];
+                    rise = rise.max(v.saturating_sub(low));
+                    fall = fall.max(high.saturating_sub(v));
+                    low = low.min(v);
+                    high = high.max(v);
+                }
+                repeated = repeated.min(rise).min(fall);
+            }
+            result.repeated_swing = result.repeated_swing.max(repeated);
+            for t in period..=2 * period {
+                result.phase_drift = result
+                    .phase_drift
+                    .max(self.frames[t][i].abs_diff(self.frames[t - period][i]));
+            }
+        }
+        result
+    }
+}
+
+// With the same worst step, a monotone fade and a repeating pulse
+// have opposite diagnoses. A one-off excursion in either cycle must
+// not count as recurring, even if another channel pulses in the other.
+#[test]
+fn separate_fades_from_repeating_pulses() {
+    let measure = |red: [u8; 5], separate: bool| {
+        let mut display = DisplaySteps::default();
+        for (i, r) in red.into_iter().enumerate() {
+            display.record(vec![
+                r,
+                if separate && i == 1 { 255 } else { 0 },
+                if separate && i == 3 { 255 } else { 0 },
+                0,
+            ]);
+        }
+        display.measure(2)
+    };
+    let fade = measure([0, 50, 100, 150, 200], false);
+    let pulse = measure([50, 0, 50, 0, 50], false);
+    assert_eq!(
+        (fade.step, fade.repeated_swing, fade.phase_drift),
+        (50, 0, 100)
+    );
+    assert_eq!(
+        (pulse.step, pulse.repeated_swing, pulse.phase_drift),
+        (50, 50, 0)
+    );
+    assert_eq!(measure([0; 5], true).repeated_swing, 0);
 }
 
 fn require_convergence(method: Antialiasing, strip: Strip) {
@@ -85,7 +161,7 @@ fn require_convergence(method: Antialiasing, strip: Strip) {
         1.5 / 18.
     };
     assert!(
-        result.display_step == 0
+        result.display.settled()
             && result.worst_width_error_px <= one_sample
             && result.worst_departure <= 2. * HALF_STEP * sdr(strip.3),
         "{method:?} {}: {result:?}",
@@ -429,6 +505,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     let mut previous: Option<Image> = None;
     let mut frame = 0;
     let mut last_pan = 0.;
+    let mut previous_ideal = [0.; 192];
     let mut report = Accuracy::default();
     let mut display = DisplaySteps::default();
     let mut worst = 0f32;
@@ -470,7 +547,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
             let image = rig.read(DiagnosticTarget::Antialiased);
             assert_eq!(image.size, LENS.size);
             let display_step = (stage == "still" || (stage == "settle" && tick == count))
-                .then(|| display.record(&rig));
+                .then(|| display.record(rig.display_rgba8()));
             let mut ideal = [0.; 192];
             for (x, reference) in ideal.iter_mut().enumerate() {
                 let a = left(x as u32 / 12) - pan - x as f32;
@@ -511,6 +588,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
             let mut values = [0.; 2];
             let mut step = 0f32;
             let mut step_at = [0; 3];
+            let mut error_step = 0f32;
             for (i, colour) in image.texels.iter().enumerate() {
                 let x = i as u32 % 192;
                 let y = i as u32 / 192;
@@ -571,7 +649,12 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                         values = [expected, actual];
                     }
                     if let Some(prev) = &previous {
-                        let delta = (actual - sdr(prev.texels[i][channel])).abs();
+                        // The change in reconstruction error removes the
+                        // actual motion of the edge during the pan.
+                        let prior = sdr(prev.texels[i][channel]);
+                        let prior_error = prior - previous_ideal[x as usize];
+                        error_step = error_step.max((actual - expected - prior_error).abs());
+                        let delta = (actual - prior).abs();
                         if stage == "still" {
                             // Same one-eighth full-scale budget as the cage test.
                             assert!(
@@ -598,6 +681,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                 label,
                 serde_json::json!({
                     "pan_px": pan, "rmse": rmse, "worst_xyc": at,
+                    "max_error_step": previous.as_ref().map(|_| error_step),
                     "expected": values[0], "observed": values[1],
                     "max_step": step, "step_xyc": step_at, "display_step": display_step,
                 }),
@@ -607,12 +691,13 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                     "{method:?} {name} {stage} {frame}: rms {rmse:.5}, max {peak:.5} at {at:?} expected/actual {values:?}, step {step:.5}"
                 );
             }
+            previous_ideal = ideal;
             previous = Some(image);
             frame += 1;
         }
     }
     report.worst_step = worst;
-    report.display_step = display.peak;
+    report.display = display.measure(cycle);
     eprintln!("{method:?} {name} {report:?} worst step at {worst_at:?}");
     Some(report)
 }
@@ -815,7 +900,7 @@ fn grille(method: Antialiasing, cycles: u32) {
         }
         let display_step =
             (cycles >= 3 && frame < off && frame + 1 >= off.saturating_sub(2 * cycle))
-                .then(|| display.record(&rig));
+                .then(|| display.record(rig.display_rgba8()));
         dump.metric(
             phase,
             serde_json::json!({"lit":frame<off,"max_step":step_max,"max_error":error_max,"display_step":display_step}),
@@ -825,14 +910,17 @@ fn grille(method: Antialiasing, cycles: u32) {
     eprintln!(
         "{method:?} slit max step {peak} at {at:?}, error {worst_error} vs {baseline}, switch {after:?}"
     );
+    // The single-cycle switch case measures response only.
+    let change = (cycles >= 3).then(|| display.measure(cycle));
     // Use the same six-frame removal window as the reflected pillars.
     // In this interval every input row would have seen the lit opening
     // at least twice. No frame after that may bring the light back.
     let limit = 2. * HALF_STEP * sdr(DARK);
     assert!(
-        worst_error < baseline && display.peak == 0 && after[5..].iter().all(|&v| v <= limit),
-        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {}/255, expected <= {limit} from frame six, got {after:?}",
-        display.peak
+        worst_error < baseline
+            && change.as_ref().is_none_or(DisplayChange::settled)
+            && after[5..].iter().all(|&v| v <= limit),
+        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {change:?}, expected <= {limit} from frame six, got {after:?}"
     );
 }
 
@@ -1053,7 +1141,7 @@ fn ribs(method: Antialiasing, strict: bool) {
         }
         let display_step = (off - 2 * cycle - 1..off)
             .contains(&frame)
-            .then(|| display.record(&rig));
+            .then(|| display.record(rig.display_rgba8()));
         dump.metric(
             label,
             serde_json::json!({
@@ -1064,7 +1152,7 @@ fn ribs(method: Antialiasing, strict: bool) {
         );
         previous = Some(image);
     }
-    result.display_step = display.peak;
+    result.display = display.measure(cycle);
     sampled_width /= cycle as f32;
     resolved_width /= f64::from(24 * 3 * cycle);
     eprintln!(
@@ -1093,7 +1181,7 @@ fn ribs(method: Antialiasing, strict: bool) {
         assert!(
             result.worst_width_error_px <= width_budget
                 && peak_error < point_error
-                && result.display_step == 0,
+                && result.display.settled(),
             "{method:?} {result:?}, expected width error <= {width_budget} px, coverage error {peak_error} < {point_error} and zero step at {worst:?}"
         );
     }
