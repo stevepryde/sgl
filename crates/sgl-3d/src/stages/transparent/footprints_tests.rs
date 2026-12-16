@@ -659,3 +659,41 @@ fn departure_overflow_marks_one_fsr_frame() {
     let next = frame(&device, &queue, &mut frames, &mut scene);
     assert!(next.iter().flatten().all(|&m| m == 0));
 }
+
+// An instance-wide reset would make the untouched left half of the model
+// flicker too. The two cards share one object record but use different
+// materials. A repeated write must not keep the mask alive.
+#[test]
+fn colour_changes_mark_only_the_affected_mesh() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut asset = card(LEFT, 0.5);
+    asset.materials.push(asset.materials[0].clone());
+    let mut right = square(RIGHT, 0.5);
+    right.material = 1;
+    asset.meshes.push(right);
+    let ids = scene.add_asset(&device, &queue, asset).unwrap();
+    place(
+        &device,
+        &queue,
+        &mut scene,
+        ids.model,
+        Mat4::IDENTITY,
+        Mobility::Static,
+    );
+    frame(&device, &queue, &mut frames, &mut scene);
+    let id = ids.materials[1];
+    let mut value = scene.material(id).unwrap();
+    value.emission = [0., 4., 0.];
+    scene.set_material(&queue, id, value).unwrap();
+    let mask = frame(&device, &queue, &mut frames, &mut scene).unwrap();
+    assert_eq!(at(&mask, LEFT), 0);
+    assert_eq!(at(&mask, RIGHT), 255);
+    scene.set_material(&queue, id, value).unwrap();
+    assert!(frame(&device, &queue, &mut frames, &mut scene).is_none());
+}

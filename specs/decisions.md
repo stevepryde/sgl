@@ -1173,3 +1173,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Write both masks there. This cleared the residual on every pixel without
   retaining geometry or adding a pass. Empty space within a mesh's box
   can also lose history for a frame. Overflow marks the full view once.
+
+- **D-218 — Clear stale material colours over submitted mesh bounds (#1138).**
+  A subpixel lamp switching off can miss the current raster samples.
+  In `scenario_temporal_accuracy` the source was uniform on the first
+  dark tick but FSR3 still returned 0.776 instead of 0.015625. Filter
+  D-217's saved bounds by material for changes to base RGB, emission or
+  unlit mode. This costs no additional texture or pass. As for removals,
+  gaps inside a projected rectangle can lose history for a frame.

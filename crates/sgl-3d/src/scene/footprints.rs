@@ -10,7 +10,7 @@
 use super::Scene;
 use super::instances::Instance;
 use super::materials::Material;
-use crate::content::identity::{InstanceId, ModelId};
+use crate::content::identity::{InstanceId, MaterialId, ModelId};
 use glam::{Mat4, Vec3};
 
 /// The most footprint draws pending at once, one for each marked mesh of each
@@ -37,6 +37,7 @@ pub(crate) struct Stand {
 /// edit can change even a static mesh's bounds, group or opacity.
 #[derive(Clone, Copy, PartialEq)]
 struct Coverage {
+    material: MaterialId,
     bounds: [Vec3; 2],
     group: u32,
 }
@@ -79,19 +80,23 @@ impl CoverageHistory {
         &self,
         last: Option<Mat4>,
         next: Option<Mat4>,
+        material: Option<MaterialId>,
     ) -> impl Iterator<Item = Departure> {
         let (old, new) = self.meshes.split_at(self.finished);
         let new = if self.pending { new } else { old };
         let next = next.filter(|pose| Some(*pose) != last || old != new);
         [(last, old), (next, new)]
             .into_iter()
-            .flat_map(|(pose, meshes)| {
+            .flat_map(move |(pose, meshes)| {
                 pose.into_iter().flat_map(move |pose| {
-                    meshes.iter().map(move |m| Departure {
-                        bounds: m.bounds,
-                        group: m.group,
-                        pose,
-                    })
+                    meshes
+                        .iter()
+                        .filter(move |m| material.is_none_or(|id| m.material == id))
+                        .map(move |m| Departure {
+                            bounds: m.bounds,
+                            group: m.group,
+                            pose,
+                        })
                 })
             })
     }
@@ -118,6 +123,7 @@ impl Instance {
                 return None;
             }
             Some(Coverage {
+                material: mesh.material,
                 bounds: super::static_edits::grown(
                     self.mesh_bounds(model, index)?,
                     material.displacement_bound(),
@@ -167,6 +173,19 @@ impl Footprints {
     fn fit(&self, draws: usize, triangles: u64) -> bool {
         self.draws + draws <= MAX_FOOTPRINT_DRAWS
             && self.triangles + triangles <= MAX_FOOTPRINT_TRIANGLES
+    }
+
+    fn mark(&mut self, instance: &Instance, material: Option<MaterialId>) {
+        if !instance.state.visible || self.overflow {
+            return;
+        }
+        for mark in instance.departures(material) {
+            if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
+                self.overflow = true;
+                return;
+            }
+            self.departures.push(mark);
+        }
     }
 
     /// Removes any pending stand for `id`, releasing its draw and triangle
@@ -246,15 +265,21 @@ impl Scene {
         let Some(instance) = self.instances.slots.get(id) else {
             return;
         };
-        if !instance.state.visible {
-            return;
-        }
-        for mark in instance.departures() {
-            if self.footprints.departures.len() >= MAX_FOOTPRINT_DRAWS {
-                self.footprints.overflow = true;
-                return;
+        self.footprints.mark(instance, None);
+    }
+
+    /// An edit to emitted or reflected colour can leave the same depth,
+    /// motion and coverage. Invalidate only meshes using this material,
+    /// including those the jittered samples miss on the edit frame.
+    pub(super) fn footprint_colour(&mut self, material: MaterialId, models: &[ModelId]) {
+        for &model in models {
+            for &id in self.instances.of_model(model) {
+                let instance = self.instances.get(id).expect("a listed instance");
+                self.footprints.mark(instance, Some(material));
+                if self.footprints.overflow {
+                    return;
+                }
             }
-            self.footprints.departures.push(mark);
         }
     }
 

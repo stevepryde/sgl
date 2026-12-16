@@ -643,6 +643,8 @@ every one as a job for the game's worker threads
   and confirms persistent colour changes across jittered samples.
   For both TAA and FSR3, hiding or removing an instance marks its vacated
   mesh bounds for a frame, including gaps within each projected rectangle.
+  Changing a material’s base RGB, emission or unlit mode marks those
+  bounds for meshes using that material.
   FSR3 limits colour history independently per channel and retains more
   detail on thin edges when the new sample has little weight. SGL uses
   this output directly on native and WebGPU.

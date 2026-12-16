@@ -116,6 +116,12 @@ impl Scene {
         }
         self.candidates
             .material_changed(id, super::super::candidates::look(self.materials.get(id)?));
+        if old.base[..3] != values.base[..3]
+            || old.emission != values.emission
+            || old.unlit != values.unlit
+        {
+            self.footprint_colour(id, &users);
+        }
         // Where its users' visible instances stand, drawn as it draws now (M-23).
         if geometry_changed {
             for &model in &users {

@@ -476,7 +476,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    pipeline; AMD gives this mask to content motion vectors do not describe
    (`super-resolution-upscaler.md` 131, 192–194).
    Hidden or removed instances and emptied models mark both masks over
-   their previous mesh bounds (D-217). The same pass draws a triangle
+   their previous mesh bounds (D-217). Edits to base RGB, emission or
+   unlit mode use those bounds for the affected meshes (D-218). The same pass draws a triangle
    per visible rectangle with a viewport at its nearest depth. The view
    uses its stable projection so no jitter phase can miss a thin strip.
    Distortion, last, changes what its pixels show while their motion stays

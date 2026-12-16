@@ -230,7 +230,8 @@ fn footprints_leave_moves_with_motion_to_the_pixels() {
 // change in over many frames. The expected values are M-23's: an edit marks
 // where visible opaque/masked instances stand until a submitted frame;
 // transitions to blended or time-reading shaders mark themselves via M-11 /
-// M-16; shading-only edits or materials nothing visible draws with leave none;
+// M-16; colour edits mark prior bounds instead of a stand (D-218), and materials
+// nothing visible draws with leave no mark;
 // none raises the view-wide signal.
 #[test]
 fn material_edits_that_change_what_is_drawn_leave_footprints_until_a_frame_is_finished() {

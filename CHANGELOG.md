@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Scene::set_material` clears stale TAA and FSR3 colour after base RGB, emission or unlit mode edits. No game-code changes are needed.
+
 - `sgl-3d` TAA and FSR3 clear stale colour behind hidden and removed meshes. No game-code changes are needed.
 
 - `sgl-3d` `Antialiasing::Taa` and `sgl-post-fx` adaptive TAA reduce

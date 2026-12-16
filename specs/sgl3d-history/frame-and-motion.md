@@ -1087,6 +1087,10 @@ M-17a–c).
   depth (hit flashes, equal-luminance hue swaps, patterned tint edits) or returns its opaque
   meshes to opaque depth when a fade ends. Hiding or removing a visible instance and replacing its model with
   empty geometry also mark the vacated opaque and masked bounds (D-217).
+  Changes to a material's base RGB, emission or unlit mode mark the same
+  bounds for opaque and masked meshes that drew with that material (D-218).
+  These changes can occur without a depth or motion change. A repeated
+  write of the same values marks nothing.
   Sample bounds and visibility groups with the submitted and in-flight poses,
   so an intervening material, model or deformation edit cannot redirect an old
   footprint. Keep the vacated mesh bounds, transform and group until a frame
@@ -1139,9 +1143,12 @@ M-17a–c).
   `a_departure_marks_both_masks_except_in_front_of_the_card` ,
   `departures_use_submitted_geometry_after_intervening_edits` ,
   `departure_overflow_marks_one_fsr_frame` ,
+  `colour_changes_mark_only_the_affected_mesh` ,
   `an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage` ,
   `footprints_follow_depth_cut_outs_and_deformation_where_instances_stand`
   (`stages/transparent/footprints_tests.rs`);
+  `taa_extinguished_strips` and `fsr_quality_extinguished_strips`
+  (`scenario_temporal_accuracy.rs`),
   `an_override_edit_marks_where_its_instance_stands_and_updates_casters`
   (`scene/material_override_tests.rs`);
   `footprints_track_stands_until_a_frame_is_finished_and_ignore_unchanged_poses` ,

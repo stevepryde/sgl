@@ -293,6 +293,20 @@ fn method_cycle(method: Antialiasing) -> u32 {
     if method == Antialiasing::Taa { 16 } else { 18 }
 }
 
+fn strips(px: f32, width: f32, fg: f32) -> Shape {
+    let mut strips = Shape {
+        quads: vec![],
+        blend: None,
+    };
+    for cell in 0..16 {
+        let offset = Vec3::X * ((left(cell) + width * 0.5 - 96.) * px);
+        let mut quad = Shape::card(Vec2::new(width, 20.) * px, 0., fg).quads[0];
+        quad.corners = quad.corners.map(|p| p + offset);
+        strips.quads.push(quad);
+    }
+    strips
+}
+
 fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accuracy> {
     let gpu = device(method)?;
 
@@ -300,21 +314,12 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     rig.views[0].settings.fsr_quality = FsrQuality::Quality;
     let cycle = method_cycle(method);
     let px = LENS.pixel_metres(DEPTH);
-    let mut strips = Shape {
-        quads: vec![],
-        blend: None,
-    };
     rig.add_static(
         &Shape::card(Vec2::new(500., 36.) * px, 0., bg),
         Pose::at(Vec3::NEG_Z * (2. * DEPTH)),
         0,
     );
-    for cell in 0..16 {
-        let offset = Vec3::X * ((left(cell) + width * 0.5 - 96.) * px);
-        let mut quad = Shape::card(Vec2::new(width, 20.) * px, 0., fg).quads[0];
-        quad.corners = quad.corners.map(|p| p + offset);
-        strips.quads.push(quad);
-    }
+    let strips = strips(px, width, fg);
     let id = rig.add_static(&strips, Pose::at(Vec3::NEG_Z * DEPTH), 0);
     let mut dump = Dump::new(&format!("temporal_accuracy_{method:?}_{name}"));
     let mut previous: Option<Image> = None;
@@ -499,4 +504,70 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     report.worst_step = worst;
     eprintln!("{method:?} {name} {report:?} worst step at {worst_at:?}");
     Some(report)
+}
+
+// No depth or motion discontinuity reveals a lamp switching off. The
+// source becomes spatially constant, so any residual stripe is history.
+// At this phase several strips miss the raster sample on the first tick.
+fn extinguish(method: Antialiasing) {
+    let Some(gpu) = device(method) else {
+        return;
+    };
+    let mut rig = Rig::new(&gpu, LENS, method, DARK);
+    rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+    let px = LENS.pixel_metres(DEPTH);
+    rig.add_static(
+        &Shape::card(Vec2::new(500., 36.) * px, 0., DARK),
+        Pose::at(Vec3::NEG_Z * (2. * DEPTH)),
+        0,
+    );
+    let (_, materials) =
+        rig.add_editable(&strips(px, WIRE.1, LIGHT), Pose::at(Vec3::NEG_Z * DEPTH), 0);
+    let start = method_cycle(method) * 5 + 3;
+    for frame in 0..start {
+        rig.render(frame);
+    }
+    let before = rig.read(DiagnosticTarget::Antialiased);
+    for row in before.texels.chunks_exact(192) {
+        for cell in row.chunks_exact(12) {
+            assert!(
+                cell.iter().any(|c| c[0] > DARK + HALF_STEP),
+                "missing lit strip before the edit"
+            );
+        }
+    }
+    for mat in materials {
+        let mut values = rig.scene.material(mat).unwrap();
+        values.base = [DARK, DARK, DARK, 1.];
+        rig.scene.set_material(&rig.gpu.queue, mat, values).unwrap();
+    }
+    // Two binary16 stores at the background radiance. Check every tick,
+    // including after the one-frame mark retires.
+    let limit = 2. * HALF_STEP * sdr(DARK);
+    for tick in 0..method_cycle(method) {
+        rig.render(start + tick);
+        for target in [DiagnosticTarget::Composite, DiagnosticTarget::Antialiased] {
+            let image = rig.read(target);
+            for (i, c) in image.texels.iter().enumerate() {
+                for (channel, &v) in c[..3].iter().enumerate() {
+                    assert!(
+                        (sdr(v) - sdr(DARK)).abs() <= limit,
+                        "{method:?} {target:?} tick {tick}, ({}, {}, {channel}) expected {DARK}, got {v}",
+                        i % image.size[0] as usize,
+                        i / image.size[0] as usize
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn taa_extinguished_strips() {
+    extinguish(Antialiasing::Taa);
+}
+
+#[test]
+fn fsr_quality_extinguished_strips() {
+    extinguish(Antialiasing::Fsr3);
 }

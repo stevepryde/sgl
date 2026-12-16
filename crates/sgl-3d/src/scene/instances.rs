@@ -170,14 +170,18 @@ impl Instance {
         }
     }
 
-    /// A frame already submitted can still finish after a hide or
-    /// removal. Cover both possible histories, once per distinct pose.
-    pub(super) fn departures(&self) -> impl Iterator<Item = super::footprints::Departure> {
+    /// A frame already submitted can finish after a material edit, hide or
+    /// removal. Cover both histories if their poses or meshes differ.
+    pub(super) fn departures(
+        &self,
+        material: Option<crate::MaterialId>,
+    ) -> impl Iterator<Item = super::footprints::Departure> {
         self.coverage.marks(
             self.drawn.map(|(pose, _)| pose),
             self.rendered
                 .filter(|shown| shown.visible)
                 .map(|shown| shown.pose),
+            material,
         )
     }
 
