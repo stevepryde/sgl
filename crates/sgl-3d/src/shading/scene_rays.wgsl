@@ -9,6 +9,7 @@ const SCENE_INSTANCE_INVERSE:u32=0u;
 const SCENE_INSTANCE_MESH:u32=16u;
 const SCENE_INSTANCE_BVH_ROOT:u32=17u;
 const SCENE_INSTANCE_GEOMETRY_MAP:u32=18u;
+const SCENE_INSTANCE_RAY_NORMALS:u32=19u;
 
 fn scene_instance_word(index:u32)->u32 {
  return scene_instances[0]+index*SCENE_INSTANCE_WORDS;
@@ -446,6 +447,33 @@ fn scene_deformed_frame(normals:u32,mesh:u32,vertex:u32)->PackedFrame {
  let at=normals+scene_deformed_vertex(mesh,vertex)*DEFORMED_NORMAL_WORDS;
  return PackedFrame(scene_v3(at),scene_v4(at+DEFORMED_TANGENT));
 }
+fn scene_ray_v3(at:u32)->vec3<f32> {
+ return vec3(bitcast<f32>(scene_instances[at]),bitcast<f32>(scene_instances[at+1u]),bitcast<f32>(scene_instances[at+2u]));
+}
+fn scene_ray_v4(at:u32)->vec4<f32> {
+ return vec4(bitcast<f32>(scene_instances[at]),bitcast<f32>(scene_instances[at+1u]),bitcast<f32>(scene_instances[at+2u]),bitcast<f32>(scene_instances[at+3u]));
+}
+fn scene_ray_deformed_position(slot:u32,mesh:u32,vertex:u32)->vec3<f32> {
+ return scene_ray_v3(slot+scene_deformed_vertex(mesh,vertex)*DEFORMED_POSITION_WORDS);
+}
+fn scene_ray_deformed_frame(normals:u32,mesh:u32,vertex:u32)->PackedFrame {
+ let at=normals+scene_deformed_vertex(mesh,vertex)*DEFORMED_NORMAL_WORDS;
+ return PackedFrame(scene_ray_v3(at),scene_ray_v4(at+DEFORMED_TANGENT));
+}
+// Vertex `vertex` of the mesh whose record is at `mesh` as hardware rays trace
+// instance `index`: its retained ray-snapshot position when present, else its
+// current deformed slot, else its packed rest position.
+fn scene_traced_position(index:u32,mesh:u32,vertex:u32)->vec3<f32> {
+ let deformed=objects[index].deformed_positions;
+ if deformed!=0u {
+  let snap=scene_instances[scene_instance_word(index)+SCENE_INSTANCE_BVH_ROOT];
+  if snap!=0u {
+   return scene_ray_deformed_position(snap,mesh,vertex);
+  }
+  return scene_deformed_position(deformed,mesh,vertex);
+ }
+ return scene_vertex_position(scene_vertex_word(mesh,vertex));
+}
 // Vertex `vertex` of the mesh whose record is at `mesh` as instance `index`
 // shows it this frame, as the pulled passes read it: deformed when the
 // instance deforms (its object record's deformed slot), else its packed
@@ -524,7 +552,12 @@ fn scene_hit_geometry(raw:RawSceneHit,direction:vec3<f32>)->SceneHitGeometry {
  let deformed=objects[index].deformed_positions;
  var positions:array<vec3<f32>,3>;
  if deformed!=0u {
-  positions=array<vec3<f32>,3>(scene_deformed_position(deformed,mesh,triangle.x),scene_deformed_position(deformed,mesh,triangle.y),scene_deformed_position(deformed,mesh,triangle.z));
+  let snap=scene_instances[scene_instance_word(index)+SCENE_INSTANCE_BVH_ROOT];
+  if snap!=0u {
+   positions=array<vec3<f32>,3>(scene_ray_deformed_position(snap,mesh,triangle.x),scene_ray_deformed_position(snap,mesh,triangle.y),scene_ray_deformed_position(snap,mesh,triangle.z));
+  } else {
+   positions=array<vec3<f32>,3>(scene_deformed_position(deformed,mesh,triangle.x),scene_deformed_position(deformed,mesh,triangle.y),scene_deformed_position(deformed,mesh,triangle.z));
+  }
  } else {
   positions=array<vec3<f32>,3>(scene_vertex_position(vertices.x),scene_vertex_position(vertices.y),scene_vertex_position(vertices.z));
  }
@@ -548,8 +581,13 @@ fn scene_complete_hit(hit:SceneHitGeometry,barycentrics:vec2<f32>,origin:vec3<f3
  let positions=hit.positions;
  var frames:array<PackedFrame,3>;
  if objects[index].deformed_positions!=0u {
-  let normals=objects[index].deformed_normals;
-  frames=array<PackedFrame,3>(scene_deformed_frame(normals,mesh,triangle.x),scene_deformed_frame(normals,mesh,triangle.y),scene_deformed_frame(normals,mesh,triangle.z));
+  let snap=scene_instances[scene_instance_word(index)+SCENE_INSTANCE_RAY_NORMALS];
+  if snap!=0u {
+   frames=array<PackedFrame,3>(scene_ray_deformed_frame(snap,mesh,triangle.x),scene_ray_deformed_frame(snap,mesh,triangle.y),scene_ray_deformed_frame(snap,mesh,triangle.z));
+  } else {
+   let normals=objects[index].deformed_normals;
+   frames=array<PackedFrame,3>(scene_deformed_frame(normals,mesh,triangle.x),scene_deformed_frame(normals,mesh,triangle.y),scene_deformed_frame(normals,mesh,triangle.z));
+  }
  } else {
   frames=array<PackedFrame,3>(scene_vertex_frame(vertices.x),scene_vertex_frame(vertices.y),scene_vertex_frame(vertices.z));
  }

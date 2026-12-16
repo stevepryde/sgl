@@ -959,8 +959,67 @@ fn rebuilding_deforming_blases_allocates_nothing_once_warm() {
         );
         counted.push(allocations);
     }
+    assert_eq!(counted[3..], [0; 5], "{counted:?}");
+
+    // Exercise a budget-constrained rotating workload, reuse-only frame, and
+    // abandoned frame: all must perform zero warm SGL heap allocations (AR-14).
+    scene
+        .acceleration
+        .as_mut()
+        .expect("structures")
+        .set_deformed_budget_override(Some(1));
+    let mut constrained = Vec::new();
+    for frame in 8..16 {
+        if frame != 12 {
+            for &character in &characters {
+                scene
+                    .set_instance_deformation(
+                        &queue,
+                        character,
+                        &[Mat4::from_translation(Vec3::Y * frame as f32)],
+                        &[],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut allocations = test_support::allocations(|| {
+            let _ = scene.prepare_acceleration_structures(
+                &device,
+                &queue,
+                Vec3::Z * 5.,
+                RayQueryForm::Baseline,
+            );
+        });
+        if frame == 14 {
+            // Abandon prepared frame via skip_frame without encoding.
+            allocations += test_support::allocations(|| scene.skip_acceleration_structures());
+            constrained.push(allocations);
+            continue;
+        }
+        if let Some(work) = scene
+            .acceleration
+            .as_ref()
+            .expect("structures")
+            .frame
+            .as_ref()
+        {
+            let acceleration = scene.acceleration.as_ref().expect("structures");
+            allocations += test_support::allocations(|| {
+                acceleration.with_entries(work, scene.rays.source(), |entries| {
+                    assert!(entries.len() <= 1);
+                });
+            });
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        scene.encode_acceleration_structures(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let acceleration = scene.acceleration.as_mut().expect("structures");
+        allocations += test_support::allocations(|| acceleration.finish_frame());
+        scene.test_frame(&device, &queue);
+        constrained.push(allocations);
+    }
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let error = pollster::block_on(validation.pop());
     assert!(error.is_none(), "{error:?}");
-    assert_eq!(counted[3..], [0; 5], "{counted:?}");
+    assert_eq!(constrained[1..], [0; 7], "{constrained:?}");
 }

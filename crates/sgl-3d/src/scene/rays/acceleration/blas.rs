@@ -21,14 +21,15 @@
 //! (`wiScene.cpp` 4232–4247).
 use super::{allocated, distance};
 use crate::content::identity::{Identity, InstanceId, ModelId};
-use crate::scene::instances::{Instance, Instances};
+use crate::scene::instances::Instances;
 use crate::scene::models::{Model, Models};
-use crate::scene::ray_class::RayClass;
+use crate::scene::rays::SceneRays;
 use crate::scene::static_edits::posed_bounds;
 use crate::shading::RayQueryForm;
-use crate::shading::deformation::DEFORMED_POSITION_WORDS;
 pub(super) use build::BlasBuild;
-use build::{BuildLists, Built, GeometryStart, create, fits, geometries, model_build, vertices};
+use build::{BuildLists, Built, fits, geometries, model_build, vertices};
+use deformed::DeformedBlases;
+pub(super) use deformed::ResolvedDeformed;
 use glam::Vec3;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -110,23 +111,6 @@ impl ModelBlases {
     }
 }
 
-/// A deforming instance's BLAS, for its model's geometry `geometry`, as of
-/// its deformation `revision` (`InstanceDeformation::revision`), built with
-/// masked meshes non-opaque under the candidate form only.
-enum DeformedBlas {
-    Built {
-        blas: wgpu::Blas,
-        geometry: u64,
-        revision: u64,
-        candidate_masks: bool,
-        #[cfg(any(test, feature = "diagnostics"))]
-        triangles: u64,
-    },
-    LeftOut {
-        geometry: u64,
-    },
-}
-
 /// A built model BLAS waiting to be compacted (Bevy's queue entry): its
 /// model's current BLAS, since committing a model's BLAS drops the queue's
 /// older entries for it. Rebuilding keeps the model ID, and wgpu
@@ -192,7 +176,7 @@ fn admit(mut pending: Vec<Pending>) -> Vec<ModelId> {
 #[derive(Default)]
 pub(super) struct Blases {
     models: ModelBlases,
-    deformed: HashMap<InstanceId, DeformedBlas>,
+    deformed: DeformedBlases,
     compaction: VecDeque<Compaction>,
     /// The model BLASes the frame being prepared builds.
     building: HashMap<ModelId, wgpu::Blas>,
@@ -205,23 +189,30 @@ impl Blases {
     /// Drops the BLASes of removed models and instances, of models whose
     /// class `form` no longer traces (`RayClass::traced`) and of instances
     /// whose model rays pass through.
-    pub fn forget_removed(&mut self, models: &Models, instances: &Instances, form: RayQueryForm) {
+    pub fn forget_removed(
+        &mut self,
+        models: &Models,
+        instances: &Instances,
+        rays: &mut SceneRays,
+        form: RayQueryForm,
+    ) {
         self.models.retain(|&id, _| {
             models
                 .slots
                 .get(id)
                 .is_some_and(|model| model.ray_class.traced(form) && model.deformation.is_none())
         });
-        self.deformed.retain(|&id, _| {
-            instances.slots.get(id).is_some_and(|instance| {
-                instance.deformation.is_some()
-                    && models
-                        .slots
-                        .get(instance.state.model)
-                        .is_some_and(|model| model.ray_class != RayClass::None)
-            })
-        });
+        self.deformed.forget_removed(models, instances, rays);
         self.building.clear();
+    }
+
+    pub fn free_snapshots(&mut self, rays: &mut SceneRays) {
+        self.deformed.free_all_snapshots(rays);
+    }
+
+    #[cfg(test)]
+    pub fn set_deformed_budget_override(&mut self, budget: Option<u32>) {
+        self.deformed.set_budget_override(budget);
     }
 
     /// Bevy's compaction (`blas.rs` 104–142): each built model BLAS in the
@@ -408,93 +399,47 @@ impl Blases {
         matches!(self.models.get(&id), Some(ModelBlas::LeftOut { geometry: g }) if *g == geometry)
     }
 
-    /// The BLAS of deforming instance `id` as the frame deforms it under
-    /// `form`, adding its build to `builds` when its deformation changed
-    /// since it was built: whole, with `PREFER_FAST_BUILD`, outside the
-    /// budget, as Wicked Engine rebuilds its skinned meshes' BLASes every
-    /// frame (`wiScene.cpp` 4246–4252). Changed membership or opacity
-    /// requires a new BLAS. None when the device cannot hold it.
-    pub fn deformed(
+    /// Resolves every deforming instance in `deforming` under the recurring
+    /// deformed-BLAS budget, returning the count left out due to limits/OOM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_deformed(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         limits: &wgpu::Limits,
         models: &Models,
-        (id, instance): (InstanceId, &Instance),
-        (builds, form): (&mut Vec<BlasBuild>, RayQueryForm),
-    ) -> Option<wgpu::Blas> {
-        let model = models
-            .slots
-            .get(instance.state.model)
-            .expect("an instance's model lives");
-        let deformation = instance.deformation.as_ref().expect("a deforming instance");
-        let candidate_masks =
-            form == RayQueryForm::Candidates && model.ray_class == RayClass::Masked;
-        let reusable = match self.deformed.get(&id) {
-            Some(DeformedBlas::LeftOut { geometry }) if *geometry == model.blas_revision => {
-                return None;
-            }
-            Some(DeformedBlas::Built {
-                blas,
-                geometry,
-                revision,
-                candidate_masks: previous,
-                ..
-            }) if *geometry == model.blas_revision && *previous == candidate_masks => {
-                if *revision == deformation.revision {
-                    return Some(blas.clone());
-                }
-                Some(blas.clone())
-            }
-            _ => None,
-        };
-        let (mut sizes, mut starts) = self.spare_lists.pop().unwrap_or_default();
-        sizes.extend(build::sizes(model, form));
-        let Some(blas) = reusable.or_else(|| {
-            if !fits(geometries(model).map(|(_, mesh)| mesh), limits) {
-                return None;
-            }
-            create(
-                device,
-                "scene deformed BLAS",
-                &sizes,
-                wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
-            )
-        }) else {
-            self.recycle((sizes, starts));
-            self.deformed.insert(
-                id,
-                DeformedBlas::LeftOut {
-                    geometry: model.blas_revision,
-                },
-            );
-            return None;
-        };
-        let rig = model.deformation.as_ref().expect("a deforming model");
-        starts.extend(geometries(model).map(|(mesh, words)| {
-            let positions = deformation.positions(rig, mesh);
-            debug_assert_eq!(
-                positions % DEFORMED_POSITION_WORDS,
-                0,
-                "positions are aligned"
-            );
-            GeometryStart {
-                first_vertex: positions / DEFORMED_POSITION_WORDS,
-                first_index: words.indices,
-            }
-        }));
-        builds.push(BlasBuild {
-            built: Built::Deformed {
-                id,
-                geometry: model.blas_revision,
-                revision: deformation.revision,
-                candidate_masks,
-            },
-            blas: blas.clone(),
-            sizes,
-            starts,
-            stride: u64::from(DEFORMED_POSITION_WORDS) * 4,
-        });
-        Some(blas)
+        instances: &Instances,
+        rays: &mut SceneRays,
+        deforming: &[InstanceId],
+        max_admitted: usize,
+        eye: Vec3,
+        form: RayQueryForm,
+        builds: &mut Vec<BlasBuild>,
+        resolved: &mut Vec<ResolvedDeformed>,
+    ) -> u32 {
+        self.deformed.prepare_all(
+            device,
+            queue,
+            limits,
+            models,
+            instances,
+            rays,
+            deforming,
+            max_admitted,
+            eye,
+            form,
+            builds,
+            &mut self.spare_lists,
+            resolved,
+        )
+    }
+
+    pub fn finish_traced_frame(&mut self) {
+        self.deformed.finish_traced_frame();
+    }
+
+    pub fn cancel_deformed_frame(&mut self) {
+        self.deformed.cancel_frame();
     }
 
     /// Keeps a build's emptied lists for a later build to fill.
@@ -554,17 +499,17 @@ impl Blases {
                     geometry,
                     revision,
                     candidate_masks,
+                    has_snapshot,
                 } => {
-                    self.deformed.insert(
+                    self.deformed.commit_build(
                         id,
-                        DeformedBlas::Built {
-                            blas,
-                            geometry,
-                            revision,
-                            candidate_masks,
-                            #[cfg(any(test, feature = "diagnostics"))]
-                            triangles,
-                        },
+                        blas,
+                        geometry,
+                        revision,
+                        candidate_masks,
+                        has_snapshot,
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        triangles,
                     );
                 }
             }
@@ -580,10 +525,7 @@ impl Blases {
             ModelBlas::Built { triangles, .. } => Some(*triangles),
             ModelBlas::LeftOut { .. } => None,
         });
-        let deformed = self.deformed.values().filter_map(|blas| match blas {
-            DeformedBlas::Built { triangles, .. } => Some(*triangles),
-            DeformedBlas::LeftOut { .. } => None,
-        });
+        let deformed = self.deformed.held();
         models
             .chain(deformed)
             .fold((0, 0), |(count, sum), triangles| {
@@ -593,6 +535,7 @@ impl Blases {
 }
 
 mod build;
+mod deformed;
 
 #[cfg(test)]
 mod tests {

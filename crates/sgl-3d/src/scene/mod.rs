@@ -506,19 +506,21 @@ impl Scene {
             self.acceleration = rays::acceleration::AccelerationStructures::new(device);
         }
         let acceleration = self.acceleration.as_mut()?;
-        Some(acceleration.prepare(
+        let stats = acceleration.prepare(
             device,
             queue,
-            (&self.models, &self.instances),
+            (&self.models, &self.instances, &mut self.rays),
             (&mut self.ray_instances, eye, form),
-        ))
+        );
+        self.refresh_scene_group(device);
+        Some(stats)
     }
 
     /// Records the frame's acceleration-structure builds, which
     /// `prepare_acceleration_structures` chose, into `encoder`.
     pub(crate) fn encode_acceleration_structures(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(acceleration) = &self.acceleration {
-            acceleration.encode(encoder, self.rays.source());
+            acceleration.encode(encoder, self.rays.source(), self.rays.instance_buffer());
         }
     }
 
@@ -534,7 +536,17 @@ impl Scene {
     /// hardware ray tracing off. A frame that turns it on again builds them
     /// anew.
     pub(crate) fn free_acceleration_structures(&mut self) {
-        self.acceleration = None;
+        if let Some(mut acceleration) = self.acceleration.take() {
+            acceleration.free_snapshots(&mut self.rays);
+        }
+    }
+
+    /// Revision of hardware-traced deformed ray geometry, advancing when an
+    /// admitted deformed BLAS builds or hardware deformed membership changes.
+    pub(crate) fn deformed_ray_revision(&self) -> u64 {
+        self.acceleration
+            .as_ref()
+            .map_or(0, |acceleration| acceleration.deformed_ray_revision())
     }
 
     /// The hardware path's acceleration structures.

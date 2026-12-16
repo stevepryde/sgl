@@ -122,6 +122,7 @@ fn asset(meshes: Vec<CpuMesh>, materials: Vec<Material>) -> Asset {
 
 /// An instance the test placed: its identity, its model, its content,
 /// pose and kind, and the joint matrix that deforms it whole, if it deforms.
+#[derive(Clone)]
 struct Placed {
     id: crate::InstanceId,
     model: crate::ModelId,
@@ -1535,4 +1536,361 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
     assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 0);
     scene.free_acceleration_structures();
     assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
+}
+
+// Plausible defect: deferring a deforming BLAS while raster deformation keeps
+// exchanging position slots and overwriting normals causes hardware ray
+// acceptance and hit decoding to read a newer raster pose against an older
+// BLAS, flipping facing, distance or shading normals. The oracle is the CPU
+// double-precision triangle intersection over the last built joint pose while
+// deferred, then over the newly adopted joint pose after catch-up.
+#[test]
+fn deferred_rays_follow_the_last_built_pose() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let form = RayQueryForm::of_backend(device.adapter_info().backend);
+    let query = Query::with_path(&device, Some(form));
+    let mut deform = Deform::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let square = || asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![opaque()]);
+    let near = place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::from_translation(Vec3::new(-4., 0., 0.)),
+        Mobility::Moving,
+        Some(Mat4::IDENTITY),
+    );
+    let mut target = place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::IDENTITY,
+        Mobility::Moving,
+        Some(Mat4::IDENTITY),
+    );
+    let rays = [
+        [0.125, 0., 5., 0., 0., 0., -1., 10.],
+        [2.125, 0., 5., 0., 0., 0., -1., 10.],
+        [0.125, 0., -5., 0., 0., 0., 1., 10.],
+        [2.125, 0., -5., 0., 0., 0., 1., 10.],
+    ];
+    let batches = [
+        (Function::Nearest, AS_RASTER),
+        (Function::MovingNearest, AS_RASTER),
+        (Function::Visible, DIRECTIONAL_BOTH),
+    ]
+    .map(|(function, sides)| Batch {
+        function,
+        sides,
+        receiver: [0; 2],
+        rays: &rays,
+    });
+    let mut run_and_check = |scene: &mut Scene, expected: &[Placed]| {
+        let before = crate::counters::snapshot();
+        let hits = frame(
+            gpu,
+            scene,
+            (&query, &mut deform, form),
+            Vec3::new(-4., 0., 2.),
+            &batches,
+        );
+        let geometry = triangles(expected, 0);
+        for (batch, hits) in batches.iter().zip(&hits) {
+            let decided = check(
+                (&geometry, form),
+                (batch.function, batch.sides, None),
+                &rays,
+                hits,
+            );
+            assert_eq!(decided, rays.len());
+        }
+        crate::counters::snapshot().since(&before)
+    };
+
+    // Frame 0: initial builds of both instances are immediate.
+    let init = run_and_check(&mut scene, &[near.clone(), target.clone()]);
+    assert_eq!(init.deformed_blas_builds, 2);
+
+    // Constrain recurring budget so only one quad fits per frame; near wins first.
+    scene
+        .acceleration
+        .as_mut()
+        .expect("structures")
+        .set_deformed_budget_override(Some(1));
+
+    // Frame 1: rotate + translate target while near also changes. Target is
+    // deferred and must still trace cleanly against its committed bind pose
+    // even though raster deformation wrote the new pose into the active slot.
+    let pose_a = Mat4::from_translation(Vec3::X * 2.) * Mat4::from_rotation_y(std::f32::consts::PI);
+    let near_pose_1 = Mat4::from_translation(Vec3::Y * 0.2);
+    scene
+        .set_instance_deformation(&queue, near.id, &[near_pose_1], &[])
+        .unwrap();
+    scene
+        .set_instance_deformation(&queue, target.id, &[pose_a], &[])
+        .unwrap();
+    let mut near_expected = near.clone();
+    near_expected.joint = Some(near_pose_1);
+    let deferred = run_and_check(&mut scene, &[near_expected.clone(), target.clone()]);
+    assert_eq!(deferred.deformed_blas_builds, 1);
+
+    // Frame 2: advance target's raster pose again (exchanging raster slots) and
+    // hold near's pose steady? No, keep near changing too: contention parity now
+    // flips to oldest-first, so target catches up to its latest pose `pose_b`!
+    let pose_b = Mat4::from_translation(Vec3::X * 2.) * Mat4::from_rotation_y(0.35);
+    let near_pose_2 = Mat4::from_translation(Vec3::Y * 0.4);
+    scene
+        .set_instance_deformation(&queue, near.id, &[near_pose_2], &[])
+        .unwrap();
+    scene
+        .set_instance_deformation(&queue, target.id, &[pose_b], &[])
+        .unwrap();
+    target.joint = Some(pose_b);
+    // Near is now deferred on `near_pose_1` while target adopted `pose_b`.
+    let caught_up = run_and_check(&mut scene, &[near_expected, target]);
+    assert_eq!(caught_up.deformed_blas_builds, 1);
+}
+
+// Plausible defect: a distant changing character still triggers a BLAS or TLAS
+// rebuild on its deferred cadence frame instead of reusing the committed TLAS.
+#[test]
+fn deferred_pose_reuses_the_submitted_tlas() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let form = RayQueryForm::of_backend(device.adapter_info().backend);
+    let query = Query::with_path(&device, Some(form));
+    let mut deform = Deform::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let square = || asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![opaque()]);
+    let mut distant = place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::IDENTITY,
+        Mobility::Moving,
+        Some(Mat4::IDENTITY),
+    );
+    // Eye at z = 60 (> 16 * diagonal of 2x2 quad = ~45.25).
+    let eye = Vec3::new(0., 0., 60.);
+    let rays = [
+        [0.125, 0., 5., 0., 0., 0., -1., 10.],
+        [2.125, 0., 5., 0., 0., 0., -1., 10.],
+    ];
+    let batches = [(Function::Nearest, AS_RASTER)].map(|(function, sides)| Batch {
+        function,
+        sides,
+        receiver: [0; 2],
+        rays: &rays,
+    });
+    let mut run = |scene: &mut Scene, expected: &[Placed]| {
+        let before = crate::counters::snapshot();
+        let hits = frame(gpu, scene, (&query, &mut deform, form), eye, &batches);
+        let geometry = triangles(expected, 0);
+        assert_eq!(
+            check(
+                (&geometry, form),
+                (Function::Nearest, AS_RASTER, None),
+                &rays,
+                &hits[0]
+            ),
+            rays.len()
+        );
+        crate::counters::snapshot().since(&before)
+    };
+
+    // Frame 0: initial build.
+    let init = run(&mut scene, &[distant.clone()]);
+    assert_eq!((init.deformed_blas_builds, init.tlas_builds), (1, 1));
+
+    // Frame 1: pose changes while distant -> deferred; both BLAS and TLAS are reused.
+    let shifted = Mat4::from_translation(Vec3::X * 2.);
+    scene
+        .set_instance_deformation(&queue, distant.id, &[shifted], &[])
+        .unwrap();
+    let deferred = run(&mut scene, &[distant.clone()]);
+    assert_eq!(
+        (deferred.deformed_blas_builds, deferred.tlas_builds),
+        (0, 0)
+    );
+
+    // Frame 2: even with no further pose edit, the distant character adopts `shifted`.
+    distant.joint = Some(shifted);
+    let adopted = run(&mut scene, &[distant]);
+    assert_eq!((adopted.deformed_blas_builds, adopted.tlas_builds), (1, 1));
+}
+
+// Plausible defect: abandoning an encoded deformed BLAS update or skipping
+// hardware tracing advances the scheduling clock or drops the pending update
+// so rays stay stuck on the old pose.
+#[test]
+fn abandoned_deformed_updates_retry_without_advancing_age() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let form = RayQueryForm::of_backend(device.adapter_info().backend);
+    let query = Query::with_path(&device, Some(form));
+    let mut deform = Deform::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let square = || asset(vec![solid(Vec3::ZERO, 1., Vec3::Z, 0)], vec![opaque()]);
+    let mut character = place(
+        gpu,
+        &mut scene,
+        square(),
+        Mat4::IDENTITY,
+        Mobility::Moving,
+        Some(Mat4::IDENTITY),
+    );
+    // Use a distant eye (> 16 diagonals) so an accidental clock advance on
+    // abandon or skip would bypass the 2-frame cadence on the next real frame.
+    let eye = Vec3::new(0., 0., 60.);
+    let rays = [
+        [0.125, 0., 5., 0., 0., 0., -1., 10.],
+        [2.125, 0., 5., 0., 0., 0., -1., 10.],
+    ];
+    let batches = [(Function::Nearest, AS_RASTER)].map(|(function, sides)| Batch {
+        function,
+        sides,
+        receiver: [0; 2],
+        rays: &rays,
+    });
+    let init_hits = frame(gpu, &mut scene, (&query, &mut deform, form), eye, &batches);
+    assert_eq!(
+        check(
+            (&triangles(&[character.clone()], 0), form),
+            (Function::Nearest, AS_RASTER, None),
+            &rays,
+            &init_hits[0],
+        ),
+        rays.len()
+    );
+
+    // Advance one submitted reuse-only frame so the distant character's clock
+    // passes the 2-frame cadence and its next pose change encodes a real build.
+    let reuse_before = crate::counters::snapshot();
+    let _ = frame(gpu, &mut scene, (&query, &mut deform, form), eye, &batches);
+    let reuse = crate::counters::snapshot().since(&reuse_before);
+    assert_eq!((reuse.deformed_blas_builds, reuse.tlas_builds), (0, 0));
+
+    let shifted = Mat4::from_translation(Vec3::X * 2.);
+    scene
+        .set_instance_deformation(&queue, character.id, &[shifted], &[])
+        .unwrap();
+
+    // Prepare + encode a real BLAS/TLAS build without submitting or finishing (abandoned).
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let abandoned_before = crate::counters::snapshot();
+    scene.begin_frame(&device, &queue);
+    scene.prepare_acceleration_structures(&device, &queue, eye, form);
+    scene.update_rays(&queue, 0, true);
+    let mut dropped_encoder = device.create_command_encoder(&Default::default());
+    deform.dispatch(
+        (&device, &crate::view::compile::Compiler::new(&device)),
+        &queue,
+        &mut dropped_encoder,
+        &scene,
+        None,
+    );
+    scene.encode_acceleration_structures(&mut dropped_encoder);
+    let encoded_abandoned = crate::counters::snapshot().since(&abandoned_before);
+    assert_eq!(
+        (
+            encoded_abandoned.deformed_blas_builds,
+            encoded_abandoned.tlas_builds
+        ),
+        (1, 1)
+    );
+    drop(dropped_encoder);
+
+    // Finish an untraced (skipped) frame (with raster deform submitted, as
+    // Renderer::render always runs deform): must neither commit the abandoned
+    // BLAS build nor advance the scheduling clock.
+    let attempt = scene.begin_frame(&device, &queue);
+    scene.skip_acceleration_structures();
+    let mut skip_encoder = device.create_command_encoder(&Default::default());
+    deform.dispatch(
+        (&device, &crate::view::compile::Compiler::new(&device)),
+        &queue,
+        &mut skip_encoder,
+        &scene,
+        None,
+    );
+    queue.submit([skip_encoder.finish()]);
+    assert!(scene.finish_frame(attempt));
+
+    // Real submitted traced frame: retries and commits `shifted` cleanly.
+    character.joint = Some(shifted);
+    let before = crate::counters::snapshot();
+    let retry_hits = frame(gpu, &mut scene, (&query, &mut deform, form), eye, &batches);
+    let counts = crate::counters::snapshot().since(&before);
+    assert_eq!((counts.deformed_blas_builds, counts.tlas_builds), (1, 1));
+    assert_eq!(
+        check(
+            (&triangles(&[character.clone()], 0), form),
+            (Function::Nearest, AS_RASTER, None),
+            &rays,
+            &retry_hits[0],
+        ),
+        rays.len()
+    );
+
+    // Mutate again on the very next frame (within distant cadence), finish a
+    // skipped untraced frame, and verify the clock did NOT advance: the first
+    // traced frame still defers `(0, 0)` and the second adopts `shifted_2` `(1, 1)`.
+    let shifted_2 = Mat4::from_translation(Vec3::ZERO);
+    scene
+        .set_instance_deformation(&queue, character.id, &[shifted_2], &[])
+        .unwrap();
+    let attempt = scene.begin_frame(&device, &queue);
+    scene.skip_acceleration_structures();
+    let mut skip_encoder = device.create_command_encoder(&Default::default());
+    deform.dispatch(
+        (&device, &crate::view::compile::Compiler::new(&device)),
+        &queue,
+        &mut skip_encoder,
+        &scene,
+        None,
+    );
+    queue.submit([skip_encoder.finish()]);
+    assert!(scene.finish_frame(attempt));
+
+    let before = crate::counters::snapshot();
+    let deferred_hits = frame(gpu, &mut scene, (&query, &mut deform, form), eye, &batches);
+    let deferred = crate::counters::snapshot().since(&before);
+    assert_eq!(
+        (deferred.deformed_blas_builds, deferred.tlas_builds),
+        (0, 0)
+    );
+    assert_eq!(
+        check(
+            (&triangles(&[character.clone()], 0), form),
+            (Function::Nearest, AS_RASTER, None),
+            &rays,
+            &deferred_hits[0],
+        ),
+        rays.len()
+    );
+
+    character.joint = Some(shifted_2);
+    let before = crate::counters::snapshot();
+    let adopted_hits = frame(gpu, &mut scene, (&query, &mut deform, form), eye, &batches);
+    let adopted = crate::counters::snapshot().since(&before);
+    assert_eq!((adopted.deformed_blas_builds, adopted.tlas_builds), (1, 1));
+    assert_eq!(
+        check(
+            (&triangles(&[character], 0), form),
+            (Function::Nearest, AS_RASTER, None),
+            &rays,
+            &adopted_hits[0],
+        ),
+        rays.len()
+    );
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let err = pollster::block_on(validation.pop());
+    assert!(err.is_none(), "{err:?}");
 }

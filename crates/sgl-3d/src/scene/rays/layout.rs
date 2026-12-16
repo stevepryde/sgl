@@ -44,6 +44,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             "SCENE_INSTANCE_GEOMETRY_MAP",
             offset_of!(InstanceEntry, geometry_map),
         ),
+        (
+            "SCENE_INSTANCE_RAY_NORMALS",
+            offset_of!(InstanceEntry, ray_normals),
+        ),
         ("SCENE_IMAGE_WIDTH", offset_of!(ImageHeader, width)),
         ("SCENE_IMAGE_HEIGHT", offset_of!(ImageHeader, height)),
         ("SCENE_IMAGE_FORMAT", offset_of!(ImageHeader, format)),

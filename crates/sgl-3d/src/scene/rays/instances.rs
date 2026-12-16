@@ -45,11 +45,15 @@ pub(super) struct InstanceEntry {
     pub inverse_world: [[f32; 4]; 4],
     /// Its model's first mesh record.
     pub mesh_word: u32,
-    /// Its model's BVH root, zero when it has no triangles.
+    /// Its model's BVH root, zero when it has no triangles. For a deforming
+    /// instance, holds the ray-snapshot positions word offset in binding 2 (or
+    /// zero when rays read the current deformed slot in binding 1).
     pub bvh_root: u32,
     /// The BLAS geometry-to-mesh table, zero for identity order.
     pub geometry_map: u32,
-    pub padding: u32,
+    /// For a deforming instance, the ray-snapshot normals/tangents word offset
+    /// in binding 2 (or zero when rays read the current deformed slot).
+    pub ray_normals: u32,
 }
 
 /// An instance BVH's leaf record: the index of the entry it names.
@@ -265,7 +269,7 @@ impl RayInstances {
             mesh_word: model.mesh_word,
             bvh_root: model.bvh_root,
             geometry_map: 0,
-            padding: 0,
+            ray_normals: 0,
         };
         self.mark(index);
     }
@@ -275,6 +279,17 @@ impl RayInstances {
     pub fn set_geometry_map(&mut self, index: usize, word: u32) {
         if self.entries[index].geometry_map != word {
             self.entries[index].geometry_map = word;
+            self.mark(index);
+        }
+    }
+
+    /// Sets a deforming instance's coherent ray-snapshot addresses in binding 2
+    /// (`positions`, `normals`), or `(0, 0)` to read live deformed slots.
+    pub fn set_deformed_snapshot(&mut self, index: usize, positions: u32, normals: u32) {
+        let entry = &mut self.entries[index];
+        if entry.bvh_root != positions || entry.ray_normals != normals {
+            entry.bvh_root = positions;
+            entry.ray_normals = normals;
             self.mark(index);
         }
     }

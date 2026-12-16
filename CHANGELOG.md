@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` hardware rays now budget recurring deformed BLAS rebuilds (retaining a coherent last-built pose snapshot when deferred while keeping raster animation current). No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Preset` on `RenderPreset::High` now resolves to `Antialiasing::Fsr3` (`FsrQuality::Quality`, falling back to `Taa` where unsupported) instead of `Antialiasing::Taa`; `RenderPreset::Low` stays `Smaa`. Request `graphics_device::fsr_features(&adapter)` to run FSR3, or set `Antialiasing::Taa` to keep native TAA.
 - `sgl-3d` `Antialiasing::Fsr3` updates to `sp-fidelity` 0.3.8, cutting FSR3 GPU time ~65% on Metal with zero steady-state GPU resource allocations and fixing viewport border clamping, prior luma jitter drift and single-hue HDR filament colour shifts. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Taa` now updates continuously, retains detail through visibility changes and refreshes pure sky on backdrop edits. Isolated wires can dim when jitter misses them. No game-code changes are needed.

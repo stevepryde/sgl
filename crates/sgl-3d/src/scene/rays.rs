@@ -844,6 +844,35 @@ impl SceneRays {
         }
     }
 
+    /// Reserves storage in the ray-instance buffer for a deforming instance's
+    /// coherent ray-traced positions and shading frames (`vertices` vertices).
+    /// Returns `None` if ray data is disabled or the device limit/memory is hit.
+    pub(crate) fn allocate_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: u32,
+    ) -> Option<Range<u32>> {
+        let store = self.instances.as_mut()?;
+        let words_per_vertex = crate::shading::deformation::DEFORMED_POSITION_WORDS
+            + crate::shading::deformation::DEFORMED_NORMAL_WORDS;
+        let len =
+            usize::try_from(u64::from(vertices).checked_mul(u64::from(words_per_vertex))?).ok()?;
+        if len == 0 {
+            return Some(0..0);
+        }
+        store.allocate(device, queue, len, 4).ok()
+    }
+
+    /// Returns a deforming instance's ray-snapshot range to the ray-instance buffer.
+    pub(crate) fn free_snapshot(&mut self, range: Range<u32>) {
+        if let Some(store) = &mut self.instances
+            && !range.is_empty()
+        {
+            store.free(range);
+        }
+    }
+
     /// Names the static and moving instance BVHs' roots in the header.
     pub fn set_instance_roots(&self, queue: &wgpu::Queue, roots: [u32; 2]) {
         crate::counters::write_buffer(

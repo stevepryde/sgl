@@ -550,9 +550,9 @@ vertex buffer for every instance, read its slot. Culling uses each mesh's
 skinned bounds (Bevy's `SkinnedMeshBounds`, grown by the weighted morph
 displacements). A deforming instance is moving, so no static layer or
 probe capture holds it, and the portable path's rays do not see it, as
-Bevy's ray-traced scene leaves out meshes with joints; the hardware path
-builds it a BLAS over its deformed positions after each deform, as
-Wicked refits its skinned meshes, so its rays see it
+Bevy's ray-traced scene leaves out meshes with joints; the hardware path builds it a BLAS over its deformed positions under its
+recurring vertex budget (retaining the last built BLAS and a matching
+ray-geometry snapshot when deferred) so its rays see a coherent pose
 ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). A material's vertex
 function then places the deformed vertex, in every pass that draws it
 ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).

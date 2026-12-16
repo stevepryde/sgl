@@ -27,7 +27,7 @@ mod blas;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use blas::MOST_VERTICES_PER_FRAME;
 
-use blas::{BlasBuild, Blases};
+use blas::{BlasBuild, Blases, ResolvedDeformed};
 
 /// Mobility bits, selected as the portable path selects its instance BVHs.
 pub(crate) const MASK_STATIC: u8 = 1;
@@ -108,6 +108,7 @@ struct TlasEntry {
     pose: Mat4,
     mask: u8,
     masked: bool,
+    deformed_rebuilt: bool,
 }
 
 /// Orders `entries` so that those the TLAS keeps come first, and returns
@@ -163,6 +164,14 @@ pub(crate) struct AccelerationStructures {
     held_statics: usize,
     /// Changes only when the set of static entries in the TLAS changes.
     static_coverage_revision: u64,
+    /// Committed and prepared revisions of hardware-traced deforming geometry
+    /// (changes when an admitted deformed BLAS builds or membership changes).
+    deformed_ray_revision: u64,
+    prepared_deformed_ray_revision: u64,
+    committed_deformed_ids: Vec<InstanceId>,
+    frame_deformed_ids: Vec<InstanceId>,
+    /// True between `prepare` and `finish_frame`/`skip_frame` for a hardware-traced frame.
+    frame_traced: bool,
     frame: Option<FrameWork>,
     /// What `prepare` gathers, kept between frames so that it allocates
     /// nothing once they have grown (AR-14), and emptied after each: the
@@ -170,6 +179,7 @@ pub(crate) struct AccelerationStructures {
     /// hold.
     traced: Vec<InstanceId>,
     deforming: Vec<InstanceId>,
+    resolved_deformed: Vec<ResolvedDeformed>,
     held_entries: Vec<TlasEntry>,
     /// The builds' list of the last committed or skipped frame, empty.
     spare_builds: Vec<BlasBuild>,
@@ -257,9 +267,15 @@ impl AccelerationStructures {
             spare_masks: Vec::new(),
             held_statics: 0,
             static_coverage_revision: crate::scene::next_generation(),
+            deformed_ray_revision: crate::scene::next_generation(),
+            prepared_deformed_ray_revision: 0,
+            committed_deformed_ids: Vec::new(),
+            frame_deformed_ids: Vec::new(),
+            frame_traced: false,
             frame: None,
             traced: Vec::new(),
             deforming: Vec::new(),
+            resolved_deformed: Vec::new(),
             held_entries: Vec::new(),
             spare_builds: Vec::new(),
             encoding: Mutex::default(),
@@ -277,7 +293,7 @@ impl AccelerationStructures {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        (models, instances): (&Models, &Instances),
+        (models, instances, rays): (&Models, &Instances, &mut super::SceneRays),
         (entries, eye, form): (&mut super::instances::RayInstances, Vec3, RayQueryForm),
     ) -> RayTracingStats {
         let limits = device.limits();
@@ -289,13 +305,17 @@ impl AccelerationStructures {
         for build in builds.drain(..) {
             self.blases.abandon(build);
         }
-        self.blases.forget_removed(models, instances, form);
+        self.blases.cancel_deformed_frame();
+        self.frame_traced = false;
+        self.blases.forget_removed(models, instances, rays, form);
         self.blases.compact(device, queue);
+        self.reserve(device, &limits, entries.capacity());
         let mut stats = RayTracingStats::default();
         // The capture-visible instances rays stop at, by what holds them.
-        let (mut traced, mut deforming, mut held) = (
+        let (mut traced, mut deforming, mut resolved_deformed, mut held) = (
             std::mem::take(&mut self.traced),
             std::mem::take(&mut self.deforming),
+            std::mem::take(&mut self.resolved_deformed),
             std::mem::take(&mut self.held_entries),
         );
         for (id, instance) in instances.slots.iter() {
@@ -308,7 +328,11 @@ impl AccelerationStructures {
             }
             entries.set_geometry_map(id.index(), model.geometry_map());
             if instance.deformation.is_some() {
-                deforming.push(id);
+                if id.index() < CUSTOM_INDICES {
+                    deforming.push(id);
+                } else {
+                    stats.left_out += 1;
+                }
             } else if model.ray_class.traced(form) {
                 traced.push(id);
             } else {
@@ -342,30 +366,58 @@ impl AccelerationStructures {
                 pose: instance.state.pose,
                 mask: instance_mask(instance.mobility, model.ray_directional_caster),
                 masked: model.ray_class == RayClass::Masked,
+                deformed_rebuilt: false,
             });
         }
-        for &id in &deforming {
-            let instance = instances.slots.get(id).expect("a live instance");
-            let Some(blas) =
-                self.blases
-                    .deformed(device, &limits, models, (id, instance), (&mut builds, form))
-            else {
-                stats.left_out += 1;
-                continue;
-            };
+        // Order deforming instances nearest-first when they exceed TLAS capacity
+        // so `prepare_deformed` stops after `self.capacity` successful admissions
+        // and naturally backfills if a nearer instance fails BLAS limits or allocation.
+        if deforming.len() > self.capacity {
+            deforming.sort_unstable_by(|&a, &b| {
+                let dist = |id: InstanceId| {
+                    let inst = instances.slots.get(id).expect("a live instance");
+                    let model = models.slots.get(inst.state.model).expect("a live model");
+                    distance(eye, posed_bounds(inst.bounds(model), inst.state.pose))
+                };
+                dist(a).total_cmp(&dist(b)).then(a.index().cmp(&b.index()))
+            });
+        }
+        stats.left_out += self.blases.prepare_deformed(
+            device,
+            queue,
+            &limits,
+            models,
+            instances,
+            rays,
+            &deforming,
+            self.capacity,
+            eye,
+            form,
+            &mut builds,
+            &mut resolved_deformed,
+        );
+        resolved_deformed.sort_unstable_by_key(|item| item.id.index());
+        self.frame_deformed_ids.clear();
+        for item in resolved_deformed.drain(..) {
+            entries.set_deformed_snapshot(
+                item.id.index(),
+                item.snapshot_positions,
+                item.snapshot_normals,
+            );
+            let instance = instances.slots.get(item.id).expect("a live instance");
             let model = models.get(instance.state.model).expect("a live model");
             held.push(TlasEntry {
                 source: TlasSource {
-                    id,
-                    blas,
-                    deformation: instance.deformation.as_ref().map(|d| d.revision),
+                    id: item.id,
+                    blas: item.blas,
+                    deformation: Some(item.effective_revision),
                 },
                 pose: instance.state.pose,
                 mask: instance_mask(Mobility::Moving, model.ray_directional_caster),
                 masked: model.ray_class == RayClass::Masked,
+                deformed_rebuilt: item.rebuilt,
             });
         }
-        self.reserve(device, &limits, entries.capacity());
         let kept = keep(
             &mut held,
             self.capacity,
@@ -386,12 +438,29 @@ impl AccelerationStructures {
             stats.left_out += 1;
             stats.portable += u32::from(entry.source.deformation.is_none());
         }
+        let mut any_deformed_rebuilt = false;
+        for entry in &held[..kept] {
+            if entry.source.deformation.is_some() {
+                self.frame_deformed_ids.push(entry.source.id);
+                any_deformed_rebuilt |= entry.deformed_rebuilt;
+            }
+        }
+        self.frame_deformed_ids
+            .sort_unstable_by_key(|id| id.index());
+        let deformed_changed =
+            any_deformed_rebuilt || self.frame_deformed_ids != self.committed_deformed_ids;
+        self.prepared_deformed_ray_revision = if deformed_changed {
+            self.deformed_ray_revision.wrapping_add(1)
+        } else {
+            self.deformed_ray_revision
+        };
         self.coverage = RayCoverage {
             portable: stats.portable != 0,
             masked_in_tlas: held[..kept].iter().any(|entry| entry.masked),
         };
         self.hold(&held[..kept]);
         stats.hardware = kept as u32;
+        self.frame_traced = true;
         if self.tlas_committed && builds.is_empty() {
             self.spare_builds = builds;
         } else {
@@ -404,7 +473,12 @@ impl AccelerationStructures {
         traced.clear();
         deforming.clear();
         held.clear();
-        (self.traced, self.deforming, self.held_entries) = (traced, deforming, held);
+        (
+            self.traced,
+            self.deforming,
+            self.resolved_deformed,
+            self.held_entries,
+        ) = (traced, deforming, resolved_deformed, held);
         stats
     }
 
@@ -429,10 +503,24 @@ impl AccelerationStructures {
     /// which chooses it again, so nothing records it against the ray source
     /// as it is now.
     pub fn skip_frame(&mut self) {
+        self.frame_traced = false;
+        self.prepared_deformed_ray_revision = self.deformed_ray_revision;
+        self.blases.cancel_deformed_frame();
         if let Some(mut frame) = self.frame.take() {
-            frame.builds.clear();
+            for build in frame.builds.drain(..) {
+                self.blases.abandon(build);
+            }
             self.spare_builds = frame.builds;
         }
+    }
+
+    pub fn free_snapshots(&mut self, rays: &mut super::SceneRays) {
+        self.blases.free_snapshots(rays);
+    }
+
+    #[cfg(test)]
+    pub fn set_deformed_budget_override(&mut self, budget: Option<u32>) {
+        self.blases.set_deformed_budget_override(budget);
     }
 
     /// Sets the TLAS's instances to `held`, each named by its entry's
@@ -454,7 +542,8 @@ impl AccelerationStructures {
             }
             let transform = tlas_transform(entry.pose);
             let same_source = self.sources.get(slot) == Some(&entry.source);
-            if same_source
+            if !entry.deformed_rebuilt
+                && same_source
                 && self.tlas[slot].as_ref().is_some_and(|instance| {
                     instance.transform == transform && instance.mask == entry.mask
                 })
@@ -488,12 +577,47 @@ impl AccelerationStructures {
         std::mem::swap(&mut self.masks, masks);
     }
 
-    /// Records the frame's builds, after its deform pass: its BLASes over
-    /// `source`, the ray source, then the TLAS if needed, in one call.
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
+    /// Records the frame's snapshot copies and acceleration-structure builds,
+    /// after its deform pass: copies each admitted deformed snapshot from
+    /// `source` into `instances`, then records BLASes over `source` and the
+    /// TLAS if needed, in one call.
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        instances: &wgpu::Buffer,
+    ) {
         let Some(frame) = &self.frame else {
             return;
         };
+        for build in &frame.builds {
+            if let Some(copy) = build.snapshot_copy {
+                let pos_bytes = u64::from(copy.vertices)
+                    * u64::from(crate::shading::deformation::DEFORMED_POSITION_WORDS)
+                    * 4;
+                let norm_bytes = u64::from(copy.vertices)
+                    * u64::from(crate::shading::deformation::DEFORMED_NORMAL_WORDS)
+                    * 4;
+                if pos_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        source,
+                        u64::from(copy.src_positions) * 4,
+                        instances,
+                        u64::from(copy.dst_positions) * 4,
+                        pos_bytes,
+                    );
+                }
+                if norm_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        source,
+                        u64::from(copy.src_normals) * 4,
+                        instances,
+                        u64::from(copy.dst_normals) * 4,
+                        norm_bytes,
+                    );
+                }
+            }
+        }
         let tlas = (!self.tlas_committed).then_some(&self.tlas);
         self.with_entries(frame, source, |entries| {
             encoder.build_acceleration_structures(entries, tlas);
@@ -544,13 +668,45 @@ impl AccelerationStructures {
     /// before were submitted with it.
     pub fn finish_frame(&mut self) {
         self.blases.submitted();
-        if let Some(frame) = self.frame.take()
-            && frame.encoded.into_inner()
-        {
-            let mut builds = frame.builds;
-            self.blases.commit(builds.drain(..));
-            self.tlas_committed = true;
-            self.spare_builds = builds;
+        let traced = std::mem::take(&mut self.frame_traced);
+        if let Some(frame) = self.frame.take() {
+            if frame.encoded.into_inner() {
+                let mut builds = frame.builds;
+                self.blases.commit(builds.drain(..));
+                self.tlas_committed = true;
+                self.spare_builds = builds;
+                self.deformed_ray_revision = self.prepared_deformed_ray_revision;
+                std::mem::swap(
+                    &mut self.committed_deformed_ids,
+                    &mut self.frame_deformed_ids,
+                );
+                if traced {
+                    self.blases.finish_traced_frame();
+                }
+            } else {
+                let mut builds = frame.builds;
+                for build in builds.drain(..) {
+                    self.blases.abandon(build);
+                }
+                self.spare_builds = builds;
+                self.prepared_deformed_ray_revision = self.deformed_ray_revision;
+                self.blases.cancel_deformed_frame();
+            }
+        } else if traced {
+            self.deformed_ray_revision = self.prepared_deformed_ray_revision;
+            std::mem::swap(
+                &mut self.committed_deformed_ids,
+                &mut self.frame_deformed_ids,
+            );
+            self.blases.finish_traced_frame();
+        }
+    }
+
+    pub fn deformed_ray_revision(&self) -> u64 {
+        if self.frame_traced {
+            self.prepared_deformed_ray_revision
+        } else {
+            self.deformed_ray_revision
         }
     }
 

@@ -1205,3 +1205,15 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   `View::fsr_error`). `graphics_device::fsr_features` remains separate from
   `graphics_device::features` so callers and tests can still request a minimal
   feature set, and games that want native TAA set `Antialiasing::Taa`.
+
+- **D-226 — Budgeted deforming BLAS rebuilds and coherent ray snapshots.**
+  `wgpu-core` 30 builds `PreferUpdate` whole, so rebuilding every animated
+  character's BLAS every frame made crowds scale linearly in GPU build cost.
+  Cap recurring pose-only deformed BLAS rebuilds to `100,000` vertices/frame
+  (initial builds and geometry/opacity changes stay immediate), alternating the
+  first guaranteed slot under contention between nearest and oldest (`2N`
+  fairness) with a 2-frame cadence past 16 bounds diagonals. Keep a 40 B/vertex
+  positions+normals snapshot in `scene_instances` (copied only on admitted
+  rebuilds) so deferred rays match their BLAS, and track committed BLAS revision
+  in `TlasSource` and DDGI. Trade-off: deferred crowd/distant characters may lag
+  in RT shadows/reflections/GI while raster animation stays full-rate.

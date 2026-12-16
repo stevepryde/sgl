@@ -2352,6 +2352,119 @@ fn a_deformation_wakes_a_converged_volume_while_the_hardware_path_traces() {
             hardware,
             "hardware {hardware}: a deformation wakes the volume"
         );
+        if hardware {
+            // Re-converge, then replay the identical palette: volume stays paused.
+            assert!(
+                render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400)
+                    .is_some(),
+                "hardware volume never re-paused"
+            );
+            scene
+                .set_instance_deformation(
+                    &queue,
+                    deforming,
+                    &[Mat4::from_translation(Vec3::Y * 0.1)],
+                    &[],
+                )
+                .unwrap();
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            assert!(
+                renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+                "replaying an identical palette must not wake DDGI"
+            );
+
+            // Place a distant deforming instance (> 16 diagonals from eye), let it
+            // build and converge, then mutate its pose: the immediate next frame
+            // defers the distant BLAS (no wake), and adoption on the following
+            // frame wakes the volume even with no further pose edits.
+            let distant = scene
+                .add_instance(
+                    &device,
+                    &queue,
+                    InstanceState {
+                        model,
+                        pose: Mat4::from_translation(Vec3::new(0., -60., 0.)),
+                        visible: true,
+                        capture_visible: true,
+                    },
+                    Mobility::Moving,
+                )
+                .unwrap();
+            assert!(
+                render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400)
+                    .is_some(),
+                "volume with distant deforming instance never paused"
+            );
+            // First change builds immediately (clock has advanced well past last_built_tick).
+            scene
+                .set_instance_deformation(
+                    &queue,
+                    distant,
+                    &[Mat4::from_translation(Vec3::Y * 0.2)],
+                    &[],
+                )
+                .unwrap();
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            assert!(
+                !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+                "adopted distant build wakes DDGI"
+            );
+            // Second change on the very next frame is deferred by distance cadence,
+            // then adopted on the subsequent frame once the volume re-checks.
+            let rev_before = scene.deformed_ray_revision();
+            scene
+                .set_instance_deformation(
+                    &queue,
+                    distant,
+                    &[Mat4::from_translation(Vec3::Y * 0.3)],
+                    &[],
+                )
+                .unwrap();
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            assert_eq!(
+                scene.deformed_ray_revision(),
+                rev_before,
+                "deferred distant pose must not advance deformed_ray_revision"
+            );
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            assert_ne!(
+                scene.deformed_ray_revision(),
+                rev_before,
+                "adopted distant pose must advance deformed_ray_revision"
+            );
+        }
     }
     for (portable, hardware) in light[0].iter().zip(&light[1]) {
         for channel in 0..4 {

@@ -665,7 +665,8 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   count time between scheduled turns, and include dormant and inactive probes in the
   longest period so classification can catch up after edits. Changes affecting the volume,
   including local occluder or light edits in its reach,
-  deformation edits on the hardware path, the frame data other than the shadow cascades, the clock
+  structural deformation edits and adopted hardware ray-geometry updates on the
+  hardware path, the frame data other than the shadow cascades, the clock
   and the volumes' fades, the bound environment, a procedural sky's sharp capture revision
   (X-5), the ray budget or the local-lights switch, or a restart, reset the window. A scroll
   changes a volume's placement in the frame data and resets it; a fade, which moves with a camera

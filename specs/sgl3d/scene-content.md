@@ -87,8 +87,10 @@ Geometry: an ordered list of meshes, each with vertices, indices, one material a
 deforms it: a skin (each vertex's joint influences), morph targets, both or neither. A model
 with a deforming mesh deforms. Where the device traces rays in hardware, a model that does
 not deform also owns a BLAS over its meshes, built before the first hardware-traced frame
-that needs it, and a deforming instance one over its deformed positions, built again in
-every frame that deforms it ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
+that needs it, and a deforming instance one over its deformed positions, built on first
+admission and updated under the recurring deformed-BLAS budget while retaining
+its last built BLAS and matching ray snapshot when deferred
+([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
 
 - **`set_…` replaces:** Its whole geometry, with any vertex and index counts, none included; its BLAS is built again.
 

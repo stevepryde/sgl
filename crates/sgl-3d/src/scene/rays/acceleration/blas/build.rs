@@ -32,7 +32,19 @@ pub(super) enum Built {
         geometry: u64,
         revision: u64,
         candidate_masks: bool,
+        has_snapshot: bool,
     },
+}
+
+/// GPU-to-GPU copy from the scene source's current deformed slots into the
+/// ray-instance buffer's persistent snapshot for one rebuilt deforming BLAS.
+#[derive(Clone, Copy)]
+pub(in super::super) struct SnapshotCopy {
+    pub src_positions: u32,
+    pub src_normals: u32,
+    pub dst_positions: u32,
+    pub dst_normals: u32,
+    pub vertices: u32,
 }
 
 /// Where one geometry's vertices and indices start in the ray source: its
@@ -56,6 +68,7 @@ pub(in super::super) struct BlasBuild {
     pub(super) sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor>,
     pub(super) starts: Vec<GeometryStart>,
     pub(super) stride: u64,
+    pub(in super::super) snapshot_copy: Option<SnapshotCopy>,
 }
 
 impl BlasBuild {
@@ -211,6 +224,7 @@ pub(super) fn model_build(
         sizes,
         starts,
         stride: u64::from(VERTEX_WORDS) * 4,
+        snapshot_copy: None,
     })
 }
 

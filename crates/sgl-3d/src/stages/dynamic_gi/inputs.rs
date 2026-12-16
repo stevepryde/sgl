@@ -14,7 +14,7 @@ pub(super) struct Inputs {
     edits: u64,
     sources: super::emitters::Emitters,
     pub local_revision: u64,
-    deformation_edits: Option<u64>,
+    deformation_edits: Option<(u64, u64)>,
     frame: crate::shading::uniforms::FrameUniform,
     /// The frame's environment and its sharp capture revision.
     environment: (crate::FrameEnvironment, u64),
@@ -96,7 +96,12 @@ impl Inputs {
             edits: ctx.scene.edits,
             sources,
             local_revision: ctx.scene.gi_edits.revision(),
-            deformation_edits: ctx.hardware_rays.map(|_| ctx.scene.deformation_edits),
+            deformation_edits: ctx.hardware_rays.map(|_| {
+                (
+                    ctx.scene.deformation_edits,
+                    ctx.scene.deformed_ray_revision(),
+                )
+            }),
             frame,
             environment: (ctx.input.environment, ctx.environment_revision),
             max_rays,

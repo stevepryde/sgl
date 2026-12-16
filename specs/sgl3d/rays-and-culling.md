@@ -291,27 +291,33 @@ capacity eviction, a material edit, candidate fallback or turning hardware
 tracing off. The scene updates both instance trees for the required
 coverage before tracing, even after a frame with a complete TLAS.
 Flags `PREFER_FAST_TRACE | ALLOW_COMPACTION`, Bevy's (161–162): a
-game changes a rigid model's geometry by replacement, never by refit. A
-deforming instance owns a BLAS of its own over its deformed positions
+game changes a rigid model's geometry by replacement, never by refit. A deforming instance owns a BLAS over its deformed positions
 (`DEFORMED_POSITION_WORDS`, a 12-byte stride, its range, which its
-position slots start, placed at a three-word boundary) and its model's
-indices, with the same selection and order, built whole again after
-the deform pass in every frame that deforms it, with `Build` and
-`PREFER_FAST_BUILD` (wgpu 30 builds `PreferUpdate` as a full build,
-`command/ray_tracing.rs` 1106, 1126, so `ALLOW_UPDATE` buys nothing until
-it refits), outside the budget, as Wicked refits its skinned meshes'
-BLASes every frame (`wiScene.cpp` 4246–4252; `wiRenderer.cpp`
-5749–5760): a crowd of 64 instances of the skinned example's model is
-measured in PR 2, and a nearest-first cap that keeps the rest's last
-BLAS is added only if that calls for it. So deforming casters and
-reflectors are in the TLAS as moving instances: a deforming instance's
-entry is written as any instance's is, though only the hardware path
-reads it (its inverse pose and mesh word, for the predicate's
-model-space ray and mesh records), which spares rewriting every one
-when the setting turns on,
-and the predicate and the hit decode take its positions, normals and
-tangents through the object record's deformed slot, as the pulled
-passes read them; the portable path still sees no deforming instance
+position slots start, placed at a three-word boundary) and eligible mesh
+indices, with the same selection and order. Build it whole after
+deformation with `Build` and `PREFER_FAST_BUILD` (wgpu 30 builds
+`PreferUpdate` as a full build, `command/ray_tracing.rs` 1106, 1126, so
+`ALLOW_UPDATE` buys nothing until it refits). First builds and
+incompatible geometry or opacity changes are immediate. Pose-only
+rebuilds have an independent eligible-vertex budget. Under contention,
+alternate the first admission between nearest and least recently built,
+admitting that instance regardless of size, then fill remaining capacity
+nearest first. A distant instance (at least 16 posed-bounds diagonals
+from the primary eye) may wait one additional submitted traced frame
+before becoming eligible. A deferred instance retains its last built
+BLAS and matching positions, normals and tangents in a ray-instance
+storage snapshot for ray acceptance and hit decoding. Its world
+transform remains current. Raster deformation and motion continue
+independently. Without storage for a coherent retained pose, rebuild
+current geometry immediately. Only submitted traced frames advance
+scheduling state. So deforming casters and reflectors are in the TLAS as
+moving instances: a deforming instance's entry is written as any
+instance's is, though only the hardware path reads it (its inverse pose,
+mesh word and optional ray-snapshot addresses), which spares rewriting
+every one when the setting turns on, and the predicate and hit decode
+take its positions, normals and tangents through its retained ray
+snapshot (falling back to the object record's current deformed slot when
+no snapshot is held); the portable path still sees no deforming instance
 ([Deformation](../sgl3d-architecture.md#designs-that-span-stages)). Only models that a
 capture-visible instance names are built, never a level of detail and,
 under the baseline form, never a predicate instance's model. The TLAS is
@@ -350,9 +356,11 @@ and double-sided geometry.
 reuses the last submitted TLAS while its allocation and all admitted
 inputs are unchanged. Apply the nearest-first capacity cut every traced
 frame. Compare the kept slots in order, including instance identity,
-custom index, mask, 3×4 transform (including render origin moves) and
-referenced BLAS. Rebuild on any change, including an in-place deformation
-build, replacement or adoption of a completed compacted copy. A new
+custom index, mask, 3×4 transform (including render origin moves),
+referenced BLAS and the deformation revision represented by the admitted
+BLAS. An unbuilt pose change alone does not invalidate the TLAS. An
+admitted in-place deformation rebuild, replacement or adoption of a
+completed compacted copy always invalidates it. A new
 allocation needs a build even when empty. Keep `PREFER_FAST_TRACE`
 (D-122) and rebuild whole when needed (wgpu 30 implements `PreferUpdate`
 as a full build). Only `finish_frame` commits an encoded build for reuse.

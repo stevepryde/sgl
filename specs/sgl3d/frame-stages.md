@@ -215,7 +215,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    GI probe rays' grid; deform, in the frame's primary view, in one compute pass before any pass draws scene
    geometry, the instances whose deformation changed since the last
    submitted frame; then, while hardware ray tracing is in effect, the
-   primary view records required BLAS builds and builds the scene's TLAS
+   primary view copies any admitted deformed BLAS snapshots into ray-instance
+   storage, records required BLAS builds and builds the scene's TLAS
    unless its allocation and admitted inputs still match a finished build.
    All views share it. Retry abandoned builds on the next traced frame
    ([Hardware ray tracing](rays-and-culling.md#hardware-ray-tracing)).

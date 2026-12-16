@@ -158,6 +158,9 @@ mod bench {
         upload_bytes_per_frame: f64,
         buffers_created: u64,
         steady_non_churn_buffers_created: u64,
+        deformed_blas_builds_per_frame: f64,
+        tlas_builds_per_frame: f64,
+        rt_hardware_instances: u32,
     }
 
     impl CaseResult {
@@ -193,6 +196,9 @@ mod bench {
                 "upload_bytes_per_frame": round2(self.upload_bytes_per_frame),
                 "buffers_created": self.buffers_created,
                 "steady_non_churn_buffers_created": self.steady_non_churn_buffers_created,
+                "deformed_blas_builds_per_frame": round2(self.deformed_blas_builds_per_frame),
+                "tlas_builds_per_frame": round2(self.tlas_builds_per_frame),
+                "rt_hardware_instances": self.rt_hardware_instances,
             })
         }
     }
@@ -454,6 +460,9 @@ mod bench {
         let mut total_bytes: u64 = 0;
         let mut total_buffers: u64 = 0;
         let mut non_churn_buffers: u64 = 0;
+        let mut total_deformed_blas_builds: u64 = 0;
+        let mut total_tlas_builds: u64 = 0;
+        let mut last_rt_hardware: u32 = 0;
         let mut last_draws = (0usize, 0usize, 0usize, 0usize);
 
         let total_frames = warmup + frames;
@@ -532,6 +541,9 @@ mod bench {
                 total_writes += writes;
                 total_bytes += delta.uploaded_bytes();
                 total_buffers += delta.buffers_created;
+                total_deformed_blas_builds += delta.deformed_blas_builds;
+                total_tlas_builds += delta.tlas_builds;
+                last_rt_hardware = ctx.renderer.ray_tracing_stats().hardware;
                 if !is_churn_frame {
                     non_churn_buffers += delta.buffers_created;
                 }
@@ -617,6 +629,9 @@ mod bench {
             upload_bytes_per_frame: total_bytes as f64 / frames as f64,
             buffers_created: total_buffers,
             steady_non_churn_buffers_created: non_churn_buffers,
+            deformed_blas_builds_per_frame: total_deformed_blas_builds as f64 / frames as f64,
+            tlas_builds_per_frame: total_tlas_builds as f64 / frames as f64,
+            rt_hardware_instances: last_rt_hardware,
         })
     }
 
@@ -1941,8 +1956,10 @@ mod bench {
     // 32 skinned + morphing procedural characters with bloom, DoF High, MotionBlur Full, SMAA
 
     fn procedural_character_glb() -> Vec<u8> {
-        const RINGS: u32 = 20;
-        const SEGMENTS: u32 = 14;
+        procedural_character_glb_sized(20, 14)
+    }
+
+    fn procedural_character_glb_sized(rings: u32, segments: u32) -> Vec<u8> {
         const BONES: u32 = 6;
         const HEIGHT: f32 = 2.1;
 
@@ -1952,14 +1969,14 @@ mod bench {
         let mut weights = Vec::new();
         let mut bulge = Vec::new();
 
-        for ring in 0..=RINGS {
-            let h = ring as f32 / RINGS as f32;
+        for ring in 0..=rings {
+            let h = ring as f32 / rings as f32;
             let bone = h * (BONES - 1) as f32;
             let lower = (bone.floor() as u16).min(BONES as u16 - 2);
             let blend = bone - f32::from(lower);
             let radius = 0.28 * (1.0 - 0.55 * h);
-            for seg in 0..SEGMENTS {
-                let angle = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            for seg in 0..segments {
+                let angle = seg as f32 / segments as f32 * std::f32::consts::TAU;
                 let normal = Vec3::new(angle.cos(), 0.0, angle.sin());
                 positions.push((normal * radius + Vec3::Y * h * HEIGHT).to_array());
                 normals.push(normal.to_array());
@@ -1970,11 +1987,11 @@ mod bench {
             }
         }
         let mut indices: Vec<u32> = Vec::new();
-        for ring in 0..RINGS {
-            for seg in 0..SEGMENTS {
-                let a = ring * SEGMENTS + seg;
-                let b = ring * SEGMENTS + (seg + 1) % SEGMENTS;
-                indices.extend([a, a + SEGMENTS, b, b, a + SEGMENTS, b + SEGMENTS]);
+        for ring in 0..rings {
+            for seg in 0..segments {
+                let a = ring * segments + seg;
+                let b = ring * segments + (seg + 1) % segments;
+                indices.extend([a, a + segments, b, b, a + segments, b + segments]);
             }
         }
         let inverse_binds: Vec<[f32; 16]> = (0..BONES)
@@ -2330,6 +2347,150 @@ mod bench {
         Ok(results)
     }
 
+    // Case 8: skinned-rt-crowd
+    // Deterministic hardware-RT skinned crowds with fixed world transforms and ray-traced shadows.
+    #[derive(Clone, Copy)]
+    enum CrowdMotion {
+        Continuous,
+        DistantOnly,
+        Replayed,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_skinned_rt_crowd(
+        ctx: &mut Context,
+        name: &'static str,
+        count: usize,
+        rings: u32,
+        segments: u32,
+        motion: CrowdMotion,
+        warmup: usize,
+        frames: usize,
+    ) -> Result<CaseResult, Box<dyn Error>> {
+        let mut scene = Scene::new(&ctx.device, &ctx.queue);
+        let ground = empty_asset(
+            vec![cuboid(
+                Vec3::new(0.0, -0.25, -20.0),
+                Vec3::new(90.0, 0.5, 110.0),
+                0,
+            )],
+            vec![simple_material([0.32, 0.34, 0.38], 0.05, 0.72)],
+            Vec::new(),
+        );
+        let ground_id = scene.add_asset(&ctx.device, &ctx.queue, ground)?.model;
+        scene.add_instance(
+            &ctx.device,
+            &ctx.queue,
+            InstanceState::new(ground_id),
+            Mobility::Static,
+        )?;
+
+        let character = asset::load_slice(&procedural_character_glb_sized(rings, segments))?;
+        let rig = character.rig.clone();
+        let char_model = scene.add_asset(&ctx.device, &ctx.queue, character)?.model;
+
+        let cols = (count as f32).sqrt().ceil().max(1.0) as usize;
+        let z_offset = match motion {
+            CrowdMotion::DistantOnly => -45.0,
+            CrowdMotion::Continuous | CrowdMotion::Replayed => 0.0,
+        };
+        let mut characters: Vec<InstanceId> = Vec::with_capacity(count);
+        for i in 0..count {
+            let col = (i % cols) as f32 - (cols as f32 - 1.0) * 0.5;
+            let row = (i / cols) as f32;
+            let base = Vec3::new(col * 2.2, 0.0, z_offset - row * 3.0);
+            let state = InstanceState {
+                pose: Mat4::from_translation(base),
+                ..InstanceState::new(char_model)
+            };
+            let id = scene.add_instance(&ctx.device, &ctx.queue, state, Mobility::Moving)?;
+            characters.push(id);
+        }
+
+        let settings = Settings {
+            preset: RenderPreset::High,
+            scene_resolution: SceneResolution::Full,
+            antialiasing: Antialiasing::Off,
+            bloom: Bloom::Off,
+            depth_of_field: DepthOfField::Off,
+            motion_blur: MotionBlur::Off,
+            ambient_occlusion: AmbientOcclusionQuality::Off,
+            screen_space_reflections: ScreenSpaceReflections::Off,
+            shadow_quality: ShadowQuality::High,
+            ray_traced_shadows: true,
+            atmosphere: false,
+            hardware_ray_tracing: ctx.hardware_rt,
+            ..Settings::default()
+        };
+
+        let mut view = View::new(
+            &ctx.renderer,
+            &ctx.device,
+            &ctx.queue,
+            ctx.output_format,
+            ctx.size,
+            1.0,
+            &settings,
+        )?;
+
+        let clip = &rig.clips[0];
+        let mut pose = Pose::rest(&rig);
+        let mut locals = Vec::new();
+        let mut joints = JointMatrices::new();
+        let size = ctx.size;
+
+        measure_case(
+            ctx,
+            name,
+            &mut scene,
+            &mut view,
+            &settings,
+            warmup,
+            frames,
+            true,
+            |frame_index, scene, _device, queue| {
+                let t = match motion {
+                    CrowdMotion::Replayed => 0.5,
+                    CrowdMotion::Continuous | CrowdMotion::DistantOnly => frame_index as f32 / 60.0,
+                };
+                for (idx, &id) in characters.iter().enumerate() {
+                    let phase = t * 1.4 + idx as f32 * 0.27;
+                    pose.sample(&rig, clip, phase, Wrap::Loop);
+                    pose.local_matrices(&mut locals);
+                    rig.joint_matrices(&locals, &mut joints)?;
+                    scene.set_instance_deformation(
+                        queue,
+                        id,
+                        joints.matrices(),
+                        &pose.morph_weights,
+                    )?;
+                }
+                let eye = Vec3::new(0.0, 4.0, 12.0);
+                let target = Vec3::new(0.0, 1.0, z_offset - 4.0);
+                let mut input = FrameInput::new(look_camera(eye, target, size, 52.0));
+                input.camera_cut = frame_index == 0;
+                input.elapsed_seconds = frame_index as f64 / 60.0;
+                input.directional_lights[0] = Some(DirectionalLight {
+                    direction: Vec3::new(0.35, -0.85, -0.4).normalize(),
+                    color: [1.0, 0.94, 0.88],
+                    illuminance: 3.2,
+                    shadow: Some(DirectionalShadow {
+                        distance: 90.0,
+                        cascades: 3,
+                    }),
+                    ..Default::default()
+                });
+                input.hemisphere_light = HemisphereLight {
+                    sky_color: [0.24, 0.34, 0.54],
+                    ground_color: [0.08, 0.06, 0.06],
+                    intensity: 0.35,
+                };
+                input.backdrop = Backdrop::Color([0.08, 0.12, 0.22]);
+                Ok((input, false))
+            },
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Entry point & formatting
 
@@ -2450,6 +2611,58 @@ mod bench {
                 run_skinned_timed,
                 run_skinned_untimed,
             )?);
+        }
+        let crowd_cases: [(&'static str, usize, u32, u32, CrowdMotion); 6] = [
+            ("skinned-rt-crowd-5x15k", 5, 96, 80, CrowdMotion::Continuous),
+            (
+                "skinned-rt-crowd-19x15k",
+                19,
+                96,
+                80,
+                CrowdMotion::Continuous,
+            ),
+            (
+                "skinned-rt-crowd-19x150k",
+                19,
+                300,
+                250,
+                CrowdMotion::Continuous,
+            ),
+            (
+                "skinned-rt-crowd-64x15k",
+                64,
+                96,
+                80,
+                CrowdMotion::Continuous,
+            ),
+            (
+                "skinned-rt-crowd-19x15k-distant",
+                19,
+                96,
+                80,
+                CrowdMotion::DistantOnly,
+            ),
+            (
+                "skinned-rt-crowd-19x15k-replayed",
+                19,
+                96,
+                80,
+                CrowdMotion::Replayed,
+            ),
+        ];
+        for (name, count, rings, segments, motion) in crowd_cases {
+            if !opts.cases.is_empty() && opts.matches(name) {
+                results.push(run_skinned_rt_crowd(
+                    &mut ctx,
+                    name,
+                    count,
+                    rings,
+                    segments,
+                    motion,
+                    opts.warmup,
+                    opts.frames,
+                )?);
+            }
         }
 
         let wall_ms = suite_start.elapsed().as_secs_f64() * 1000.0;

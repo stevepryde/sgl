@@ -121,9 +121,9 @@ fn scene_accepts_hit(ray:SceneRay,candidate:SceneCandidate,mesh:u32,maximum:f32,
   if from_query {
    let index=candidate.index;
    let triangle=scene_triangle(mesh,candidate.primitive_id);
-   let a=scene_shown_position(index,mesh,triangle.x);
-   let e1=scene_shown_position(index,mesh,triangle.y)-a;
-   let e2=scene_shown_position(index,mesh,triangle.z)-a;
+   let a=scene_traced_position(index,mesh,triangle.x);
+   let e1=scene_traced_position(index,mesh,triangle.y)-a;
+   let e2=scene_traced_position(index,mesh,triangle.z)-a;
    let direction=(scene_instance_inverse(index)*vec4(ray.direction.xyz,0.)).xyz;
    winding=scene_winding(e1,e2,direction);
   }

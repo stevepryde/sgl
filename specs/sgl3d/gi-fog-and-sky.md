@@ -608,9 +608,9 @@ nothing and its probes hold their light while what that light follows
 holds still. The volume follows changes to scene content visible to probe
 rays, local lights and frame lighting. Specular probe changes, including live
 cube publication, do not count because diffuse probe hits skip specular.
-Transient effects and unchanged values do not count either. Deforming
-instances' poses and deformations count only on the hardware path, whose
-rays see them. The other inputs are the frame's data but for the camera's cascades and
+Transient effects and unchanged values do not count either. Deforming instances' structural changes and adopted hardware ray-geometry
+updates count only on the hardware path, whose rays see them; a deferred
+pose change wakes convergence when its BLAS update is adopted. The other inputs are the frame's data but for the camera's cascades and
 the clock (whose animation phase counts while an opaque or masked
 material's record moves, `Material::record_moves`, which the scene's
 materials count; the rays pass through blended ones), the

@@ -133,7 +133,7 @@ pub(crate) struct ModelDeformation {
     pub joints: u32,
     pub morph_weights: u32,
     /// Its vertices over all its meshes.
-    vertices: u32,
+    pub(crate) vertices: u32,
     meshes: Vec<DeformedMesh>,
     /// Its words in the scene source.
     range: Range<u32>,
@@ -514,6 +514,12 @@ impl InstanceDeformation {
         self.record[0] + model.meshes[mesh].first_vertex * DEFORMED_POSITION_WORDS
     }
 
+    /// The first words of this frame's deformed positions and normals across
+    /// all of the model's vertices in the scene source.
+    pub fn snapshot_words(&self) -> (u32, u32) {
+        (self.record[0], self.record[2])
+    }
+
     /// Commits a submitted frame in which the instance was `visible`: a
     /// deformation set since the frame began is still to write.
     pub fn finish(&mut self, visible: bool) {
@@ -558,7 +564,6 @@ impl Scene {
         else {
             return Err(SceneError::DeformationMismatch);
         };
-        let seen = instance.state.capture_visible;
         if !deformation.set(queue, &self.rays, model, joints, morph_weights)? {
             return Ok(());
         }
@@ -566,9 +571,6 @@ impl Scene {
         self.candidates.deformed(id.index(), deformation);
         instance.coverage.dirty = true;
         self.instances.activate(id);
-        if seen {
-            self.deformation_edited();
-        }
         Ok(())
     }
 }

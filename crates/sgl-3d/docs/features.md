@@ -152,9 +152,10 @@ them through unrefracted. A probe captured on an
   draws the result: motion from the last submitted frame's pose,
   culling by skinned bounds, shadows in the cascades and the local-light
   atlas. A deforming instance moves and keeps its model; rays see it only
-  with hardware ray tracing.
-  Each `set_instance_deformation` call deforms it again and redraws its
-  shadow faces, so skip it for unchanged poses. Rigid meshes stay baked at
+  with hardware ray tracing, which budgets recurring deformed BLAS rebuilds
+  while retaining a coherent last-built ray pose snapshot when deferred.
+  Identical replayed poses are elided automatically; changed poses deform
+  raster geometry at full rate and redraw affected shadow faces. Rigid meshes stay baked at
   their nodes' rest transforms; clips move them only as named rigid parts.
 - **Spring bones**: hair, tails, straps and loose clothing swing, settle
   and stay out of the body (`spring_bones`): the game names chains of rig

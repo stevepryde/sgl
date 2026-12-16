@@ -840,8 +840,10 @@ instance has one entry in the instance list at its identity's index, holding wha
 record lacks (its model's ray words and its inverse pose), written when what it holds
 changes (its pose, its model, that model's geometry or its hardware mesh mapping).
 The scene writes a deforming instance's entry the same way. Only the hardware
-path reads it, and its predicate and hit decode take its
-positions, normals and tangents through the object record's deformed slot. The list is never
+path reads it: its unused BVH-root and padding words carry optional snapshot
+addresses in binding 2 holding the positions, normals and tangents of its last
+built BLAS, and its predicate and hit decode read that snapshot (falling back to
+the object record's current deformed slot when no snapshot is held). The list is never
 rebuilt for a frame, and a hit names the index raster names, whose object record holds its
 pose, flags and material override. Two instance BVHs, static and moving, bound the
 capture-visible instances of each kind that do not deform by their posed model bounds, on a
@@ -891,8 +893,9 @@ hit decoding and dynamic GI emitters keep the original mesh order.
 A consumer may decode only the geometry of an accepted hit.
 `shading::scene_rays` resolves distance, triangle identity,
 material address and geometric facing once for both partial and full decodes.
-Facing uses the current triangle positions, including deformation, and the
-inverse-transpose of the instance pose to preserve authored sides under mirroring.
+Facing uses the traced triangle positions (including the retained ray snapshot
+for a deferred deforming instance) and the inverse-transpose of the instance
+pose to preserve authored sides under mirroring.
 The full decode extends that geometry with the shading frame and interpolated
 attributes. The hardware's own front-face flag is never read, since winding
 conventions differ by backend. The predicate
