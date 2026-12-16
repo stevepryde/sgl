@@ -34,6 +34,7 @@ fn fsr_quality_slat() {
 struct Accuracy {
     worst_step: f32,
     display: DisplayChange,
+    point_swing: u8,
     worst_width_error_px: f32,
     worst_departure: f32,
 }
@@ -50,9 +51,20 @@ struct DisplayChange {
 }
 
 impl DisplayChange {
-    fn settled(&self) -> bool {
+    fn settled(&self, method: Antialiasing, point_swing: u8) -> bool {
+        if method == Antialiasing::Taa {
+            // Compare with the actual display transfer on the unfiltered
+            // reset frame. Like phases must agree within one output code.
+            return self.repeated_swing <= point_swing / 4 && self.phase_drift <= 1;
+        }
         self.repeated_swing == 0 && self.phase_drift == 0
     }
+}
+
+fn display_contrast(rig: &Rig) -> u8 {
+    let rgba = rig.display_rgba8();
+    let red = rgba.iter().step_by(4);
+    red.clone().max().unwrap() - red.min().unwrap()
 }
 
 #[derive(Default)]
@@ -142,18 +154,18 @@ fn require_convergence(method: Antialiasing, strip: Strip) {
     let Some(result) = measure(method, strip) else {
         return;
     };
-    // The exact display-space target is no modulation. At most one
-    // native 16-phase sample of area error, or one render sample at
-    // Quality's 1.5x scale over 18 phases. A departed signal may differ
-    // from the uniform wall only by the two binary16 stores.
+    // Check per-frame widths on slats and FSR. For native subpixel
+    // strips, measure() checks hits and complete misses separately.
+    // A departed signal has only the rounding of two binary16 stores.
     let one_sample = if method == Antialiasing::Taa {
         1. / 16.
     } else {
         1.5 / 18.
     };
     assert!(
-        result.display.settled()
-            && result.worst_width_error_px <= one_sample
+        result.display.settled(method, result.point_swing)
+            && (method == Antialiasing::Taa && strip.1 < 1.
+                || result.worst_width_error_px <= one_sample)
             && result.worst_departure <= 2. * HALF_STEP * sdr(strip.3),
         "{method:?} {}: {result:?}",
         strip.0
@@ -219,21 +231,16 @@ fn initial_fsr(x: u32, width: f32, fg: f32, bg: f32) -> f32 {
     (light / total) as f32
 }
 
-// Independently integrate a box on the specified raster sites in f64.
-// Neighbouring edges can cancel in a width measurement. Here each
-// pixel must receive exactly the fraction of the point set it covers.
-fn strip_integral(strip: Strip, x: u32, frame: u32) -> f64 {
-    let (_, width, fg, bg) = strip;
-    let n = frame.min(16);
-    let a = left(x / 12);
-    let hits = (1..=n)
-        .filter(|&tick| {
-            let px = x as f32 + 0.5 - screen_jitter(Antialiasing::Taa, tick).x;
-            (a..a + width).contains(&px)
+fn centre_error(ideal: &[f32; 192], (_, width, fg, bg): Strip, pan: f32) -> f32 {
+    ideal
+        .iter()
+        .enumerate()
+        .map(|(x, &v)| {
+            let u = x as f32 + 0.5 + pan - left(x as u32 / 12);
+            let c = if (0.0..width).contains(&u) { fg } else { bg };
+            (sdr(c) - v).powi(2)
         })
-        .count() as f64;
-    let bounded = |v: f32| f64::from(v) / (1. + f64::from(v));
-    (hits * bounded(fg) + (f64::from(n) - hits) * bounded(bg)) / f64::from(n)
+        .sum()
 }
 
 // The integral over one cell divided by contrast is its apparent
@@ -250,15 +257,7 @@ fn check_rows(
 ) {
     let (name, width, fg, bg) = strip;
     let contrast = sdr(fg) - sdr(bg);
-    let single_error: f32 = ideal
-        .iter()
-        .enumerate()
-        .map(|(x, &v)| {
-            let u = x as f32 + 0.5 + pan - left(x as u32 / 12);
-            let c = if (0.0..width).contains(&u) { fg } else { bg };
-            (sdr(c) - v).powi(2)
-        })
-        .sum();
+    let single_error = centre_error(ideal, strip, pan);
     for (y, row) in image.texels.chunks_exact(192).enumerate() {
         for channel in 0..3 {
             let mut energy = 0.;
@@ -430,15 +429,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     let mut display = DisplaySteps::default();
     let mut worst = 0f32;
     let mut worst_at = [0; 4];
-    // The vertical edges have the same footprint on every row. The
-    // first complete set is also the expected answer for every repeat.
-    let samples = (method == Antialiasing::Taa).then(|| {
-        std::array::from_fn::<_, 16, _>(|tick| {
-            std::array::from_fn::<_, 192, _>(|x| {
-                strip_integral((name, width, fg, bg), x as u32, tick as u32 + 1)
-            })
-        })
-    });
+    let mut integrals = vec![[[0_f32; 3]; 3]; 192 * 12];
     for (stage, count) in [
         ("settle", 6 * cycle),
         ("still", 2 * cycle),
@@ -497,7 +488,12 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                 );
             }
             dump.floats(&format!("{label}-ideal"), &ideal);
-            if stage == "still" || (stage == "pan" && tick == 8) {
+            if frame == 0 && method == Antialiasing::Taa {
+                report.point_swing = display_contrast(&rig);
+            }
+            if stage == "still" && (method != Antialiasing::Taa || width >= 1.)
+                || (stage == "pan" && tick == 8)
+            {
                 check_rows(
                     &image,
                     &ideal,
@@ -526,15 +522,48 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                         "{method:?} frame {frame} at {x},{y}: {v}"
                     );
                     let actual = sdr(v);
-                    if method == Antialiasing::Taa && settled && frame > 0 {
-                        let wanted =
-                            samples.as_ref().unwrap()[(frame.min(16) - 1) as usize][x as usize];
-                        // Each contribution rounds the mass and the mean
-                        // to binary16. Bound both stores for each site.
-                        let error = 2. * f64::from(frame.min(16)) * f64::from(HALF_STEP) * wanted;
+                    if method == Antialiasing::Taa {
+                        if stage == "still" {
+                            // These vertical strips span every row. At widths
+                            // below one pixel a complete miss is unavoidable.
+                            let raw = sdr(source.texels[i][channel]);
+                            if width < 1. {
+                                let left = i - usize::from(x > 0);
+                                let right = i + usize::from(x < 191);
+                                if source.texels[left..=right].iter().all(|c| c[channel] == bg) {
+                                    assert_eq!(v, bg, "{name} frame {frame} miss at {i}");
+                                } else if source.texels[i][channel] == fg {
+                                    assert!(v > bg, "{name} frame {frame} erased hit at {i}");
+                                }
+                            } else {
+                                let integral = &mut integrals[i][channel];
+                                integral[0] += actual;
+                                integral[1] += (actual - expected).powi(2);
+                                integral[2] += (raw - expected).powi(2);
+                                if tick % cycle == 0 {
+                                    let [sum, filtered, point] = *integral;
+                                    let mean = sum / cycle as f32;
+                                    let stratum = (sdr(fg) - sdr(bg)).abs() / cycle as f32;
+                                    assert!(
+                                        (mean - expected).abs() <= stratum + 2. * HALF_STEP,
+                                        "{name} frame {frame}, {i} mean {mean} expected {expected}"
+                                    );
+                                    if point > cycle as f32 * stratum.powi(2) {
+                                        assert!(
+                                            filtered < point,
+                                            "{name} frame {frame}, {i}: cycle error {filtered} vs point {point}, mean {mean} expected {expected}"
+                                        );
+                                    }
+                                    *integral = [0.; 3];
+                                }
+                            }
+                        }
+                        if stage == "gone" {
+                            assert_eq!(v, bg, "{name} frame {frame} residual at {i}");
+                        }
                         assert!(
-                            (f64::from(actual) - wanted).abs() <= error,
-                            "{name} frame {frame} ({x},{y},{channel}) got {actual}, expected {wanted} within {error}"
+                            (fg.min(bg)..=fg.max(bg)).contains(&v),
+                            "{name} frame {frame} ({x},{y},{channel}) radiance {v}"
                         );
                     }
                     if frame == 0 {
@@ -572,18 +601,6 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                         let prior_error = prior - previous_ideal[x as usize];
                         error_step = error_step.max((actual - expected - prior_error).abs());
                         let delta = (actual - prior).abs();
-                        if method == Antialiasing::Taa && settled && frame > cycle {
-                            assert_eq!(
-                                v, prev.texels[i][channel],
-                                "{name} changed after a complete period on frame {frame} at ({x},{y},{channel})"
-                            );
-                        } else if stage == "still" {
-                            // FSR Quality has the cage test's one-eighth budget.
-                            assert!(
-                                delta < 1. / 8.,
-                                "{method:?} {name} frame {frame} ({x},{y},{channel}) step {delta}"
-                            );
-                        }
                         if delta > step {
                             step_at = [x, y, channel as u32];
                             step = delta;
@@ -621,6 +638,19 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     report.worst_step = worst;
     report.display = display.measure(cycle);
     eprintln!("{method:?} {name} {report:?} worst step at {worst_at:?}");
+    // Check modulation after pan and departure so a missed phase cannot
+    // mask unrelated transport or stale-colour failures.
+    assert!(
+        report.worst_step
+            < if method != Antialiasing::Taa {
+                1. / 8.
+            } else if width >= 1. {
+                0.015
+            } else {
+                (sdr(fg) - sdr(bg)).abs() / 8.
+            },
+        "{method:?} {name}: {report:?} at {worst_at:?}"
+    );
     Some(report)
 }
 
@@ -647,10 +677,16 @@ fn extinguish(method: Antialiasing) {
     }
     let before = rig.read(DiagnosticTarget::Antialiased);
     for row in before.texels.chunks_exact(192) {
-        for cell in row.chunks_exact(12) {
-            assert!(
-                cell.iter().any(|c| c[0] > DARK + HALF_STEP),
-                "missing lit strip before the edit"
+        for (cell, pixels) in row.chunks_exact(12).enumerate() {
+            let jitter = screen_jitter(method, start - 1).x;
+            let a = left(cell as u32);
+            let supported = method != Antialiasing::Taa
+                || (0..12)
+                    .any(|x| (a..a + WIRE.1).contains(&((cell * 12 + x) as f32 + 0.5 - jitter)));
+            assert_eq!(
+                pixels.iter().any(|c| c[0] > DARK + HALF_STEP),
+                supported,
+                "cell {cell} before edit"
             );
         }
     }
@@ -668,6 +704,9 @@ fn extinguish(method: Antialiasing) {
             let image = rig.read(target);
             for (i, c) in image.texels.iter().enumerate() {
                 for (channel, &v) in c[..3].iter().enumerate() {
+                    if method == Antialiasing::Taa {
+                        assert_eq!(v, DARK);
+                    }
                     assert!(
                         (sdr(v) - sdr(DARK)).abs() <= limit,
                         "{method:?} {target:?} tick {tick}, ({}, {}, {channel}) expected {DARK}, got {v}",
@@ -736,6 +775,7 @@ fn grille(method: Antialiasing, cycles: u32) {
     let mut after = vec![0f32; cycle as usize];
     let mut display = DisplaySteps::default();
     let mut at = [0; 3];
+    let mut point_swing = 0;
     for frame in 0..off + cycle {
         if frame == off {
             rig.views[0].input.backdrop = sgl_3d::Backdrop::Color([DARK; 3]);
@@ -743,6 +783,9 @@ fn grille(method: Antialiasing, cycles: u32) {
         rig.render(frame);
         let source = rig.read(DiagnosticTarget::Composite);
         let resolved = rig.read(DiagnosticTarget::Antialiased);
+        if frame == 0 && method == Antialiasing::Taa {
+            point_swing = display_contrast(&rig);
+        }
         assert_eq!(
             source.size,
             if method == Antialiasing::Taa {
@@ -791,6 +834,12 @@ fn grille(method: Antialiasing, cycles: u32) {
             };
             for (channel, &v) in c[..3].iter().enumerate() {
                 assert!(v.is_finite() && v >= 0.);
+                if method == Antialiasing::Taa {
+                    assert!((DARK..=LIGHT).contains(&v));
+                    if frame >= off {
+                        assert_eq!(v, DARK);
+                    }
+                }
                 let ideal = if frame >= off { sdr(DARK) } else { truth[i] };
                 let error = (sdr(v) - ideal).abs();
                 let step = previous
@@ -834,7 +883,10 @@ fn grille(method: Antialiasing, cycles: u32) {
     let limit = 2. * HALF_STEP * sdr(DARK);
     assert!(
         worst_error < baseline
-            && change.as_ref().is_none_or(DisplayChange::settled)
+            && change
+                .as_ref()
+                .is_none_or(|c| c.settled(method, point_swing))
+            && (method != Antialiasing::Taa || peak < 1. / 8.)
             && after[first..].iter().all(|&v| v <= limit),
         "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {change:?}, expected <= {limit} from offset {first}, got {after:?}"
     );
@@ -1069,6 +1121,8 @@ fn ribs(method: Antialiasing, strict: bool) {
     let mut resolved_width = 0.;
     let mut display = DisplaySteps::default();
     let contrast = sdr(bright) - sdr(dark);
+    let mut errors = vec![[[0_f32; 2]; 3]; 24 * 18];
+    let mut misses = [false; 18];
     for frame in 0..off + 6 {
         if frame == off {
             rig.set_visible(id, false);
@@ -1089,6 +1143,9 @@ fn ribs(method: Antialiasing, strict: bool) {
         );
         assert_eq!(depth.size, source.size);
         assert_eq!(image.size, lens.size);
+        if frame == 0 && method == Antialiasing::Taa {
+            result.point_swing = display_contrast(&rig);
+        }
         let label = format!("{frame:03}");
         for (name, data) in [
             ("composite", &source),
@@ -1134,8 +1191,31 @@ fn ribs(method: Antialiasing, strict: bool) {
                         v.is_finite() && v >= 0.,
                         "{method:?} tick {frame} ({x},{y},{channel}): {v}"
                     );
+                    if method == Antialiasing::Taa {
+                        assert!((dark..=bright).contains(&v));
+                        if frame >= off {
+                            assert_eq!(v, dark);
+                        }
+                    }
                     let coverage = (sdr(v) - sdr(dark)) / contrast;
                     sum[channel] += coverage;
+                    if method == Antialiasing::Taa && (off - cycle..off).contains(&frame) {
+                        let raw = (sdr(source.texels[i][channel]) - sdr(dark)) / contrast;
+                        let first = y.saturating_sub(1);
+                        let last = (y + 1).min(17);
+                        // These horizontal ribs span every column.
+                        let missed =
+                            (first..=last).all(|row| source.texels[row * 24 + x][channel] == dark);
+                        misses[y] |= missed;
+                        if missed {
+                            assert_eq!(v, dark, "rib residual frame {frame}, {x},{y}");
+                        } else if raw > 0. {
+                            assert!(coverage > 0., "erased rib frame {frame}, {x},{y}");
+                        }
+                        let pair = &mut errors[i][channel];
+                        pair[0] += (coverage - fraction).powi(2);
+                        pair[1] += (raw - fraction).powi(2);
+                    }
                     let expected = if frame < off { fraction } else { 0. };
                     error = error.max((coverage - expected).abs());
                     if let Some(prev) = &previous {
@@ -1188,7 +1268,31 @@ fn ribs(method: Antialiasing, strict: bool) {
         result.worst_departure <= limit,
         "{method:?} residual {result:?}, expected <= {limit}"
     );
-    if strict {
+    if strict && method == Antialiasing::Taa {
+        // Every supported row must beat its unfiltered point samples.
+        // On a row with complete misses, bound error against the worse
+        // of the two failure modes. The per-frame checks above require
+        // a visible signal on hits and pure wall on a complete miss.
+        for (i, pixel) in errors.into_iter().enumerate() {
+            let y = i / 24;
+            for [filtered, point] in pixel {
+                if point == 0. {
+                    assert_eq!(filtered, 0.);
+                } else {
+                    let erased = cycle as f32 * area[y].powi(2);
+                    let limit = if misses[y] { point.max(erased) } else { point };
+                    assert!(
+                        filtered < limit,
+                        "rib row {y} squared error {filtered} vs {point}, erased {erased}"
+                    );
+                }
+            }
+        }
+        assert!(
+            result.display.settled(method, result.point_swing) && result.worst_step < contrast / 8.,
+            "{result:?}"
+        );
+    } else if strict {
         // Retain at least the accuracy of directly integrating all
         // jitter phases. A displaced or blurred strip can preserve the
         // total, so also require lower peak error than centre sampling.
@@ -1205,8 +1309,8 @@ fn ribs(method: Antialiasing, strict: bool) {
         assert!(
             result.worst_width_error_px <= width_budget
                 && peak_error < point_error
-                && result.display.settled(),
-            "{method:?} {result:?}, expected width error <= {width_budget} px, coverage error {peak_error} < {point_error} and zero step at {worst:?}"
+                && result.display.settled(method, result.point_swing),
+            "{method:?} {result:?}, expected width error <= {width_budget} px, coverage error {peak_error} < {point_error} and bounded modulation at {worst:?}"
         );
     }
 }
@@ -1290,19 +1394,45 @@ fn taa_lit_strokes_keep_coverage_when_the_light_varies_slightly() {
         }
     }
     let mut integral = vec![[0_f64; 4]; 64 * 32];
-    let mut display = DisplaySteps::default();
     let mut full_light = None;
+    let mut missed = vec![false; 64 * 32];
+    let mut lit_hits = vec![0; 64 * 32];
+    let mut panel_min = vec![[f64::INFINITY; 3]; 64 * 32];
+    let mut lit_steps = vec![[0f32; 2]; 64 * 32];
+    let mut prior = vec![[0f32; 2]; 64 * 32];
+    let mut resolved = vec![[0_f64; 4]; 64 * 32];
     for tick in 0..=96 {
         // Direct lighting is linear in power. Hold it for three
         // periods, then change by two binary16 relative steps on
         // a cadence coprime with the 16 sampling sites.
         let dim = tick > 48 && tick % 3 == 0;
-        rig.views[0].input.directional_lights[0] = Some(sgl_3d::DirectionalLight {
-            direction: Vec3::new(-0.4, 0.3, -1.),
-            illuminance: if dim { 1. - 1. / 512. } else { 1. },
-            ..Default::default()
+        let light = |illuminance| {
+            Some(sgl_3d::DirectionalLight {
+                direction: Vec3::new(-0.4, 0.3, -1.),
+                illuminance,
+                ..Default::default()
+            })
+        };
+        // Compare the very same sensor site and history with and without
+        // the small light change. Ordinary jitter cannot mask a lighting pop.
+        rig.views[0].input.directional_lights[0] = light(1.);
+        let control = dim.then(|| {
+            rig.render_unfinished(tick);
+            rig.display_rgba8()
         });
+        if dim {
+            rig.views[0].input.directional_lights[0] = light(1. - 1. / 512.);
+        }
         rig.render(tick);
+        if let Some(control) = control {
+            let step = control
+                .iter()
+                .zip(rig.display_rgba8())
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(step <= 1, "tick {tick}: lighting step {step}/255");
+        }
         if tick == 0 {
             continue;
         }
@@ -1337,25 +1467,39 @@ fn taa_lit_strokes_keep_coverage_when_the_light_varies_slightly() {
 
             // Integrate the pre-AA PBR samples in f64. The reference has
             // no filtering, history validation or intermediate stores.
-            let sum = &mut integral[i];
-            if tick <= 16 {
-                let divisor = 1. + f64::from(c[0].max(c[1]).max(c[2]));
-                for channel in 0..3 {
-                    sum[channel] += f64::from(c[channel]) / divisor;
+            // Compare the two complete observed sequences after warm-up.
+            if tick > 64 {
+                let colours = [c[2], output.texels[i][2]];
+                if tick > 65 {
+                    for k in 0..2 {
+                        lit_steps[i][k] += (colours[k] - prior[i][k]).powi(2);
+                    }
                 }
-                sum[3] += 1. / divisor;
-            }
-            // Half stores of the colour and mass, plus the largest
-            // relative change of numerator and denominator under dimming.
-            let tolerance =
-                f64::from(tick.min(16)) / 1024. + if tick > 48 { 2. / 512. } else { 0. };
-            for (channel, &energy) in sum[..3].iter().enumerate() {
-                let observed = f64::from(output.texels[i][channel]);
-                let expected = energy / sum[3];
-                assert!(
-                    (observed - expected).abs() <= expected * tolerance,
-                    "tick {tick} ({x},{y}) channel {channel}: expected {expected}, resolved {observed}, input {c:?}"
-                );
+                prior[i] = colours;
+                let mut ink = false;
+                let mut wall = false;
+                for v in y.saturating_sub(1)..=(y + 1).min(31) {
+                    for u in x.saturating_sub(1)..=(x + 1).min(63) {
+                        let bright = input.texels[64 * v + u][2] >= 0.45 * (1. - HALF_STEP);
+                        ink |= bright;
+                        wall |= !bright;
+                    }
+                }
+                missed[i] |= !ink || !wall;
+                lit_hits[i] += u32::from(hit);
+                if !hit {
+                    for (min, &v) in panel_min[i].iter_mut().zip(c) {
+                        *min = (*min).min(f64::from(v));
+                    }
+                }
+                for (sum, sample) in [(&mut integral[i], c), (&mut resolved[i], &output.texels[i])]
+                {
+                    let divisor = 1. + f64::from(sample[0].max(sample[1]).max(sample[2]));
+                    for channel in 0..3 {
+                        sum[channel] += f64::from(sample[channel]) / divisor;
+                    }
+                    sum[3] += 1. / divisor;
+                }
             }
         }
         // Compare the same jitter site. A disconnected light must not
@@ -1372,41 +1516,51 @@ fn taa_lit_strokes_keep_coverage_when_the_light_varies_slightly() {
                 "the power change didn't reach the colour passed to TAA"
             );
         }
-        if tick >= 16 {
-            let step = display.record(rig.display_rgba8());
+    }
+    for (i, (raw, out)) in integral.iter().zip(resolved).enumerate() {
+        let [point_step, filtered_step] = lit_steps[i];
+        let mixed = (1..32).contains(&lit_hits[i]);
+        if mixed {
             assert!(
-                step <= u8::from(tick > 48),
-                "tick {tick}: largest display step {step}/255"
+                filtered_step < point_step / 4.,
+                "pixel {i} modulation {filtered_step} vs {point_step}"
             );
         }
-    }
-}
-
-// Unit interval of grey source-over colour with boundaries on quarter
-// pixels. While acquiring, integrate the known sites since the last edit.
-// At one period, four equal strips integrate the geometry exactly,
-// independently of the jitter sequence and the GPU history.
-fn alpha_integral(left: f32, value: impl Fn(f32) -> f64, reset: u32, age: u32) -> f64 {
-    let sample = |frame| value(left + 0.5 - screen_jitter(Antialiasing::Taa, frame).x);
-    let bounded = |v: f64| v / (1. + v);
-    let m = match age {
-        0 => return sample(reset),
-        1..=15 => (1..=age).map(|n| bounded(sample(reset + n))).sum::<f64>() / f64::from(age),
-        _ => {
-            (0..4)
-                .map(|n| bounded(value(left + (n as f32 + 0.5) / 4.)))
-                .sum::<f64>()
-                / 4.
+        for channel in 0..3 {
+            let expected = raw[channel] / raw[3];
+            let observed = out[channel] / out[3];
+            if mixed {
+                // Allow one jitter stratum of relative signal loss on
+                // supported edges. After a complete miss, a lone hit
+                // contributes only the current observation. Require at
+                // least 1% of the integral even then (T-4, plus storage).
+                let panel = panel_min[i][channel];
+                let fraction = (observed - panel) / (expected - panel);
+                let minimum = if missed[i] { 0.01 } else { 15. / 16. };
+                assert!(
+                    (minimum..=17. / 16.).contains(&fraction),
+                    "stroke {i} channel {channel}: {fraction} of signal, missed {}",
+                    missed[i]
+                );
+            } else {
+                // Shading gradients within a single material can clip
+                // at the viewport. Budget one bounded code in addition
+                // to storage and the known lighting variation.
+                let tolerance = expected * (16. / 1024. + 2. / 512.) + 1. / 255.;
+                assert!(
+                    (observed - expected).abs() <= tolerance,
+                    "pixel {i} channel {channel}: expected {expected}, resolved {observed}"
+                );
+            }
         }
-    };
-    m / (1. - m)
+    }
 }
 
 // Layered hair and eyelashes are often alpha blended, including texels
 // of alpha one. These layers write no depth or velocity. The opaque
 // strips and the moving translucent card interior don't test their edges.
 #[test]
-fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
+fn taa_layered_alpha_tracks_coverage_and_vacates_the_previous_silhouette() {
     let aa = Antialiasing::Taa;
     let Some(gpu) = device(aa) else { return };
     let lens = View {
@@ -1425,7 +1579,7 @@ fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
     let (lash, pose) = layer(9.75, 12.75, 3., 0.0625, 1.);
     let shift = |z| Vec3::X * (16. * lens.pixel_metres(z));
     let eyelash = rig.add_morphing(&lash, pose, shift(3.));
-    let mut display = DisplaySteps::default();
+    let mut edge_error = [[0_f64; 2]; 16];
     for tick in 0..=100 {
         match tick {
             49 => rig.place(hair, Pose::at(rest.position + shift(4.))),
@@ -1445,7 +1599,7 @@ fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
         if tick < 85 {
             // First replay the same pose. Then move by 1/256 px,
             // one R8 mask code but clear of every raster site.
-            // Neither can erase the integral over the whole mesh.
+            // Both produce the same raster coverage.
             let pose = match tick {
                 33..=48 if tick % 2 == 1 => 1. / 4096.,
                 49.. => 1.,
@@ -1479,16 +1633,10 @@ fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
                 }
             };
             let sample = value(p);
-            // The whole strand moves at 49. Its opacity changes at 67
-            // without touching the far edge of the separate lash.
-            let reset = match tick {
-                85.. => 85,
-                67.. if left < 11. => 67,
-                49.. => 49,
-                _ => 0,
-            };
-            let age = tick - reset;
-            let expected = alpha_integral(left, value, reset, age);
+            // A partially marked strand can retain some of its old
+            // receiver, including on arrival. The opaque lash and vacated
+            // pixels still have an exact answer.
+            let opacity = if tick < 67 { 0.75 } else { 0.25 };
             for i in (column..input.texels.len()).step_by(40) {
                 for channel in 0..3 {
                     let raw = f64::from(input.texels[i][channel]);
@@ -1497,20 +1645,35 @@ fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
                         "tick {tick}, pixel {i}, channel {channel}, raw"
                     );
                     let c = f64::from(resolved.texels[i][channel]);
-                    let tolerance = expected * f64::from(age.min(16)) / 1024.;
-                    assert!(
-                        (c - expected).abs() <= tolerance,
-                        "tick {tick}, pixel {i}, channel {channel}: resolved {c}, expected {expected} ±{tolerance}, raw {raw}"
-                    );
+                    let bounded = |v: f64| v / (1. + v);
+                    if left == 6. && matches!(tick,17..=48|51..=66|69..=84) && channel == 0 {
+                        // The left boundary bisects a pixel. Average
+                        // source-over radiances in bounded colour by area.
+                        let mean = 0.5 * (bounded(value(7.)) + bounded(0.5));
+                        let pair = &mut edge_error[i / 40];
+                        pair[0] += (bounded(c) - mean).powi(2);
+                        pair[1] += (bounded(raw) - mean).powi(2);
+                        if matches!(tick, 32 | 48 | 66 | 84) {
+                            assert!(pair[0] < pair[1], "tick {tick} edge {i}: {pair:?}");
+                            *pair = [0.; 2];
+                        }
+                    }
+                    if sample == 0.0625 || tick >= 85 || !(6.0..13.0).contains(&left) {
+                        assert_eq!(c, sample, "tick {tick} pixel {i} channel {channel}");
+                    } else {
+                        let lo = if left < 9. { value(7.) } else { 0.0625 };
+                        let weight = if left >= 9. { 1. } else { opacity };
+                        let error = (bounded(c) - bounded(sample)).abs();
+                        let limit = (1. - weight) * (bounded(0.5) - bounded(lo));
+                        assert!(
+                            (lo..=0.5).contains(&c) && error <= limit + f64::from(HALF_STEP),
+                            "tick {tick} pixel {i} channel {channel}: {c} vs {sample}"
+                        );
+                    }
                 }
             }
         }
-        if (16..=48).contains(&tick) {
-            display.record(rig.display_rgba8());
-        }
     }
-    let changes = display.measure(16);
-    assert_eq!(changes.step, 0, "static layers {changes:?}");
 }
 
 // A quarter-pixel strand covers exactly four sites, none of them on
@@ -1534,6 +1697,8 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
     let strand = Shape::card(Vec2::new(0.25, 18.) * px, 0., 0.).blended(0.75);
     let at = |x: f32| Pose::at(Vec3::new((x - 32.) * px, 0., -4.));
     let (layer, _) = rig.add_editable(&strand, at(6.125), 0);
+    let mut coverage = [0f32; 12];
+    let mut peak = [0f32; 12];
     for t in 0..=121 {
         match t {
             33 => rig.place(
@@ -1556,12 +1721,6 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
             65.. => 22,
             _ => 6,
         };
-        let reset = match t {
-            97.. => 97,
-            65.. => 65,
-            33.. => 33,
-            _ => 0,
-        };
         let start = if t >= 97 { 0.75 } else { 0. };
         let colour = |x: f32| {
             if (start..start + 0.25).contains(&x) {
@@ -1571,7 +1730,6 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
             }
         };
         let point = colour(0.5 - screen_jitter(aa, t).x) as f32;
-        let strand = alpha_integral(0., colour, reset, t - reset);
         for (i, c) in output.texels.iter().enumerate() {
             let x = i % 64;
             let covered = x == column;
@@ -1582,13 +1740,34 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
                 (motion.texels[i][0] - expected).abs() <= expected * HALF_STEP,
                 "tick {t}, wall motion at {i}"
             );
-            // Bounded area 3/4 * 1/3 + 1/4 * 1/9 = 5/18.
-            let value = if covered { strand as f32 } else { 0.5 };
+            if covered && matches!(t,17..=32|49..=64|81..=96|105..=120) {
+                let row = i / 64;
+                let area = (sdr(0.5) - sdr(c[0])) / (sdr(0.5) - sdr(0.125));
+                coverage[row] += area;
+                peak[row] = peak[row].max(area);
+                if matches!(t, 32 | 64 | 96 | 120) {
+                    // Four of sixteen sites hit. The mask retains at least
+                    // three quarters of that contrast. A point sampler
+                    // has a unit swing between hits and misses.
+                    assert!((3. - 16. * HALF_STEP..=4.).contains(&coverage[row]));
+                    assert!(peak[row] < 1., "tick {t} strand flashed at {i}");
+                    coverage[row] = 0.;
+                    peak[row] = 0.;
+                }
+            }
+            // A 75% reactive strand can keep at most a quarter of
+            // the old wall in bounded colour. Every vacated pixel must
+            // be pure wall, even when a foreground sample was missed.
             for &channel in &c[..3] {
-                assert!(
-                    (channel - value).abs() <= value * (t - reset).min(16) as f32 * HALF_STEP,
-                    "tick {t}, pixel {i}, expected {value} got {channel}"
-                );
+                if sample == 0.5 {
+                    assert_eq!(channel, 0.5, "tick {t}, pixel {i}");
+                } else {
+                    let max = 0.75 * sdr(0.125) + 0.25 * sdr(0.5);
+                    assert!(
+                        channel >= 0.125 && sdr(channel) <= max + HALF_STEP,
+                        "tick {t}, pixel {i}: {channel}"
+                    );
+                }
             }
         }
     }
@@ -1596,7 +1775,7 @@ fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
 
 // A contrast edge below the probe row puts the old strand's dark colour
 // inside the wall's support. Clipping alone cannot reject transport by
-// a bilinear or cubic history tap. The stripe has no horizontal variation,
+// a bilinear history tap. The stripe has no horizontal variation,
 // so a horizontal translation cannot change its reconstructed colour.
 #[test]
 fn taa_fractional_wall_motion_cannot_pick_up_a_foreground_strand() {

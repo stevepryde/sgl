@@ -218,12 +218,13 @@ impl Default for ScreenSpaceReflectionAttribs {
 /// Input conventions and invalidations for temporal antialiasing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TemporalAntiAliasingAttribs {
-    /// Nonzero on a cut or a change of scene.
+    /// Nonzero on a cut or a change of scene: discards history.
     pub reset_accumulation: u32,
-    /// Nonzero on edits without corresponding motion or local mask coverage.
+    /// Nonzero on edits without corresponding motion or local mask coverage:
+    /// clamps confidence down to the moving rate without discarding history.
     pub rigid_object_motion: u32,
-    /// Set on changes to the background not described by motion. Affects
-    /// only tracks whose footprint includes the clear depth.
+    /// Set on changes to the background not described by motion. Resets
+    /// pure-sky pixels while leaving opaque silhouettes intact.
     pub background_changed: bool,
     /// Multiply XY by this to obtain NDC motion, current minus previous.
     /// Use [2, -2] for UV motion with Y down.

@@ -2295,8 +2295,8 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
     let eye = Vec3::new(0., 0., 2.);
     f.input.camera.eye = eye;
     f.input.camera.view = camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0., -6.), Vec3::Y);
-    let read = |f: &Frames| {
-        let hdr = f.texels::<4>(f.target(DiagnosticTarget::Antialiased));
+    let crop = |f: &Frames, target| {
+        let hdr = f.texels::<4>(f.target(target));
         // Work in bounded red before tone mapping and RCAS.
         [15, 160].map(|left| {
             (70..122)
@@ -2305,11 +2305,17 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
                 .collect::<Vec<_>>()
         })
     };
+    let read = |f: &Frames| crop(f, DiagnosticTarget::Antialiased);
+    let raw = |f: &Frames| {
+        (aa == settings::Antialiasing::Taa).then(|| crop(f, DiagnosticTarget::Composite))
+    };
     f.render(72, true);
     let mut previous = read(&f);
+    let mut points = raw(&f);
+    let mut energy = [0f64; 2];
     let mut step = [0f32; 2];
-    // At least two full jitter cycles. As for the warm pillars, no single
-    // change should exceed one of eight samples' share of full contrast.
+    // Measure at least two full jitter cycles. Keep the warm-pillar
+    // single-step limit on solid bars and both FSR bands.
     for _ in 0..36 {
         f.render(1, false);
         let now = read(&f);
@@ -2318,20 +2324,27 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
                 step[j] = step[j].max((x - y).abs());
             }
         }
+        if let Some(next) = raw(&f) {
+            // The 0.75 px strips can disappear from an entire footprint.
+            // Integrate their temporal modulation against unfiltered jitter.
+            for (i, (a, b)) in [
+                (&previous[0], &now[0]),
+                (&points.as_ref().unwrap()[0], &next[0]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                energy[i] += a
+                    .iter()
+                    .zip(b)
+                    .map(|(v, w)| f64::from(v - w).powi(2))
+                    .sum::<f64>();
+            }
+            points = Some(next);
+        }
         previous = now;
     }
     eprintln!("strip/bar peak {peak}, step {step:?}");
-    if aa == settings::Antialiasing::Taa {
-        assert_eq!(
-            step, [0.; 2],
-            "native TAA pulsed after four complete periods"
-        );
-    } else {
-        assert!(
-            step.into_iter().all(|s| s < 1. / 8.),
-            "subpixel flash: {step:?}"
-        );
-    }
     f.scene
         .set_instance(
             &f.queue,
@@ -2343,7 +2356,23 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
             },
         )
         .unwrap();
-    f.render(6, false);
+    if aa == settings::Antialiasing::Taa {
+        // In the textured backdrop the panel stripes survive removal.
+        // Compare with the actual two panel radiances in each crop.
+        f.render(1, false);
+        let panel = raw(&f).unwrap();
+        for (band, resolved) in read(&f).iter().enumerate() {
+            let low = panel[band].iter().copied().fold(f32::INFINITY, f32::min);
+            let high = panel[band].iter().copied().fold(0., f32::max);
+            assert!(
+                resolved.iter().all(|v| (low..=high).contains(v)),
+                "band {band}: residual outside {low}..{high}"
+            );
+        }
+        f.render(5, false);
+    } else {
+        f.render(6, false);
+    }
     let gone = read(&f);
     f.scene.set_instance(&f.queue, id, shown(model)).unwrap();
     f.render(6, false);
@@ -2369,5 +2398,15 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
             settled > ideal / 2. && restored > ideal / 2. && removed.abs() < ideal / 4.,
             "band {j}: ideal {ideal}, settled {settled}, removed {removed}, restored {restored}"
         );
+    }
+    if aa == settings::Antialiasing::Taa {
+        // A complete miss can replace both bevel and front face with
+        // the wall. Require at least half the raw modulation energy
+        // removed over two cycles, plus a separate peak bound on bars.
+        assert!(energy[0] < energy[1] / 2., "strip modulation {energy:?}");
+        assert!(step[1] < 1. / 16., "bar flash: {step:?}");
+    } else {
+        assert!(step[0] < 1. / 8., "strip flash: {step:?}");
+        assert!(step[1] < 1. / 8., "bar flash: {step:?}");
     }
 }

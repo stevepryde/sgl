@@ -15,23 +15,18 @@ docs and specs the entry links.
 
 ## Unreleased
 
-- `sgl-3d` and `sgl-post-fx` native TAA preserve thin lit detail through small lighting and visibility changes. Stationary alpha layers now accumulate, and moves and edits invalidate their old coverage. No SGL3D game-code changes are needed.
-- `sgl-post-fx` TAA with two responsive masks now reads [layer coverage](crates/sgl-post-fx/README.md#native-taa-inputs) from green on the first mask. Leave green zero if unused. Single-channel masks are unchanged.
-
-- `sgl-3d` native TAA now integrates a full jitter period and responds directly to backdrop edits. Publishing a live specular probe marks its influence bounds in the temporal masks. No game-code changes are needed.
-
-- `sgl-post-fx` replaces TAA feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and masks as [documented](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.
+- `sgl-3d` `Antialiasing::Taa` now updates continuously, retains detail through visibility changes and refreshes pure sky on backdrop edits. Isolated wires can dim when jitter misses them. No game-code changes are needed.
+- `sgl-3d` now marks a published live reflection probe’s influence bounds for TAA and FSR3. No game-code changes are needed.
+- `sgl-post-fx` `TemporalAntiAliasing` replaces feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and red-channel [masks](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.
 
 - `sgl-3d` now writes zero motion for identical clip positions even at varying depths. No game-code changes are needed.
 
-- `sgl-3d` TAA and `sgl-post-fx` adaptive TAA preserve constant HDR channels at contrasting edges. No game-code changes are needed.
+- `sgl-3d` TAA and `sgl-post-fx` TAA preserve constant HDR channels at contrasting edges. No game-code changes are needed.
 
 - `sgl-3d` `Scene::set_material` clears stale TAA and FSR3 colour after base RGB, emission or unlit mode edits. No game-code changes are needed.
 
 - `sgl-3d` TAA and FSR3 clear stale colour behind hidden and removed meshes. No game-code changes are needed.
 
-- `sgl-3d` `Antialiasing::Taa` and `sgl-post-fx` adaptive TAA reduce
-  flashes on thin, bright geometry. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Fsr3` now reduces thin-edge flicker in FSR3's
   accumulator and removes the extra stability pass. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Fsr3` now limits colour history per channel to
@@ -124,7 +119,7 @@ data, or settings changes.
 - `sgl-3d` ambient occlusion (`Settings::ambient_occlusion`, #1043, #1049, #1054, [D-161](specs/decisions.md), [D-169](specs/decisions.md), [D-178](specs/decisions.md), [D-186](specs/decisions.md)): WebGPU browsers now compile and run XeGTAO, AO computes world-space bent normals in every AO view (driving Filament `SpecularAO_Cones` in source completion/composition alongside deferred dynamic GI), and `DiagnosticTarget::AmbientOcclusion` is now one packed `R32Uint` word per pixel (was `R32Float`): decode it with `diagnostics::ambient_visibility`. No other game-code changes are needed.
 - `sgl-3d` reflections (#1049, #1056, [D-181](specs/decisions.md), [D-186](specs/decisions.md)): `WorldSpaceReflections::All` resolves escaped full-scene rays directly from the sharp reflection environment scaled by `SurfaceMaterial::environment_scale` (`alpha = 1`, far virtual depth), world-space reflections denoise only active ray tiles, Velvet's hi-z and roughness filter run as one compute pass (`GpuTiming` entry) each, and reflected views below `PlanarReflections::Full` use `FogQuality::Low`. No game-code changes are needed.
 - `sgl-3d` compute passes (#1062, [D-184](specs/decisions.md)): untimed frames consolidate volumetric fog, Velvet, dynamic GI updates, ray-traced shadows, and world-space reflection rays/denoise into one compute pass each; timed frames keep every `GpuTiming` group using fewer entries (`ambient occlusion` 1, `world reflection denoise` 1, `ray-traced shadow filter` 1 per 4-slot group). No game-code changes are needed.
-- `sgl-post-fx` `TemporalAntiAliasing` and `sgl-3d` TAA (`Antialiasing::Taa`, #1065, #1066, [D-159](specs/decisions.md)): adds continuous-depth shading-change rejection (`T-35`, [temporal history](specs/sgl3d-history.md)) so textured edges respond to light changes without losing resting silhouette stability, alongside faster `textureGather` resolve paths. No game-code changes are needed.
+- `sgl-post-fx` `TemporalAntiAliasing` and `sgl-3d` TAA (`Antialiasing::Taa`, #1065, #1066, [D-159](specs/decisions.md)): adds continuous-depth shading-change rejection so textured edges respond to light changes without losing resting silhouette stability, alongside faster `textureGather` resolve paths. No game-code changes are needed.
 - `sgl-3d` lights and decals (#1053, [D-183](specs/decisions.md)): camera lights and decals are culled on the GPU into 32-pixel screen tiles over opaque depth, and decals test exact boxes rather than bounding spheres. `GpuTiming` gains `light culling` and (in two-pass opaque frames with decals) `light culling before geometry`. No game-code changes are needed.
 - `sgl-3d` scene upkeep, deform and culling (#1061, #1067, [D-182](specs/decisions.md)): coalesces instance uploads, deforms all meshes in one dispatch, eliminates remaining steady-state frame allocations across HW-RT skinning, local shadow eviction, and WebGPU FSR (reporting post-frame WebGPU FSR validation errors via `Renderer::fsr_error`), and fixes small-view WebGPU occlusion-culling pyramid bindings. No game-code changes are needed.
 - `sgl-3d` directional shadow cascades and scene geometry (#1052, [D-163](specs/decisions.md), [D-180](specs/decisions.md)): cascades batch static clustered casters as hardware-indexed draws at any instance count, pack vertex tangent frames as quaternions, and trim geometry-pass interpolants. No game-code changes are needed.

@@ -36,21 +36,8 @@ frequently cited by specs:
 
 ## Recent decisions (`D-151` onward)
 
-- **D-151** Decision, 2026-12-05 (#1023): `sgl-post-fx` TAA and `sgl-3d` `Antialiasing::Taa`
-modernize their resolve with jitter-aware 4-term Blackman-Harris (`r = 1.0`) current-frame
-reconstruction at `offset - J_px` , enable `YCOCG_COLOR_SPACE` and jitter-centered
-`GAUSSIAN_WEIGHTING` with Filament's `0.002` chroma minimum box half-width and post-YCoCg
-RGB gamut clamp, replace Godot's height-shrinking `1188/height` variance gamma with
-resolution-independent `mix(1.25, 0.75, speed)` , keeps Filament's `0.10` resting
-variance-box strength alongside a contrast-gated `0.50` outer 3×3 RGB hull clamp (zero
-effect on stationary edges, silhouettes and speculars; clears vacated flat pixels behind
-departing surfaces), and deletes SGL3D's bespoke 63-pixel `TAA motion reach` pass
-(`stages/antialiasing/reach.rs`, `T-23` , saving 3 compute passes per frame) and
-`sgl-post-fx` 's `NeighborhoodMotion` . Verified with signed X/Y linear-ramp reconstruction,
-71× Nyquist suppression on sub-pixel edges, improved strips (`6.84× → 7.90×`) and outlines
-(`4.72× → 6.15×`) coverage RMSE, improved resting silhouettes (`std_dev` `0.00686 → 0.00628`
-), stable minified glossy speculars (`0.27%` rel std), and all fast-departure tests clearing
-to the binary16 floor without `motion_reach` .
+- **D-151 — Local motion for TAA (#1023).** Removing the view-wide
+  motion-reach passes saved three dispatches. D-223 defines the resolve.
 - **D-152** Decision, 2026-12-05 (#1024): upstream temporal denoisers fix stationary jitter
 and variance under raster jitter: (1) ray-traced shadows (`FFX_DNSR_Shadows_IsDisoccluded`)
 and reflections (`temporal_reprojection`) align previous-depth lookups by `jitter_delta`
@@ -98,7 +85,7 @@ layer 1 (`FFX_DNSR_Shadows_WriteMoments`), add one persistent linear clamp sampl
 `Denoiser` (binding 14, core WebGPU), and replace the 36-load loop with: (1) an exact
 3-`textureLoad` fast path when `all(f == vec2(0.0))` (every still pixel and exact integer
 shift — 12× fewer fetches), and (2) Jimenez's standard 5-tap hardware-bilinear Catmull-Rom
-(`BicubicFilterNoCorners`, matching NRD SIGMA and TAA) on mean and spread plus 1-tap
+(`BicubicFilterNoCorners`, matching NRD SIGMA) on mean and spread plus 1-tap
 hardware bilinear on count (11 hardware fetches, 0 divisions, 0 loops — 3.3× fewer fetches
 on panning frames, algebraically identical to the cornerless 4×4 Catmull-Rom kernel while
 keeping full 11-bit fp16 precision for `spread` ). Also fixed a latent layer-indexing bug in
@@ -138,26 +125,9 @@ departure; `a_change_reset_does_not_retrigger_on_the_next_frame` double-reset `3
 ; `a_bright_small_emitter_produces_no_firefly_dots_on_the_floor` spiked to `2.12x` over the
 `2.0x` bound). Furthermore, ReBLUR-style value clamping would bias sparse small emitters
 (`0.1 m @ rad 64`) toward zero.
-- **D-157 — Remove stood-state geometry pipeline from `scene::footprints` and keep minimal
-`stands` -only mark (#1025, 2026-12-05).** Context: Audit #1025 evaluated whether
-`scene::footprints` (`M-23`) was still needed after D-151 (`#1023`) added jitter-aware
-Blackman-Harris reconstruction, YCoCg variance clipping, and the outer RGB hull clamp to
-TAA. Decision: **Delete the entire stood-state (`Stood`) pipeline** and keep only the
-minimal live-instance `stands` -only mark (`Vec<(Stand, bool)>` drawn with one `Always`
-render pipeline over `scene.scene_group` ). Removed machinery: - `Stood` , `FootprintMesh` ,
-`Records` GPU buffer and second group-1 bind group (`scene/footprints.rs`), along with its
-per-frame `Vec<ObjectUniform>` allocation and `queue.write_buffer` in `begin_frame` (AR-14).
-- Deferred `SceneRays::free` (`Footprints::retiring`, `Models::retire` ,
-`InstanceDeformation::into_words` / `shown` / `shown_bounds` ); removed models and deforming
-instances now free their scene-source words immediately. -
-`Instance.captured.{drawn, rendered}` , `Drawn` , `Instance::uncaptured` , and
-`Instance::captured` snapshot bookkeeping (`scene/instances.rs`). - `scene/origin.rs`
-footprint translation hooks (`moves_finitely`, `move_origin` ). -
-`view::footprints::FootprintList::stood` and the second `GreaterEqual` render pipeline in
-`stages::transparent::footprints` . Accepted limit: removing an instance at sub-threshold
-depth separation (`Δd < 0.001`) directly in front of a high-contrast patterned wall now
-relies on neighborhood/hull clipping and shading-change disocclusion rather than a
-stood-state mask.
+- **D-157 — Keep live instance footprints (#1025).** Draw live stands
+  from current scene data. Release removed geometry immediately. D-217 and
+  D-218 add projected bounds for vacated meshes and material changes.
 - **D-158 — Remove screen-space indirect light (SSIL) and commit to world-space dynamic GI
 (DDGI) + XeGTAO (2026-12-06).** Context: Re-evaluated `Settings::screen_space_indirect`
 (`ScreenSpaceIndirect`, `FrameInput::screen_space_indirect_radius` ,
@@ -175,18 +145,9 @@ upstream notice; superseding D-65, D-103, and D-153). Owner direction on GI: SGL
 investment is focused on **world-space dynamic GI (`DDGI`, using hardware ray tracing when
 available)** so that dynamic GI handles scene-wide bounce cleanly and even baked lighting
 becomes obsolete, with XeGTAO handling local contact occlusion.
-- **D-159 — TAA fragment resolve optimization via `textureGather` , unrolled statistics, and
-exact fast paths (RD-2, #1030, 2026-12-06).** Context: `sgl-post-fx` `TemporalAntiAliasing`
-(`TAA_ComputeTemporalAccumulation.wgsl`) took `3.043–3.066 ms` at 1920×1080 on Apple M5
-Metal because of redundant scalar `textureLoad` s across depth/responsive/color
-neighborhoods, transcendental Blackman-Harris/Gaussian loops, and by-value `CameraAttribs`
-copies. A compute + LDS prototype regressed to `2.19 ms` because adding
-`TextureUsages::STORAGE_BINDING` to `Rgba16Float` MRT targets disables Apple Silicon TBDR
-lossless framebuffer compression. Decision: Keep the fragment pass, gather 3×3 depth and
-responsive masks via 4× `textureGather` , add exact single-load `IsStill` history and
-consistent `AdaptiveDisocclusion` fast paths, unroll 3×3 color statistics with Chebyshev
-1-`cos` Blackman-Harris and 3-`exp` separable Gaussian weights, and eliminate
-`CameraAttribs` by-value copies.
+- **D-159 — Keep TAA in a fragment pass (#1030).** On Apple M5, the
+  storage-texture prototype lost framebuffer compression. Use hardware
+  gathers and direct attachment writes. D-223 retains this layout.
 - **D-160 — Ray-traced shadows denoiser lane specialization, packed tile classification, and
 upsample/trace optimization (RD-2, #1032, 2026-12-06).** Context: `stages::shadows::traced`
 took `6.776 ms` under `--max-quality` (where AO overlapped concurrently with filter/upsample
@@ -442,7 +403,7 @@ disc can be missed, where the pre-check already could miss one inside it; a larg
 (radius well above 0.1 m) in a 128- or 64-texel slot loses its penumbra's widening, and a
 light that changes slot size changes filter with its resolution; fragments in a penumbra,
 and lit ones, cost what they did.
-- **D-172 — Post-effect reprojection and jitter weights computed once a frame; no
+- **D-172 — Post-effect reprojection computed once a frame with no
 reprojected-depth pass (RD-2, #1057, 2026-12-09).** Context: DiligentFX's context drew a
 render-size reprojected depth every TAA or Crystal frame that the TAA resolve and SSR's
 temporal pass each read at one texel, TAA evaluated 18 jitter weights at every pixel though
@@ -451,8 +412,7 @@ Crystal SSR recomputed per pixel or per step what its size and attributes fix. D
 host composes the current-clip-to-previous-clip transform in double precision
 (`FrameCameraAttribs`) and the passes reproject a texel's depth with it where they read it
 (`ReprojectDepth`), keeping DFX-32's near-plane rule and DFX-64's texel centre; the
-reprojected-depth pass, its target and `HALF_PRECISION_DEPTH` go. TAA's weights are
-normalized on the host per frame; TAA takes a `motion_scale` so SGL3D binds its G-buffer
+reprojected-depth pass, its target and `HALF_PRECISION_DEPTH` go. TAA takes a `motion_scale` so SGL3D binds its G-buffer
 motion and its inputs pass writes only depth on frames without Crystal; Crystal's normal
 carries its roughness in alpha, which is exact as the source is binary16. Crystal's mip
 sizes, spatial weights and duplicate loads are hoisted (`sgl-post-fx` PROVENANCE DFX-70).
@@ -1157,13 +1117,7 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   the new sample has little weight (U-48). This reduces flashes without
   extra textures or a camera-still branch. Thin edges can still alias.
 
-- **D-216 — Distinguish lighting changes from thin geometry in adaptive TAA (2026-12-16).**
-  A wire and the light behind it can pass the depth range test together.
-  Check the four diameters of the existing depth gather for a common plane.
-  Confirm excursions outside the colour bounds independently of lighting,
-  using the sign of the dominant channel and the unused mask hold (T-13,
-  T-35). Retain proportional rejection under partial disocclusion. This
-  keeps the existing pass, bindings and history sizes.
+- **D-216 — Lighting changes in TAA.** Superseded by D-223.
 
 - **D-217 — Mark vacated mesh bounds in temporal masks (#1138).**
   Amend D-157. A wire can miss a whole jittered footprint, including
@@ -1182,13 +1136,9 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   unlit mode. This costs no additional texture or pass. As for removals,
   gaps inside a projected rectangle can lose history for a frame.
 
-- **D-219 — Preserve constant HDR channels in adaptive TAA (#1138).**
-  At a depth edge with varying green, identical red input and red
-  history at 8192 drifted to 8164 after twenty frames. The bounded
-  colour is near one, where inversion amplifies rounding. Return the
-  current channel directly when the entire RGB neighbourhood and
-  history agree on that channel. Keep the other channels' feedback,
-  confidence and rejection unchanged.
+- **D-219 — Preserve constant HDR channels (#1138).** Near the inverse
+  tonemap pole, rounding moved a constant 8192 channel to 8164. D-223
+  enforces the current linear bounds before and after blending.
 
 - **D-220 — Subtract projected positions in the motion encoder (#1138).**
   Multiplying a projected position back by clip w before subtraction
@@ -1197,21 +1147,29 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   position by its own w before subtracting. Keep the homogeneous
   calculation for M-1's limit and for points behind the previous camera.
 
-- **D-221 — Integrate complete sample periods in native TAA (#1139).**
-  A fixed exponential blend assigns unequal weights to recurring phases.
-  Replace the accumulation and camera-dependent recovery policies with a
-  single per-pixel estimator. Reuse the previous motion target for the
-  incoming period. A complete estimate costs one period of observations.
-  Reprojection and change detection must respond before that period ends.
-  The effect owns the math. SGL3D identifies backdrop edits because the
-  samples alone can also describe an undersampled repeating pattern.
+- **D-223 — Continuous native TAA (#1139, #1140).** One fragment pass
+  alternates two linear HDR `Rgba16Float` textures. Each observation
+  contributes immediately. Use exact texels for integral displacement
+  and normalized Karis-weighted bilinear HDR filtering otherwise.
+  This kept the required moving contrast and avoided bright-emitter
+  leakage seen with hardware interpolation. At every displacement clamp
+  history in linear HDR YCoCg relative to the current centre, then clamp to
+  the linear RGB bounds. Intersect 1.5σ with the observed YCoCg range. A
+  straight 3:6 edge's minority endpoint lies √2σ from its mean. A narrower box
+  clips valid coverage; sharper 2:7 or 1:8 diagonal footprints lie 1.87σ–2.83σ
+  away and are intentionally tightened by the 1.5σ box. Sequential clamping is
+  1-Lipschitz per fixed box, avoiding zero-width-face binary16 flashes without
+  bespoke quantization hacks.
+  Keep confidence through a complete miss to limit flicker when a thin
+  wire reappears. This attenuates detail with no neighbourhood support.
+  FSR3 Native AA offers temporal locking for fine detail. Axis-aligned
+  supported slats (3:6 footprints within √2σ ≤ 1.5σ) retain coverage with a
+  settled step below 0.015 in bounded colour.
 
-- **D-222 — Preserve a pixel's coverage when one sample changes (#1140).**
-  A lit stroke can alternate between very different surfaces. Compare
-  exposure against the preceding period's range and account for depth
-  changes before inferring a lighting change. Clip only inherited colour
-  during the transition out of motion. Plain alpha layers can settle too.
-  SGL3D supplies their displaced area, identifies layers which cannot
-  move with their backdrop, and marks both endpoints of a displacement
-  in the existing mask pass. Edits still invalidate the affected bounds.
-  FSR keeps its own mask rules. No new history targets or passes.
+  A 0.01–0.10 px/frame smoothstep controls reconstruction, the feedback
+  floor, XY-only finite depth rejection and rejection of transported
+  marks. Even a partial mark vetoes transport at 0.10 px/frame. Departed
+  local marks clear immediately. Both temporal methods share the two
+  `R8Unorm` masks. Validate the selected surface against individual
+  previous depths. Visibility changes cap reuse without a cut. See the
+  [rules](sgl3d-history/taa.md) and [timing and quality comparisons](../crates/sgl-post-fx/PROVENANCE.md#native-taa).

@@ -102,22 +102,28 @@ SGL_REQUIRE_GPU=1 cargo test --locked -p sgl-3d --lib -- stages::transparent::fo
 SGL_REQUIRE_GPU=1 cargo test --locked -p sgl-3d-tests --test scenario_temporal_accuracy -- taa_ --test-threads=1
 ```
 
-The effect tests supply textures directly. Check individual sites,
-including a half-float change on a high-contrast edge, adjacent depth
-layers, a silhouette crossing one sampling site, motion stopping between
-pixels and genuine lighting changes. Inspect a moving alpha layer's masks
-before dilation. The scenario tests then exercise projection through
-display encoding. The ignored FSR3 convergence cases reproduce #1138.
+The effect tests supply textures directly. Check individual transitions:
+jitter stratification, retries/resizes/cuts, `rigid_object_motion` confidence
+clamping, half-open viewport reprojection, fractional transport beside
+bright emitters without linear HDR bleed, constant-channel HDR preservation (`A-22`), consistent-surface
+depth disocclusion (including rejecting an absent intermediate layer between
+two depths), smooth lighting/hue fades, moving shadows, stochastic noise, and
+1-frame clearing of reactive departures over striped walls. The scenario tests
+then exercise projection through display encoding. The ignored FSR3 convergence
+cases reproduce #1138.
 
 The script draws unlit wires and slats at sixteen subpixel offsets,
 pans a quarter pixel per frame, reverses, then hides the strips.
 Every tick checks each sample's colour and reverse depth, and after
 the first frame, its motion. Check the reset resolve separately against
 point sampling (TAA) or a Gaussian integral (FSR3 Quality). Later frames measure
-each channel against exact area in the bounded blend space. The regular
-tests require less error than centre sampling in every settled scanline,
-bound the largest step, and distinguish a moving centroid from frozen
-history. These tests complement the isolated effect and SDK pass tests.
+each channel against exact area in bounded colour. For native TAA compare
+settled slat error with unfiltered samples at each pixel and with centre
+sampling on every scanline. A wire narrower than one pixel must contribute
+on hits, clear on complete misses and stay within the two radiances.
+Check the pan centroid separately so frozen history cannot pass. Limit
+repeated display swings to one quarter of the unfiltered reset frame's
+measured contrast and like-phase drift to one display code.
 
 Set `SGL_SCENARIO_DUMP=target/results` to inspect any tick under
 `tests/sgl-3d/target/results/temporal_accuracy_*`. Each entry in
@@ -127,20 +133,20 @@ have four values per render pixel (192×12 or 128×8 at Quality). Resolved
 colour has four per display pixel (192×12). The ideal is one 192-value
 row repeated vertically, in the grey fixture's `c / (1 + c)` space.
 
-On the lit panel, verify the point samples against projected paint
-boundaries, require zero motion, and integrate pre-AA radiance separately
-in double precision. Compare every displayed RGB channel on consecutive
-frames, including the transition between periods. After the first period,
-require zero change under fixed illumination and at most one display code
-as direct light varies by 1/512. The layered transparency case checks
-source-over colour, integrated area and departures for rigid and deformed
-geometry. A separate quarter-pixel strand stays put while a wall behind
-it moves. Verify its area at every tick, including the edit and each
-recovery sample. The strand then moves on a phase missing both its old
-and new positions, including a quarter-pixel departure. A striped wall
-puts the strand's colour inside the clipping box during a fractional
-pan. Check the wall for any transferred colour. A frozen frame or a
-missing stroke fails these checks.
+On the lit panel and thin-strip scenarios, verify the point samples against
+projected boundaries, require zero motion at rest, and compare against
+independent pre-AA coverage integrals in double precision. Require
+less than a quarter of the raw temporal modulation energy on mixed
+strokes. With both surfaces present at every phase, require 15/16 to
+17/16 of the integrated signal above the panel. With complete misses,
+a single isolated observation can contribute just the resting feedback
+floor. Check at least 1% of the integrated signal in that case. Limit
+the same-site display change after a 1/512 lighting edit to one code. In the stage tests, settled edges retaining their
+endpoints must change by less than 0.015 in bounded colour per frame.
+Where a strip end disappears from a whole footprint, compare its step and
+standard deviation to raw jitter. On strips with coloured bevels, require
+less than half the raw temporal modulation energy, check solid bars
+separately, and check the vacated panel radiances on the first frame.
 
 The diagonal case uses a 24×12 view of a three-quarter-pixel opening.
 Its input oracle intersects each jittered point with the two sloping
@@ -154,11 +160,12 @@ The 24×18 rib case puts three bright strips just over one render pixel
 apart at Quality. A single phase can put the entire 3×3 input on the
 strips or between them. The ordinary tests check every input colour and
 depth, then retirement of the strips. The convergence cases also compare
-each resolved column's apparent width with the geometric integral, using
-one full cycle of point samples as the independent error budget. Compare
-in bounded colour and also check each pixel against its covered fraction
-so a blur cannot pass by preserving the total. The dump contains 18
-fractions in `coverage.f32` and per-tick colour, depth and resolve images.
+each row against its geometric coverage. TAA must reduce squared error
+on supported rows. For rows that lose all support, compare with the
+larger error of erased detail and jittered point samples, and check
+display modulation. FSR3's width oracle uses a full cycle of samples.
+The dump contains 18 fractions in `coverage.f32` and per-tick colour,
+depth and resolve images.
 
 For an unstable edge, isolate the first discrepancy before changing the
 resolve. Compare projected sample positions and visibility with geometry,
@@ -236,15 +243,13 @@ GPU or CPU boundary that prove the contract directly:
    `f(x, y) = a·x + b·y + c` shifted by a known sub-pixel offset or jitter into
    a reconstruction or reprojection pass and verify recovery of `f(x, y)` on
    both axes. A sign flip or mis-scaling on either axis fails immediately
-   (example: `taa_jitter_reconstruction_recovers_signed_linear_ramp_both_axes`
+   (example: `fractional_motion_reconstructs_the_surface_at_the_pixel_centre`
    in `tests/sgl-post-fx`).
-2. **Nyquist spectral amplitude paired with analytic coverage.** Drive a
-   temporal resolver with an alternating sub-pixel step over multiple full
-   jitter cycles and measure *both* the Nyquist (0.5 cycles/frame) DFT
-   oscillation amplitude and adjacent-frame step *and* coverage RMSE against
-   the closed-form pixel integral. Pairing stability with coverage prevents
-   passing stability checks by over-blurring (example:
-   `taa_subpixel_edge_nyquist_suppression_and_coverage_convergence`).
+2. **Moving contrast paired with analytic coverage.** Measure both
+   Fourier components of a moving diagonal grating against its
+   closed-form pixel integral. Check squared error, the first stopped
+   frame and settled coverage separately. See
+   `diagonal_detail_in_motion_and_on_the_first_frame_after_stopping`.
 3. **Exact temporal invariance and closed-form physical oracles.** On a
    stationary view with advancing `frame_count`, assert zero frame-to-frame
    variation (`max_delta == 0`) for passes that must be temporally invariant —

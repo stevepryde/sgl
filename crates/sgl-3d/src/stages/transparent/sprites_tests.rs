@@ -572,7 +572,7 @@ fn masks(frames: &Frames, device: &wgpu::Device, queue: &wgpu::Queue, p: Vec2) -
         .expect("a TAA frame with sprites holds the masks");
     masks
         .each_ref()
-        .map(|mask| at(&test_support::mask_red(device, queue, mask.texture()), p))
+        .map(|mask| at(&test_support::read(device, queue, mask.texture(), 1), p))
 }
 
 // Plausible defects: masked sprites marking every frame (no accumulation on

@@ -58,8 +58,7 @@ contract a game follows:
   leaves filtered fog unreprojected for one frame (V-5); every other history
   continues. A cut in a frame that is not finished holds until a frame is
   finished (F-1); a stage switched off in it restarts where it released its
-  targets (F-4), as do TAA and Crystal where it rebuilt their context for a
-  different TAA flag (F-5). Render
+  targets (F-4, F-5). Render
   every view that keeps
   temporal history in every frame of its scene: a view left out of a finished
   frame restarts (F-1, F-12). Edit the scene before `render` or after the
@@ -69,15 +68,15 @@ contract a game follows:
 - Give moving objects `Mobility::Moving` and pose them every frame; a static
   instance that is moved writes no motion and holds antialiasing at full
   strength where it stands (M-4, M-5, M-6, M-23).
-- Spawning, showing and swapping models, replacing a model's geometry, material
-  edits that change what is drawn and edits of a live instance's material
-  override cost history where the live instances stand (M-23); departures
-  (removing or hiding) resolve natively through neighborhood/hull clipping and
-  depth disocclusion ([D-157](decisions.md)). Past 1024 footprint draws (one a
-  mesh) pending before a frame, or for a live instance drawn with a shader that
-  displaces its vertices and reads no time, they re-arm antialiasing across
-  the view (M-9). Change `FrameInput::visibility_mask` only when the content
-  changes: each change re-arms antialiasing across the view (F-10).
+- Spawning, showing, hiding, removing and swapping models, replacing a model's
+  geometry, material edits that change what is drawn, publishing a live
+  specular probe, and edits of a live instance's material override cost history
+  where the live instances or vacated bounds stand (M-23). Past 1024 footprint
+  draws (one a mesh) pending before a frame, or for a live instance drawn with
+  a shader that displaces its vertices and reads no time, they
+  cap native TAA confidence at ten across the view (M-9, T-2). Change
+  `FrameInput::visibility_mask` only when the content changes: each change
+  re-arms antialiasing across the view (F-10).
 - Expect surfaces under non-receiver blended materials, blended sprites, glow, mist,
   heat distortion and
   materials whose normal layers move or whose shader reads the time never to

@@ -1,488 +1,411 @@
-// SGL native TAA. An integral of point samples on matching footprints,
-// reconstructed colour on fractional ones. See PROVENANCE.md.
+// SGL native continuous TAA, grounded in Bevy's crates/bevy_anti_alias/src/taa/taa.wesl
+// (revision 92a29e701a6b0bf8846484c3999c2ba97d90dd06, MIT OR Apache-2.0, LICENSE-bevy.txt)
+// for feedback endpoints and Salvi variance statistics, with Playdead's YCoCg conversion
+// (revision 4795aa0007d464371abe60b7b28a1cf893a4e349, MIT, LICENSE-playdead.txt) and
+// SGL's sequential component-wise 1.5-sigma YCoCg + linear RGB clamping.
+// See crates/sgl-post-fx/PROVENANCE.md and specs/sgl3d-history/taa.md.
 #include "FullScreenTriangleVSOutput.fxh"
 
+const MAX_HALF_FLOAT: f32 = 65504.0;
+const DEFAULT_HISTORY_BLEND_RATE: f32 = 0.1;
+const MIN_HISTORY_BLEND_RATE: f32 = 0.015;
+const MOVING_CONFIDENCE: f32 = 1.0 / DEFAULT_HISTORY_BLEND_RATE; // 10.0
+const MAX_HISTORY_CONFIDENCE: f32 = 1.0 / MIN_HISTORY_BLEND_RATE; // 66.666664
+const STILL_MOTION_PIXELS: f32 = 0.01;
+const MOTION_UNJITTER_END_PIXELS: f32 = 0.10;
+const VARIANCE_GAMMA: f32 = 1.5; // A 3:6 footprint puts its minority endpoint sqrt(2) deviations away.
+const DEPTH_REL_TOLERANCE: f32 = 0.005;
+const DEPTH_DISOCCLUSION_RAMP: f32 = 0.02;
+
+const FLAG_RESET: u32 = 1u;
+const FLAG_RIGID_MOTION: u32 = 2u;
+const FLAG_DEPTH_MOTION: u32 = 4u;
+const FLAG_REVERSED_DEPTH: u32 = 8u;
+const FLAG_BACKGROUND_CHANGED: u32 = 16u;
+const FLAG_CAMERA_MOVED: u32 = 32u;
+
 struct Params {
-    motion_to_pixels: vec2f,
-    jitter: vec2f,
-    projection: vec4f,
-    previous_projection: vec4f,
-    previous_z: vec4f,
-    previous_w: vec4f,
-    reset: u32,
-    background_changed: u32,
-    depth_motion: u32,
-    reversed: u32,
+    motion_and_jitter: vec4f,      // xy: motion_to_pixels, zw: curr_jitter_px
+    jitter_delta_and_size: vec4f,  // xy: prev_jitter_px - curr_jitter_px, zw: viewport_size
+    projection: vec4f,             // [m[10], m[14], m[11], m[15]]
+    previous_projection: vec4f,    // [m[10], m[14], m[11], m[15]]
+    previous_z: vec4f,             // row 2 of curr_clip_to_prev_clip
+    previous_w: vec4f,             // row 3 of curr_clip_to_prev_clip
+    flags: vec4u,                  // x: FLAG_* bitfield
 }
 
-@group(0) @binding(0) var<uniform> frame: Params;
+@group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var motion: texture_2d<f32>;
 @group(0) @binding(3) var depth: texture_depth_2d;
 @group(0) @binding(4) var previous_depth: texture_depth_2d;
 @group(0) @binding(5) var history: texture_2d<f32>;
-@group(0) @binding(6) var integral: texture_2d<f32>;
-@group(0) @binding(7) var point:sampler;
-@group(0) @binding(8) var flags:texture_2d<u32>;
-@group(0) @binding(9) var history_clamp: sampler;
+@group(0) @binding(6) var point_sampler: sampler;
 #if MASKS > 0
-@group(0) @binding(10) var reactive: texture_2d<f32>;
+@group(0) @binding(7) var mask_a: texture_2d<f32>;
 #endif
 #if MASKS > 1
-@group(0) @binding(11) var composition: texture_2d<f32>;
+@group(0) @binding(8) var mask_b: texture_2d<f32>;
 #endif
 
-struct Estimate {
-    @location(0) color: vec4f,
-    @location(1) sum: vec4f,
-    @location(2) signatures: vec4u,
-}
+fn max3(c: vec3f) -> f32 { return max(c.r, max(c.g, c.b)); }
+fn max4(v: vec4f) -> f32 { return max(max(v.x, v.y), max(v.z, v.w)); }
 
-const PERIOD = 16u;
-const RADIUS = 1; // All taps of a one-pixel reconstruction footprint.
-const DEPTH_TOLERANCE = 1. / 1024.; // Relative precision of binary16 motion.
-const ALPHA_LAYER = 32u; // This estimate includes a layer without its own motion.
-const WHITE = 65504.0;
-
+// Bit-level finite sanitization (portable under WGSL finite-math assumptions):
+// +Inf clamps to MAX_HALF_FLOAT (DFX-46); NaN, -Inf, and negative values clamp to 0.
 fn read_scene(p: vec2i) -> vec3f {
-    return clamp(textureLoad(scene, p, 0).rgb, vec3f(0.), vec3f(WHITE));
+    // Positive IEEE 754 bit patterns sort in numeric order, then +Inf,
+    // then NaNs. Negative values have the high bit set.
+    let bits = bitcast<vec3u>(textureLoad(scene, p, 0).rgb);
+    let finite = min(bits, vec3u(bitcast<u32>(MAX_HALF_FLOAT)));
+    return select(bitcast<vec3f>(finite), vec3f(0.0), bits > vec3u(0x7f800000u));
 }
 
-fn peak(c: vec3f) -> f32 {
-    return max(c.r, max(c.g, c.b));
+// Playdead MIT YCoCg transform (also credited by Bevy's taa.wesl).
+fn rgb_to_ycocg(c: vec3f) -> vec3f {
+    let y = 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+    let co = 0.5 * c.r - 0.5 * c.b;
+    let cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+    return vec3f(y, co, cg);
 }
 
-// Karis weighting. The scale keeps even the brightest sample weight
-// normal in binary16. The ratio is unchanged, and 16*16 fits in a half.
-fn weight(c: vec3f) -> f32 {
-    return 16. / (1. + peak(c));
-}
-
-fn resampled(rgb: vec3f) -> Estimate {
-    return Estimate(vec4f(rgb, 0.), vec4f(0.,0.,0.,-1.),vec4u(0u));
-}
-
-fn restart(rgb: vec3f) -> Estimate {
-    return Estimate(vec4f(rgb, 0.), vec4f(0.),vec4u(0u));
+fn ycocg_to_rgb(c: vec3f) -> vec3f {
+    return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
 fn view_depth(z: f32, m: vec4f) -> f32 {
-    return (m.y - z*m.w) / (m.z*z - m.x);
+    let denom = m.z * z - m.x;
+    if abs(denom) < 1e-30 { return 1e30; }
+    return (m.y - z * m.w) / denom;
 }
 
-fn mask(p: vec2i) -> f32 {
-    var amount = 0.;
-#if MASKS > 0
-    amount = textureLoad(reactive, p, 0).r;
-#endif
-#if MASKS > 1
-    amount = max(amount, textureLoad(composition, p, 0).r);
-#endif
-    return amount;
-}
-
-// A translated pixel overlaps four source pixels. Reconstruct by
-// intersection area in the same homogeneous space as the history.
-fn reconstruct(rgb: vec3f, x: vec3f, y: vec3f, xy: vec3f) -> vec3f {
-    let f = abs(frame.jitter);
-    let area = vec4f(1. - f.x, f.x, 1. - f.x, f.x) * vec4f(1. - f.y, 1. - f.y, f.y, f.y);
-    let w = area * vec4f(weight(rgb), weight(x), weight(y), weight(xy));
-    let total = w.x + w.y + w.z + w.w;
-    return rgb + ((x - rgb) * w.y + (y - rgb) * w.z + (xy - rgb) * w.w) / total;
-}
-
-// Use the same support for a resampled history and for its hand-off
-// to a new period. A jittered quad misses the opposite side of an edge.
-struct Support {
-    lo: vec3f,
-    hi: vec3f,
-    x: vec3f,
-    y: vec3f,
-    xy: vec3f,
-}
-
-fn support(p: vec2i, limit: vec2i, rgb: vec3f) -> Support {
-    let forward = select(vec2i(-1), vec2i(1), frame.jitter > vec2f(0.));
-    let s = clamp(p + forward, vec2i(0), limit);
-    let x = read_scene(vec2i(s.x, p.y));
-    let y = read_scene(vec2i(p.x, s.y));
-    let xy = read_scene(s);
-
-    let lo = min(min(rgb, xy), min(x, y));
-    let hi = max(max(rgb, xy), max(x, y));
-    let rev = clamp(p - forward, vec2i(0), limit);
-    let u = read_scene(vec2i(rev.x, p.y));
-    let w = read_scene(vec2i(p.x, rev.y));
-    return Support(min(lo,min(u,w)),max(hi,max(u,w)),x,y,xy);
-}
-
-struct Footprint {
+struct DepthFootprint {
     near: f32,
     far: f32,
-    centre: f32,
-    front: vec2i,
-    covered: bool,
+    closest: vec2i,
+    slope_z: f32,
 }
 
-// The four hardware gathers straddle the four corners of p.
-// WGSL orders each quad bottom-left, bottom-right, top-right, top-left.
-// Together the quads cover the 3x3 neighbourhood, including the border
-// where the sampler repeats the last valid texel.
-fn max4(v:vec4f)->f32 {return max(max(v.x,v.y),max(v.z,v.w));}
-
-fn footprint(p:vec2i, size:vec2f) -> Footprint {
-    let uv=vec2f(p)/size;
-    let tl=textureGather(depth,point,uv);
-    let tr=textureGather(depth,point,uv,vec2i(1,0));
-    let bl=textureGather(depth,point,uv,vec2i(0,1));
-    let br=textureGather(depth,point,uv,vec2i(1,1));
-    let axis=vec4f(tl.x,tr.y,tl.z,bl.y); // left, right, up, down
-    let diagonal=vec4f(tl.w,tr.z,bl.x,br.y);
-    let sign_z=select(-1.,1.,frame.reversed!=0u);
-    let z=tl.y*sign_z;
-    let all_axis=axis*sign_z;
-    let corners=diagonal*sign_z;
-    let nearest=max(z,max4(max(all_axis,corners)));
-    let farthest=min(z,-max4(max(-all_axis,-corners)));
-    // Centre wins ties, then the four axial neighbours.
-    var offset=vec2i(1,1);
-    offset=select(offset,vec2i(-1,1),nearest==corners.z);
-    offset=select(offset,vec2i(1,-1),nearest==corners.y);
-    offset=select(offset,vec2i(-1,-1),nearest==corners.x);
-    offset=select(offset,vec2i(0,1),nearest==all_axis.w);
-    offset=select(offset,vec2i(0,-1),nearest==all_axis.z);
-    offset=select(offset,vec2i(1,0),nearest==all_axis.y);
-    offset=select(offset,vec2i(-1,0),nearest==all_axis.x);
-    offset=select(offset,vec2i(0),nearest==z);
-    let fg=vec4f(nearest*sign_z);
-    let covered=nearest!=farthest && (all(tl==fg) || all(tr==fg) || all(bl==fg) || all(br==fg));
-    return Footprint(nearest*sign_z,farthest*sign_z,tl.y,clamp(p+offset,vec2i(0),vec2i(size)-1),covered);
+// Device depth varies linearly across a plane. Only extend tolerance
+// where a third sample corroborates the slope through the selected texel.
+fn plane_slope(line: vec3f, near: f32, sky: f32) -> f32 {
+    let m = params.projection;
+    let residual = abs(line.x + line.z - 2.0 * line.y);
+    let step = abs(line.z - line.x) * 0.5;
+    if any(line == vec3f(sky)) || residual > step * DEPTH_REL_TOLERANCE { return 0.0; }
+    return abs(view_depth(line.y, m) - view_depth(near, m));
 }
 
-fn coverage(p:vec2i, limit:vec2i)->f32 {
-    var response=0.;
+// Four hardware gathers. Centre wins ties, then axes, then corners.
+fn gather_depth_3x3(p: vec2i, size: vec2f, limit: vec2i, reversed: bool, sky: f32) -> DepthFootprint {
+    let uv = vec2f(p) / size;
+    let tl = textureGather(depth, point_sampler, uv);
+    let tr = textureGather(depth, point_sampler, uv, vec2i(1, 0));
+    let bl = textureGather(depth, point_sampler, uv, vec2i(0, 1));
+    let br = textureGather(depth, point_sampler, uv, vec2i(1, 1));
+    let sign_z = select(-1.0, 1.0, reversed);
+    let z = tl.y * sign_z;
+    let axis_raw = vec4f(tl.x, tr.y, tl.z, bl.y);    // L, R, U, D
+    let axis = axis_raw * sign_z;
+    let corners = vec4f(tl.w, tr.z, bl.x, br.y) * sign_z; // UL, UR, DL, DR
+    let nearest = max(z, max4(max(axis, corners)));
+    let farthest = min(z, -max4(max(-axis, -corners)));
+    var offset = vec2i(1, 1);
+    offset = select(offset, vec2i(-1, 1), nearest == corners.z);
+    offset = select(offset, vec2i(1, -1), nearest == corners.y);
+    offset = select(offset, vec2i(-1, -1), nearest == corners.x);
+    offset = select(offset, vec2i(0, 1), nearest == axis.w);
+    offset = select(offset, vec2i(0, -1), nearest == axis.z);
+    offset = select(offset, vec2i(1, 0), nearest == axis.y);
+    offset = select(offset, vec2i(-1, 0), nearest == axis.x);
+    offset = select(offset, vec2i(0, 0), nearest == z);
+    let near_raw = nearest * sign_z;
+    let far_raw = farthest * sign_z;
+
+    let row = select(select(vec3f(tl.x, tl.y, tr.y), vec3f(tl.w, tl.z, tr.z), offset.y < 0),
+                     vec3f(bl.x, bl.y, br.y), offset.y > 0);
+    let col = select(select(vec3f(tl.z, tl.y, bl.y), vec3f(tl.w, tl.x, bl.x), offset.x < 0),
+                     vec3f(tr.z, tr.y, br.y), offset.x > 0);
+    let slope_z = plane_slope(row, near_raw, sky) + plane_slope(col, near_raw, sky);
+    return DepthFootprint(near_raw, far_raw, clamp(p + offset, vec2i(0), limit), slope_z);
+}
+
+fn depth_gaps(z: vec4f, sky: f32, expected: f32) -> vec4f {
+    let m = params.previous_projection;
+    let denominator = m.z * z - m.x;
+    let invalid = (z == vec4f(sky)) | (abs(denominator) < vec4f(1e-30));
+    let view = (m.y - z * m.w) / select(denominator, vec4f(1.0), invalid);
+    return select(abs(view - expected), vec4f(1e30), invalid);
+}
+
+// Validate the same surface used for velocity dilation (#791).
+fn compute_disocclusion(
+    f: DepthFootprint,
+    motion_px: vec2f,
+    closest_motion: vec4f,
+    size: vec2f,
+    limit: vec2i,
+    sky: f32,
+    depth_weight: f32,
+) -> f32 {
+    let curr_all_sky = f.near == sky;
+    let curr_has_sky = f.far == sky;
+
+    // Consistent surface coordinates for both depth lookup and clip fallback.
+    let base_px = vec2f(f.closest) + 0.5;
+    let depth_prev_px = base_px - motion_px;
+    let motion_speed_px = length(motion_px);
+    let h = clamp(vec2i(floor(depth_prev_px + params.jitter_delta_and_size.xy)), vec2i(0), limit);
+
+    var expected_prev_z = 0.0;
+    if !curr_all_sky {
+        let curr_z = view_depth(f.near, params.projection);
+        if (params.flags.x & FLAG_DEPTH_MOTION) != 0u && closest_motion.w > 0.0 {
+            expected_prev_z = curr_z + closest_motion.z;
+            if expected_prev_z <= 0.0 { return 1.0; }
+        } else {
+            let ndc = vec2f(1.0, -1.0) * ((2.0 * base_px) / size - 1.0);
+            let clip = vec4f(ndc, f.near, 1.0);
+            let prev_w = dot(params.previous_w, clip);
+            if prev_w <= 0.0 { return 1.0; }
+            let prev_ndc_z = dot(params.previous_z, clip) / prev_w;
+            expected_prev_z = view_depth(prev_ndc_z, params.previous_projection);
+            if expected_prev_z <= 0.0 { return 1.0; }
+        }
+    }
+
+    let slope_margin = f.slope_z * (1.0 - smoothstep(1.0, 2.0, motion_speed_px));
+    let tol = expected_prev_z * DEPTH_REL_TOLERANCE + slope_margin;
+
+    // Single-load interior fast path.
+    let h0_raw = textureLoad(previous_depth, h, 0);
+    let h0_is_sky = h0_raw == sky;
+    if curr_all_sky && h0_is_sky {
+        return 0.0;
+    }
+    if !curr_all_sky && !h0_is_sky {
+        let h0_z = view_depth(h0_raw, params.previous_projection);
+        if abs(h0_z - expected_prev_z) <= tol {
+            return 0.0;
+        }
+    }
+
+    // Full 3x3 previous_depth gather around h; check individual taps without bridging gaps.
+    let huv = vec2f(h) / size;
+    let g0 = textureGather(previous_depth, point_sampler, huv);
+    let g1 = textureGather(previous_depth, point_sampler, huv, vec2i(1, 0));
+    let g2 = textureGather(previous_depth, point_sampler, huv, vec2i(0, 1));
+    let g3 = textureGather(previous_depth, point_sampler, huv, vec2i(1, 1));
+    let axis = vec4f(g0.x, g0.z, g1.y, g2.y);
+    let corners = vec4f(g0.w, g1.z, g2.x, g3.y);
+    if curr_all_sky {
+        return select(1.0, 0.0, any(axis == vec4f(sky)) || any(corners == vec4f(sky)));
+    }
+    let gaps = min(depth_gaps(axis, sky, expected_prev_z), depth_gaps(corners, sky, expected_prev_z));
+    let centre_gap = select(abs(view_depth(h0_raw, params.previous_projection) - expected_prev_z), 1e30, h0_is_sky);
+    let min_gap = min(centre_gap, -max4(-gaps));
+    if min_gap == 1e30 {
+        return select(1.0, smoothstep(0.05, 1.0, motion_speed_px), curr_has_sky);
+    }
+    return depth_weight * smoothstep(0.0, expected_prev_z * DEPTH_DISOCCLUSION_RAMP, min_gap - tol);
+}
+
+fn sample_history(prev_pos_px: vec2f, limit: vec2i, motion_t: f32) -> vec4f {
+    let base = floor(prev_pos_px - 0.5);
+    let t = prev_pos_px - (base + 0.5);
+    let lo = max(vec2i(base), vec2i(0));
+    let hi = min(vec2i(base) + 1, limit);
+    let a = textureLoad(history, lo, 0);
+    let b = textureLoad(history, vec2i(hi.x, lo.y), 0);
+    let c = textureLoad(history, vec2i(lo.x, hi.y), 0);
+    let d = textureLoad(history, hi, 0);
+    // Ignore zero-weight taps for both confidence and mark propagation.
+    let taps = select(vec4f(MAX_HISTORY_CONFIDENCE), vec4f(a.a, b.a, c.a, d.a),
+                      vec4<bool>(true, t.x > 0.0, t.y > 0.0, all(t > vec2f(0.0))));
+    let nearest = select(select(a.a, b.a, t.x >= 0.5), select(c.a, d.a, t.x >= 0.5), t.y >= 0.5);
+    let conf = mix(abs(nearest), -max4(-abs(taps)), motion_t);
+    let hdr = karis_bilinear(a.rgb, b.rgb, c.rgb, d.rgb, t);
+    return vec4f(hdr, select(conf, -conf, any(taps < vec4f(0.0))));
+}
+
+// Four overlapping gathers cover the clamped 3x3. Repeats do not affect max.
+fn mask_max(mask: texture_2d<f32>, uv: vec2f) -> f32 {
+    let tl = textureGather(0, mask, point_sampler, uv);
+    let tr = textureGather(0, mask, point_sampler, uv, vec2i(1, 0));
+    let bl = textureGather(0, mask, point_sampler, uv, vec2i(0, 1));
+    let br = textureGather(0, mask, point_sampler, uv, vec2i(1, 1));
+    return max4(max(max(tl, tr), max(bl, br)));
+}
+
+fn sample_responsive_3x3(uv: vec2f) -> f32 {
+    var response = 0.0;
 #if MASKS > 0
-    for (var y = -RADIUS; y <= RADIUS; y++) {
-        for (var x = -RADIUS; x <= RADIUS; x++) {
-            response=max(response,mask(clamp(p+vec2i(x,y),vec2i(0),limit)));
-        }
-    }
+    response = mask_max(mask_a, uv);
 #endif
-    return response;
-}
-
-// Both grids can change which side of a silhouette they sample.
-// Intersect the two depth intervals in positive camera-space metres.
-// Treat the clear value separately, including on infinite projections.
-fn distance_to(z:f32, proj:vec4f, sky:f32) -> f32 {
-    if z==sky {return 1.e30;}
-    return view_depth(z,proj);
-}
-
-fn overlap(f:Footprint,p:vec2i,limit:vec2i,v:vec4f, surface: bool, was_edge:bool, matching:bool)->bool {
-    let z=textureLoad(previous_depth,p,0);
-    let reverse=frame.reversed!=0u;
-    let sky=select(1.,0.,reverse);
-    var dz=v.z;
-    if frame.depth_motion==0u || v.w<=0. {
-        if f.near==sky {dz=0.;} else {
-            let ndc=vec2f(1.,-1.)*((2.*vec2f(f.front)+1.)/vec2f(limit+1)-1.);
-            let clip=vec4f(ndc,f.near,1.);
-            let w=dot(frame.previous_w,clip);
-            if w<=0. {return false;}
-            dz=view_depth(dot(frame.previous_z,clip)/w,frame.previous_projection)-view_depth(f.near,frame.projection);
-        }
-    }
-    if !surface && dz==0. && all(frame.projection==frame.previous_projection) {
-        let deeper=select(z > f.far, z < f.far,reverse);
-        let closer=select(z > f.near,z < f.near,!reverse);
-        if (!deeper && !closer) || (was_edge && closer) || (deeper && f.near!=f.far && matching) {return true;}
-    }
-    let uv=vec2f(p)/vec2f(limit+1);
-    let tl=textureGather(previous_depth,point,uv);
-    let tr=textureGather(previous_depth,point,uv,vec2i(1,0));
-    let bl=textureGather(previous_depth,point,uv,vec2i(0,1));
-    let br=textureGather(previous_depth,point,uv,vec2i(1,1));
-    let high=max4(max(max(tl,tr),max(bl,br)));
-    let low=-max4(-min(min(tl,tr),min(bl,br)));
-    let prev_min=distance_to(select(low,high,reverse),frame.previous_projection,sky);
-    let prev_max=distance_to(select(high,low,reverse),frame.previous_projection,sky);
-    let z0=distance_to(f.near,frame.projection,sky)+dz;
-    let z1=distance_to(f.far,frame.projection,sky)+dz;
-    let tolerance = DEPTH_TOLERANCE;
-    return (!surface || z0 <= prev_min*(1.+tolerance)) && z0<=prev_max*(1.+tolerance) && z1>=prev_min*(1.-tolerance);
-}
-
-// A temporal gradient at an adjoining, fully sampled surface.
-// Compare in the same bounded space as the integral.
-fn exposure_bin(c: vec3f) -> u32 {
-    // Right-closed intervals leave bin zero for actual black.
-    return u32(ceil(255. * peak(c) / (1. + peak(c))));
-}
-
-// A mixed pixel can be many stops from either endpoint. Move the
-// observation one stop toward the previous range before comparing bins.
-// An excursion at a thin edge isn't a change of the whole footprint:
-// require support in both dimensions before discarding a full period.
-fn outside(c: vec3f, darker: bool, endpoint: u32) -> bool {
-    if darker { return exposure_bin(2. * c) < endpoint; }
-    return exposure_bin(0.5 * c) > endpoint;
-}
-
-fn exposure_changed(p: vec2i, limit: vec2i, rgb: vec3f, darker: bool, endpoint: u32) -> bool {
-    let x = vec2i(1, 0);
-    let y = vec2i(0, 1);
-    return outside(rgb, darker, endpoint) &&
-           ((p.x > 0 && outside(read_scene(p-x), darker, endpoint)) ||
-            (p.x < limit.x && outside(read_scene(p+x), darker, endpoint))) &&
-           ((p.y > 0 && outside(read_scene(p-y), darker, endpoint)) ||
-            (p.y < limit.y && outside(read_scene(p+y), darker, endpoint)));
-}
-
-fn stable(raw:vec4f)->bool {return (u32(raw.a)&16u)!=0u;}
-fn bounded(c:vec3f)->vec3f { return c/(1.+peak(c)); }
-fn gradient(p:vec2i,pixel:vec2i,limit:vec2i,old:vec3f,rgb:vec3f)->vec4f {
-    let x=vec2i(1,0);
-    let y=vec2i(0,1);
-    let left=textureLoad(history,max(p-x,vec2i(0)),0);
-    let right=textureLoad(history,min(p+x,limit),0);
-    let top=textureLoad(history,max(p-y,vec2i(0)),0);
-    let bottom=textureLoad(history,min(p+y,limit),0);
-    let validx=stable(left)&&stable(right);
-    let validy=stable(top)&&stable(bottom);
-    let usex=validx && (!validy || peak(abs(left.rgb-right.rgb))>=peak(abs(top.rgb-bottom.rgb)));
-    if !validx && !validy {return vec4f(old,0.);}
-    let dir=select(y,x,usex);
-    let a=bounded(select(top,left,usex).rgb);
-    let b=bounded(select(bottom,right,usex).rgb);
-    let lo=read_scene(max(pixel-dir,vec2i(0)));
-    let hi=read_scene(min(pixel+dir,limit));
-    if any(rgb!=lo)&&any(rgb!=hi) {return vec4f(old,0.);}
-    let now_a=bounded(lo);
-    let now_b=bounded(hi);
-    let delta=peak(max(abs(a-now_a),abs(b-now_b)));
-    let h=bounded(old);
-    let span=b-a;
-    let energy=dot(span,span);
-    if energy==0. {return vec4f(old,0.);}
-    let t=clamp(dot(span,h-a)/energy,0.,1.);
-    let coverage=round(t*f32(PERIOD))/f32(PERIOD);
-    let corrected=mix(now_a,now_b,coverage);
-    return vec4f(corrected/(1.-peak(corrected)),delta);
-}
-fn update(f:Footprint, p:vec2i, limit:vec2i, rgb:vec3f, old:vec4f, pixel:vec2i, info:vec4u)->Estimate {
-    let code=info.w;
-    let prior = textureLoad(integral, p, 0);
-    let across_edge = any(p != pixel) && f.near != f.far;
-    let inherited = prior.a < 0. && !across_edge;
-    let age = code & 31u;
-    let phase = age % PERIOD;
-    let complete = age >= PERIOD;
-    let bit = 1u<<phase;
-    let events=info.x;
-    let edge = f.near!=f.far;
-    let was_covered = (code & 16384u) != 0u;
-    // A missing edge is not a missing surface when the foreground
-    // still covers the centre and has filled the last adjacent hole.
-    if (events & bit) != 0u && !edge {
-        if !was_covered || textureLoad(previous_depth, p, 0) != f.near {return restart(rgb);}
-    }
-    let level=exposure_bin(rgb);
-    let prev_min=info.y&255u;
-    let prev_max=info.y>>8u;
-    let low=select(min(info.z&255u,level),level,phase==0u);
-    let high=select(max(info.z>>8u,level),level,phase==0u);
-    let range=low|(high<<8u);
-    let sky = f.far == select(1.,0.,frame.reversed!=0u);
-    let includes_sky = (code&32768u)!=0u || sky;
-    if includes_sky && frame.background_changed != 0u {return restart(rgb);}
-    // An overlapping footprint need not sample the same surface at
-    // its centre. A jump between layers contributes one site and is
-    // not evidence of a change in lighting on either layer.
-    let clear = select(1.,0.,frame.reversed!=0u);
-    let z = distance_to(f.centre, frame.projection, clear);
-    let prev = distance_to(textureLoad(previous_depth,p,0), frame.previous_projection, clear);
-    let silhouette = edge && abs(prev-z) > DEPTH_TOLERANCE * max(prev,z);
-    let c = vec3u(1u,2u,4u);
-    let state=code>>5u;
-    let last=(state>>6u)&7u;
-    let flat=((vec3u(last)&c)==vec3u(0u)) & vec3<bool>(complete);
-    let reference=select(prior.rgb,old.rgb,flat);
-    let difference=quantizeToF16(rgb)-reference;
-    let noise=(1.+min(old.rgb,rgb))/255.;
-    let changed=abs(difference)>noise;
-    let compare=select(vec3<bool>(phase!=0u),changed,flat);
-    let going_up=difference>vec3f(0.);
-    let sign_bits=select(vec3u(0u),c,going_up);
-    let inc=sign_bits.x|sign_bits.y|sign_bits.z;
-    let edge_bits=select(vec3u(0u),c,compare & (difference!=vec3f(0.)));
-    let change=edge_bits.x|edge_bits.y|edge_bits.z;
-    let prev_sign=u32(max(0.,old.a)) & 7u;
-    let direction=(prev_sign&(~change))| (change&inc);
-    let reversal=change&(inc^prev_sign);
-    let trend=select(0u,state&63u,phase!=0u);
-    let flips=(trend&7u);
-    let mixed=select(7u,last,complete && !silhouette);
-    let varied=(trend>>3u) | (mixed&change) | (reversal&flips);
-    let current=(varied<<3u)|flips|reversal;
-    // A previously covered patch may shrink to a sliver. Carry that
-    // evidence only for a common foreground sample. A recess on one
-    // side and raised trim on the other are not the same foreground.
-    var covered = f.covered;
-    if !complete && !covered && edge && was_covered {
-        let front = clamp(p + (f.front - pixel), vec2i(0), limit);
-        covered = textureLoad(previous_depth, front, 0) == f.near;
-    }
-    let w = weight(rgb);
-    let total = abs(prior.a) + w;
-    let mean = prior.rgb + (rgb-prior.rgb)*(w/total);
-    let next = select(vec4f(mean,total),vec4f(rgb,w),phase==0u);
-    let publish = phase+1u==PERIOD;
-    let length = select(age+1u,PERIOD,publish);
-    let changes=select(last,varied,publish);
-    let tag=length | (current<<5u) | (changes<<11u) | select(0u,16384u,covered) | select(0u,32768u,includes_sky);
-    var result=select(next.rgb,old.rgb,complete && !publish);
-    result=select(result,select(old.rgb,rgb,changed),flat & vec3<bool>(!silhouette));
-    var intervened=(u32(old.a)&8u)!=0u;
-    if complete && !silhouette && last!=0u && ((level!=prev_min && level!=prev_max)||intervened) {
-        let shift=gradient(p,pixel,limit,old.rgb,rgb);
-        if shift.a>1./1024. {
-            result=clamp(shift.rgb,vec3f(0.),vec3f(WHITE));
-            intervened=true;
-        } else if (level < prev_min || level > prev_max) &&
-                  exposure_changed(pixel, limit, rgb, level < prev_min,
-                                   select(prev_max, prev_min, level < prev_min)) {
-            return restart(rgb);
-        }else if intervened {
-            result=old.rgb;
-        }
-    }
-    if inherited {
-        let taps = support(pixel, limit, rgb);
-        // A new uniform field replaces a previously constant track,
-        // including its partial sum. A varying track can legitimately
-        // miss one of its colours on this phase.
-        if all(taps.lo == taps.hi) && phase != 0u && trend == 0u && any(difference != vec3f(0.)) {
-            return restart(rgb);
-        }
-        if !publish {
-            // Bound the inherited estimate, never the new observations.
-            let inherited_rgb = clamp(old.rgb, taps.lo, taps.hi);
-            let fraction = f32(phase+1u) / f32(PERIOD);
-            let prior_mass = (1.-fraction) * weight(inherited_rgb);
-            let new_mass = fraction * weight(result);
-            result = inherited_rgb + (result-inherited_rgb) * (new_mass/(new_mass+prior_mass));
-        }
-    }
-    let layer = u32(old.a) & ALPHA_LAYER;
-    return Estimate(vec4f(result, f32(layer+direction+select(0u,8u,intervened && !publish)+select(0u,16u,length>=PERIOD && changes==0u))),
-        vec4f(next.rgb,select(next.a,-next.a,across_edge || (inherited && !publish))),vec4u((events & ~bit) | select(0u,bit,edge),select(info.y,range,publish),range,tag));
-}
-
-// Filtering RGB before inspecting the centre tag loses the provenance
-// of the other samples. Gather the tags across the cubic support first.
-// Tags without a layer occupy 0..31 and survive a binary16 store exactly.
-fn layer_in_filter(p: vec2i, delta: vec2f, size: vec2f) -> bool {
-    let uv = (vec2f(p) + floor(delta) + 1.) / size;
-    let a = textureGather(3,history,history_clamp,uv,vec2i(-1,-1));
-    let b = textureGather(3,history,history_clamp,uv,vec2i( 1,-1));
-    let c = textureGather(3,history,history_clamp,uv,vec2i(-1, 1));
-    let d = textureGather(3,history,history_clamp,uv,vec2i( 1, 1));
-    return max4(max(max(a,b),max(c,d))) >= f32(ALPHA_LAYER);
-}
-
-fn reproject(q:vec2i,delta:vec2f,limit:vec2i)->vec3f {
-    let t=fract(delta);
-    let o=1.-t;
-    let b=vec2f(q)+0.5+floor(delta);
-    let w=select(vec2f(0.),-.5*t*o,(b>=vec2f(1.5)) & (b<=vec2f(limit)-1.5));
-    let a=w*o;
-    let d=w*t;
-    let middle=1.-a-d;
-    let m=b+(t+a-2.*d)/middle;
-    let scale=1./vec2f(limit+1);
-    let centre=textureSampleLevel(history,history_clamp,m*scale,0.).rgb;
-    let l=textureSampleLevel(history,history_clamp,vec2f(b.x-1.,m.y)*scale,0.).rgb;
-    let r=textureSampleLevel(history,history_clamp,vec2f(b.x+2.,m.y)*scale,0.).rgb;
-    let u=textureSampleLevel(history,history_clamp,vec2f(m.x,b.y-1.)*scale,0.).rgb;
-    let v=textureSampleLevel(history,history_clamp,vec2f(m.x,b.y+2.)*scale,0.).rgb;
-    return centre+a.x*(l-centre)+d.x*(r-centre)+a.y*(u-centre)+d.y*(v-centre);
-}
-
-fn resolve_sample(vertex: FullScreenTriangleVSOutput, layer: bool) -> Estimate {
-    let p = vec2i(vertex.f4PixelPos.xy);
-    let size = vec2f(textureDimensions(scene));
-    let limit = vec2i(size)-1;
-    let rgb = read_scene(p);
-    if frame.reset != 0u { return restart(rgb); }
-
-    let f=footprint(p,size);
-
-    if frame.background_changed!=0u && f.far==select(1.,0.,frame.reversed!=0u){return restart(rgb);}
-    let v = textureLoad(motion,f.front,0);
-    let pos = vertex.f4PixelPos.xy - v.xy*frame.motion_to_pixels;
-    let q = vec2i(max(pos,vec2f(0.)));
-    let offset = pos-(vec2f(q)+0.5);
-    let aligned = all(abs(offset) < vec2f(1./f32(PERIOD*PERIOD)));
-    var response = 1.;
-    let inside=all(pos >= vec2f(0.)) && all(pos < size);
-    if aligned {
-        if !inside {return restart(rgb);}
-        let old=textureLoad(history,q,0);
-        // A moving wall cannot take the strand in front of it along.
-        if any(p!=q) {
-            let local = textureLoad(history,p,0);
-            if layer || ((u32(old.a) | u32(local.a)) & ALPHA_LAYER) != 0u {return restart(rgb);}
-        }
-        let info=textureLoad(flags,q,0);
-        let surface = (info.w&16400u)==16384u && f.near==f.far;
-        let before=(info.x & (1u<<((info.w+15u)%PERIOD)))!=0u;
-        if !overlap(f,q,limit,v,surface,before,true) {return restart(rgb);}
-        response=coverage(p,limit);
-        if response==0. {return update(f,q,limit,rgb,old,p,info);}
-        if response>=1. {return restart(rgb);}
-    } else if inside && overlap(f,q,limit,v,false,false,false) {
-        response=coverage(p,limit);
-    }
-    let taps = support(p, limit, rgb);
-    if all(taps.lo==taps.hi) {
-        // On a marked, aligned track a uniform footprint leaves no
-        // reusable colour. Do not carry it as an estimate into the
-        // next period when a thin arrival first becomes visible.
-        if aligned {return restart(rgb);}
-        return resampled(rgb);
-    }
-    let current = reconstruct(rgb, taps.x, taps.y, taps.xy);
-    if response >= 1. {return resampled(current);}
-    var previous: vec3f;
 #if MASKS > 1
-    if !aligned && (layer || layer_in_filter(q,offset,size)) {
-        // The underlying velocity belongs to another layer. On a
-        // subpixel shift keep only the local sample, never its neighbours.
-        if any(p!=q) { return resampled(current); }
-        previous = textureLoad(history,p,0).rgb;
-    } else
+    response = max(response, mask_max(mask_b, uv));
 #endif
-    {
-        previous = reproject(q,offset,limit);
-    }
-    let h = clamp(previous,taps.lo,taps.hi);
-    let overlap_area = (1.-abs(offset.x))*(1.-abs(offset.y));
-    let current_share = max(2./(1.+f32(PERIOD)),1.-overlap_area);
-    let share = mix(current_share,1.,response);
-    let alpha = share*weight(current);
-    return resampled(h + (current-h) * (alpha / (alpha + (1.-share)*weight(h))));
+    return clamp(response, 0.0, 1.0);
+}
+
+// Normalized Karis weights suppress bright emitters without changing constant channels.
+fn karis_bilinear(c00: vec3f, c10: vec3f, c01: vec3f, c11: vec3f, t: vec2f) -> vec3f {
+    let area = vec4f(1.0 - t.x, t.x, 1.0 - t.x, t.x)
+             * vec4f(1.0 - t.y, 1.0 - t.y, t.y, t.y);
+    let w = area / (vec4f(max3(c00), max3(c10), max3(c01), max3(c11)) + 1.0);
+    let total = w.x + w.y + w.z + w.w;
+    return (c00 * w.x + c10 * w.y + c01 * w.z + c11 * w.w) / max(total, 1e-30);
+}
+
+// The sign records coverage even on reset and off-screen writes. A fully
+// responsive pixel needs a representable negative value distinct from -0.
+fn signed_confidence(conf: f32, responsive: f32) -> f32 {
+    return select(conf, -max(conf * (1.0 - responsive), 1.0 / 1024.0), responsive > 0.0);
 }
 
 @fragment
-fn resolve(vertex: FullScreenTriangleVSOutput) -> Estimate {
-#if MASKS > 1
-    let layer = textureLoad(reactive,vec2i(vertex.f4PixelPos.xy),0).g > 0.;
-#else
-    let layer = false;
-#endif
-    var result = resolve_sample(vertex,layer);
-    if layer { result.color.a = f32(u32(result.color.a) | ALPHA_LAYER); }
-    return result;
+fn resolve(vertex: FullScreenTriangleVSOutput) -> @location(0) vec4f {
+    let p = vec2i(vertex.f4PixelPos.xy);
+    let size = params.jitter_delta_and_size.zw;
+    let limit = vec2i(size) - 1;
+    let center_hdr = read_scene(p);
+    let responsive = sample_responsive_3x3(vec2f(p) / size);
+    let fresh = vec4f(center_hdr, signed_confidence(1.0, responsive));
+
+    if (params.flags.x & FLAG_RESET) != 0u {
+        return fresh;
+    }
+
+    let reversed = (params.flags.x & FLAG_REVERSED_DEPTH) != 0u;
+    let sky = select(1.0, 0.0, reversed);
+    let f = gather_depth_3x3(p, size, limit, reversed, sky);
+
+    // Pure-sky backdrop edit (M-10b): clears sky immediately without disturbing silhouettes.
+    if (params.flags.x & FLAG_BACKGROUND_CHANGED) != 0u && f.near == sky {
+        return fresh;
+    }
+
+    let closest_motion = textureLoad(motion, f.closest, 0);
+    let motion_px = closest_motion.xy * params.motion_and_jitter.xy;
+    let speed = max(abs(motion_px.x), abs(motion_px.y));
+    let motion_t = smoothstep(STILL_MOTION_PIXELS, MOTION_UNJITTER_END_PIXELS, speed);
+    let is_still = motion_t == 0.0;
+    let prev_pos_px = select((vec2f(p) + 0.5) - motion_px, vec2f(p) + 0.5, is_still);
+
+    // Strictly half-open [0, size) off-screen rejection before any integer conversion.
+    if any(prev_pos_px < vec2f(0.0)) || any(prev_pos_px >= size) {
+        return fresh;
+    }
+
+    // Integral displacement needs only one history texel.
+    let frac = prev_pos_px - floor(prev_pos_px) - 0.5;
+    var sampled: vec4f;
+    if all(frac == vec2f(0.0)) {
+        sampled = textureLoad(history, vec2i(prev_pos_px), 0);
+    } else {
+        sampled = sample_history(prev_pos_px, limit, motion_t);
+    }
+    let prev_hdr = sampled.rgb;
+    let prev_conf = abs(sampled.a);
+
+    // Interpolate the feedback rate itself. Interpolating its reciprocal
+    // delays most of the response until the final part of the ramp.
+    var conf_cap = 1.0 / mix(MIN_HISTORY_BLEND_RATE, DEFAULT_HISTORY_BLEND_RATE, motion_t);
+    if (params.flags.x & FLAG_RIGID_MOTION) != 0u {
+        conf_cap = min(conf_cap, MOVING_CONFIDENCE);
+    }
+    let next_conf = min(prev_conf + 1.0, conf_cap);
+    let overlap_area = (1.0 - abs(frac.x)) * (1.0 - abs(frac.y));
+    let base_alpha = max(1.0 / next_conf, motion_t * (1.0 - overlap_area));
+
+    // A departed mark clears immediately. Fade transport of a persistent
+    // mark over the same interval as the current reconstruction.
+    var rejection = select(0.0, motion_t, sampled.a < 0.0);
+    if responsive == 0.0 && sampled.a < 0.0 && motion_t < 1.0 {
+        if is_still || textureLoad(history, p, 0).a < 0.0 { rejection = 1.0; }
+    }
+    let depth_change = (params.flags.x & FLAG_DEPTH_MOTION) != 0u
+        && closest_motion.w > 0.0 && closest_motion.z != 0.0;
+    let moved = depth_change || (params.flags.x & FLAG_CAMERA_MOVED) != 0u;
+    // At rest skip depth validation except for a possible solid sky switch.
+    if moved || !is_still || ((f.near == sky || f.far != sky)
+        && (textureLoad(previous_depth, p, 0) == sky) != (f.near == sky)) {
+        let disocclusion = compute_disocclusion(f, select(motion_px, vec2f(0.0), is_still),
+            closest_motion, size, limit, sky, select(motion_t, 1.0, moved));
+        rejection = max(rejection, disocclusion);
+    }
+    let alpha = mix(base_alpha, 1.0, max(rejection, responsive));
+    let confidence = mix(next_conf, 1.0, rejection);
+    let out_conf = signed_confidence(confidence, responsive);
+
+    // The nine scene loads also supply the current reconstruction.
+    let lo = max(p - 1, vec2i(0));
+    let hi = min(p + 1, limit);
+    let c00 = read_scene(lo);
+    let c10 = read_scene(vec2i(p.x, lo.y));
+    let c20 = read_scene(vec2i(hi.x, lo.y));
+    let c01 = read_scene(vec2i(lo.x, p.y));
+    let c11 = center_hdr;
+    let c21 = read_scene(vec2i(hi.x, p.y));
+    let c02 = read_scene(vec2i(lo.x, hi.y));
+    let c12 = read_scene(vec2i(p.x, hi.y));
+    let c22 = read_scene(hi);
+    let hdr_min = min(c11, min(min(min(c00, c10), min(c20, c01)), min(min(c21, c02), min(c12, c22))));
+    let hdr_max = max(c11, max(max(max(c00, c10), max(c20, c01)), max(max(c21, c02), max(c12, c22))));
+
+    // Current-frame Karis-weighted bilinear unjittering during motion (0 at rest).
+    var current_hdr = center_hdr;
+    if motion_t > 0.0 {
+        let jitter_px = params.motion_and_jitter.zw;
+        let right = jitter_px.x > 0.0;
+        let down = jitter_px.y > 0.0;
+        let corner = select(select(c00, c20, right), select(c02, c22, right), down);
+        let unj = karis_bilinear(c11, select(c01, c21, right), select(c10, c12, down),
+                                   corner, min(abs(jitter_px), vec2f(1.0)));
+        let w0 = (1.0 - motion_t) / (1.0 + max3(center_hdr));
+        let w1 = motion_t / (1.0 + max3(unj));
+        current_hdr = clamp((center_hdr * w0 + unj * w1) / max(w0 + w1, 1e-30), hdr_min, hdr_max);
+    }
+
+    if alpha >= 1.0 {
+        return vec4f(current_hdr, out_conf);
+    }
+
+    // SGL adaptation: sequential component-wise Salvi 1.5-sigma YCoCg clamp in
+    // linear HDR about c11, followed by observed linear RGB bounds clamp (each
+    // fixed-box clamp is 1-Lipschitz, avoiding zero-width binary16 flashes, and
+    // keeping constant RGB channels exact; Karis weights handle HDR fireflies).
+    let y00 = rgb_to_ycocg(c00 - c11);
+    let y10 = rgb_to_ycocg(c10 - c11);
+    let y20 = rgb_to_ycocg(c20 - c11);
+    let y01 = rgb_to_ycocg(c01 - c11);
+    let y21 = rgb_to_ycocg(c21 - c11);
+    let y02 = rgb_to_ycocg(c02 - c11);
+    let y12 = rgb_to_ycocg(c12 - c11);
+    let y22 = rgb_to_ycocg(c22 - c11);
+    let m1 = y00 + y10 + y20 + y01 + y21 + y02 + y12 + y22;
+    let m2 = y00 * y00 + y10 * y10 + y20 * y20 + y01 * y01 + y21 * y21 + y02 * y02 + y12 * y12 + y22 * y22;
+    let mean = m1 * (1.0 / 9.0);
+    let std_dev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3f(0.0)));
+    let ycocg_min = min(vec3f(0.0), min(min(min(y00, y10), min(y20, y01)), min(min(y21, y02), min(y12, y22))));
+    let ycocg_max = max(vec3f(0.0), max(max(max(y00, y10), max(y20, y01)), max(max(y21, y02), max(y12, y22))));
+    let aabb_min = clamp(mean - VARIANCE_GAMMA * std_dev, ycocg_min, vec3f(0.0));
+    let aabb_max = clamp(mean + VARIANCE_GAMMA * std_dev, vec3f(0.0), ycocg_max);
+    let clamped_ycocg = clamp(rgb_to_ycocg(prev_hdr - c11), aabb_min, aabb_max);
+    let history_hdr = clamp(c11 + ycocg_to_rgb(clamped_ycocg), hdr_min, hdr_max);
+    let resolved = karis_blend(history_hdr, current_hdr, alpha);
+    return store_color(clamp(resolved, hdr_min, hdr_max), out_conf);
 }
 
+fn karis_blend(a: vec3f, b: vec3f, t: f32) -> vec3f {
+    let wa = (1.0 - t) / (1.0 + max3(a));
+    let wb = t / (1.0 + max3(b));
+    // The difference form preserves constant channels up to the HDR ceiling.
+    return a + (b - a) * (wb / (wa + wb));
+}
+
+// Round to nearest before Metal's attachment conversion (see PROVENANCE).
+fn store_color(out: vec3f, out_conf: f32) -> vec4f {
+    return vec4f(unpack2x16float(pack2x16float(out.xy)),
+                 unpack2x16float(pack2x16float(vec2f(out.z, out_conf))));
+}

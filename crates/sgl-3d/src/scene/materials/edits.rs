@@ -116,26 +116,16 @@ impl Scene {
         }
         self.candidates
             .material_changed(id, super::super::candidates::look(self.materials.get(id)?));
-        // A geometry edit already covers both placements of an integrated
-        // layer. An appearance edit only needs this material's meshes.
-        let mark_colour = if old.plain_alpha() {
-            old != values && !geometry_changed
-        } else {
-            old.base[..3] != values.base[..3]
-                || old.emission != values.emission
-                || old.unlit != values.unlit
-        };
-        if mark_colour {
+        if old.base[..3] != values.base[..3]
+            || old.emission != values.emission
+            || old.unlit != values.unlit
+        {
             self.footprint_colour(id, &users);
         }
         // Where its users' visible instances stand, drawn as it draws now (M-23).
         if geometry_changed {
             for &model in &users {
                 self.footprint_model_stands(model);
-            }
-        } else if old.plain_alpha() != values.plain_alpha() {
-            for &model in &users {
-                self.refresh_alpha(model);
             }
         }
         Ok(())

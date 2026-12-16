@@ -363,14 +363,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         (
             footprints::FOOTPRINTS.name,
-            vec![
-                "footprint_vs",
-                "footprint_fs",
-                "departed_vs",
-                "departed_fs",
-                "moving_alpha_vs",
-                "moving_alpha_fs",
-            ],
+            vec!["footprint_vs", "footprint_fs", "departed_vs", "departed_fs"],
         ),
         (
             sprites::SPRITES.name,

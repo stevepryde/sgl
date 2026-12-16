@@ -16,11 +16,11 @@
 mod scenario;
 
 use scenario::geometry::{FRAME_RATE, Pose, coverage};
-use scenario::image::{Region, stability};
+use scenario::image::Region;
 use scenario::rig::{HALF_STEP, Rig, Shape, gpu};
 use scenario::temporal::{
     BACKGROUND, CARD, DEPTH, Failures, GRATING, HOLD, JITTER_CYCLE, SETTLE, SKY, STRIPS, Scenario,
-    VIEW, background, px, sdr, still, stores, vacated,
+    VIEW, background, px, still, stores, vacated,
 };
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::Antialiasing;
@@ -145,7 +145,7 @@ mod a_moving_sprite_shows_itself_and_leaves_no_ghost {
 /// fixture: a still grating of sub-pixel strips filling the view 8 m away,
 /// the camera still, and a masked sprite 4 m away, removed once the
 /// resolve has settled. Outside the sprite's footprint and an 8-pixel
-/// margin, settled strips must stay identical throughout the removal.
+/// margin, strips must match an otherwise identical run without the sprite.
 #[test]
 fn removing_a_masked_batch_keeps_the_rest_of_the_views_history() {
     let Some(gpu) = gpu() else { return };
@@ -195,25 +195,30 @@ fn removing_a_masked_batch_keeps_the_rest_of_the_views_history() {
         .set_sprites(&device, &queue, batch, &[sprite])
         .unwrap();
     rig.look(still(0));
-    let mut resolved = Vec::new();
+    // Compare identical jitter sites. Continuous TAA can vary between
+    // frames, but a distant edit must not affect a single sample here.
+    let mut control = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+    control.add(&grating, grating_pose, 0);
+    control.look(still(0));
     for frame in 0..SETTLE + JITTER_CYCLE {
         if frame == SETTLE {
             rig.scene.remove_sprite_batch(batch).unwrap();
         }
         rig.render(frame);
-        if frame + 1 >= SETTLE {
-            resolved.push(rig.antialiased());
+        control.render(frame);
+        if frame >= SETTLE {
+            let actual = rig.antialiased();
+            let reference = control.antialiased();
+            for p in region.iter() {
+                assert_eq!(
+                    actual.at(p)[..3],
+                    reference.at(p)[..3],
+                    "frame {frame} pixel {p:?}"
+                );
+            }
         }
     }
-    let stability = stability(&resolved, &region, sdr);
-    eprintln!("TAA after a masked batch's removal, away from it: {stability:?}");
     let mut failures = Failures::default();
-    failures.check(stability.max_step == 0., || {
-        format!(
-            "removing a masked batch changed a still strip's edge, away from it, by {} in TAA's blend space",
-            stability.max_step
-        )
-    });
     failures.bounded(&rig, "a masked batch's removal");
     failures.assert();
 }

@@ -639,16 +639,21 @@ every one as a job for the game's worker threads
   search radius after clamping restart AO history.
 - **Antialiasing**: native TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
-  TAA takes one sample per pixel per frame. A complete 16-frame period
-  resolves thin detail on corresponding pixels. Fractional motion
-  reprojects and bounds history against the new neighbourhood. Both
-  paths preserve constant channels in linear HDR. Backdrop edits,
-  including a moving sun in a procedural sky, refresh the affected sky.
-  TAA integrates ordinary alpha-blended detail such as strands of hair.
-  Motion reduces how much of the previous pixel can be reused. When a
-  layer moves away, TAA also marks the area it left. Transmission,
-  custom material shaders and moving normal layers keep per-frame masks.
-  FSR3 continues to use the alpha masks on every draw.
+  TAA continuously accumulates jittered HDR samples at render size.
+  The 16 jitter positions repeat, and the estimate updates every frame.
+  Motion increases the current sample’s weight. History is clipped to
+  the current 3×3 neighbourhood, so a wire that falls between all nine
+  samples disappears for that frame and can remain faint on later hits.
+  For thin detail at full resolution,
+  `Antialiasing::Fsr3` with `FsrQuality::NativeAa` provides another option.
+  A shadow can lag when its old colour still falls within the current
+  range. Backdrop edits refresh pure sky.
+  Visibility changes cap reuse across the view without cutting history.
+  Both temporal methods read two `R8Unorm` masks. Alpha layers without
+  their own motion, transmission and animated shading limit reuse.
+  TAA clears a departed mark on the first frame. Rejection of marked
+  history moving with a receiver rises from zero at 0.01 px/frame to
+  full rejection at 0.10 px/frame.
   TAA and FSR3 both measure motion between unjittered positions. A stationary
   surface writes zero motion even when its depth varies across the screen.
   For both TAA and FSR3, hiding or removing an instance marks its vacated

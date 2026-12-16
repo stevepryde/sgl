@@ -36,6 +36,18 @@
     "prefix": "Bevy Engine, https://github.com/bevyengine/bevy\nRevision b56fc29d3016e641754765244b5ba3f9cc504671, LICENSE-MIT (Bevy is dual\nlicensed MIT OR Apache-2.0; SGL3D uses it under the MIT terms below). The DFG\ntable SGL3D embeds (src/scene/dfg.rg16) is Bevy 9d12036's\n(crates/bevy_pbr/src/environment_map/dfg.ktx2). SGL3D ports Bevy 9d12036's\natmosphere (crates/bevy_pbr/src/atmosphere/functions.wesl, transmittance_lut.wesl,\nmultiscattering_lut.wesl, sky_view_lut.wesl, aerial_view_lut.wesl and render_sky.wesl's sun disc, with\nfast_acos, fast_acos_4, fast_atan2 and ray_sphere_intersect from\ncrates/bevy_render/src/maths.wesl) to shading/sky.wgsl, stages/sky/ and\nstages/opaque/backdrop.wgsl, and its environment.wesl capture to\nstages/sky/environment.wgsl. Depth of field's thin-lens circle of confusion\n(stages/depth_of_field.wgsl, renderer/effective.rs) is Bevy 706fdd9 (v0.17.3)\ncrates/bevy_post_process/src/dof/dof.wgsl calculate_circle_of_confusion and\nmod.rs calculate_focal_length, with its lens defaults.\n\n"
   },
   {
+    "component": "Bevy",
+    "path": "crates/sgl-post-fx/LICENSE-bevy.txt",
+    "url": "https://raw.githubusercontent.com/bevyengine/bevy/92a29e701a6b0bf8846484c3999c2ba97d90dd06/LICENSE-MIT",
+    "prefix": "Bevy Engine, https://github.com/bevyengine/bevy\nRevision 92a29e701a6b0bf8846484c3999c2ba97d90dd06, LICENSE-MIT (Bevy is dual\nlicensed MIT OR Apache-2.0; sgl-post-fx uses it under the MIT terms below).\nsgl-post-fx's native continuous TAA (shaders/wgsl/TemporalAA.wgsl) is grounded\nin crates/bevy_anti_alias/src/taa/taa.wesl (PROVENANCE.md).\n\n"
+  },
+  {
+    "component": "Playdead Temporal Reprojection Anti-Aliasing",
+    "path": "crates/sgl-post-fx/LICENSE-playdead.txt",
+    "url": "https://raw.githubusercontent.com/playdeadgames/temporal/4795aa0007d464371abe60b7b28a1cf893a4e349/LICENSE.txt",
+    "prefix": "Playdead Temporal Reprojection Anti-Aliasing, https://github.com/playdeadgames/temporal\nRevision 4795aa0007d464371abe60b7b28a1cf893a4e349, LICENSE.txt. sgl-post-fx's\nnative continuous TAA (shaders/wgsl/TemporalAA.wgsl) uses Playdead's YCoCg\nconversion (PROVENANCE.md).\n\n"
+  },
+  {
     "component": "Filament",
     "path": "crates/sgl-3d/src/LICENSE-filament.txt",
     "url": "https://raw.githubusercontent.com/google/filament/ef1a133d6777299ad971a0f9612adf4aad281f46/LICENSE",

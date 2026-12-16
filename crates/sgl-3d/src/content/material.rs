@@ -376,23 +376,6 @@ impl SurfaceMaterial {
         matches!(self.alpha, AlphaMode::Blend { .. }) || self.transmissive()
     }
 
-    /// An ordinary alpha layer whose own inputs can change only through
-    /// edits tracked by the scene. A receiver supplies motion separately.
-    /// Keep dynamic shading and refraction on their per-draw masks.
-    pub(crate) fn plain_alpha(&self) -> bool {
-        matches!(
-            self.alpha,
-            AlphaMode::Blend {
-                receives_screen_space_reflections: false,
-                ..
-            }
-        ) && !self.transmissive()
-            && self.shader.is_none()
-            && self.normal_layers.is_none()
-            && self.emission_render_texture.is_none()
-            && self.planar_reflector.is_none()
-    }
-
     /// Whether light behind it passes through it, refracted.
     pub(crate) fn transmissive(&self) -> bool {
         self.transmission > 0.

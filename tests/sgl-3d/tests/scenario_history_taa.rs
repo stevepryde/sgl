@@ -87,8 +87,8 @@ fn an_hdr_texture_keeps_flat_channels_and_integrates_red() {
         rig.add_textured(size, red_noise(flat, flat), pose);
         rig.look(still(0));
         let mut sums = vec![[0f64; 2]; card.len()];
-        let mut acquired: Option<scenario::image::Image> = None;
         for t in 0..=JITTER_CYCLE * 3 {
+            let mut error = [0f64; 2];
             rig.render(t);
             let image = rig.read(DiagnosticTarget::Antialiased);
             let raster = rig.read(DiagnosticTarget::Composite);
@@ -101,33 +101,37 @@ fn an_hdr_texture_keeps_flat_channels_and_integrates_red() {
                     raster.texels[i][1..3],
                     "flat {flat} pixel {p:?} tick {t}"
                 );
-                if (1..=JITTER_CYCLE).contains(&t) {
-                    let scale = 1. + r.max(g).max(b);
-                    sum[0] += r / scale;
-                    sum[1] += 1. / scale;
+                let scale = 1. + r.max(g).max(b);
+                sum[0] += r / scale;
+                sum[1] += 1. / scale;
+                let mut range = (r as f32, r as f32);
+                for y in p[1] - 1..=p[1] + 1 {
+                    for x in p[0] - 1..=p[0] + 1 {
+                        let v = raster.at([x, y])[0];
+                        range = (range.0.min(v), range.1.max(v));
+                    }
                 }
+                assert!(
+                    (range.0..=range.1).contains(&actual[0]),
+                    "flat {flat} tick {t} pixel {p:?} red {} outside {range:?}",
+                    actual[0]
+                );
                 if t == 0 {
                     assert_eq!(actual[0], r as f32);
                     continue;
                 }
                 let mean = sum[0] / sum[1];
-                // One accumulated weight and one colour store per step.
-                let rounding = 2. * f64::from(t.min(JITTER_CYCLE)) * f64::from(HALF_STEP) * mean;
-                assert!(
-                    (f64::from(actual[0]) - mean).abs() <= rounding,
-                    "flat {flat} tick {t} pixel {p:?} red {} expected {mean} ±{rounding}",
-                    actual[0]
-                );
-                if let Some(ref first) = acquired {
-                    assert_eq!(
-                        actual[..3],
-                        first.texels[i][..3],
-                        "flat {flat} tick {t} pixel {p:?}"
-                    );
-                }
+                // Rectification can clip past observations outside the
+                // current neighbourhood. Across the textured surface the
+                // resolve must be closer to the integral than point sampling.
+                error[0] += (f64::from(actual[0]) - mean).powi(2);
+                error[1] += (r - mean).powi(2);
             }
-            if t == JITTER_CYCLE {
-                acquired = Some(image);
+            if t >= JITTER_CYCLE {
+                assert!(
+                    error[0] < error[1],
+                    "flat {flat} tick {t}: squared errors {error:?}"
+                );
             }
         }
     }
@@ -293,6 +297,9 @@ fn a_moving_sun_updates_sky_without_resetting_opaque_detail() {
         rig.render(frame);
     }
     let settled = rig.read(DiagnosticTarget::Antialiased);
+    // Render the same jitter site with the original sun as the control.
+    rig.render_unfinished(JITTER_CYCLE + 1);
+    let control = rig.read(DiagnosticTarget::Antialiased);
     rig.views[0].input.directional_lights[0] = Some(sun(0.75));
     rig.render(JITTER_CYCLE + 1);
     let current = rig.read(DiagnosticTarget::Composite);
@@ -305,6 +312,6 @@ fn a_moving_sun_updates_sky_without_resetting_opaque_detail() {
     }
     assert!(contrast > HALF_STEP, "a new sun must change the sky");
     for p in card.iter() {
-        assert_eq!(out.at(p)[..3], settled.at(p)[..3], "card pixel {p:?}");
+        assert_eq!(out.at(p)[..3], control.at(p)[..3], "card pixel {p:?}");
     }
 }

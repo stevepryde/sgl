@@ -22,7 +22,6 @@ struct View {
  flags:u32,
 }
 const VIEW_PROBE_CAPTURE:u32=1u;
-const VIEW_TAA:u32=2u;
 // Whether `projection` divides by view depth (a perspective projection)
 // rather than keeping clip w at 1 (an orthographic one): Filament ef1a133's
 // isPerspectiveProjection (shaders/src/surface_getters.fs 62–64).

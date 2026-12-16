@@ -4,7 +4,7 @@ SGL's wgpu post-processing effects, including screen-space reflections (SSR),
 temporal anti-aliasing (TAA) and their shared post-effect context. The
 reflection pipeline, shared context and host interfaces derive from
 [DiligentFX](https://github.com/DiligentGraphics/DiligentFX/tree/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b)
-with subsequent fixes and enhancements. SGL owns the native TAA algorithm.
+with subsequent fixes and enhancements. Native TAA adapts Bevy and Playdead's YCoCg transform.
 This is not a Diligent Graphics product.
 
 The library evolves for SGL3D under its [rendering development rules](../../specs/sgl3d.md#rendering-development).
@@ -64,14 +64,16 @@ licences, source revisions and the blue-noise table source from which
   hit within their reach, as AMD's denoiser runs only over its tile list; a
   skipped tile's histories hold zero radiance and DiligentFX's no-history
   variance (DFX-29).
-- Native TAA integrates one jittered observation per pixel per frame.
-  A complete 16-sample estimate remains visible while the next period
-  accumulates. Fractional motion uses a bounded, reprojected estimate.
-  The bound applies only to inherited colour. An individual sample
-  switching sides of a silhouette can contribute without discarding the
-  rest of a pixel's coverage.
-  [The derivation](PROVENANCE.md#native-taa) explains the sampling,
-  visibility tests and response to changes.
+- Native TAA writes one render attachment. Two alternating `Rgba16Float`
+  textures hold linear HDR and signed confidence (16 bytes per pixel).
+  Each frame blends a new observation with the previous estimate. Integer
+  displacements fetch exact history. Fractional motion uses normalized Karis
+  filtering of four linear HDR texels. RGB and 1.5σ YCoCg clipping apply
+  at every displacement. The current 3×3 colour range bounds
+  the result. A complete miss clears colour while preserving confidence,
+  so isolated subpixel features can dim. Lighting changes inside that
+  range can leave an afterimage on textured surfaces.
+  See [provenance](PROVENANCE.md#native-taa).
 - Both effects read colour at most 65504, binary16's largest finite value,
   as FSR2 clamps its input, so a texel of +infinity leaves their outputs
   finite (DFX-46).
@@ -129,7 +131,8 @@ taa.prepare_resources(&device, &context, 0);
 // Render the frame with TemporalAntiAliasing::get_jittered_proj_matrix(proj, taa.get_jitter_offset(0)).
 context.execute(&mut camera_inputs);
 let status = taa.execute(&mut inputs);
-// taa.get_accumulated_frame_srv(false, 0): the anti-aliased frame
+// On Ready, read taa.get_accumulated_frame_srv(false, 0).
+// On Pending, keep the input colour.
 ```
 
 A technique's pipeline is created where the technique is first used, in
@@ -207,13 +210,13 @@ to convert the motion texture's XY units to NDC.
 
 Supply zero, one or two `responsive_masks` at the render size. Their red
 channels give fractional coverage where ordinary motion is unreliable.
-With two masks the first can also supply green. Set it to one where a
-layer without its own velocity contributes to the pixel. TAA then keeps
-that layer from moving with the opaque background. When unused, leave
-green zero or bind a single-channel texture.
-Use `background_changed` for an edit to the sky and `rigid_object_motion`
-only for changes with neither motion nor a footprint. The latter
-invalidates the whole image. Reserve `reset_accumulation` for a cut.
+Use the same channel for blended layers without independent velocity.
+Any nonzero mark progressively blocks transport with the receiver from
+0.01 to 0.10 px/frame. When the last mark leaves the 3×3 neighbourhood,
+the old colour clears immediately.
+Set `background_changed` on backdrop edits to refresh pure sky. For
+changes without motion or local coverage, `rigid_object_motion` caps
+history reuse at 90% before HDR weighting. Use `reset_accumulation` for cuts.
 
 The in-place compiler resolves on the first frame. With a deferred
 compiler, use the input colour on `Pending`. No history was written.
@@ -253,5 +256,5 @@ DiligentFX and DiligentCore are Copyright Diligent Graphics LLC and licensed
 under the Apache License, Version 2.0 (`LICENSE.txt`, `vendor/*/License.txt`).
 Neither ships a NOTICE file. The reflection code includes MIT-licensed
 work from Godot (DFX-18, `LICENSE-godot.txt`) and AMD FidelityFX Denoiser
-(DFX-25, `LICENSE-amd-fidelityfx-denoiser.txt`). Every ported file states
+(DFX-25, `LICENSE-amd-fidelityfx-denoiser.txt`). Native TAA uses Bevy and Playdead under MIT (`LICENSE-bevy.txt` and `LICENSE-playdead.txt`). Every ported file states
 its origin and that it was modified.

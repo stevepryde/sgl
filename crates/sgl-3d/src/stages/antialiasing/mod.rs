@@ -1,4 +1,4 @@
-//! Antialiasing: DiligentFX's TAA (a thin operation over the renderer's
+//! Antialiasing: native TAA from sgl-post-fx (using the renderer's
 //! lent post-effect context) or AMD's FSR (`fsr.rs`), resolving the
 //! complete linear HDR frame from the render size to the scene size before
 //! bloom and tone mapping, as in Hydrogent, Bevy, Unreal and AMD's FSR
@@ -136,7 +136,7 @@ impl Antialiasing {
         if ctx.effective.taa {
             let post_fx = post_fx.unwrap();
             let responsive = Responsive::of(ctx);
-            post_fx.temporal_anti_aliasing(
+            let ready = post_fx.temporal_anti_aliasing(
                 ctx.device,
                 ctx.queue,
                 ctx.encoder,
@@ -150,7 +150,11 @@ impl Antialiasing {
                 responsive,
                 ctx.timing,
             );
-            Completed::Taa
+            if ready || ctx.compiler.planning() {
+                Completed::Taa
+            } else {
+                Completed::Composite
+            }
         } else if ctx.effective.fsr {
             // A planning pass leaves FSR alone: AMD's context advances its
             // frame state where a dispatch is recorded and cannot take it

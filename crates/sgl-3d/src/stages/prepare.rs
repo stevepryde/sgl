@@ -33,7 +33,7 @@ use crate::content::dynamic_gi::Cascades;
 use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::rays::acceleration::RayTracingStats;
 use crate::settings::WorldSpaceReflections;
-use crate::shading::uniforms::{FrameValues, VIEW_TAA, ViewUniform};
+use crate::shading::uniforms::{FrameValues, ViewUniform};
 use crate::view::cascades::MAX_SHADOW_CASCADES;
 use crate::view::clusters::{BoxVolume, Clusters, ViewVolume};
 use crate::view::draw_list::gpu::{camera_cull, cascade_cull};
@@ -309,7 +309,7 @@ impl Prepare {
             mip_bias: 0.,
             jitter: [0.; 2],
             viewport: [render_size[0] as f32, render_size[1] as f32],
-            flags: if effective.taa { VIEW_TAA } else { 0 },
+            flags: 0,
             padding: [0; 3],
         };
         let shadow = FrameShadow::camera(

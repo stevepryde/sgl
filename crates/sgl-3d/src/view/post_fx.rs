@@ -581,7 +581,8 @@ impl PostFx {
     /// `responsive` marks what changes without a motion vector of its own:
     /// the frame's temporal masks, while it has them, as TAA's responsive
     /// masks; `rigid_object_motion` what changed across the view without one.
-    /// Camera motion is `begin`'s.
+    /// Camera motion is `begin`'s. Returns true when the resolve wrote
+    /// `taa_output`. Until the pipeline is ready, display `color`.
     #[allow(clippy::too_many_arguments)]
     pub fn temporal_anti_aliasing(
         &mut self,
@@ -593,7 +594,7 @@ impl PostFx {
         rigid_object_motion: bool,
         responsive: Responsive<'_>,
         timing: Option<&crate::timing::GpuTiming>,
-    ) -> &wgpu::TextureView {
+    ) -> bool {
         let taa = self.taa.as_mut().expect("PostFx::new with TAA");
         let background_changed = self
             .history
@@ -615,7 +616,7 @@ impl PostFx {
         // may bind the masks or not, as what marks them comes and goes
         // (the register's F-15).
         taa.prepare_responsive_variant(device, if masks.is_empty() { 2 } else { 0 });
-        taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
+        let status = taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
             queue,
             device_context: encoder,
@@ -633,7 +634,7 @@ impl PostFx {
             accumulation_buffer_idx: 0,
             pass_timestamps: Some(&timestamps),
         });
-        taa.get_accumulated_frame_srv(false, 0)
+        status == sgl_post_fx::screen_space_reflection::PostFxExecutionStatus::Ready
     }
 }
 

@@ -37,7 +37,6 @@ pub(crate) const MATERIAL_NORMAL_LAYERS: u32 = 256;
 pub(crate) const MATERIAL_EMITS_INTO_GI: u32 = 512;
 pub(crate) const MATERIAL_KEEPS_SPECULAR: u32 = 1024;
 pub(crate) const MATERIAL_TRANSMISSIVE: u32 = 2048;
-pub(crate) const MATERIAL_PLAIN_ALPHA: u32 = 4096;
 
 /// The attenuation coefficient the record holds for a channel that turns
 /// white light black at any distance (`attenuation_coefficient`): large and
@@ -258,7 +257,6 @@ impl MaterialUniform {
                 | bit(values.normal_layers.is_some(), MATERIAL_NORMAL_LAYERS)
                 | bit(values.emits_into_gi, MATERIAL_EMITS_INTO_GI)
                 | bit(values.transmissive(), MATERIAL_TRANSMISSIVE)
-                | bit(values.plain_alpha(), MATERIAL_PLAIN_ALPHA)
                 | alpha,
             occlusion_strength: values.occlusion_strength,
             specular_f0: values.specular_color.map(|tint| ior_f0(values.ior) * tint),

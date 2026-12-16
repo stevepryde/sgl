@@ -411,13 +411,8 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    surfaces, receivers among them, mark reactivity by the share of the
    pixel's light they give themselves (AMD asks alpha-blended objects for
    their alpha whether or not they write motion vectors) and transparency
-   and composition by their coverage. Native TAA scales plain alpha
-   marks by the non-overlapping area of the moving pixel. The existing
-   temporal composition pass depth-tests both poses of displaced
-   triangles where motion can leave the mask's reach and marks bounds on edits (M-11,
-   M-23). The footprint compile job owns all three pipelines. FSR retains its per-draw
-   alpha masks. Blended sprites mark both by their alpha. A masked
-   sprite batch whose look or sprites changed since
+   and composition by their coverage, as blended sprites mark both by
+   their alpha; a masked sprite batch whose look or sprites changed since
    the last submitted frame marks transparency and composition 1 where it
    draws, and one whose sprites changed also over the quads of the last
    submitted frame's sprites that meet the view, cut-out texels included,
@@ -441,7 +436,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`stages::transparent::writers`, the register's F-15). An FSR frame
    that binds none reads AMD's own 1×1 zero default for both. The shared
    targets make them in the first frame that binds them and keep them,
-   unbound, while TAA or FSR runs at that size (3 bytes a render pixel), so
+   unbound, while TAA or FSR runs at that size (2 bytes a render pixel), so
    content that marks them now and then makes no targets each time. A TAA
    view's first
    frame, planned (`Renderer::compile`) or not, makes TAA's resolve with
@@ -474,7 +469,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    level's. Drawn at the base level, both faces, cut-out texels included,
    culled to the view's clip volume and to the groups its mask enables,
    without the material's vertex function; a blended or transmissive mesh
-   draws no stand (its own masks or the bounds above suffice), nor a mesh whose material is
+   draws none (its draws marked it every frame), nor a mesh whose material is
    marked every frame. This covers identical-depth in-place shading edits
    (material-override hit flashes, equal-luminance hue swaps, patterned tint
    edits) and live arrivals without maintaining a second stood-state geometry
@@ -497,23 +492,24 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    HDR frame at the render size, before both of its readers.
 11. **Antialiasing**: TAA or FSR, from render size to scene size, reprojected
    by the surface's depth and motion. FSR reads the exposure.
-   Native TAA reconstructs linear HDR once in `sgl-post-fx` at render size.
-   Each valid sample track integrates one full period of jitter with equal
-   phase weights in bounded HDR. Show the running estimate during acquisition,
-   then refresh it from the next complete set. A repeated, identical period
-   must give the same displayed pixels. This is a property of a sample track,
-   independent of whether the camera moved.
-   Reproject by unjittered motion. Constrain resampled history to the current
-   neighbourhood and reject it on loss of visibility, a cut, or an explicit
-   change without usable motion. The masks from item 9 identify local changes.
-   Compare backdrop colour, intensity, source and procedural sky inputs
-   with the last finished frame.
-   An edit invalidates tracks that include background. Panorama rotation
-   has its own motion. Discontinuities that cannot be localized restart
-   accumulation.
-   History, sample placement and the limits of the estimator are specified in
-   [the temporal register](../sgl3d-history/taa.md). No additional pass,
-   supersampled frame or deferred readback is involved.
+   Native TAA (`Antialiasing::Taa`, `sgl-post-fx`) resolves at render size
+   in one pass on native and WebGPU ([D-223](../decisions.md)). One colour
+   attachment alternates between two `Rgba16Float` textures holding linear
+   HDR and signed confidence. Until its pipeline is ready, the stage returns
+   the composite. A 16-site Sobol net jitters the projection. The resolve
+   loads one history texel at integral displacement. Otherwise it
+   filters four HDR texels with normalized Karis weights. At every
+   displacement it sequentially clamps relative history component-wise in
+   linear HDR YCoCg (`1.5σ`) and then to the observed linear RGB bounds.
+   The current linear bounds constrain
+   history and output (A-22). Depth validation compares the selected
+   surface with individual previous depths. The masks from item 9 sign
+   confidence. Rejection of marked transport ramps from 0.01 to 0.10
+   px/frame and local departures clear immediately. Backdrop edits
+   refresh pure sky. Cuts, resizes and frame gaps restart history.
+   `rigid_object_motion` (`F-9`, `F-10`, `M-9`) caps confidence at 10
+   without resetting it. [The temporal register](../sgl3d-history/taa.md)
+   specifies sample placement, feedback, sources and limits.
 12. **HDR effect**: while `FrameInput::hdr_effect` names an effect the
    scene holds (`Scene::add_hdr_effect`), the game's function over the
    antialiased frame at the scene size, after TAA or FSR (SMAA, in post,
