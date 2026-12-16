@@ -303,17 +303,22 @@ displacement is zero; FSR3 uses it as U-45).
 - **Guard.** As U-1.
 - **Status.** Rule.
 
-#### U-39 History off screen
+#### U-39 History at the viewport edges
 
 - **Rule.** When a display pixel's reprojected UV lies outside [0, 1], FSR3 takes it as a new sample, reads its
   accumulation counter as 0 (two frames without history, U-46), and computes no shading change or luma instability
-  there.
+  there. Inside the viewport the interpolation kernel must reproduce every texel at
+  its centre. At the edges clamp the individual taps to the image extent.
 - **Raised by.** Camera motion at the frame's edges; U-8.
 - **Stays triggered while.** The camera travels forward: the frame's border every frame.
 - **Source.** AMD `fsr3/reproject.h` (`ComputeReprojectedUVs`), `fsr3/prepare_reactivity.h` (`UpdateAccumulation`);
-  faithful port (`sp-fidelity`).
+  `fsr3/reproject.h` (`HistorySample`) and `fsr3/sample.h` (`ClampCoord`).
 - **Guard.** `upscaled_panning`, `turning` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-- **Status.** Rule.
+  `fsr_history_preserves_pixel_centres_and_viewport_edges` exercises the published
+  history sampler directly on two ramps and their squares. Run it with `--ignored`.
+- **Status.** Open #1138. The sampler substitutes the second row or column for the first
+  and the penultimate for the last. It also takes the fraction before clamping the base
+  coordinate, shifting subpixel lookups near the top and left edges.
 
 #### U-40 Previous depth from current depth: nearer scenery marks a surface disoccluded
 

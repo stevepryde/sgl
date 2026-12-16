@@ -1047,3 +1047,112 @@ fn fsr_keeps_the_hue_of_hdr_filaments() {
         "first 8:4:1 failure {first_hue_error:?}, width errors {worst_width_error:?} px at ticks {worst_tick:?}"
     );
 }
+
+// Lanczos is cardinal. At every texel centre the centre tap is one
+// and all other taps are zero, including the four image boundaries.
+// Exercise the runtime shader directly so clipping, exposure, locks
+// and the next sample cannot hide a wrong history address.
+#[test]
+#[ignore = "open #1138: FSR3 reprojects the outer texels one pixel inward"]
+fn fsr_history_preserves_pixel_centres_and_viewport_edges() {
+    use sp_fidelity::{
+        blob_accessors::fsr3upscaler_shaderblobs::fsr3_upscaler_get_permutation_blob_by_index,
+        fsr3upscaler::FfxFsr3UpscalerPass, shaders::ffx_get_wgsl_source,
+    };
+    use sp_fidelity_wgpu::readback::Readback;
+    let Some((device, queue)) = test_support::fsr_device() else {
+        return;
+    };
+    let blob =
+        fsr3_upscaler_get_permutation_blob_by_index(FfxFsr3UpscalerPass::Accumulate as u32, 0)
+            .unwrap();
+    let mut source = ffx_get_wgsl_source(&blob).unwrap();
+    source.push_str(
+        r#"
+@group(0) @binding(31) var<storage, read_write> history_cells: array<vec4<f32>>;
+@compute @workgroup_size(8,8)
+fn probe_history(@builtin(global_invocation_id) id:vec3<u32>){
+    let size = textureDimensions(r_internal_upscaled_color);
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    let pixel = id.y * size.x + id.x;
+    history_cells[pixel] = HistorySample(uv,vec2<i32>(size));
+    // In the outer quarter pixel the two central taps on that axis
+    // both address the endpoint. Lanczos deringing holds that value.
+    let edge = vec2<f32>(id.xy == size - 1u) - vec2<f32>(id.xy == vec2<u32>(0u));
+    let shifted = uv + 0.25 * edge / vec2<f32>(size);
+    history_cells[pixel + size.x * size.y] = HistorySample(shifted,vec2<i32>(size));
+}
+"#,
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("probe_history"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    // Dyadic coordinates isolate address errors from UV roundoff.
+    let pixels: [[f32; 4]; 64] = std::array::from_fn(|i| {
+        // Separable ramps keep the orthogonal taps identical when
+        // deringing clamps a fractional sample at one boundary.
+        let x = (i % 8 + 1) as f32;
+        let y = (i / 8 + 1) as f32;
+        [x, y, x * x, y * y]
+    });
+    let history = test_support::hdr_texture(&device, &queue, [8, 8], &pixels);
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 2 * std::mem::size_of_val(&pixels) as u64,
+        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&history),
+            },
+            wgpu::BindGroupEntry {
+                binding: 31,
+                resource: out.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    let capture = Readback::buffer(&device, &mut encoder, &out);
+    queue.submit([encoder.finish()]);
+    let data = Readback::read_all(&device, vec![capture]);
+    let mut failures = Vec::new();
+    for (i, bytes) in data[0].chunks_exact(16).enumerate() {
+        let shifted = i >= 64;
+        let i = i % 64;
+        let actual: [f32; 4] = bytemuck::pod_read_unaligned(bytes);
+        // One binary16 history store must recover all four input values.
+        if !actual
+            .iter()
+            .zip(pixels[i])
+            .all(|(a, e)| (a - e).abs() < e / 4096.)
+        {
+            failures.push((i % 8, i / 8, shifted, actual, pixels[i]));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} wrong texels, first {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
