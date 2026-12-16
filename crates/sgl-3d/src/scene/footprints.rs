@@ -37,9 +37,11 @@ pub(crate) struct Stand {
 /// edit can change even a static mesh's bounds, group or opacity.
 #[derive(Clone, Copy, PartialEq)]
 struct Coverage {
+    mesh: usize,
     material: MaterialId,
     bounds: [Vec3; 2],
     group: u32,
+    plain_alpha: bool,
 }
 
 /// Reuse one allocation. The finished frame occupies the prefix, a changed
@@ -49,6 +51,10 @@ pub(super) struct CoverageHistory {
     meshes: Vec<Coverage>,
     finished: usize,
     pending: bool,
+    /// Discrete scene edits need bounds. A continuous deformation
+    /// refreshes bounds too but keeps its previous triangles.
+    edit_pending: bool,
+    pub(super) edited: bool,
     pub dirty: bool,
 }
 
@@ -59,12 +65,14 @@ impl CoverageHistory {
         let capacity = self.meshes.len().max(count) + count;
         self.meshes.reserve_exact(capacity - self.meshes.len());
         self.dirty = true;
+        self.edit_pending = true;
     }
 
     fn prepare(&mut self, meshes: impl Iterator<Item = Coverage>) {
         self.meshes.truncate(self.finished);
         self.meshes.extend(meshes);
         self.pending = true;
+        self.edited |= std::mem::take(&mut self.edit_pending);
         self.dirty = false;
     }
 
@@ -73,6 +81,7 @@ impl CoverageHistory {
             self.meshes.drain(..self.finished);
             self.finished = self.meshes.len();
             self.pending = false;
+            self.edited = false;
         }
     }
 
@@ -96,6 +105,7 @@ impl CoverageHistory {
                             bounds: m.bounds,
                             group: m.group,
                             pose,
+                            plain_alpha: m.plain_alpha,
                         })
                 })
             })
@@ -103,6 +113,15 @@ impl CoverageHistory {
 }
 
 impl Instance {
+    /// Only continuous motion uses the old mesh indices. A model or
+    /// material replacement leaves discrete marks instead.
+    pub fn previous_alpha(&self) -> impl Iterator<Item = (usize, [Vec3; 2])> {
+        self.coverage.meshes[..self.coverage.finished]
+            .iter()
+            .filter(|m| m.plain_alpha)
+            .map(|m| (m.mesh, m.bounds))
+    }
+
     pub(super) fn prepare_coverage(
         &mut self,
         model: &super::models::Model,
@@ -119,16 +138,19 @@ impl Instance {
             let material = materials
                 .get(mesh.material)
                 .expect("a mesh's material lives");
-            if self.draws_blended(&material.values) {
+            let plain_alpha = material.values.plain_alpha();
+            if self.draws_blended(&material.values) && !plain_alpha {
                 return None;
             }
             Some(Coverage {
+                mesh: index,
                 material: mesh.material,
                 bounds: super::static_edits::grown(
                     self.mesh_bounds(model, index)?,
                     material.displacement_bound(),
                 ),
                 group: material.values.visibility_group,
+                plain_alpha,
             })
         }));
         self.coverage = history;
@@ -136,24 +158,46 @@ impl Instance {
 }
 
 /// Bounds of a vacated mesh or an area whose shading has been replaced.
+#[derive(Clone, Copy)]
 pub(crate) struct Departure {
     pub bounds: [Vec3; 2],
     pub pose: Mat4,
     pub group: u32,
+    /// Only native TAA integrates this layer. FSR reads its alpha masks.
+    pub plain_alpha: bool,
 }
 
-/// The scene's pending footprints. Each entry carries whether a frame begun
-/// since it was made rendered it, which retires it when that frame is
-/// finished, as `Sprites::departed` does.
+/// The submitted prefix retires only when the frame finishes. Keep the
+/// TAA-only budget separate: an overflow there must not reset FSR.
 #[derive(Default)]
-pub(crate) struct Footprints {
-    /// Where changed live instances stand (at most one entry per live id).
-    pub stands: Vec<(Stand, bool)>,
-    pub departures: Vec<Departure>,
+pub(crate) struct Departures {
+    pub marks: Vec<Departure>,
     submitted: usize,
     /// The two windows can overlap when an edit follows frame submission.
     overflow: bool,
     submitted_overflow: bool,
+}
+
+impl Departures {
+    fn push(&mut self, mark: Departure) {
+        if self.marks.len() >= MAX_FOOTPRINT_DRAWS {
+            self.overflow = true;
+        } else if !self.overflow {
+            self.marks.push(mark);
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.overflow || self.submitted_overflow
+    }
+}
+
+/// Where changed instances stand and the bounds of vacated meshes.
+#[derive(Default)]
+pub(crate) struct Footprints {
+    pub stands: Vec<(Stand, bool)>,
+    pub departures: Departures,
+    pub alpha: Departures,
     /// The pending footprints' draws and triangles.
     draws: usize,
     triangles: u64,
@@ -162,11 +206,14 @@ pub(crate) struct Footprints {
 impl Footprints {
     /// Whether no footprint is pending: a frame then draws none.
     pub fn is_empty(&self) -> bool {
-        self.stands.is_empty() && self.departures.is_empty() && !self.overflowed()
+        self.stands.is_empty()
+            && self.departures.marks.is_empty()
+            && self.alpha.marks.is_empty()
+            && !self.overflowed(true)
     }
 
-    pub fn overflowed(&self) -> bool {
-        self.overflow || self.submitted_overflow
+    pub fn overflowed(&self, taa: bool) -> bool {
+        self.departures.overflowed() || (taa && self.alpha.overflowed())
     }
 
     /// Whether `draws` more footprint draws of `triangles` more triangles fit.
@@ -176,21 +223,21 @@ impl Footprints {
     }
 
     fn mark(&mut self, instance: &Instance, material: Option<MaterialId>) {
-        if !instance.state.visible || self.overflow {
+        if !instance.state.visible || self.departures.overflow {
             return;
         }
         for mark in instance.departures(material) {
             self.mark_bounds(mark);
-            if self.overflow {
+            if self.departures.overflow {
                 return;
             }
         }
     }
 
     pub(super) fn mark_bounds(&mut self, mark: Departure) {
-        if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
-            self.overflow = true;
-        } else if !self.overflow {
+        if mark.plain_alpha {
+            self.alpha.push(mark);
+        } else {
             self.departures.push(mark);
         }
     }
@@ -208,8 +255,10 @@ impl Footprints {
 
     /// Begins a frame: each pending footprint is the frame's.
     pub fn begin_frame(&mut self) {
-        self.submitted = self.departures.len();
-        self.submitted_overflow |= std::mem::take(&mut self.overflow);
+        for queue in [&mut self.departures, &mut self.alpha] {
+            queue.submitted = queue.marks.len();
+            queue.submitted_overflow |= std::mem::take(&mut queue.overflow);
+        }
         for (_, rendered) in &mut self.stands {
             *rendered = true;
         }
@@ -217,8 +266,10 @@ impl Footprints {
 
     /// Finishes the frame last begun: the footprints it rendered retire.
     pub fn finish_frame(&mut self) {
-        self.departures.drain(..std::mem::take(&mut self.submitted));
-        self.submitted_overflow = false;
+        for queue in [&mut self.departures, &mut self.alpha] {
+            queue.marks.drain(..std::mem::take(&mut queue.submitted));
+            queue.submitted_overflow = false;
+        }
         if self.stands.is_empty() {
             return;
         }
@@ -283,7 +334,7 @@ impl Scene {
             for &id in self.instances.of_model(model) {
                 let instance = self.instances.get(id).expect("a listed instance");
                 self.footprints.mark(instance, Some(material));
-                if self.footprints.overflow {
+                if self.footprints.departures.overflow {
                     return;
                 }
             }
@@ -343,6 +394,21 @@ impl Scene {
                 },
                 false,
             ));
+        }
+    }
+
+    /// Entering or leaving continuous alpha accumulation changes only
+    /// TAA's coverage tracking. Leave opaque siblings' history alone.
+    pub(super) fn refresh_alpha(&mut self, model: ModelId) {
+        let count = self.drawn_model(model).meshes.len();
+        for id in self.instances.showing(model) {
+            let instance = self
+                .instances
+                .slots
+                .get_mut(id)
+                .expect("a visible instance");
+            instance.coverage.changed(count);
+            self.instances.activate(id);
         }
     }
 

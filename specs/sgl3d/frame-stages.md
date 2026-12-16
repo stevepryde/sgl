@@ -411,8 +411,13 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    surfaces, receivers among them, mark reactivity by the share of the
    pixel's light they give themselves (AMD asks alpha-blended objects for
    their alpha whether or not they write motion vectors) and transparency
-   and composition by their coverage, as blended sprites mark both by
-   their alpha; a masked sprite batch whose look or sprites changed since
+   and composition by their coverage. Native TAA scales plain alpha
+   marks by the non-overlapping area of the moving pixel. The existing
+   temporal composition pass depth-tests both poses of displaced
+   triangles where motion can leave the mask's reach and marks bounds on edits (M-11,
+   M-23). The footprint compile job owns all three pipelines. FSR retains its per-draw
+   alpha masks. Blended sprites mark both by their alpha. A masked
+   sprite batch whose look or sprites changed since
    the last submitted frame marks transparency and composition 1 where it
    draws, and one whose sprites changed also over the quads of the last
    submitted frame's sprites that meet the view, cut-out texels included,
@@ -436,7 +441,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`stages::transparent::writers`, the register's F-15). An FSR frame
    that binds none reads AMD's own 1×1 zero default for both. The shared
    targets make them in the first frame that binds them and keep them,
-   unbound, while TAA or FSR runs at that size (2 bytes a render pixel), so
+   unbound, while TAA or FSR runs at that size (3 bytes a render pixel), so
    content that marks them now and then makes no targets each time. A TAA
    view's first
    frame, planned (`Renderer::compile`) or not, makes TAA's resolve with
@@ -469,7 +474,7 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    level's. Drawn at the base level, both faces, cut-out texels included,
    culled to the view's clip volume and to the groups its mask enables,
    without the material's vertex function; a blended or transmissive mesh
-   draws none (its draws marked it every frame), nor a mesh whose material is
+   draws no stand (its own masks or the bounds above suffice), nor a mesh whose material is
    marked every frame. This covers identical-depth in-place shading edits
    (material-override hit flashes, equal-luminance hue swaps, patterned tint
    edits) and live arrivals without maintaining a second stood-state geometry

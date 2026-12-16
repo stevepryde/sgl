@@ -334,7 +334,7 @@ pub(crate) struct InstanceDeformation {
     /// Each mesh's bounds in the model's space as deformed, and their union.
     pub mesh_bounds: Vec<[Vec3; 2]>,
     pub bounds: [Vec3; 2],
-    /// Changes whenever its deformation is set.
+    /// Changes whenever its joint matrices or morph weights change.
     pub revision: u64,
     /// The slot holding its positions as of the last submitted frame.
     written: Option<u32>,
@@ -402,7 +402,7 @@ impl InstanceDeformation {
         model: &ModelDeformation,
         joints: &[Mat4],
         weights: &[f32],
-    ) -> Result<(), SceneError> {
+    ) -> Result<bool, SceneError> {
         let joints = joints
             .get(..model.joints as usize)
             .ok_or(SceneError::DeformationMismatch)?;
@@ -411,6 +411,16 @@ impl InstanceDeformation {
             .ok_or(SceneError::DeformationMismatch)?;
         if !joints.iter().all(Mat4::is_finite) || !weights.iter().all(|w| w.is_finite()) {
             return Err(SceneError::DeformationMismatch);
+        }
+        // Compare the exact palette uploaded to the GPU. Replaying a
+        // held pose must not rotate position slots or spend a motion draw.
+        let palette = joints
+            .iter()
+            .flat_map(|j| j.to_cols_array())
+            .chain(weights.iter().copied())
+            .map(f32::to_bits);
+        if self.revision != 0 && self.words.iter().copied().eq(palette) {
+            return Ok(false);
         }
         self.words.clear();
         for joint in joints {
@@ -423,7 +433,7 @@ impl InstanceDeformation {
         self.bounds = self.mesh_bounds.iter().fold(EMPTY, |b, m| union(b, *m));
         self.revision = super::next_generation();
         self.changed = true;
-        Ok(())
+        Ok(true)
     }
 
     /// The first word of position slot `slot`, or of the normals for slot 2.
@@ -549,7 +559,9 @@ impl Scene {
             return Err(SceneError::DeformationMismatch);
         };
         let seen = instance.state.capture_visible;
-        deformation.set(queue, &self.rays, model, joints, morph_weights)?;
+        if !deformation.set(queue, &self.rays, model, joints, morph_weights)? {
+            return Ok(());
+        }
         // Its candidates take its deformed bounds.
         self.candidates.deformed(id.index(), deformation);
         instance.coverage.dirty = true;

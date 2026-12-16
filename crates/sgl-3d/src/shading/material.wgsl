@@ -97,6 +97,7 @@ const MATERIAL_KEEPS_SPECULAR:u32=1024u;
 // A transmissive material (SurfaceMaterial::transmission above 0), drawn
 // with the blended surfaces whatever its alpha mode, which rays pass through.
 const MATERIAL_TRANSMISSIVE:u32=2048u;
+const MATERIAL_PLAIN_ALPHA:u32=4096u;
 // Its maps in effect (shading::bind::group2::MaterialMap::bit): those it
 // was added with whose binding the device binds, a bump map only without a
 // normal map, and an occlusion map either in the red channel of its

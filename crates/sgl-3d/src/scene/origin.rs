@@ -44,7 +44,13 @@ impl Scene {
         self.instances
             .move_origin(to, &self.models, &mut self.ray_instances);
         self.ray_instances.rebuild_statics();
-        for mark in &mut self.footprints.departures {
+        for mark in self
+            .footprints
+            .departures
+            .marks
+            .iter_mut()
+            .chain(&mut self.footprints.alpha.marks)
+        {
             mark.pose = translated(mark.pose, to);
         }
         self.static_edits.move_origin(to);
@@ -74,7 +80,9 @@ impl Scene {
             && self
                 .footprints
                 .departures
+                .marks
                 .iter()
+                .chain(&self.footprints.alpha.marks)
                 .all(|mark| translated(mark.pose, to).is_finite())
             && self.static_edits.moves_finitely(to)
             && self.lights.moves_finitely(to)

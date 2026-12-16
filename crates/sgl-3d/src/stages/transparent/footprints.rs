@@ -1,7 +1,7 @@
 //! The transparent stage's instance footprints (the register's M-23): in
 //! the temporal composition pass, the view's footprint draws
 //! (`view::footprints`), marking transparency and composition 1 where
-//! changed live instances stand, whatever lies in front of them. Both
+//! changed live instances stand, and marking vacated pixels. All
 //! pipelines in a `Compiled` slot (AR-13), made in the first frame of a
 //! view whose antialiasing reads the masks, planned or not, so the first
 //! instance edit creates nothing.
@@ -29,6 +29,7 @@ pub(crate) struct Programs {
     /// camera's cull may draw a coarser level whose surface lies on either
     /// side of the base level's.
     stands: wgpu::RenderPipeline,
+    moving_alpha: wgpu::RenderPipeline,
     vacated: wgpu::RenderPipeline,
 }
 
@@ -79,17 +80,26 @@ impl Programs {
             cache: None,
         };
         let stands = creator.render_pipeline(&desc);
+        desc.depth_stencil.as_mut().unwrap().depth_compare =
+            Some(wgpu::CompareFunction::GreaterEqual);
+        desc.label = Some("displaced alpha surfaces");
+        desc.vertex.entry_point = Some("moving_alpha_vs");
+        desc.fragment.as_mut().unwrap().entry_point = Some("moving_alpha_fs");
+        let moving_alpha = creator.render_pipeline(&desc);
         let both = crate::view::targets::mask_targets();
         desc.label = Some("vacated instance bounds");
         desc.vertex.buffers = &[];
         desc.vertex.entry_point = Some("departed_vs");
         desc.fragment.as_mut().unwrap().entry_point = Some("departed_fs");
         desc.fragment.as_mut().unwrap().targets = &both;
-        desc.depth_stencil.as_mut().unwrap().depth_compare =
-            Some(wgpu::CompareFunction::GreaterEqual);
         stands
+            .zip(moving_alpha)
             .zip(creator.render_pipeline(&desc))
-            .map(|(stands, vacated)| Self { stands, vacated })
+            .map(|((stands, moving_alpha), vacated)| Self {
+                stands,
+                moving_alpha,
+                vacated,
+            })
     }
 }
 
@@ -131,15 +141,22 @@ impl Footprints {
             }
             pass.set_viewport(0., 0., size[0] as f32, size[1] as f32, 0., 1.);
         }
-        if list.stands.is_empty() {
+        if list.stands.is_empty() && list.moving_alpha.is_empty() {
             return;
         }
-        pass.set_pipeline(&programs.stands);
         pass.set_bind_group(0, camera_unlit, &[]);
         pass.set_bind_group(1, &scene.scene_group, &[]);
         pass.set_vertex_buffer(DRAW_INSTANCE_SLOT, views.instances.buffer().slice(..));
-        for draw in &list.stands {
-            pass.draw(0..draw.vertices, draw.instance..draw.instance + 1);
+        for (draws, pipeline) in [
+            (&list.stands, &programs.stands),
+            (&list.moving_alpha, &programs.moving_alpha),
+        ] {
+            if !draws.is_empty() {
+                pass.set_pipeline(pipeline);
+                for draw in draws {
+                    pass.draw(0..draw.vertices, draw.instance..draw.instance + 1);
+                }
+            }
         }
     }
 }

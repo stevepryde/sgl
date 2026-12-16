@@ -493,8 +493,23 @@ struct BlendedMasked {
  let blended=blended_color(i,front);
  let receives=(material.flags&MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS)!=0u;
  let owns_surface=receives && textureLoad(blended_surface_depth,vec2<i32>(i.clip.xy),0)==i.clip.z;
- let reactive=select(temporal_reactive(blended.own),vec4(0.),owns_surface);
- let composition=select(blended.coverage,0.,owns_surface);
+ // A jittered sample of the same layer still contributes to TAA.
+ // Only the displaced fraction of its coverage is new.
+ var change=select(1.,0.,owns_surface);
+ var composition=blended.coverage*change;
+ let layer=(view.flags&VIEW_TAA)!=0u && (material.flags&MATERIAL_PLAIN_ALPHA)!=0u;
+ if layer {
+  change=temporal_alpha_change(i.current_clip,i.previous_clip,view.viewport);
+  // One mask code is a single stratum of motion per 16-sample
+  // period. Apply the precision limit here, before unrelated draws
+  // contribute their own reactivity to the shared mask.
+  if change<=1./255. {change=0.;}
+  // The composite already includes the transmitted background. A
+  // disjoint layer has no sample of that composite at the old location.
+  composition=select(0.,change,blended.coverage>0.);
+ }
+ var reactive=temporal_reactive(blended.own*change);
+ reactive.g=select(0.,1.,layer && (blended.coverage>0. || blended.own>0.));
  return BlendedMasked(blended.color,reactive,composition);
 }
 // The temporal transparency and composition mask over an opaque or masked

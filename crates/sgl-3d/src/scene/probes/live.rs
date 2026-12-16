@@ -199,6 +199,7 @@ impl Scene {
             bounds: [probe.influence.min, probe.influence.max],
             pose: probe.world_to_local.inverse(),
             group: 0,
+            plain_alpha: false,
         });
         self.write_live_record(queue, index);
     }

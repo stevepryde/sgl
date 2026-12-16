@@ -644,6 +644,11 @@ every one as a job for the game's worker threads
   reprojects and bounds history against the new neighbourhood. Both
   paths preserve constant channels in linear HDR. Backdrop edits,
   including a moving sun in a procedural sky, refresh the affected sky.
+  TAA integrates ordinary alpha-blended detail such as strands of hair.
+  Motion reduces how much of the previous pixel can be reused. When a
+  layer moves away, TAA also marks the area it left. Transmission,
+  custom material shaders and moving normal layers keep per-frame masks.
+  FSR3 continues to use the alpha masks on every draw.
   TAA and FSR3 both measure motion between unjittered positions. A stationary
   surface writes zero motion even when its depth varies across the screen.
   For both TAA and FSR3, hiding or removing an instance marks its vacated

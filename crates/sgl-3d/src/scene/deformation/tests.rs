@@ -818,8 +818,8 @@ fn morphs_that_cancel_a_normal_keep_the_rest_normal() {
 // hold; or skipped before both position slots hold it, so a frame showing
 // the other slot draws zeros or another instance's freed words. The
 // oracles: the rigid quad's rest vertices (positions exact, normals within
-// the Vertex encoding's 0.01°) in each of four submitted frames, which
-// alternate the slots; the morphed quad at its weight's displacement; and
+// the Vertex encoding's 0.01°) in each submitted frame, including a repeated
+// pose between two edits; the morphed quad at its weight's displacement; and
 // the dispatches: both meshes until a submitted frame has written each
 // slot, then the morphed mesh alone.
 #[test]
@@ -854,8 +854,12 @@ fn a_deforming_models_rigid_mesh_is_written_once_into_each_slot() {
         .unwrap()
         .model;
     let instance = moving(&mut scene, &device, &queue, model);
-    for (frame, dispatches) in [2, 2, 1, 1].into_iter().enumerate() {
-        let weight = frame as f32 + 1.;
+    // A held pose must leave the previous slot in place. Otherwise
+    // every idle skinned layer consumes a motion footprint draw.
+    for (frame, (weight, dispatches)) in [(1., 2), (2., 2), (2., 0), (3., 1), (4., 1)]
+        .into_iter()
+        .enumerate()
+    {
         scene
             .set_instance_deformation(&queue, instance, &[], &[weight])
             .unwrap();

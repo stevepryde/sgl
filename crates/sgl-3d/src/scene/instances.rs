@@ -163,7 +163,7 @@ impl Instance {
     /// The pose motion is measured from: a moving instance's pose in the
     /// last submitted frame while that pose applies, else its current pose,
     /// which writes no motion.
-    fn previous_pose(&self) -> Mat4 {
+    pub fn previous_pose(&self) -> Mat4 {
         match (self.mobility, self.drawn) {
             (Mobility::Moving, Some((pose, model))) if model == self.state.model => pose,
             _ => self.state.pose,
@@ -316,6 +316,36 @@ fn kind(mobility: Mobility) -> usize {
 }
 
 impl Instances {
+    /// Active in the frame being rendered. The previous and current
+    /// coverage snapshots belong to this submission, including on retry.
+    fn rendered_instances(&self) -> impl Iterator<Item = (InstanceId, &Instance)> {
+        self.active[..self.active_rendered]
+            .iter()
+            .filter_map(|&id| Some((id, self.slots.get(id)?)))
+            .filter(|(_, i)| i.state.visible)
+    }
+
+    /// Only a discrete edit needs both bounds. Removal and hiding use
+    /// the scene's queued departures.
+    pub fn edited_alpha(&self) -> impl Iterator<Item = super::footprints::Departure> {
+        self.rendered_instances()
+            .filter(|(_, i)| i.coverage.edited)
+            .flat_map(|(_, i)| i.departures(None))
+            .filter(|mark| mark.plain_alpha)
+    }
+
+    /// Rigid or deformed vertices can leave pixels with no new fragment.
+    /// The previous mesh positions are still available in the scene source.
+    pub fn moving_surfaces(&self) -> impl Iterator<Item = (InstanceId, &Instance)> {
+        self.rendered_instances().filter(|(_, i)| {
+            !i.coverage.edited
+                && (i.previous_pose() != i.state.pose
+                    || i.deformation
+                        .as_ref()
+                        .is_some_and(|d| d.record[0] != d.record[1]))
+        })
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             slots: Slots::default(),

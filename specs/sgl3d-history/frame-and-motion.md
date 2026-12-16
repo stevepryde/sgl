@@ -439,7 +439,7 @@ for one frame (V-5).
 
 #### F-15 The temporal masks are bound only in frames a writer marks them
 
--  **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8,
+-  **Rule.** A view's frame binds the reactive and transparency-and-composition masks (RG8 and R8,
   render size) when TAA or FSR runs and a writer marks them in that frame for that view
   (`Effective::temporal_masks`, settled after prepare from the view's lists,
   `stages::transparent::writers` ): its blended list holds a surface (M-11); its camera list
@@ -455,7 +455,7 @@ for one frame (V-5).
   nothing drawn into them, and the frame makes no targets and runs no pass to clear them
   (#975). TAA applies marks to that frame's histories directly (T-3). FSR's frames after one read the zero default, as they read masks cleared before.
   The targets are made in the view's first frame that binds them and kept, unbound, while
-  TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6
+  TAA or FSR runs at that render size: 3 bytes a render pixel, 2.8 MB at 1280×720 and 24.9
   MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The
   masks keep no history: the first writer of each frame that binds them clears them. A TAA
   view's first frame, planned (`Renderer::compile`) or not, makes its resolve with the masks
@@ -657,10 +657,15 @@ M-17a–c).
 
 #### M-7 Deformation motion only from a visible last frame
 
+Resubmitting the same joint matrices and morph weights keeps the current
+deformation. It neither exchanges position slots nor consumes a draw for
+the movement of a translucent layer.
+
 -  **Rule.** A deforming instance's previous positions are the position slot it showed in
   the last finished frame only while it was `visible` then; in its first frame or after a
   hidden frame, previous positions equal current ones and deformation writes no motion that
-  frame. Deformation never raises the rigid-change signal or leaves footprints (M-23).
+  frame. Deformation never raises the rigid-change signal. A moving
+  plain alpha layer can leave TAA footprints (M-23).
 - **Raised by.** Spawns, showing a hidden deforming instance.
 - **Stays triggered while.** Nothing: it lasts one frame.
 -  **Source.** SGL3D's own (two position slots). Code: `scene/deformation.rs`
@@ -668,7 +673,8 @@ M-17a–c).
   `shading/vertex_pull.wgsl` (`scene_source_vertex`).
 -  **Guard.** `a_moving_joint_writes_its_screen_displacement_as_motion`
   (`scene/deformation/tests.rs`) covers motion being written; the first-frame zero is
-  unguarded.
+  unguarded. `a_deforming_models_rigid_mesh_is_written_once_into_each_slot`
+  also checks that a held pose dispatches no deformation.
 - **Status.** Rule.
 
 #### M-8 Vertex-function motion and the parameter block's first frame
@@ -846,16 +852,30 @@ M-17a–c).
   and transparency and composition = its coverage (its alpha when blended, the whole pixel
   when transmissive). A blended receiver that owns the surface at its pixel already wrote
   its own depth and unjittered motion in `receiver_fs` (M-12) and writes 0 to both masks
-  (U-12). Transparency and composition accumulate as m × (1 − mask) + mask; reactivity as
+  (U-12). Under native TAA scale a plain alpha layer's own radiance share
+  by the fraction of the pixel displaced by its motion. Where the layer
+  has coverage, use that fraction for composition. A disjoint layer
+  invalidates the old composite, even if it transmits some background.
+  For displacement (x, y) in unjittered render pixels the reusable
+  area of a unit square is max(0, 1 − |x|) × max(0, 1 − |y|).
+  The sample can change just because jitter revealed a different part
+  of the layer. Treat up to one unorm8 code of displacement as zero
+  before combining the masks. This is one sample stratum of movement
+  over the period to the precision of the mask.
+  The reactive mask's green channel records the presence of an integrated
+  layer. Native TAA retains that fact with the estimate so a moving opaque
+  surface cannot carry a stationary translucent foreground with it.
+  This exception excludes receivers, transmission, opaque fades, game
+  shaders, normal layers, render textures and planar reflections. Edits
+  and movement have separate coverage evidence (M-23). FSR continues
+  to take alpha on every draw. Transparency and composition accumulate as m × (1 − mask) + mask; reactivity as
   the same union in units of the cap, r + mask × (1 − r / 0.9), so a pixel's reactivity
   never exceeds 0.9 (U-10). The masks are cleared in each frame that binds them (F-15).
 -  **Raised by.** Every non-receiver blended or transmissive surface drawn, moving or not,
   the opaque meshes of an instance its material override fades among them
   (`Scene::set_instance_material_override`), and any receiver drawn behind a nearer
   receiver.
--  **Stays triggered while.** The surface is on screen: a still non-receiver window is
-  marked every frame, so TAA rectifies at its pixels in proportion to the marks and never
-  fully settles there; FSR treats it as AMD documents.
+-  **Stays triggered while.** The view draws the surface and no exemption above applies.
 -  **Source.** AMD FidelityFX SDK 1.1.4 FSR documentation (reactive mask: alpha for
   alpha-blended objects without their own motion, at most about 0.9) and sample
   (`translucencyps.hlsl`; the union, `fsrapirendermodule.cpp` ), Filament's blending;
@@ -1082,6 +1102,20 @@ M-17a–c).
   empty geometry also mark the vacated opaque and masked bounds (D-217).
   Changes to a material's base RGB, emission or unlit mode mark the same
   bounds for opaque and masked meshes that drew with that material (D-218).
+  For the plain alpha surfaces integrated by TAA (M-11), include the
+  previous and replacement bounds on discrete edits, appearance and
+  removal. For continuous movement or deformation, draw both poses of
+  each displaced triangle in the current unjittered camera. Cull against
+  both submitted and current bounds before charging the draw and both
+  triangles to the budget. Mark every overlapping pixel square at each
+  endpoint against the nearest triangle depth, even if this jitter site
+  missed the triangle. Do not mark the space swept between endpoints.
+  Mark displacements reaching one pixel on either axis. Below this distance the current
+  coverage and TAA's one-pixel mask dilation cover the move. A newly
+  uncovered pixel has no new fragment to invalidate its history, and
+  the opaque velocity behind the mesh describes a different object.
+  Reusing the same joints and weights changes no coverage. These extra
+  marks apply only to native TAA.
   These changes can occur without a depth or motion change. A repeated
   write of the same values marks nothing.
   Publishing a live reflection cube can also replace a receiver's light at
@@ -1095,8 +1129,10 @@ M-17a–c).
   begun after the change finishes. In temporal composition, mark the outward
   rounded stable projection at its nearest reversed depth where it passes
   the opaque depth test, with composition 1 and maximum reactive weight.
-  Keep up to 1024 such marks per frame window. On overflow one full-view
-  mark invalidates both masks, including for FSR which does not read M-9. Faded meshes
+  Keep up to 1024 such marks per frame window. Keep native-only marks
+  separate so they cannot exhaust FSR's budget. Each view draws at most
+  1024 projected marks. On overflow one full-view mark invalidates both
+  masks in the affected method, including for FSR which does not read M-9. Faded meshes
   mark themselves as blended surfaces (M-11). Every view whose antialiasing
   reads the masks (TAA or FSR) and whose frame continues its history lists the pending
   stands, which gives its frame the masks (F-15), and draws them in the transparent stage's
@@ -1108,7 +1144,7 @@ M-17a–c).
   base level of detail, which a drawn level differs from by at most half a pixel (M-13),
   both faces, cut-out texels included, culled to the view's clip volume and to the
   visibility groups its mask enables, without the material's vertex function. Blended and
-  transmissive meshes leave none (M-11), nor does a mesh whose material is marked in every
+  transmissive meshes leave no opaque stand (M-11), nor does a mesh whose material is marked in every
   frame it is drawn (M-16). An override edit marks its own instance alone (unlike M-16's
   material-wide mark). A change that would take the pending footprints past 1024 draws or
   2²¹ triangles, or of a live instance drawn with a shader that displaces its vertices and
@@ -1125,8 +1161,8 @@ M-17a–c).
 -  **Known limits.** Where an instance stands is marked whatever lies in front of it, so one
   that appears behind a surface marks that surface's pixels it projects to. A vacated
   mesh marks the whole projected rectangle, including holes and gaps, but
-  skips pixels in front of its nearest depth. A moving instance moved from its submitted pose leaves none: its motion vectors
-  and depth identify the surface (T-3). FSR3 reads the mask undilated (U-45).
+  skips pixels in front of its nearest depth. Moving opaque surfaces
+  reproject by motion and depth (T-3). FSR3 reads the mask undilated (U-45).
 -  **Source.** SGL3D's own (simplified to live `stands` only in [D-157](../decisions.md) after
   D-151's TAA reconstruction/YCoCg variance + hull clipping removed the need for the
   stood-state geometry pipeline and deferred ray-source frees). AMD FidelityFX SDK 1.1.4
@@ -1142,9 +1178,14 @@ M-17a–c).
   `departures_use_submitted_geometry_after_intervening_edits` ,
   `departure_overflow_marks_one_fsr_frame` ,
   `colour_changes_mark_only_the_affected_mesh` ,
+  `offscreen_alpha_motion_keeps_the_last_visible_footprint_local` ,
+  `changing_alpha_tracking_spares_opaque_siblings_in_fsr` ,
+  `plain_alpha_marks_displaced_area_and_retires_the_last_layer` ,
   `an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage` ,
   `footprints_follow_depth_cut_outs_and_deformation_where_instances_stand`
   (`stages/transparent/footprints_tests.rs`);
+  `taa_layered_alpha_settles_and_vacates_the_previous_silhouette`,
+  `taa_thin_alpha_does_not_follow_the_opaque_layer`,
   `taa_extinguished_strips` and `fsr_quality_extinguished_strips`
   (`scenario_temporal_accuracy.rs`),
   `an_override_edit_marks_where_its_instance_stands_and_updates_casters`

@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` and `sgl-post-fx` native TAA preserve thin lit detail through small lighting and visibility changes. Stationary alpha layers now accumulate, and moves and edits invalidate their old coverage. No SGL3D game-code changes are needed.
+- `sgl-post-fx` TAA with two responsive masks now reads [layer coverage](crates/sgl-post-fx/README.md#native-taa-inputs) from green on the first mask. Leave green zero if unused. Single-channel masks are unchanged.
+
 - `sgl-3d` native TAA now integrates a full jitter period and responds directly to backdrop edits. Publishing a live specular probe marks its influence bounds in the temporal masks. No game-code changes are needed.
 
 - `sgl-post-fx` replaces TAA feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and masks as [documented](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.

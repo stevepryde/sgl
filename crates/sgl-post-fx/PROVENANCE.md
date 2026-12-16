@@ -199,6 +199,21 @@ sampler on WebGPU. Only colour history uses linear filtering for fractional
 reprojection. See [T-1 through T-3](../../specs/sgl3d-history/taa.md) for
 the validity rules and independent geometry and lighting tests.
 
+In #1140 a small lighting change on a narrow stroke exposed the current
+point sample. Comparing a new extremum with the integrated mean had
+confused contrast within the pixel with a change in illumination.
+Compare against both endpoints of the preceding period and require
+spatial support for a large excursion. A disjoint centre sample within
+overlapping depth intervals can be a change in visibility. During the
+handoff from fractional motion, keep the same colour support on both
+sides of the pixel and bound only the inherited estimate. SGL3D supplies
+the displaced area of ordinary alpha layers. With two masks the first
+mask's green channel identifies foreground that must not follow an opaque
+background. SGL3D marks the pixel squares intersecting each displaced
+triangle using its bounding box and expanded edge equations, following
+the geometric construction in [GPU Gems 2, chapter 42](https://developer.nvidia.com/gpugems/gpugems2/part-v-image-oriented-computing/chapter-42-conservative-rasterization).
+The implementations are SGL's own.
+
 The release `streaming` example with `walk --frames 192 --hardware-ray-tracing`
 on Apple M5 Metal at 1920×1080 measured 192 frames after 35 streaming
 frames on each build. GPU medians and 95th percentiles in milliseconds
@@ -208,6 +223,8 @@ for this route were
 | --- | ---: | ---: | ---: | ---: |
 | Previous SGL, `cc7e784e` | 1.117 | 1.216 | 5.284 | 7.074 |
 | Native TAA, #1139 | 0.869 | 0.982 | 5.115 | 6.846 |
+| #1139 repeated beside #1140 | 0.867 | 0.921 | 5.001 | 6.754 |
+| Coverage and lighting, #1140 | 0.869 | 0.932 | 4.975 | 6.760 |
 
 ## Retired motion-adaptive TAA
 

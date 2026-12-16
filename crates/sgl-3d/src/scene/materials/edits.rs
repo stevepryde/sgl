@@ -119,6 +119,7 @@ impl Scene {
         if old.base[..3] != values.base[..3]
             || old.emission != values.emission
             || old.unlit != values.unlit
+            || (old.plain_alpha() && old != values)
         {
             self.footprint_colour(id, &users);
         }
@@ -126,6 +127,10 @@ impl Scene {
         if geometry_changed {
             for &model in &users {
                 self.footprint_model_stands(model);
+            }
+        } else if old.plain_alpha() != values.plain_alpha() {
+            for &model in &users {
+                self.refresh_alpha(model);
             }
         }
         Ok(())

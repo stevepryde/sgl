@@ -14,10 +14,10 @@ pub(crate) struct Sizes {
     pub output: [u32; 2],
 }
 
-/// The format of the temporal masks, the reactive and
-/// transparency-and-composition masks, as AMD's FSR sample allocates them
-/// (`samples/fsrapi/config/fsrapiconfig.json`).
-pub(crate) const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Both masks keep AMD's unorm8 red channel. Green on the first target
+/// tells TAA where a layer does not follow the opaque motion (M-11).
+const MASK_FORMATS: [wgpu::TextureFormat; 2] =
+    [wgpu::TextureFormat::Rg8Unorm, wgpu::TextureFormat::R8Unorm];
 
 /// The reactive and transparency-and-composition mask targets a transparent
 /// draw adds after its colour, as AMD's FSR sample adds them to its
@@ -50,11 +50,14 @@ pub(crate) fn mask_targets() -> [Option<wgpu::ColorTargetState>; 2] {
         },
         alpha,
     };
-    [reactive, composition].map(|blend| {
+    std::array::from_fn(|i| {
         Some(wgpu::ColorTargetState {
-            format: MASK_FORMAT,
-            blend: Some(blend),
-            write_mask: wgpu::ColorWrites::RED,
+            format: MASK_FORMATS[i],
+            blend: Some([reactive, composition][i]),
+            write_mask: [
+                wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+                wgpu::ColorWrites::RED,
+            ][i],
         })
     })
 }
@@ -66,11 +69,11 @@ pub(crate) fn mask_targets() -> [Option<wgpu::ColorTargetState>; 2] {
 /// `LICENSE-amd-fidelityfx.txt`): the reactive mask kept as it is, the
 /// transparency and composition mask written in red, unblended.
 pub(crate) fn composition_targets() -> [Option<wgpu::ColorTargetState>; 2] {
-    [wgpu::ColorWrites::empty(), wgpu::ColorWrites::RED].map(|write_mask| {
+    std::array::from_fn(|i| {
         Some(wgpu::ColorTargetState {
-            format: MASK_FORMAT,
+            format: MASK_FORMATS[i],
             blend: None,
-            write_mask,
+            write_mask: [wgpu::ColorWrites::empty(), wgpu::ColorWrites::RED][i],
         })
     })
 }
@@ -127,7 +130,7 @@ pub(crate) struct SharedTargets {
     pub motion: wgpu::TextureView,
     /// The beauty reflections complete.
     pub composite: wgpu::TextureView,
-    /// R8: the temporal masks, AMD's reactive mask and its transparency and
+    /// The temporal masks, AMD's reactive mask and its transparency and
     /// composition mask, made in the first frame that binds them and kept
     /// while the view's antialiasing reads masks (`set_temporal_masks`).
     temporal_masks: Option<[wgpu::TextureView; 2]>,
@@ -320,13 +323,20 @@ impl SharedTargets {
     /// (`Effective::temporal_masks`), making them if absent. Unbound, they
     /// are kept while `keep` (TAA or FSR runs), so content that marks them
     /// now and then makes no targets each time, and released otherwise: two
-    /// bytes a render pixel (the register's F-15).
+    /// targets taking three bytes a render pixel (the register's F-15).
     pub fn set_temporal_masks(&mut self, device: &wgpu::Device, bind: bool, keep: bool) {
         if bind {
             self.temporal_masks.get_or_insert_with(|| {
                 let size = self.depth.texture().size();
-                ["reactive mask", "transparency and composition mask"]
-                    .map(|label| target(device, label, [size.width, size.height], MASK_FORMAT))
+                let labels = ["reactive mask", "transparency and composition mask"];
+                std::array::from_fn(|i| {
+                    target(
+                        device,
+                        labels[i],
+                        [size.width, size.height],
+                        MASK_FORMATS[i],
+                    )
+                })
             });
         } else if !keep {
             self.temporal_masks = None;
@@ -520,7 +530,7 @@ mod tests {
     // again for each frame that binds them after one that did not (two
     // targets created and dropped per spawn), still bound in a frame that
     // binds none, or held once neither TAA nor FSR reads them. The oracle
-    // is the register's F-15: made at the first bind, R8 at the render
+    // is the register's F-15: made at the first bind at the render
     // size, kept unbound while kept, released otherwise.
     #[test]
     fn temporal_masks_are_kept_once_made_and_bound_per_frame() {
@@ -537,7 +547,6 @@ mod tests {
             targets.set_temporal_masks(&device, true, true);
             let made = targets.temporal_masks().unwrap().clone();
             for mask in &made {
-                assert_eq!(mask.texture().format(), wgpu::TextureFormat::R8Unorm);
                 assert_eq!([mask.texture().width(), mask.texture().height()], size);
             }
             targets.set_temporal_masks(&device, false, true);

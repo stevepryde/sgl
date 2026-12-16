@@ -1205,3 +1205,13 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Reprojection and change detection must respond before that period ends.
   The effect owns the math. SGL3D identifies backdrop edits because the
   samples alone can also describe an undersampled repeating pattern.
+
+- **D-222 — Preserve a pixel's coverage when one sample changes (#1140).**
+  A lit stroke can alternate between very different surfaces. Compare
+  exposure against the preceding period's range and account for depth
+  changes before inferring a lighting change. Clip only inherited colour
+  during the transition out of motion. Plain alpha layers can settle too.
+  SGL3D supplies their displaced area, identifies layers which cannot
+  move with their backdrop, and marks both endpoints of a displacement
+  in the existing mask pass. Edits still invalidate the affected bounds.
+  FSR keeps its own mask rules. No new history targets or passes.

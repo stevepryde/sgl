@@ -203,7 +203,7 @@ fn blended_surfaces_write_fsrs_masks() {
         .temporal_masks()
         .unwrap()
         .each_ref()
-        .map(|mask| test_support::read(&device, &queue, mask.texture(), 1));
+        .map(|mask| test_support::mask_red(&device, &queue, mask.texture()));
     // Behind the squares' centres and between them, on the middle row. At
     // 3 m with cot(0.5) = 1.83, x = -0.7 and +0.7 m project to NDC -0.43 and
     // +0.43, texels 9.2 and 22.8 of 32; the squares' inner edges (x = -0.2

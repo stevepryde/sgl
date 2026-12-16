@@ -1224,3 +1224,357 @@ fn taa_ribs_convergence() {
 fn fsr_quality_ribs_convergence() {
     ribs(Antialiasing::Fsr3, true);
 }
+
+// Static lacquered panel with bright markings. The projection is fixed,
+// but the metal and clear lettering are lit at the actual sample sites.
+// Settling a flat unlit stripe does not exercise these changes of radiance.
+#[test]
+fn taa_lit_strokes_keep_coverage_when_the_light_varies_slightly() {
+    let aa = Antialiasing::Taa;
+    let Some(gpu) = device(aa) else { return };
+    let lens = View {
+        size: [64, 32],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, aa, 0.);
+    let wall = DEPTH + 0.012;
+    let (_, panel) = rig.add_editable(
+        &Shape::card(Vec2::splat(16.), 0., 0.),
+        Pose::at(-Vec3::Z * wall),
+        0,
+    );
+    // Letter stems, crossbars, trim and a fine rail in front of the panel.
+    let bars = [
+        [1., 63., 3.25, 3.75],
+        [1., 63., 27.5, 29.],
+        [5.25, 6.5, 9., 22.],
+        [12.75, 14., 9., 22.],
+        [6.5, 12.75, 15.25, 16.],
+        [20.5, 21.25, 9., 22.],
+        [21.25, 29., 9., 10.25],
+        [21.25, 27., 15., 15.5],
+        [21.25, 29., 21.25, 22.],
+        [38.25, 38.75, 8., 23.],
+        [41., 56., 12.75, 13.],
+        [41., 56., 16., 16.125],
+        [41., 56., 19.125, 19.875],
+    ];
+    let px = lens.pixel_metres(DEPTH);
+    let strokes = Shape {
+        quads: bars
+            .iter()
+            .map(|&[l, r, t, b]| {
+                let mut q = Shape::card(Vec2::new(r - l, b - t) * px, 0., 1.).quads[0];
+                let shift = Vec3::new((l + r) / 2. - 32., 16. - (t + b) / 2., 0.) * px;
+                for p in &mut q.corners {
+                    *p += shift;
+                }
+                q
+            })
+            .collect(),
+        blend: None,
+    };
+    let (_, ink) = rig.add_editable(&strokes, Pose::at(-Vec3::Z * DEPTH), 0);
+    for (ids, base, emission) in [
+        (panel, [0.005, 0.047, 0.175, 1.], [0.001, 0.012, 0.044]),
+        (ink, [0.7, 0.92, 1., 1.], [0.32, 0.42, 0.45]),
+    ] {
+        for id in ids {
+            let mut mat = rig.scene.material(id).unwrap();
+            mat.base = base;
+            mat.emission = emission;
+            mat.unlit = false;
+            mat.roughness = 0.44;
+            mat.metallic = 0.35;
+            rig.scene.set_material(&gpu.queue, id, mat).unwrap();
+        }
+    }
+    let mut integral = vec![[0_f64; 4]; 64 * 32];
+    let mut display = DisplaySteps::default();
+    let mut full_light = None;
+    for tick in 0..=96 {
+        // Direct lighting is linear in power. Hold it for three
+        // periods, then change by two binary16 relative steps on
+        // a cadence coprime with the 16 sampling sites.
+        let dim = tick > 48 && tick % 3 == 0;
+        rig.views[0].input.directional_lights[0] = Some(sgl_3d::DirectionalLight {
+            direction: Vec3::new(-0.4, 0.3, -1.),
+            illuminance: if dim { 1. - 1. / 512. } else { 1. },
+            ..Default::default()
+        });
+        rig.render(tick);
+        if tick == 0 {
+            continue;
+        }
+        let jitter = screen_jitter(aa, tick);
+        let depth = rig.read(DiagnosticTarget::Depth);
+        let motion = rig.read(DiagnosticTarget::Motion);
+        let input = rig.read(DiagnosticTarget::Composite);
+        let output = rig.read(DiagnosticTarget::Antialiased);
+        for (i, c) in input.texels.iter().enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - jitter;
+            let hit = bars
+                .iter()
+                .any(|&[l, r, t, b]| (l..r).contains(&p.x) && (t..b).contains(&p.y));
+            let z = lens.near / if hit { DEPTH } else { wall };
+            let actual = depth.texels[i][0];
+            assert!(
+                (actual - z).abs() <= 4. * f32::EPSILON * z,
+                "tick {tick} ({x},{y}) {p:?}: depth {actual} expected {z}"
+            );
+            assert_eq!(
+                motion.texels[i],
+                [0., 0., 0., 1.],
+                "tick {tick} ({x},{y}) motion"
+            );
+            // The paint alone emits 0.45 blue, brighter than the lit panel.
+            assert_eq!(
+                c[2] >= 0.45 * (1. - HALF_STEP),
+                hit,
+                "tick {tick} ({x},{y}) raw {c:?}, stroke {hit}"
+            );
+
+            // Integrate the pre-AA PBR samples in f64. The reference has
+            // no filtering, history validation or intermediate stores.
+            let sum = &mut integral[i];
+            if tick <= 16 {
+                let divisor = 1. + f64::from(c[0].max(c[1]).max(c[2]));
+                for channel in 0..3 {
+                    sum[channel] += f64::from(c[channel]) / divisor;
+                }
+                sum[3] += 1. / divisor;
+            }
+            // Half stores of the colour and mass, plus the largest
+            // relative change of numerator and denominator under dimming.
+            let tolerance =
+                f64::from(tick.min(16)) / 1024. + if tick > 48 { 2. / 512. } else { 0. };
+            for (channel, &energy) in sum[..3].iter().enumerate() {
+                let observed = f64::from(output.texels[i][channel]);
+                let expected = energy / sum[3];
+                assert!(
+                    (observed - expected).abs() <= expected * tolerance,
+                    "tick {tick} ({x},{y}) channel {channel}: expected {expected}, resolved {observed}, input {c:?}"
+                );
+            }
+        }
+        // Compare the same jitter site. A disconnected light must not
+        // reduce this to another unchanged-input test.
+        if tick == 48 {
+            full_light = Some(input);
+        } else if tick == 96 {
+            assert!(
+                input
+                    .texels
+                    .iter()
+                    .zip(&full_light.as_ref().unwrap().texels)
+                    .any(|(a, b)| a[2] < b[2]),
+                "the power change didn't reach the colour passed to TAA"
+            );
+        }
+        if tick >= 16 {
+            let step = display.record(rig.display_rgba8());
+            assert!(
+                step <= u8::from(tick > 48),
+                "tick {tick}: largest display step {step}/255"
+            );
+        }
+    }
+}
+
+// Unit interval of grey source-over colour with boundaries on quarter
+// pixels. While acquiring, integrate the known sites since the last edit.
+// At one period, four equal strips integrate the geometry exactly,
+// independently of the jitter sequence and the GPU history.
+fn alpha_integral(left: f32, value: impl Fn(f32) -> f64, reset: u32, age: u32) -> f64 {
+    let sample = |frame| value(left + 0.5 - screen_jitter(Antialiasing::Taa, frame).x);
+    let bounded = |v: f64| v / (1. + v);
+    let m = match age {
+        0 => return sample(reset),
+        1..=15 => (1..=age).map(|n| bounded(sample(reset + n))).sum::<f64>() / f64::from(age),
+        _ => {
+            (0..4)
+                .map(|n| bounded(value(left + (n as f32 + 0.5) / 4.)))
+                .sum::<f64>()
+                / 4.
+        }
+    };
+    m / (1. - m)
+}
+
+// Layered hair and eyelashes are often alpha blended, including texels
+// of alpha one. These layers write no depth or velocity. The opaque
+// strips and the moving translucent card interior don't test their edges.
+#[test]
+fn taa_layered_alpha_settles_and_vacates_the_previous_silhouette() {
+    let aa = Antialiasing::Taa;
+    let Some(gpu) = device(aa) else { return };
+    let lens = View {
+        size: [40, 16],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, aa, 0.5);
+    let layer = |left: f32, right: f32, z: f32, light: f32, alpha: f32| {
+        let px = lens.pixel_metres(z);
+        let card = Shape::card(Vec2::new(right - left, 32.) * px, 0., light).blended(alpha);
+        let pose = Pose::at(Vec3::new(((left + right) / 2. - 20.) * px, 0., -z));
+        (card, pose)
+    };
+    let (strand, rest) = layer(6.5, 10.5, 4., 0., 0.75);
+    let (hair, materials) = rig.add_editable(&strand, rest, 0);
+    let (lash, pose) = layer(9.75, 12.75, 3., 0.0625, 1.);
+    let shift = |z| Vec3::X * (16. * lens.pixel_metres(z));
+    let eyelash = rig.add_morphing(&lash, pose, shift(3.));
+    let mut display = DisplaySteps::default();
+    for tick in 0..=100 {
+        match tick {
+            49 => rig.place(hair, Pose::at(rest.position + shift(4.))),
+            67 => {
+                let mut material = rig.scene.material(materials[0]).unwrap();
+                material.base[3] = 0.25;
+                rig.scene
+                    .set_material(&gpu.queue, materials[0], material)
+                    .unwrap();
+            }
+            85 => {
+                rig.set_visible(hair, false);
+                rig.remove(eyelash);
+            }
+            _ => {}
+        }
+        if tick < 85 {
+            // First replay the same pose. Then move by 1/256 px,
+            // one R8 mask code but clear of every raster site.
+            // Neither can erase the integral over the whole mesh.
+            let pose = match tick {
+                33..=48 if tick % 2 == 1 => 1. / 4096.,
+                49.. => 1.,
+                _ => 0.,
+            };
+            rig.scene
+                .set_instance_deformation(&gpu.queue, eyelash, &[], &[pose])
+                .unwrap();
+        }
+        rig.render(tick);
+        if tick == 0 {
+            continue;
+        }
+        let input = rig.read(DiagnosticTarget::Composite);
+        let resolved = rig.read(DiagnosticTarget::Antialiased);
+        let dx = screen_jitter(aa, tick).x;
+        for column in 0..40 {
+            let left = column as f32 - if tick < 49 { 0. } else { 16. };
+            let p = left + 0.5 - dx;
+            // Source-over on a constant backdrop, with the nearer lash
+            // fully covering whatever lies underneath.
+            let value = |x: f32| -> f64 {
+                if tick >= 85 {
+                    0.5
+                } else if (9.75..12.75).contains(&x) {
+                    0.0625
+                } else if (6.5..10.5).contains(&x) {
+                    if tick < 67 { 0.125 } else { 0.375 }
+                } else {
+                    0.5
+                }
+            };
+            let sample = value(p);
+            // The whole strand moves at 49. Its opacity changes at 67
+            // without touching the far edge of the separate lash.
+            let reset = match tick {
+                85.. => 85,
+                67.. if left < 11. => 67,
+                49.. => 49,
+                _ => 0,
+            };
+            let age = tick - reset;
+            let expected = alpha_integral(left, value, reset, age);
+            for i in (column..input.texels.len()).step_by(40) {
+                for channel in 0..3 {
+                    let raw = f64::from(input.texels[i][channel]);
+                    assert_eq!(
+                        raw, sample,
+                        "tick {tick}, pixel {i}, channel {channel}, raw"
+                    );
+                    let c = f64::from(resolved.texels[i][channel]);
+                    let tolerance = expected * f64::from(age.min(16)) / 1024.;
+                    assert!(
+                        (c - expected).abs() <= tolerance,
+                        "tick {tick}, pixel {i}, channel {channel}: resolved {c}, expected {expected} ±{tolerance}, raw {raw}"
+                    );
+                }
+            }
+        }
+        if (16..=48).contains(&tick) {
+            display.record(rig.display_rgba8());
+        }
+    }
+    let changes = display.measure(16);
+    assert_eq!(changes.step, 0, "static layers {changes:?}");
+}
+
+// A quarter-pixel strand covers exactly four sites, none of them on
+// frame 65. Its history cannot travel with the wall. If the strand
+// itself moves, no fragment on that frame describes the departure.
+#[test]
+fn taa_thin_alpha_does_not_follow_the_opaque_layer() {
+    let aa = Antialiasing::Taa;
+    let Some(gpu) = device(aa) else { return };
+    let lens = View {
+        size: [64, 12],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, aa, 0.);
+    let (wall, _) = rig.add_editable(
+        &Shape::card(Vec2::splat(256.), 0., 0.5),
+        Pose::at(-Vec3::Z * 5.),
+        0,
+    );
+    let px = lens.pixel_metres(4.);
+    let strand = Shape::card(Vec2::new(0.25, 18.) * px, 0., 0.).blended(0.75);
+    let at = |x: f32| Pose::at(Vec3::new((x - 32.) * px, 0., -4.));
+    let (layer, _) = rig.add_editable(&strand, at(6.125), 0);
+    for t in 0..=100 {
+        match t {
+            33 => rig.place(
+                wall,
+                Pose::at(Vec3::new(4. * lens.pixel_metres(5.), 0., -5.)),
+            ),
+            65 => rig.place(layer, at(22.125)),
+            _ => {}
+        }
+        rig.render(t);
+
+        let raw = rig.read(DiagnosticTarget::Composite);
+        let output = rig.read(DiagnosticTarget::Antialiased);
+        let motion = rig.read(DiagnosticTarget::Motion);
+        let column = if t < 65 { 6 } else { 22 };
+        let reset = match t {
+            65.. => 65,
+            33.. => 33,
+            _ => 0,
+        };
+        let colour = |x: f32| if x < 0.25 { 0.125 } else { 0.5 };
+        let point = colour(0.5 - screen_jitter(aa, t).x) as f32;
+        let strand = alpha_integral(0., colour, reset, t - reset);
+        for (i, c) in output.texels.iter().enumerate() {
+            let x = i % 64;
+            let covered = x == column;
+            let sample = if covered { point } else { 0.5 };
+            assert_eq!(&raw.texels[i][..3], &[sample; 3], "tick {t}, pixel {i}");
+            let expected = if t == 33 { 1. / 16. } else { 0. };
+            assert!(
+                (motion.texels[i][0] - expected).abs() <= expected * HALF_STEP,
+                "tick {t}, wall motion at {i}"
+            );
+            // Bounded area 3/4 * 1/3 + 1/4 * 1/9 = 5/18.
+            let value = if covered { strand as f32 } else { 0.5 };
+            for &channel in &c[..3] {
+                assert!(
+                    (channel - value).abs() <= value * (t - reset).min(16) as f32 * HALF_STEP,
+                    "tick {t}, pixel {i}, expected {value} got {channel}"
+                );
+            }
+        }
+    }
+}

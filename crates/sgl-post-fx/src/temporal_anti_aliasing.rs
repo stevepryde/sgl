@@ -30,7 +30,9 @@ pub struct RenderAttributes<'a, 'p> {
     /// channel format supplies only XY.
     pub motion_vectors_srv: &'a wgpu::TextureView,
     /// Up to two masks of fractional coverage with independent shading
-    /// or motion, in the first channel.
+    /// or motion in red. With two masks, optional green on the first
+    /// marks a layer with no motion of its own. Use a single-channel
+    /// format or clear green when no such layer is present.
     pub responsive_masks: &'a [&'a wgpu::TextureView],
     pub taa_attribs: &'a TemporalAntiAliasingAttribs,
     pub accumulation_buffer_idx: u32,
