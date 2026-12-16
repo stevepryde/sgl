@@ -726,14 +726,11 @@ fn grille(method: Antialiasing, cycles: u32) {
         );
         let scale = 24. / source.size[0] as f32;
         let n = frame % cycle + 1;
-        // Radical inverse of the three trits of the phase, with the
-        // sign chosen for the two projection conventions (Y down).
-        let jy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
-        let jx = n.reverse_bits() as f32 / 4294967296. - 0.5;
-        let (jx, jy) = match method {
-            Antialiasing::Taa if frame == 0 => (0., 0.),
-            Antialiasing::Taa => (jx, -jy),
-            _ => (jx, jy),
+        let jy = vertical_jitter(method, frame);
+        let jx = if method == Antialiasing::Taa && frame == 0 {
+            0.
+        } else {
+            n.reverse_bits() as f32 / 4294967296. - 0.5
         };
         for (i, c) in source.texels.iter().enumerate() {
             let x = i as u32 % source.size[0];
@@ -858,4 +855,226 @@ fn taa_constant_hdr_channel_at_depth_edges() {
             assert_eq!(c[0], RED, "tick {frame}, ({},{}) red", i % 192, i / 192);
         }
     }
+}
+
+fn vertical_jitter(method: Antialiasing, frame: u32) -> f32 {
+    // Radical inverse of the three trits of the phase. Screen Y points down.
+    let n = frame % method_cycle(method) + 1;
+    let jy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
+    match method {
+        Antialiasing::Taa if frame == 0 => 0.,
+        Antialiasing::Taa => -jy,
+        _ => jy,
+    }
+}
+
+// A complete 3×3 neighbourhood can sample three different ribs at
+// once, then miss every rib. The single wire and slat cannot do this.
+// Work in display pixels. At Quality the pitches are 1.11 and 1.18
+// render pixels, and the width is 0.46875 render pixels.
+fn ribs(method: Antialiasing, strict: bool) {
+    let Some(gpu) = device(method) else { return };
+    let lens = View {
+        size: [24, 18],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, method, DARK);
+    rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+    let px = lens.pixel_metres(DEPTH);
+    let tops = [6.203125, 7.875, 9.6484375];
+    let width = 45. / 64.;
+    let bright = 0.375;
+    let dark = 1. / 4096.;
+    let wall = DEPTH + DEPTH / 1024.;
+    rig.add_static(
+        &Shape::card(Vec2::splat(32.) * px, 0., dark),
+        Pose::at(Vec3::NEG_Z * wall),
+        0,
+    );
+    let mut shape = Shape {
+        quads: vec![],
+        blend: None,
+    };
+    for top in tops {
+        let mut quad = Shape::card(Vec2::new(32., width) * px, 0., bright).quads[0];
+        for p in &mut quad.corners {
+            p.y += (9. - top - width * 0.5) * px;
+        }
+        shape.quads.push(quad);
+    }
+    let id = rig.add_static(&shape, Pose::at(Vec3::NEG_Z * DEPTH), 0);
+    // Analytic fraction of each display pixel covered by the union.
+    let area: [f32; 18] = std::array::from_fn(|y| {
+        let y = y as f32;
+        tops.iter()
+            .map(|&a| ((a + width).min(y + 1.) - a.max(y)).max(0.))
+            .sum()
+    });
+    let mut dump = Dump::new(&format!("temporal_accuracy_{method:?}_ribs"));
+    dump.floats("coverage", &area);
+    let mut result = Accuracy::default();
+    let mut previous: Option<Image> = None;
+    let cycle = method_cycle(method);
+    let off = 8 * cycle;
+    let mut peak_error = 0f32;
+    let mut worst = [0; 4];
+    let scale = if method == Antialiasing::Taa { 1. } else { 1.5 };
+    let mut sampled_width = 0.;
+    let mut resolved_width = 0.;
+    let contrast = sdr(bright) - sdr(dark);
+    for frame in 0..off + 6 {
+        if frame == off {
+            rig.set_visible(id, false);
+        }
+        rig.render(frame);
+        let view = &rig.views[0];
+        assert_eq!(view.view.antialiasing_in_effect(&view.settings), method);
+        let source = rig.read(DiagnosticTarget::Composite);
+        let depth = rig.read(DiagnosticTarget::Depth);
+        let image = rig.read(DiagnosticTarget::Antialiased);
+        assert_eq!(
+            source.size,
+            if method == Antialiasing::Taa {
+                lens.size
+            } else {
+                [16, 12]
+            }
+        );
+        assert_eq!(depth.size, source.size);
+        assert_eq!(image.size, lens.size);
+        let label = format!("{frame:03}");
+        for (name, data) in [
+            ("composite", &source),
+            ("depth", &depth),
+            ("resolved", &image),
+        ] {
+            dump.floats(
+                &format!("{label}-{name}"),
+                bytemuck::cast_slice(&data.texels),
+            );
+        }
+        let jy = vertical_jitter(method, frame);
+        for (i, c) in source.texels.iter().enumerate() {
+            let x = i as u32 % source.size[0];
+            let y = i as u32 / source.size[0];
+            let v = (y as f32 + 0.5 - jy) * scale;
+            let hit = frame < off && tops.iter().any(|&a| (a..a + width).contains(&v));
+            if x == 0 && hit && frame >= off - cycle {
+                sampled_width += scale;
+            }
+            let expected = if hit { bright } else { dark };
+            let z = lens.near / if hit { DEPTH } else { wall };
+            assert_eq!(
+                c[..3],
+                [expected; 3],
+                "{method:?} tick {frame} sample ({x},{y}), height {v}"
+            );
+            let actual = depth.texels[i][0];
+            assert!(
+                (actual - z).abs() <= 4. * f32::EPSILON * z,
+                "{method:?} tick {frame} depth ({x},{y}), expected {z}, got {actual}"
+            );
+        }
+        let mut step = 0f32;
+        let mut error = 0f32;
+        let mut width_error = 0f32;
+        for x in 0..24 {
+            let mut sum = [0.; 3];
+            for (y, &fraction) in area.iter().enumerate() {
+                let i = y * 24 + x;
+                for (channel, &v) in image.texels[i][..3].iter().enumerate() {
+                    assert!(
+                        v.is_finite() && v >= 0.,
+                        "{method:?} tick {frame} ({x},{y},{channel}): {v}"
+                    );
+                    let coverage = (sdr(v) - sdr(dark)) / contrast;
+                    sum[channel] += coverage;
+                    let expected = if frame < off { fraction } else { 0. };
+                    error = error.max((coverage - expected).abs());
+                    if let Some(prev) = &previous {
+                        let delta = (sdr(v) - sdr(prev.texels[i][channel])).abs();
+                        step = step.max(delta);
+                        if (off - 2 * cycle..off).contains(&frame) && delta > result.worst_step {
+                            result.worst_step = delta;
+                            worst = [frame, x as u32, y as u32, channel as u32];
+                        }
+                    }
+                }
+            }
+            let expected = if frame < off { 3. * width } else { 0. };
+            for total in sum {
+                if (off - cycle..off).contains(&frame) {
+                    resolved_width += f64::from(total);
+                }
+                width_error = width_error.max((total - expected).abs());
+            }
+        }
+        if (off - 2 * cycle..off).contains(&frame) {
+            peak_error = peak_error.max(error);
+            result.worst_width_error_px = result.worst_width_error_px.max(width_error);
+        }
+        if frame >= off {
+            result.worst_departure = result.worst_departure.max(error * contrast);
+        }
+        dump.metric(
+            label,
+            serde_json::json!({
+                "max_step":step,
+                "max_coverage_error":error,
+                "max_width_error_px":width_error
+            }),
+        );
+        previous = Some(image);
+    }
+    sampled_width /= cycle as f32;
+    resolved_width /= f64::from(24 * 3 * cycle);
+    eprintln!(
+        "{method:?} ribs {result:?}, worst step at {worst:?}, max coverage error {peak_error}, mean widths {sampled_width} sampled, {resolved_width} resolved"
+    );
+    // One binary16 store each for the composite and resolve.
+    let limit = 2. * HALF_STEP * sdr(dark);
+    assert!(
+        result.worst_departure <= limit,
+        "{method:?} residual {result:?}, expected <= {limit}"
+    );
+    if strict {
+        // Retain at least the accuracy of directly integrating all
+        // jitter phases. A displaced or blurred strip can preserve the
+        // total, so also require lower peak error than centre sampling.
+        let width_budget = (sampled_width - 3. * width).abs() + 2. * HALF_STEP * 3. * width;
+        let point_error = area
+            .into_iter()
+            .enumerate()
+            .map(|(y, c)| {
+                let centre = y as f32 + 0.5;
+                let hit = tops.iter().any(|&a| (a..a + width).contains(&centre));
+                (f32::from(hit) - c).abs()
+            })
+            .fold(0., f32::max);
+        assert!(
+            result.worst_width_error_px <= width_budget
+                && peak_error < point_error
+                && result.worst_step == 0.,
+            "{method:?} {result:?}, expected width error <= {width_budget} px, coverage error {peak_error} < {point_error} and zero step at {worst:?}"
+        );
+    }
+}
+
+#[test]
+fn taa_ribs() {
+    ribs(Antialiasing::Taa, false);
+}
+#[test]
+fn fsr_quality_ribs() {
+    ribs(Antialiasing::Fsr3, false);
+}
+#[test]
+#[ignore = "open #1138: TAA loses coverage when several ribs miss together"]
+fn taa_ribs_convergence() {
+    ribs(Antialiasing::Taa, true);
+}
+#[test]
+#[ignore = "open #1138: FSR3 loses coverage when several ribs miss together"]
+fn fsr_quality_ribs_convergence() {
+    ribs(Antialiasing::Fsr3, true);
 }

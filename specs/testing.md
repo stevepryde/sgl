@@ -136,6 +136,25 @@ within the reflected-pillar test's six frames. The diagonal dump holds
 the full 24×12 lit reference, as well as each tick's composite (16×8 at
 Quality) and resolved image. The dark reference is uniform.
 
+The 24×18 rib case puts three bright strips just over one render pixel
+apart at Quality. A single phase can put the entire 3×3 input on the
+strips or between them. The ordinary tests check every input colour and
+depth, then retirement of the strips. The convergence cases also compare
+each resolved column's apparent width with the geometric integral, using
+one full cycle of point samples as the independent error budget. Compare
+in bounded colour and also check each pixel against its covered fraction
+so a blur cannot pass by preserving the total. The dump contains 18
+fractions in `coverage.f32` and per-tick colour, depth and resolve images.
+
+For an unstable edge, isolate the first discrepancy before changing the
+resolve. Compare projected sample positions and visibility with geometry,
+then shading, motion, depth and masks, then reconstruction and history
+validation. Replay identical inputs through the upstream implementation
+and the port where possible. Vary one decision in isolation and check its
+predicted effect on the final pixels. [Yang et al. §6.3](https://www.leiy.cc/publications/TAA/TemporalAA.pdf#page=11)
+illustrate why disabling history rectification is useful as a control.
+Always measure lighting changes, motion and removal alongside stability.
+
 ## SGL3D scenario harness
 
 `tests/sgl-3d` holds SGL3D's scenario harness (`tests/scenario/`): scripted,
