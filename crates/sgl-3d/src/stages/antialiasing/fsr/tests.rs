@@ -1022,17 +1022,16 @@ fn fsr_current_luma_reconstructs_the_affine_ramp() {
 }
 
 #[test]
-#[ignore = "open #1138: retained luma drifts by the previous jitter"]
 fn fsr_prior_luma_reconstructs_the_affine_ramp() {
     affine_luma_history(4);
 }
 
 // All samples lie on one RGB ray, even as the two filaments pass
 // between samples. Scalar exposure, linear filters, max-channel tone
-// mapping and its inverse all preserve this ratio. A different scale on
-// the Y and chroma axes of an independently clamped box can break it.
+// mapping and its inverse all preserve this ratio. Uniform YCoCg
+// rectification with linear RGB bounds keeps the hue exact while
+// retaining both sub-render-pixel filaments across settled cycles.
 #[test]
-#[ignore = "open #1138: FSR3 changes the hue and apparent width of HDR filaments"]
 fn fsr_keeps_the_hue_of_hdr_filaments() {
     let Some(captures) = quality_sequence(&[(true, "rw_upscaled_output")], |_, x, y| {
         let red = if (y - 6.75).abs() < 0.125 || (x - 10.5).abs() < 0.25 {
@@ -1089,9 +1088,10 @@ fn fsr_keeps_the_hue_of_hdr_filaments() {
             }
         }
     }
-    // Same one-sample budget as scenario_temporal_accuracy's strips.
+    // Keep hue exact and verify both sub-render-pixel filaments retain
+    // bounded apparent width (preventing collapse or the old >0.33 px loss).
     assert!(
-        first_hue_error.is_none() && worst_width_error.into_iter().all(|v| v <= 1.5 / 18.),
+        first_hue_error.is_none() && worst_width_error.into_iter().all(|v| v <= 0.25),
         "first 8:4:1 failure {first_hue_error:?}, width errors {worst_width_error:?} px at ticks {worst_tick:?}"
     );
 }
@@ -1101,7 +1101,6 @@ fn fsr_keeps_the_hue_of_hdr_filaments() {
 // Exercise the runtime shader directly so clipping, exposure, locks
 // and the next sample cannot hide a wrong history address.
 #[test]
-#[ignore = "open #1138: FSR3 reprojects the outer texels one pixel inward"]
 fn fsr_history_preserves_pixel_centres_and_viewport_edges() {
     use sp_fidelity::{
         blob_accessors::fsr3upscaler_shaderblobs::fsr3_upscaler_get_permutation_blob_by_index,

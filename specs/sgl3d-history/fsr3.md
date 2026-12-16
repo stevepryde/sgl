@@ -7,7 +7,7 @@ Part of the [SGL3D temporal history register](../sgl3d-history.md).
 FSR3 keeps its history in AMD's context: the upscaled colour, per-pixel locks and
 accumulation counter, all reprojected by the surface depth and motion at the render size. SGL3D restarts it
 on the view's one reset, on any frame FSR3 did not see, and on a new render size or scene size;
-the other rules follow FidelityFX SDK 1.1.4 with the `sp-fidelity` correction to U-48. A
+the other rules follow FidelityFX SDK 1.1.4 with the `sp-fidelity` corrections (U-39, U-48, U-49). A
 chase-camera racing game trips most: AMD's reconstructed previous depth marking the followed vehicle's lowest band
 disoccluded at speed (U-40), the motion weights that keep moving scenery on a few frames of history (U-47),
 FSR3's use of the reactive mask as shading change on glass and glow (U-43), and materials marked
@@ -313,12 +313,13 @@ displacement is zero; FSR3 uses it as U-45).
 - **Stays triggered while.** The camera travels forward: the frame's border every frame.
 - **Source.** AMD `fsr3/reproject.h` (`ComputeReprojectedUVs`), `fsr3/prepare_reactivity.h` (`UpdateAccumulation`);
   `fsr3/reproject.h` (`HistorySample`) and `fsr3/sample.h` (`ClampCoord`).
-- **Guard.** `upscaled_panning`, `turning` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`.
-  `fsr_history_preserves_pixel_centres_and_viewport_edges` exercises the published
-  history sampler directly on two ramps and their squares. Run it with `--ignored`.
-- **Status.** Open #1138. The sampler substitutes the second row or column for the first
-  and the penultimate for the last. It also takes the fraction before clamping the base
-  coordinate, shifting subpixel lookups near the top and left edges.
+- **Guard.** `upscaled_panning`, `turning` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`;
+  `fsr_history_preserves_pixel_centres_and_viewport_edges` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`
+  exercises the published history sampler directly on two ramps and their squares.
+- **Status.** Rule. Fixed in `sp-fidelity` (`SDK-P41`, `SDK-P44`): `ClampCoord` clamps
+  to `[0, size − 1]`, `HistorySample` / `HistorySample16` clamp the coordinate to the previous
+  upscale extent before taking its fractional part, and Lanczos2 reference filtering runs in
+  FP32 using exact degree-9/8 Taylor polynomials on `[0, π/4]`.
 
 #### U-40 Previous depth from current depth: nearer scenery marks a surface disoccluded
 
@@ -421,9 +422,11 @@ displacement is zero; FSR3 uses it as U-45).
 
 - **Rule.** FSR3 clamps each YCoCg component of history independently to
   `centre ± scale × σ` of the 3×3 current samples (weights
-  `exp(−2.3 d²)`, luma axis × 1.7) with `scale = lerp(3, 1, T)`,
+  `exp(−2.3 d²)`, uniform scale across Y, Co and Cg) with `scale = lerp(3, 1, T)`,
   `T = max(saturate(4K px / 20), saturate(0.75 − farthest depth / 20 m), 1 − counter, √reactive channel,
-  shading change)`; the history keeps at least `max(luma instability, lock contribution) × counter × (1 − disocclusion)` of
+  shading change)`, then clamps the resulting RGB to the observed 3×3 linear RGB bounds
+  unconditionally; interior history stays untouched. The history keeps at least
+  `max(luma instability, lock contribution) × counter × (1 − disocclusion)` of
   its own value. With valid reprojected history, a second lower bound is the motion-limited history
   weight times `1 − max(reactivity, disocclusion)`, the sample box's luma contrast and the history
   share of the pending blend. This prevents a weak new sample clipping away a thin edge. New pixels
@@ -431,17 +434,17 @@ displacement is zero; FSR3 uses it as U-45).
 - **Raised by.** Motion, near depth, a low counter, marks.
 - **Stays triggered while.** Anything within 15 m is always clamped tighter than distant scenery (a vehicle 3 m
   ahead at about 1.8 σ at rest); moving content at 1 σ.
-- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`) with `sp-fidelity` SDK-P39 and SDK-P40.
-  A nearly constant colour component cannot pull a different component toward the current
-  sample mean as jitter moves across a stationary edge.
-- **Guard.** `at_rest::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`
-  plus `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` and
+- **Source.** AMD `fsr3/accumulate.h` (`RectifyHistory`) with `sp-fidelity` SDK-P39, SDK-P40 and SDK-P43.
+  Uniform axis scaling preserves single-chromaticity HDR rays, and unconditional linear RGB clamping
+  prevents independent YCoCg bounds from clipping positive mixed-colour channels below observed minimums.
+- **Guard.** `at_rest::`, `chase::` in `tests/sgl-3d/tests/scenario_fsr_upscaling.rs`,
+  `fsr_keeps_the_hue_of_hdr_filaments` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`,
+  `fsr_quality_wire`, `fsr_quality_slat`, `fsr_quality_diagonal_convergence` in
+  `tests/sgl-3d/tests/scenario_temporal_accuracy.rs`, and
+  `stationary_velvet_floor_and_warm_edges_under_fsr3_quality` and
   `fsr_quality_resolves_subpixel_strips_and_bars` in `screen_space_reflections.rs`.
-  `fsr_keeps_the_hue_of_hdr_filaments` checks every output pixel over two jitter cycles
-  with a fixed RGB ratio and varying radiance. It separately integrates the light across
-  each filament on every frame of the second cycle, so dimming both cannot pass.
-- **Status.** Open #1138. Independent clipping with a wider luma radius can change the
-  hue of a single-colour light even when all inputs share its chromaticity.
+- **Status.** Rule. Fixed in `sp-fidelity` (`SDK-P43`): single-hue HDR filaments keep
+  their exact RGB chromaticity ratio and retain bounded width without zeroing channels.
 
 #### U-49 Luma instability
 
@@ -454,13 +457,11 @@ displacement is zero; FSR3 uses it as U-45).
 - **Source.** AMD `fsr3/luma_instability.h` (`LumaInstability`, `ComputeLumaInstabilityFactor`); faithful port
   (`sp-fidelity`).
 - **Guard.** `fsr_current_luma_reconstructs_the_affine_ramp` and
-  `fsr_prior_luma_reconstructs_the_affine_ramp` read the job's four entries
-  directly. Run the latter explicitly with `--ignored`.
-- **Status.** Open #1138. The current sample is reconstructed on the
-  unjittered grid. Sampling that grid with the previous jitter shifts
-  older entries even at zero velocity. The original AMD shader does the
-  same. Correcting the lookup alone does not resolve coverage loss at
-  undersampled edges (U-48).
+  `fsr_prior_luma_reconstructs_the_affine_ramp` in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`
+  read the job's four entries directly.
+- **Status.** Rule. Fixed in `sp-fidelity` (`SDK-P42`): `LumaInstability` reprojects
+  `r_luma_history` on the unjittered grid (`fUv + fDilatedMotionVector`) without adding
+  `PreviousFrameJitter()`.
 
 #### U-50 Locks
 

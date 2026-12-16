@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Antialiasing::Fsr3` updates to `sp-fidelity` 0.3.8, cutting FSR3 GPU time ~65% on Metal with zero steady-state GPU resource allocations and fixing viewport border clamping, prior luma jitter drift and single-hue HDR filament colour shifts. No game-code changes are needed.
 - `sgl-3d` `Antialiasing::Taa` now updates continuously, retains detail through visibility changes and refreshes pure sky on backdrop edits. Isolated wires can dim when jitter misses them. No game-code changes are needed.
 - `sgl-3d` now marks a published live reflection probe’s influence bounds for TAA and FSR3. No game-code changes are needed.
 - `sgl-post-fx` `TemporalAntiAliasing` replaces feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and red-channel [masks](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.

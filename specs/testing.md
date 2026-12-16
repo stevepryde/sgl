@@ -109,8 +109,9 @@ bright emitters without linear HDR bleed, constant-channel HDR preservation (`A-
 depth disocclusion (including rejecting an absent intermediate layer between
 two depths), smooth lighting/hue fades, moving shadows, stochastic noise, and
 1-frame clearing of reactive departures over striped walls. The scenario tests
-then exercise projection through display encoding. The ignored FSR3 convergence
-cases reproduce #1138.
+then exercise projection through display encoding, including FSR3 Quality
+wires, slats, diagonal openings and ribs against render-size single-sample
+baselines.
 
 The script draws unlit wires and slats at sixteen subpixel offsets,
 pans a quarter pixel per frame, reverses, then hides the strips.

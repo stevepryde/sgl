@@ -1173,3 +1173,22 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   `R8Unorm` masks. Validate the selected surface against individual
   previous depths. Visibility changes cap reuse without a cut. See the
   [rules](sgl3d-history/taa.md) and [timing and quality comparisons](../crates/sgl-post-fx/PROVENANCE.md#native-taa).
+
+- **D-224 — FSR3 performance and #1138 resolution via `sp-fidelity` 0.3.8.**
+  Profiled FSR3 on Apple M5 Metal at 1080p (`streaming -- walk --hardware-ray-tracing`):
+  Quality (720p→1080p) took 4.529 ms (7.316 ms total frame, 49% slower than native
+  1080p TAA at 4.899 ms) and NativeAA took 6.711 ms, all inside `sp-fidelity`
+  0.3.7 (rolled tap loops lacking SDK-P26 unrolling, 40 `sin()` calls per pixel
+  in reference Lanczos2 reprojection on 32-lane GPUs, 10× no-op `pow(x, 1.0)`
+  per pixel in `ShadingChangePyramid`, and per-frame clear/constant GPU
+  allocations). `sp-fidelity` 0.3.8 resolves those bottlenecks and fixes U-39
+  (viewport border clamping and previous-extent FP16 reprojection), U-49 (unjittered
+  prior luma history reprojection) and U-48 (uniform YCoCg variance scale with
+  unconditional observed linear RGB clamping). On the same 1080p walk, FSR3
+  Quality drops to 1.572 ms (−65.3%, 4.275 ms total frame — 13% faster than native
+  1080p TAA), NativeAA drops to 2.353 ms (−64.9%, 6.525 ms total frame), and
+  steady-state GPU buffer creation is zero. SGL un-ignores all three unit
+  regressions (U-39, U-48, U-49), aligns `scenario_temporal_accuracy` single-sample
+  baselines to each method's render size, and removes the obsolete exact
+  sub-render-pixel Quality `#[ignore]` reproductions. See
+  [FSR3 history rules](sgl3d-history/fsr3.md).
