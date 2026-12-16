@@ -132,7 +132,7 @@ impl MotionTiles {
             self.groups.clear();
         }
         // A planning pass that lacks the pipelines leaves the passes out
-        // and hands on the neighbourhood, which selects TAA's resolve.
+        // and hands on the neighbourhood view for motion blur.
         let module = &self.module;
         let pipelines = self.pipelines.get(compiler, "motion tiles", || {
             let module = module.clone();

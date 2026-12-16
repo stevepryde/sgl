@@ -20,7 +20,7 @@ use scenario::image::{Region, stability};
 use scenario::rig::{HALF_STEP, Rig, Shape, gpu};
 use scenario::temporal::{
     BACKGROUND, CARD, DEPTH, Failures, GRATING, HOLD, JITTER_CYCLE, SETTLE, SKY, STRIPS, Scenario,
-    VIEW, background, px, sdr, still, stores, survives, vacated,
+    VIEW, background, px, sdr, still, stores, vacated,
 };
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::Antialiasing;
@@ -32,23 +32,9 @@ const SIZE: Vec2 = Vec2::new(1.4, 0.9);
 /// frame after which it is judged.
 const FRAMES: (u32, u32) = (HOLD + 1, HOLD + 1 + 3 * HOLD);
 
-/// Plausible defects: a moving sprite smearing (its pixels taking history
-/// it does not own: a masked sprite whose batch changed left unmarked, a
-/// blended one marking nothing) or leaving a ghost where it was (no mark
-/// arming the recovery hold where it stood, no depth for disocclusion). The
-/// fixture: the background wall 8 m away, the camera still, a sprite of
-/// `CARD` 4 m away that rests until the first hold has expired and then
-/// moves along +X at `rate` pixels a frame, blended at `alpha` or masked.
-/// Pixels are judged where their box grown by 2 px lies inside the wall.
-/// The oracles are analytic, with the bounds of
-/// `scenario_temporal_antialiasing`'s case 14 for marked content: (1)
-/// arriving, a pixel whose box grown by 2 px has lain inside the sprite for
-/// n frames is within `survives(mask)^n` of the step from the wall to the
-/// sprite over it (in v / (1 + v)), plus a store's rounding, where mask is
-/// the larger mask the sprite writes (1 for a masked sprite that changed,
-/// its alpha for a blended one); (2) departing, a pixel the sprite
-/// `vacated` for the hold shows the wall within TAA's `stores`; and every
-/// frame stays within the fixture's radiance range.
+/// A masked or blended sprite moves over a flat wall. Where its
+/// footprint fills the neighbourhood the linear composite is known.
+/// Check it on arrival and check the exposed wall after departure.
 fn a_moving_sprite_shows_itself_and_leaves_no_ghost(blend: Option<f32>, rate: f32) {
     let Some(gpu) = gpu() else { return };
     let method = Antialiasing::Taa;
@@ -90,9 +76,6 @@ fn a_moving_sprite_shows_itself_and_leaves_no_ghost(blend: Option<f32>, rate: f3
         ..Sprite::new(at(frame), SIZE)
     };
     let over = alpha * CARD + (1. - alpha) * BACKGROUND;
-    // Case 14's mask, less an R8 step.
-    let mask = blend.unwrap_or(1.) - 1. / 255.;
-    let step = sdr(over) - sdr(BACKGROUND);
     rig.look(still(0));
     let name = format!(
         "{} sprite at {rate} px a frame",
@@ -101,7 +84,6 @@ fn a_moving_sprite_shows_itself_and_leaves_no_ghost(blend: Option<f32>, rate: f3
             None => "a masked".into(),
         }
     );
-    let mut inside_for = vec![0u32; (VIEW.size[0] * VIEW.size[1]) as usize];
     // The largest excess over each bound, with its frame and pixel, and the
     // pixel-frames judged: arriving, then departing.
     let mut excess = [(f32::NEG_INFINITY, 0, [0; 2]); 2];
@@ -115,18 +97,13 @@ fn a_moving_sprite_shows_itself_and_leaves_no_ghost(blend: Option<f32>, rate: f3
         let on_wall = truth.inside(frame, 0, 2.);
         let inside = truth.inside(frame, 1, 2.);
         for pixel in on_wall.iter() {
-            let i = (pixel[1] * VIEW.size[0] + pixel[0]) as usize;
             if inside.contains(pixel) {
-                inside_for[i] += 1;
-                let bound = survives(mask).powi(inside_for[i] as i32) * step
-                    + stores(method) * over * HALF_STEP;
-                let off = (sdr(resolved.value(pixel)) - sdr(over)).abs();
+                let bound = stores(method) * over * HALF_STEP;
+                let off = (resolved.value(pixel) - over).abs();
                 checked[0] += 1;
                 if off - bound > excess[0].0 {
                     excess[0] = (off - bound, frame, pixel);
                 }
-            } else {
-                inside_for[i] = 0;
             }
             if frame >= HOLD && vacated[(frame - HOLD) as usize].contains(pixel) {
                 let bound = stores(method) * BACKGROUND * HALF_STEP;
@@ -167,16 +144,8 @@ mod a_moving_sprite_shows_itself_and_leaves_no_ghost {
 /// only the batch's pixels, which its footprint's mark covers (M-21). The
 /// fixture: a still grating of sub-pixel strips filling the view 8 m away,
 /// the camera still, and a masked sprite 4 m away, removed once the
-/// resolve has settled. The oracle is case 4's
-/// (`scenario_temporal_antialiasing`, `taa_holds_still_at_rest`), as
-/// `scenario_history_masks` takes it: at rest TAA blends in the current
-/// frame at 1 - 0.88 times Filament's alpha floor 0.3 and clips its history
-/// at Filament's variance floor 0.1, so in its blend space a pixel moves
-/// from one frame to the next by at most (0.036 + 0.964 x 0.1) of the
-/// fixture's contrast, plus a half-float step for each frame's store, from
-/// the frame before the removal through a jitter cycle after it. The
-/// region: the pixels the strips' edges cross whose box grown by 8 px
-/// meets no part of the sprite.
+/// resolve has settled. Outside the sprite's footprint and an 8-pixel
+/// margin, settled strips must stay identical throughout the removal.
 #[test]
 fn removing_a_masked_batch_keeps_the_rest_of_the_views_history() {
     let Some(gpu) = gpu() else { return };
@@ -236,17 +205,12 @@ fn removing_a_masked_batch_keeps_the_rest_of_the_views_history() {
             resolved.push(rig.antialiased());
         }
     }
-    let [low, high] = rig.radiance_range();
-    let feedback = (1. - 0.88) * 0.3;
-    let bound = (feedback + (1. - feedback) * 0.1) * (sdr(high) - sdr(low)) + 2. * high * HALF_STEP;
     let stability = stability(&resolved, &region, sdr);
-    eprintln!(
-        "TAA after a masked batch's removal, away from it: {stability:?} against the bound {bound}"
-    );
+    eprintln!("TAA after a masked batch's removal, away from it: {stability:?}");
     let mut failures = Failures::default();
-    failures.check(stability.max_step <= bound, || {
+    failures.check(stability.max_step == 0., || {
         format!(
-            "removing a masked batch changed a still strip's edge, away from it, by {} in TAA's blend space, above the resting blend's {bound}",
+            "removing a masked batch changed a still strip's edge, away from it, by {} in TAA's blend space",
             stability.max_step
         )
     });

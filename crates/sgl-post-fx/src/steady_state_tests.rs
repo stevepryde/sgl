@@ -143,16 +143,13 @@ impl Inputs {
 }
 
 /// The effects SGL3D runs together, with the paths that bind the most:
-/// half-resolution SSR and motion-adaptive TAA with both responsive masks
-/// and the neighbourhood motion.
+/// half-resolution SSR and native TAA with both responsive masks.
 struct Effects {
     context: PostFXContext,
     ssr: ScreenSpaceReflection,
     taa: TemporalAntiAliasing,
 }
 
-const TAA_FLAGS: temporal_anti_aliasing::FeatureFlags =
-    temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY;
 const SSR_FLAGS: screen_space_reflection::FeatureFlags =
     screen_space_reflection::FeatureFlags::HALF_RESOLUTION;
 
@@ -188,15 +185,13 @@ impl Effects {
         };
         self.context
             .prepare_resources(&desc, post_fx_context::FeatureFlags::REVERSED_DEPTH);
-        self.taa
-            .prepare_resources(device, encoder, &self.context, TAA_FLAGS, 0);
+        self.taa.prepare_resources(device, &self.context, 0);
         self.ssr
             .prepare_resources(device, encoder, &mut self.context, SSR_FLAGS);
     }
 
     /// Frame `index` of `inputs`: the context, SSR, then TAA. Whether both
-    /// effects drew theirs, not a placeholder: TAA does from its second
-    /// frame.
+    /// effects ran their passes.
     fn frame(
         &mut self,
         device: &wgpu::Device,
@@ -247,7 +242,7 @@ impl Effects {
                 device,
                 queue,
                 device_context: &mut encoder,
-                post_fx_context: &mut self.context,
+                post_fx_context: &self.context,
                 color_buffer_srv: &inputs.color,
                 depth_buffer_srv: current,
                 motion_vectors_srv: &inputs.motion,
@@ -271,7 +266,7 @@ impl Effects {
 // Defect: a pass making its bind group, or anything else, every frame
 // (before DFX-67: the context's reprojected depth, blue noise and depth
 // copy, and TAA's resolve). After two frames of both effects, one of each
-// parity (TAA draws a placeholder in its first), every later frame binds
+// parity, every later frame binds
 // what one of them bound: it must make no bind group and leave the
 // device's count of every kind of resource as it was.
 #[test]

@@ -1,11 +1,11 @@
 # sgl-post-fx
 
 SGL's wgpu post-processing effects, including screen-space reflections (SSR),
-temporal anti-aliasing (TAA) and their shared post-effect context. Implemented
-in Rust and WGSL, they were derived from
+temporal anti-aliasing (TAA) and their shared post-effect context. The
+reflection pipeline, shared context and host interfaces derive from
 [DiligentFX](https://github.com/DiligentGraphics/DiligentFX/tree/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b)
-and include subsequent fixes and enhancements. This is not a Diligent Graphics
-product.
+with subsequent fixes and enhancements. SGL owns the native TAA algorithm.
+This is not a Diligent Graphics product.
 
 The library evolves for SGL3D under its [rendering development rules](../../specs/sgl3d.md#rendering-development).
 DiligentFX is its origin, not a promise of 1:1 equivalence or a limit on its
@@ -64,20 +64,11 @@ licences, source revisions and the blue-noise table source from which
   hit within their reach, as AMD's denoiser runs only over its tile list; a
   skipped tile's histories hold zero radiance and DiligentFX's no-history
   variance (DFX-29).
-- TAA accumulates a Halton-jittered frame into a history, rejecting by depth
-  disocclusion and motion and clipping to the neighbourhood's variance box,
-  intersected with its min/max box as Filament's is;
-  `vendor/DiligentFX/PostProcess/TemporalAntiAliasing/README.md` describes it.
-  As Godot's TAA, it rejects history gradually where motion changes between
-  frames, not by speed, and clips it towards the neighbourhood mean within a
-  box that narrows with speed (DFX-14). A pixel that has not moved keeps a
-  longer history within the same box and is not rejected by depth, as Bevy's
-  TAA treats still pixels (DFX-19). Its closest-motion search clamps
-  neighbours to the screen, as Godot's and Bevy's do (DFX-42).
-  Adaptive TAA distinguishes lighting changes on one surface from jitter
-  across a thin edge. It checks the existing depth samples and confirms
-  persistent colour changes in the existing motion history.
-  It preserves constant HDR channels without an inverse tone-map round trip.
+- Native TAA integrates one jittered observation per pixel per frame.
+  A complete 16-sample estimate remains visible while the next period
+  accumulates. Fractional motion uses a bounded, reprojected estimate.
+  [The derivation](PROVENANCE.md#native-taa) explains the sampling,
+  visibility tests and response to changes.
 - Both effects read colour at most 65504, binary16's largest finite value,
   as FSR2 clamps its input, so a texel of +infinity leaves their outputs
   finite (DFX-46).
@@ -89,14 +80,14 @@ licences, source revisions and the blue-noise table source from which
   caller's `wgpu::CommandEncoder` where
   Diligent records into a device context (module table in `src/lib.rs`).
 - GPU: `shaders/wgsl/` mirrors the upstream shader files one WGSL module per
-  HLSL file, beside SGL's own `SSR_TileLists` and
+  HLSL file, beside SGL's own `TemporalAA`, `SSR_TileLists` and
   `SSR_ComputeDenoiserTiles` (DFX-29, DFX-73). SSR's passes are compute
   dispatches within core WebGPU's limits (DFX-72), TAA's a draw; `src/shaders.rs` assembles a shader
   as Diligent's shader factory compiles one (`HLSLDefinitions.fxh`, the
   macros, the file, its includes).
 - Structures: `src/structures.rs` holds the host halves of `CameraAttribs`,
-  `ScreenSpaceReflectionAttribs` and `TemporalAntiAliasingAttribs` with the
-  headers' defaults.
+  and `ScreenSpaceReflectionAttribs` with the headers' defaults. The
+  native `TemporalAntiAliasingAttribs` describes inputs to the resolve.
 
 ## Use
 
@@ -125,12 +116,16 @@ the render size changes; a caller that replaces its views and then stops
 executing an effect calls `forget_inputs` on the context and each effect to
 free them at once.
 
-TAA runs the same way, after the context:
+Prepare TAA after selecting the frame on the context. Render with the
+returned NDC translation on the projection and record that translation in
+`CameraAttribs::f2_jitter`. On an explicit cut use zero jitter and set
+`reset_accumulation`. Run the context with the resulting camera before TAA.
 
 ```rust,ignore
-taa.prepare_resources(&device, &mut encoder, &context, temporal_anti_aliasing::FeatureFlags::NONE, 0);
+taa.prepare_resources(&device, &context, 0);
 // Render the frame with TemporalAntiAliasing::get_jittered_proj_matrix(proj, taa.get_jitter_offset(0)).
-taa.execute(&mut temporal_anti_aliasing::RenderAttributes { /* color, depth, motion, responsive inputs, attribs */ });
+context.execute(&mut camera_inputs);
+let status = taa.execute(&mut inputs);
 // taa.get_accumulated_frame_srv(false, 0): the anti-aliased frame
 ```
 
@@ -164,8 +159,7 @@ are background (DFX-71). A negative roughness marks a surface SSR does not
 trace. A caller that draws over SSR's result calls `clear_ssr_radiance`
 before the next `execute` (DFX-73). SSR's
 temporal pass needs four-channel motion
-vectors (such as `Rgba16Float`; it panics on fewer), as motion-adaptive
-TAA does: XY the NDC motion, Z the surface's previous minus current
+vectors (such as `Rgba16Float`). XY carry the NDC motion, Z the surface's previous minus current
 camera-space Z, its own and the camera's motion included, and W that depth
 motion's validity (above 0 valid, 0 none). It compares history with the
 depth that motion gives, so a surface the camera follows keeps its
@@ -176,8 +170,8 @@ depth, and `R16Float` for reversed depth (DFX-59); neither needs optional
 float filtering features. Changing depth convention recreates SSR's
 resources and resets its history. Set each `CameraAttribs`' clip planes with
 `set_clip_planes(near, far)`, passing far before near for reversed-Z: SSR's
-and TAA's temporal passes read the near and far planes' depths (DFX-32), and
-left at `Default`'s 0 they keep no history; SSR's intersection clips rays
+temporal pass reads the near and far planes' depths (DFX-32). Leaving
+those at zero discards reflection history. SSR's intersection clips rays
 towards the camera at the near plane (DFX-39), just in front of the camera
 when it is left at 0. The SSR output composites as
 `(F0 · LUT.x + LUT.y) · lerp(environment, rgb, a)`.
@@ -200,75 +194,25 @@ Executing the same frame index again repeats that frame, its reset included:
 it reads the same history and writes the same halves, so a caller can render
 a frame again after one it did not submit or finish (DFX-12, DFX-50).
 
-TAA's first frame for a new feature set writes the current RGB with reset
-history confidence, independent of input alpha (DFX-47). Its following
-resolve ramps up history weight as after an explicit reset.
+### Native TAA inputs
 
-TAA finds the closest motion vectors in its resolve, from the depth buffer
-and motion vectors it is given (DFX-13). Both are listed in PROVENANCE.md.
+Bind linear HDR scene colour, current depth and motion at the same size.
+Exclude jitter from XY motion. Four-channel motion supplies the surface's
+change of depth in Z with validity in W as above. With two channels or
+an invalid Z the effect uses the camera transform. Set `motion_scale`
+to convert the motion texture's XY units to NDC.
 
-### Motion-adaptive TAA
+Supply zero, one or two `responsive_masks` at the render size. Their red
+channels give fractional coverage where ordinary motion is unreliable.
+Use `background_changed` for an edit to the sky and `rigid_object_motion`
+only for changes with neither motion nor a footprint. The latter
+invalidates the whole image. Reserve `reset_accumulation` for a cut.
 
-`temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY` opts into
-Filament-derived partial history rectification and adaptive feedback at rest,
-with camera/local-surface recovery holds and jitter-aware current/previous
-depth-neighborhood rejection. Default flags retain the existing resolve.
-Use `TemporalStabilityFactor = 0.88` for the reference's 0.12 current feedback,
-0.036 relaxed feedback and twelve-frame recovery hold; SGL3D uses that pair.
-Changing feedback changes convergence and recovery time. Both forward and
-reversed depth are normalized to near=1/far=0 for the adaptive comparisons.
-The flag requires a four-channel motion input (such as `Rgba16Float`;
-`execute` panics on fewer): XY the NDC motion, Z the surface's
-previous minus current camera-space Z, its own and the camera's motion
-included, and W that depth motion's validity (above 0 valid, 0 none). The depth
-test accepts history matching either the camera reprojection or the surface's
-own previous depth, so surfaces moving in depth keep their history. Depth's
-magnitude does not select the rejection strength, unlike Filament's sky
-override: the sky and far surfaces settle at rest like near ones. The sky is
-the far plane's exact depth, and a 3x3 neighbourhood that changes wholly to
-or from it is a disocclusion however close the depths (PROVENANCE.md,
-Motion-adaptive TAA). A disocclusion scales the history a pixel keeps and,
-through that weight, its stored confidence, as DiligentFX's depth factor
-does: an uncovered pixel restarts at 0.5 and averages its first frames
-equally (PROVENANCE.md, Disocclusion and confidence).
-The closest-motion history uses RGBA16F rather than RG16F under this flag,
-adding eight bytes per pixel across its two buffers; B transports recovery
-hold, W the responsive masks' recovery hold (zero without them), and input
-motion's extra channels are never copied into it.
-
-Set `TemporalAntiAliasingAttribs::camera_motion` from
-`TemporalAntiAliasing::camera_moved(&current, &previous)`, the cameras given
-to the context: it compares the unjittered matrices to within a few f32
-rounding steps of each element, the view's translation at the eye's
-distance from the origin, so a camera at rest anywhere from the origin is
-at rest. Set `rigid_object_motion` when content changes without a motion
-vector that describes it: an object appears, leaves, is shown or hidden,
-changes geometry, or moves without writing its motion. Each rearms recovery
-throughout the view. Newly exposed background can have zero current and
-previous motion and still require this global hold. Motion the motion
-vectors carry, an object's or deformation's, arms recovery locally (the
-pixel's own motion and its 3x3 closest-motion search), so things moving
-elsewhere do not prevent stabilization everywhere. This is partial
-rectification, not disabled history rejection. It cannot reconstruct geometry
-never sampled across the jitter sequence. See [provenance](PROVENANCE.md).
-
-An optional input marks what changes at a pixel without a motion vector of its
-own, read only under this flag; `&[]` leaves the resolve as it was:
-
-- `RenderAttributes::responsive_masks`: up to two single-channel views at the
-  input size in 0..1, such as FSR's reactive and transparency-and-composition
-  masks. The resolve takes the largest value of either over the pixel's
-  3x3 neighbourhood, as FSR dilates them, so a pixel at the jittered edge
-  of still marked content is marked on every frame: while a pixel is marked
-  it rectifies and feeds back toward full strength (0.12 of the current
-  frame at 0.88) in proportion to it, and it arms a twelve-frame hold of
-  its own at full strength for once the content has left its neighbourhood,
-  so blended surfaces, effects and animated shading respond at rest as in
-  motion and leave no trail however dim they were.
-
-`execute` panics on more than two masks. Each responsive mask count is its own
-resolve, which `execute` creates when it first meets it;
-`prepare_responsive_variant` creates one ahead of the frame that needs it.
+The in-place compiler resolves on the first frame. With a deferred
+compiler, use the input colour on `Pending`. No history was written.
+After `Ready` read RGB from `get_accumulated_frame_srv(false, index)`.
+Alpha belongs to the effect. Allocate an index for each independent
+sequence and keep its render size fixed until a resize.
 
 ## Translation conventions
 
@@ -290,22 +234,17 @@ changes; it is not an exhaustive conformance ledger.
 
 ## Tests
 
-`cargo test -p sgl-post-fx -p sgl-post-fx-tests` builds, binds and executes every feature
-permutation of each effect (reversed depth; SSR's previous frame and half
-resolution; TAA's Gaussian weighting, bicubic filter, YCoCg colour space and
-motion-adaptive history, with and without its responsive inputs)
-on the device and checks the output stays finite. SGL3D's integration
-(`crates/sgl-3d/src/view/post_fx.rs`) is tested in
-`tests/sgl-3d/tests/screen_space_reflections.rs`.
+`cargo test -p sgl-post-fx -p sgl-post-fx-tests` includes the texture-level
+TAA tests in `tests/sgl-post-fx/tests/support/temporal_aa.rs`. They compare
+individual frames with geometric areas, analytical integrals and known
+surface correspondences. SGL3D exercises projected geometry, animation,
+lighting, masks and the frame lifecycle in its temporal scenarios.
 
 ## Licence
 
 DiligentFX and DiligentCore are Copyright Diligent Graphics LLC and licensed
-under the Apache License, Version 2.0 (`LICENSE.txt`, `vendor/*/License.txt`);
-neither ships a NOTICE file. DFX-14 and DFX-18 port Godot Engine code under
-the MIT licence (`LICENSE-godot.txt`); DFX-14's comes from Godot's TAA
-resolve, based on Spartan Engine's TAA, also MIT (`LICENSE-spartan.txt`).
-DFX-19 ports Bevy code under the MIT licence (`LICENSE-bevy.txt`), and
-DFX-25 AMD FidelityFX Denoiser code under the MIT licence
-(`LICENSE-amd-fidelityfx-denoiser.txt`). Every ported file states its origin
-and that it was modified.
+under the Apache License, Version 2.0 (`LICENSE.txt`, `vendor/*/License.txt`).
+Neither ships a NOTICE file. The reflection code includes MIT-licensed
+work from Godot (DFX-18, `LICENSE-godot.txt`) and AMD FidelityFX Denoiser
+(DFX-25, `LICENSE-amd-fidelityfx-denoiser.txt`). Every ported file states
+its origin and that it was modified.

@@ -8,10 +8,10 @@
 //! | Upstream | Here |
 //! | --- | --- |
 //! | `PostProcess/ScreenSpaceReflection/{interface,src}/ScreenSpaceReflection.*` | [`screen_space_reflection`] |
-//! | `PostProcess/TemporalAntiAliasing/{interface,src}/TemporalAntiAliasing.*` | [`temporal_anti_aliasing`] |
+//! | `PostProcess/TemporalAntiAliasing/{interface,src}/TemporalAntiAliasing.*` | Host interface of [`temporal_anti_aliasing`]. SGL supplies the resolve. |
 //! | `PostProcess/Common/{interface,src}/PostFXContext.*` | [`post_fx_context`] |
 //! | `PostProcess/Common/{interface,src}/PostFXRenderTechnique.*` | [`render_technique`] |
-//! | `Shaders/Common/public/BasicStructures.fxh`, `ScreenSpaceReflectionStructures.fxh`, `TemporalAntiAliasingStructures.fxh` | [`structures`] |
+//! | `Shaders/Common/public/BasicStructures.fxh`, `ScreenSpaceReflectionStructures.fxh` | [`structures`] |
 //! | `Shaders/**`, DiligentCore `HLSLDefinitions.fxh` | `shaders/wgsl/**`, assembled by [`shaders`] |
 pub mod post_fx_context;
 pub mod render_technique;

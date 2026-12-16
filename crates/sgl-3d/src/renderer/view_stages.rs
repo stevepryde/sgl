@@ -143,7 +143,7 @@ pub(super) fn begin_view(
         }
         post_fx
             .as_mut()
-            .map(|fx| fx.prepare(device, encoder, sizes.render, history.frames, history.valid))
+            .map(|fx| fx.prepare(device, sizes.render, history.frames, history.valid))
     };
     let context_jitter = if defer {
         None

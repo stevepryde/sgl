@@ -2,10 +2,8 @@
 //! (`Shaders/Common/public/BasicStructures.fxh`),
 //! `ScreenSpaceReflectionAttribs`
 //! (`Shaders/PostProcess/ScreenSpaceReflection/public/ScreenSpaceReflectionStructures.fxh`)
-//! and `TemporalAntiAliasingAttribs`
-//! (`Shaders/PostProcess/TemporalAntiAliasing/public/TemporalAntiAliasingStructures.fxh`),
-//! with the headers' `DEFAULT_VALUE` defaults. All are constant-buffer
-//! layouts (`CHECK_STRUCT_ALIGNMENT`: a multiple of 16 bytes).
+//! with the headers' defaults, plus the native TAA input attributes.
+//! The effect owns its uniform layout.
 //!
 //! Matrices are stored column by column as `[f32; 16]`. An HLSL matrix row is
 //! a WGSL matrix column in this port, so these arrays are the rows of the
@@ -217,55 +215,27 @@ impl Default for ScreenSpaceReflectionAttribs {
     }
 }
 
-/// `TemporalAntiAliasingStructures.fxh` `TemporalAntiAliasingAttribs`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+/// Input conventions and invalidations for temporal antialiasing.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TemporalAntiAliasingAttribs {
-    /// The value is responsible for interpolating between the current and previous frame. Increasing the value increases temporal stability but may introduce ghosting
-    pub temporal_stability_factor: f32,
-
-    /// If this parameter is set to true, the current frame will be written to the current history buffer without interpolation with the previous history buffer
+    /// Nonzero on a cut or a change of scene.
     pub reset_accumulation: u32,
-
-    pub skip_rejection: u32,
-
-    /// Nonzero when content changed this frame without a motion vector that
-    /// describes the change, and the caller marks it nowhere narrower (an
-    /// object appeared, departed, was shown or hidden, changed its geometry,
-    /// or moved without writing its motion, where the responsive masks do
-    /// not mark it). With MOTION_ADAPTIVE_HISTORY, rearms recovery across
-    /// the view so newly uncovered zero-motion background does not retain
-    /// object history.
-    /// Motion the motion vectors carry (a moving object's, deformation's) is
-    /// followed per pixel and needs no flag; default is zero.
+    /// Nonzero on edits without corresponding motion or local mask coverage.
     pub rigid_object_motion: u32,
-
-    /// Nonzero when the camera moved this frame:
-    /// [`TemporalAntiAliasing::camera_moved`](crate::temporal_anti_aliasing::TemporalAntiAliasing::camera_moved)
-    /// of the cameras given to the context. With MOTION_ADAPTIVE_HISTORY,
-    /// rearms recovery across the view; default is zero.
-    pub camera_motion: u32,
-
-    pub padding0: u32,
-
-    /// The factor of the motion vectors' XY that makes them NDC motion
-    /// (current − previous), the convention the resolve reads, applied where
-    /// it loads them: `[1, 1]` (the default) for NDC motion, `[2, -2]` for
-    /// a caller whose motion is UV (current − previous, +y down), such as
-    /// SGL3D's G-buffer, which so need not be converted in a pass of its own
-    /// (PROVENANCE.md DFX-70). The depth motion in Z and W is read as given.
+    /// Set on changes to the background not described by motion. Affects
+    /// only tracks whose footprint includes the clear depth.
+    pub background_changed: bool,
+    /// Multiply XY by this to obtain NDC motion, current minus previous.
+    /// Use [2, -2] for UV motion with Y down.
     pub motion_scale: [f32; 2],
 }
 
 impl Default for TemporalAntiAliasingAttribs {
     fn default() -> Self {
         Self {
-            temporal_stability_factor: 0.9375,
             reset_accumulation: 0,
-            skip_rejection: 0,
             rigid_object_motion: 0,
-            camera_motion: 0,
-            padding0: 0,
+            background_changed: false,
             motion_scale: [1.0, 1.0],
         }
     }
@@ -275,4 +245,3 @@ impl Default for TemporalAntiAliasingAttribs {
 const _: () = assert!(size_of::<CameraAttribs>().is_multiple_of(16));
 const _: () = assert!(size_of::<FrameCameraAttribs>().is_multiple_of(16));
 const _: () = assert!(size_of::<ScreenSpaceReflectionAttribs>().is_multiple_of(16));
-const _: () = assert!(size_of::<TemporalAntiAliasingAttribs>().is_multiple_of(16));

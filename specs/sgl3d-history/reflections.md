@@ -256,7 +256,7 @@ rejection repeats (R-16, R-29).
 - **Source.** DiligentFX (`ScreenSpaceReflection.cpp` binds `GetReprojectedDepth`), modified
   (DFX-63, DFX-68, with DFX-43's projection fix): the surface's own depth, as AMD's reflection denoiser
   and Wicked compare history with this frame's depth, taken from depth motion as TAA's adaptive
-  test (T-15, `AdaptiveMotionExpectedDepth`) and the shared reprojection (R-21) take it, with
+  test (T-3, `overlap`) and the shared reprojection (R-21) take it, with
   D-152's jitter-aligned plane-exact previous-depth lookup.
   Code: `SSR_Reprojection.wgsl` (`PreviousDepthDisocclusion`), `SSR_ComputeTemporalAccumulation.wgsl`
   (`LoadExpectedPrevDepth`, `ComputeReprojection`), `sgl-post-fx/shaders/wgsl/Common/public/PostFX_Common.wgsl` (`ReprojectDepth`).

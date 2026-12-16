@@ -220,7 +220,7 @@ binds none, and FSR3 reads AMD's zero default for both, which is the same input 
   `blended_masked_fs` . Marking reactive up to 0.9 (especially with `keeps_specular` , where
   grazing Fresnel approaches the cap) collapses FSR3's accumulation counter to ~0.037 (U-43,
   U-46) and dilates 3×3 across shorelines, producing permanent Halton-phase jitter across
-  stationary water and its shore, while marking T&C disables TAA's resting hold (T-25) over
+  stationary water and its shore, while marking T&C interrupts TAA integration (T-3) over
   the same 3×3 footprint. Non-receiver blended surfaces and any receiver behind the nearest
   receiver still mark both masks (M-11). FSR3's automatic shading-change detector and YCoCg
   variance clipping continue to clear departing reflections and refracted changes.

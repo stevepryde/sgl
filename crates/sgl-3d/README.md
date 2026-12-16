@@ -74,12 +74,13 @@ per camera image (targets, stages, and screen-space histories), and
    `View::new` / `View::resize` that selects FSR3 (or changes its quality or
    scene size) and its first dispatch. FSR3 uses the
    [per-channel and thin-edge history corrections](../../specs/sgl3d-history/fsr3.md#u-48-rectification)
-   on native and WebGPU. TAA uses the same depth samples as its motion
-   search to distinguish thin geometry from a change in lighting.
-   It preserves a constant HDR channel across differently coloured surfaces.
+   on native and WebGPU. Native TAA integrates a 16-sample period in
+   bounded HDR. Repeating identical observations on the same surface
+   gives a steady image. Changing the sky refreshes the background.
    Both methods use unjittered motion. Identical clip positions give zero
    motion even on sloped surfaces. Both mark the space vacated by hidden and removed meshes
    and invalidate old colour on base RGB, emission and unlit mode edits.
+   Publishing a live specular probe marks its projected influence bounds.
 4. **Render & commit:** each frame, update moving/deforming instances, call
    `View::resize` per view, call `Renderer::render` once with all `ViewFrame`s
    (primary view first; in-world `ViewOutput::RenderTexture` feeds and

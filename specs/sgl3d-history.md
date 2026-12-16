@@ -109,7 +109,7 @@ Read and update only the area file touched by your change:
 | Prefixes | Area | Register file |
 | --- | --- | --- |
 | `F-*`, `M-*` | Frame/view resets, camera history, motion vectors, and temporal masks | [sgl3d-history/frame-and-motion.md](sgl3d-history/frame-and-motion.md) |
-| `T-*` | Temporal antialiasing (DiligentFX / motion-adaptive TAA) | [sgl3d-history/taa.md](sgl3d-history/taa.md) |
+| `T-*` | Native temporal antialiasing | [sgl3d-history/taa.md](sgl3d-history/taa.md) |
 | `U-*` | FSR 3.1 temporal upscaling | [sgl3d-history/fsr3.md](sgl3d-history/fsr3.md) |
 | `R-*` | Crystal SSR, Velvet SSR, world-space reflections, and receivers | [sgl3d-history/reflections.md](sgl3d-history/reflections.md) |
 | `S-*` | Ray-traced shadow denoiser and local-light shadow atlas cache | [sgl3d-history/shadows.md](sgl3d-history/shadows.md) |

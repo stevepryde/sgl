@@ -33,17 +33,12 @@ pub const BACKGROUND: f32 = 0.1;
 pub const CARD: f32 = 0.5;
 pub const GRATING: f32 = 0.1;
 pub const STRIPS: f32 = 0.5;
-/// TAA's jitter cycle: the frame's "16-sample Halton jitter" (sgl-3d's
-/// README, TAA), DiligentFX's Halton (2, 3) sequence (`sgl-post-fx`'s
-/// `TemporalAntiAliasing::get_jitter_offset`), in which every jitter
-/// position contributes once a cycle.
+/// One complete centred Sobol net in native TAA.
 pub const JITTER_CYCLE: u32 = 16;
-/// The recovery hold of `specs/sgl3d-architecture.md` Frame item 11 ("a
-/// twelve-frame recovery hold"): after a reset, motion or a re-arming
-/// change, rejection is restored for that long.
+/// Comparison window for departures. Keep it the same for the two
+/// methods so their per-pixel observations span the same motion.
 pub const HOLD: u32 = 12;
-/// Frames after a history restart until a resolve at rest has had its hold
-/// expire and then a whole jitter cycle.
+/// A full period plus the departure window after a reset.
 pub const SETTLE: u32 = HOLD + JITTER_CYCLE;
 /// The reference oracle's supersampling: 8 by 8 samples a pixel, so its
 /// own estimate of a tilted sub-pixel strip's coverage errs well below the
@@ -340,10 +335,9 @@ fn beyond_near(camera: &Camera, corners: &[Vec3]) -> Vec<Vec3> {
     kept
 }
 
-/// A fifth of TAA's still-pixel classification (`TAA_STILL_MOTION_PIXELS`,
-/// 0.01 px, DFX-19 in `sgl-post-fx`'s PROVENANCE.md) at `VIEW`'s width, in
-/// UV: motion the resolve could mistake for movement exceeds it.
-pub const STILL_UV: f32 = 0.01 / 5. / VIEW.size[0] as f32;
+/// Two thousandths of a pixel, in UV. Small enough to catch residual
+/// jitter in the motion field, even on a slowly moving surface.
+pub const STILL_UV: f32 = 0.002 / VIEW.size[0] as f32;
 /// Depth motion beside its half-float step (`HALF_STEP` of the value): the
 /// f32 rounding of two view depths of a few metres differenced, far below
 /// the slowest scripted depth motion, 0.05 m a frame.
@@ -475,11 +469,8 @@ pub fn still(_: u32) -> Pose {
 /// which no temporal path touches, and box-filtered down in the space the
 /// resolves average in; and the single unjittered sample a pixel that
 /// antialiasing must beat. Neither keeps history, so any frame renders
-/// alone. TAA averages in v / (1 + v) per channel (`HDRToSDR` in
-/// `TAA_ComputeTemporalAccumulation.wgsl`), and FSR3 in AMD's
-/// `Tonemap`, rgb / (1 + max(rgb)) (`ffx_fsr3upscaler_accumulate.h`,
-/// "YCoCg -> RGB -> Tonemap -> YCoCg"), the same map for the grey fixtures,
-/// so one reference serves both.
+/// alone. For these grey fixtures both TAA's normalized reciprocal-peak
+/// weights and FSR3's HDR map reduce to averaging v / (1 + v).
 pub struct Oracles {
     reference: Rig,
     single: Rig,
@@ -563,8 +554,8 @@ impl Failures {
 }
 
 /// The pixels at each frame from `HOLD` on that `shape`'s outline, grown by
-/// `reach` pixels (what the resolve reads around a pixel: 2 px, the bicubic
-/// history fetch's, without upscaling), met at some frame before the hold
+/// `reach` pixels (the two-pixel margin covers the motion search
+/// and translation filter at native size), met at some frame before the hold
 /// up to it and at none since: what a moving surface vacated for the hold.
 pub fn vacated(scenario: &Scenario, shape: usize, frames: u32, reach: f32) -> Vec<Region> {
     let met: Vec<Region> = (0..frames)
@@ -587,29 +578,6 @@ pub fn vacated(scenario: &Scenario, shape: usize, frames: u32, reach: f32) -> Ve
 /// The pose `distance` ahead of and slightly below `camera`, facing it.
 pub fn ahead(camera: Pose, distance: f32) -> Pose {
     camera.then(Pose::at(Vec3::new(0., -0.2, -distance)))
-}
-
-/// The motion-adaptive resolve's blend (Frame item 11; `sgl-post-fx`
-/// PROVENANCE.md, "Motion-adaptive TAA"): the current frame's weight at
-/// full strength, 1 - 0.88, and Filament's floors at rest, 0.3 of that
-/// weight and 0.1 of the variance box's rectification.
-pub const FEEDBACK: f32 = 1. - 0.88;
-pub const FEEDBACK_FLOOR: f32 = 0.3;
-pub const BOX_FLOOR: f32 = 0.1;
-
-/// The share of a pixel's error against the current frame, in the blend
-/// space v / (1 + v), that one resolve at `strength` (0 at rest, 1 full)
-/// leaves where its 3x3 neighbourhood is uniform: the variance box then has
-/// no extent, so rectification moves history `BOX_FLOOR + (1 - BOX_FLOOR)
-/// strength` of the way to the current sample, and the blend keeps `1 -
-/// FEEDBACK (FEEDBACK_FLOOR + (1 - FEEDBACK_FLOOR) strength)` of what
-/// remains. Frame item 11 sets both at full strength in proportion to the
-/// mask; at rest unmarked, 0.9 x 0.964 = 0.868 survives, the "13% a frame"
-/// of #795.
-pub fn survives(strength: f32) -> f32 {
-    let rectified = BOX_FLOOR + (1. - BOX_FLOOR) * strength;
-    let current = FEEDBACK * (FEEDBACK_FLOOR + (1. - FEEDBACK_FLOOR) * strength);
-    (1. - rectified) * (1. - current)
 }
 
 pub fn sdr(v: f32) -> f32 {

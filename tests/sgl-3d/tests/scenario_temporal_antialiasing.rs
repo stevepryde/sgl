@@ -14,25 +14,11 @@
 //! device lacks its features. Each test renders its own oracles. A case
 //! that runs TAA alone is one test, or one per variant.
 //!
-//! Each rule of TAA's motion-adaptive resolve (Frame item 11) has a test
-//! that fails with that rule alone removed (#816): the camera test
-//! (`a_camera_step_rearms_the_whole_view`), the hold carried over its
-//! frames (`the_hold_lasts_its_frames_after_a_camera_step`), the rigid
-//! signal (`sgl-post-fx`'s
-//! `taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost`),
-//! the visibility mask (case 9's masking), the pixel's own motion (case
-//! 13), depth disocclusion
-//! (`depth_disocclusion_rejects_beyond_the_reach`), the sky a surface
-//! leaves (`the_sky_a_far_surface_leaves_is_a_disocclusion`), the
-//! responsive masks' strength and full hold (cases 14 and 15, and case 9's
-//! instance footprints, model swaps, material edits and dissolves), and
-//! the motion reach
-//! (`a_surface_its_morph_target_moves_from_rest_beyond_the_search`, and
-//! case 4 beside motion for its threshold). The sky a surface arrives over
-//! has none: whatever covers a neighbourhood that held only sky moved
-//! there, so its own motion re-arms the hold; or it appeared, which marks
-//! its footprint; or a shader drew it, which marks the masks. No scene
-//! the public API builds depends on that rule alone.
+//! The low-level effect tests exercise individual sample tracks. This
+//! suite adds actual scene changes and verifies that the stage receives
+//! enough information to reject the correct pixels without disturbing
+//! settled geometry elsewhere. HOLD is an observation window shared with
+//! FSR. There is no recovery timer in native TAA.
 //!
 //! The fixtures' truth assumes `rig::fixture_settings`: unlit cards, no
 //! bloom, fog, ambient occlusion, reflections or motion blur, and a fixed
@@ -51,19 +37,18 @@ use scenario::geometry::{FRAME_RATE, Motion, Pose, View, coverage};
 use scenario::image::{self, Image, Region, centre, error, error_to, pixels};
 use scenario::rig::{Dump, Gpu, HALF_STEP, Rig, Shape, gpu};
 use scenario::temporal::{
-    BACKGROUND, CARD, DEPTH, Edge, FEEDBACK, Failures, GRATING, HOLD, JITTER_CYCLE, Oracles,
-    SETTLE, SKY, STRIPS, Scenario, Script, VIEW, ahead, background, bar, card, device, grating, px,
-    sdr, stage, stage_poses, still, stores, survives, vacated,
+    BACKGROUND, CARD, DEPTH, Edge, Failures, GRATING, HOLD, JITTER_CYCLE, Oracles, SETTLE, SKY,
+    STRIPS, Scenario, Script, VIEW, ahead, background, bar, card, device, grating, px, sdr, stage,
+    stage_poses, still, stores, vacated,
 };
 use sgl_3d::ShaderSource;
 use sgl_3d::diagnostics::{self, DiagnosticTarget};
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::Antialiasing;
 
-/// A fifth of TAA's still-pixel classification (`TAA_STILL_MOTION_PIXELS`,
-/// 0.01 px, DFX-19 in `sgl-post-fx`'s PROVENANCE.md) at this view's width,
-/// in UV: motion the resolve could mistake for movement exceeds it.
-const STILL_UV: f32 = 0.01 / 5. / VIEW.size[0] as f32;
+/// Two thousandths of a pixel in UV. This catches residual projected
+/// jitter even on a surface moving much less than a single sample bin.
+const STILL_UV: f32 = 0.002 / VIEW.size[0] as f32;
 /// Depth motion beside its half-float step (`HALF_STEP` of the value): the
 /// f32 rounding of two view depths of a few metres differenced, far below
 /// the slowest scripted depth motion, 0.05 m a frame.
@@ -494,26 +479,10 @@ every_method!(at_rest_the_resolve_converges_on_coverage);
 /// renders.
 type Elsewhere<'a> = &'a dyn Fn(&mut Rig, u32);
 
-/// Case 4, for TAA, whose resting blend the spec states (FSR's is AMD's,
-/// with no stated number). Plausible defects: the resolve keeps rejecting
-/// history at rest, so edges shimmer; or does so where depth is far, the
-/// sky's included, so far detail and every outline against the sky or a far
-/// surface shimmer (#791). The oracle is the requirement of
-/// Frame item 11: at rest TAA keeps partial rectification and blends in the
-/// current frame at 1 - 0.88 times Filament's alpha floor 0.3, its variance
-/// box at Filament's floor 0.1 (`sgl-post-fx` PROVENANCE.md,
-/// "Motion-adaptive TAA"), in its blend space v / (1 + v), whatever the
-/// depth. From one frame
-/// to the next a pixel then moves at most 0.036 of the way to the current
-/// sample plus 0.964 times 0.1 of the way to its clipped history, each
-/// within the fixture's contrast in that space, plus a half-float step for
-/// each frame's store. Both terms belong in it: the bound is tight, and the
-/// feedback term alone (0.0043 here) sits below the 0.0050 a resting edge
-/// pixel reaches through the partial rectification the spec keeps. The bound
-/// holds over `region` for the two jitter cycles after the resolve settled.
-/// `elsewhere` adds to the frame what the scenario does not hold before each
-/// frame renders (content beside the region that changes while it rests,
-/// or the camera's rounding).
+/// Case 4. A rejected edge, sky sample or incorrect depth match can
+/// let the current jitter phase modulate a settled pixel. Once an identical
+/// period has been acquired, the bound on subsequent steps is zero. This
+/// includes distant outlines and regions beside independently moving content.
 fn taa_holds_still_at_rest(
     failures: &mut Failures,
     gpu: &Gpu,
@@ -533,9 +502,6 @@ fn taa_holds_still_at_rest(
         }
     }
     let sdr = |v: f32| v / (1. + v);
-    let [low, high] = rig.radiance_range();
-    let feedback = (1. - 0.88) * 0.3;
-    let bound = (feedback + (1. - feedback) * 0.1) * (sdr(high) - sdr(low)) + 2. * high * HALF_STEP;
     assert!(!region.is_empty(), "{name}: an empty region");
     let stability = image::stability(&resolved, region, sdr);
     let mut dump = Dump::new(&format!(
@@ -544,11 +510,10 @@ fn taa_holds_still_at_rest(
     ));
     dump.metric("max_step_sdr", stability.max_step);
     dump.metric("std_dev_sdr", stability.std_dev);
-    dump.metric("bound_sdr", bound);
-    eprintln!("TAA at rest, {name}: {stability:?} against the bound {bound}");
-    failures.check(stability.max_step <= bound, || {
+    eprintln!("TAA at rest, {name}: {stability:?}");
+    failures.check(stability.max_step == 0., || {
         format!(
-            "TAA at rest changed a pixel of the {name} by {} in its blend space, above the resting blend's {bound}",
+            "TAA at rest changed a settled pixel of {name} by {}",
             stability.max_step
         )
     });
@@ -2169,20 +2134,6 @@ impl Marked {
             Marked::Blended(alpha) => alpha * CARD + (1. - alpha) * behind,
         }
     }
-
-    /// The larger of the masks item 9 has it write where it covers a pixel,
-    /// AMD's values: a glow's reactivity is its largest channel times its
-    /// alpha, a blended surface's its own share of the pixel (an unlit
-    /// one's alpha), each capped at 0.9, and a blended surface's
-    /// transparency and composition its coverage, its alpha. Less an R8
-    /// step, since the targets store it in eight bits.
-    fn mask(self) -> f32 {
-        let mask = match self {
-            Marked::Glow(radiance) => radiance.min(0.9),
-            Marked::Blended(alpha) => alpha,
-        };
-        mask - 1. / 255.
-    }
 }
 
 /// `shape`'s quads at `pose` as glow of grey `radiance`: two triangles each.
@@ -2234,25 +2185,10 @@ fn add_departing(rig: &mut Rig, shape: &Shape, rest: Pose, params: [f32; 4], fra
 /// Case 14's card speed, in pixels a frame.
 const MARKED_RATE: f32 = 1.5;
 
-/// Case 14 (#795). Plausible defect: content that changes with no motion
-/// vector of its own (an additive glow, a blended card, which write no
-/// depth or motion) is resolved at rest with the relaxed blend, so it
-/// arrives dim and leaves a trail tens of frames long. The fixture: with
-/// the camera still and the hold expired, a card at `DEPTH` starts moving
-/// 1.5 px a frame over the background card's right edge into the sky,
-/// moved by its vertex function or, as glow, by the frame's effects, so no
-/// rigid signal re-arms the view. Pixels are judged where their box grown
-/// by 2 px lies over one radiance behind the card, where every value the
-/// resolve blends lies between that radiance and the card over it, so a
-/// pixel is never further from either than the step between them. The
-/// oracles are analytic, with the spec's blend and hold (Frame item 11):
-/// (1) arriving: at a pixel whose box grown by 2 px has lain wholly inside
-/// the card for n frames, the 3x3 neighbourhood is uniform and marked, so
-/// the resolve is within `survives(mask)^n` of the step, plus a store's
-/// rounding; (2) departing, as case 6: a pixel the card `vacated` for the
-/// hold shows what lies behind within the method's stores, since a marked
-/// pixel arms the whole hold, which gives full strength once it is no
-/// longer marked, however dim the content was.
+/// Case 14 (#795). Neither glow nor a blended card writes its own
+/// motion. At least two pixels inside uniform coverage the analytic
+/// composite must be visible on arrival. Away from the departed card
+/// only the wall or sky may remain, within target rounding.
 #[test]
 fn marked_content_at_rest_responds_and_leaves_no_trail() {
     let Some(gpu) = gpu() else { return };
@@ -2299,10 +2235,6 @@ fn marked_content_at_rest_responds_and_leaves_no_trail() {
             }
         }
         rig.look(still(0));
-        let mask = marked.mask();
-        let pixel_count = (VIEW.size[0] * VIEW.size[1]) as usize;
-        // Per pixel, frames inside the card in a row.
-        let mut inside = vec![0u32; pixel_count];
         // The largest excess over each bound, with frame, pixel, error and
         // bound; and pixel-frames judged.
         let mut excess = [(f32::NEG_INFINITY, 0, [0; 2], 0f32, 0f32); 2];
@@ -2319,21 +2251,14 @@ fn marked_content_at_rest_responds_and_leaves_no_trail() {
             let now = &regions[frame as usize];
             for (region, value) in &now.behind {
                 let over = marked.over(*value);
-                let step = sdr(over) - sdr(*value);
                 for pixel in region.iter() {
-                    let i = (pixel[1] * VIEW.size[0] + pixel[0]) as usize;
-                    let value_now = sdr(resolved.value(pixel));
                     if now.inside.contains(pixel) {
-                        inside[i] += 1;
-                        let bound = survives(mask).powi(inside[i] as i32) * step
-                            + stores(Antialiasing::Taa) * over * HALF_STEP;
-                        let off = (value_now - sdr(over)).abs();
+                        let bound = stores(Antialiasing::Taa) * over * HALF_STEP;
+                        let off = (resolved.value(pixel) - over).abs();
                         checked[0] += 1;
                         if off - bound > excess[0].0 {
                             excess[0] = (off - bound, frame, pixel, off, bound);
                         }
-                    } else {
-                        inside[i] = 0;
                     }
                     // Linear, as case 6 judges what a surface left.
                     let left = frame >= HOLD && vacated[(frame - HOLD) as usize].contains(pixel);
@@ -2372,7 +2297,7 @@ fn marked_content_at_rest_responds_and_leaves_no_trail() {
         {
             failures.check(excess <= 0., || {
                 format!(
-                    "TAA {marked:?} at rest, {which}: a pixel is {off} off its truth at frame {frame} pixel {pixel:?}, above the bound {bound} (mask {mask}, #795)"
+                    "TAA {marked:?} at rest, {which}: a pixel is {off} off its truth at frame {frame} pixel {pixel:?}, above the bound {bound} (#795)"
                 )
             });
         }
@@ -2446,19 +2371,9 @@ fn scrolling_plane(repeats: f32, velocity: f32) -> sgl_3d::asset::Asset {
     }
 }
 
-/// Case 15 (#795). Plausible defect: an opaque surface whose shading moves
-/// where its geometry stands still (scrolling normal layers, water) is
-/// resolved at rest with the relaxed blend, which averages its moving
-/// highlights away once the camera has stopped. The fixture: the plane
-/// under one directional light, its wave about 6 px long scrolling 0.3 px a
-/// frame, with the camera still from the start. The oracle is the
-/// requirement of Frame item 11 that a marked pixel feeds back at full
-/// strength: over the plane's interior, the mean temporal standard
-/// deviation (in the blend space) under TAA is at least what a filter
-/// keeping 0.88 of its last value and taking 0.12 of each new one leaves of
-/// the unantialiased frames' at each pixel, the filter run on those frames
-/// (a brute-force model of the spec's feedback alone, which full
-/// rectification only brings closer to the current frame).
+/// Case 15 (#795). A scrolling normal map changes the highlights on a
+/// stationary surface. Compare the amplitude with the previous resolve's
+/// full-motion filter applied independently to the unaliased inputs.
 #[test]
 fn scrolling_normals_at_rest_keep_their_motion() {
     let Some(gpu) = gpu() else { return };
@@ -2502,7 +2417,7 @@ fn scrolling_normals_at_rest_keep_their_motion() {
         let model: Vec<f32> = theirs
             .iter()
             .map(|&v| {
-                last = FEEDBACK * v + (1. - FEEDBACK) * last;
+                last = 0.12 * v + 0.88 * last;
                 last
             })
             .collect();
@@ -2907,95 +2822,30 @@ mod at_rest_taa_holds_silhouettes_still_far_from_the_origin {
     );
 }
 
-/// The frame #816's scenarios act at: the first hold, which every history
-/// starts with, has expired.
+/// The frame on which the scenarios below move the camera or object.
 const ACTS: u32 = HOLD + 1;
 
-/// #816's sky: nothing but the sky, so every pixel's motion is zero
-/// whatever the camera's translation (the sky moves by its rotation alone,
-/// case 1), its depth is the far plane's and its 3x3 neighbourhood is
-/// uniform. The camera rests, steps 0.5 m sideways at frame `ACTS` and
-/// rests again; `after` frames later the sky's radiance becomes `CARD`, a
-/// change with no motion, depth, rigid signal or mask of its own, which
-/// only the camera test and the hold it arms reject. Returns, at the
-/// frame of the change, the largest error over the view against `CARD` in
-/// TAA's blend space v / (1 + v), the change's step in that space, and a
-/// store's rounding at `CARD` for each of TAA's `stores`.
-fn the_sky_changes_after_a_camera_step(gpu: &Gpu, after: u32) -> (f32, f32, f32) {
-    let mut rig = Rig::new(gpu, VIEW, Antialiasing::Taa, SKY);
-    rig.admit(CARD);
-    let changed = ACTS + after;
-    for frame in 0..=changed {
-        let x = if frame < ACTS { 0. } else { 0.5 };
-        rig.look(Pose::at(Vec3::new(x, 0., 0.)));
-        if frame == changed {
-            rig.views[0].input.backdrop = sgl_3d::Backdrop::Color([CARD; 3]);
+/// A translation writes no sky velocity. A change of illumination at
+/// that instant or six frames later must be visible across the entire
+/// background immediately, even without a velocity or a mask.
+#[test]
+fn a_backdrop_edit_during_or_after_a_camera_step_reaches_the_whole_sky() {
+    let Some(gpu) = gpu() else { return };
+    for changed in [ACTS, ACTS + HOLD / 2] {
+        let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+        rig.admit(CARD);
+        for frame in 0..=changed {
+            let x = if frame < ACTS { 0. } else { 0.5 };
+            rig.look(Pose::at(Vec3::new(x, 0., 0.)));
+            if frame == changed {
+                rig.views[0].input.backdrop = sgl_3d::Backdrop::Color([CARD; 3]);
+            }
+            rig.render(frame);
         }
-        rig.render(frame);
+        for (i, c) in rig.antialiased().texels.iter().enumerate() {
+            assert_eq!(c[..3], [CARD; 3], "pixel {i} at frame {changed}");
+        }
     }
-    let resolved = rig.antialiased();
-    let error = pixels(VIEW.size)
-        .map(|pixel| (sdr(resolved.value(pixel)) - sdr(CARD)).abs())
-        .fold(0f32, f32::max);
-    let mut failures = Failures::default();
-    failures.bounded(&rig, "TAA's sky after a camera step");
-    failures.assert();
-    (
-        error,
-        sdr(CARD) - sdr(SKY),
-        stores(Antialiasing::Taa) * CARD * HALF_STEP,
-    )
-}
-
-/// #816. Plausible defect: the camera test misses a translation, or arms
-/// only pixels whose own motion is non-zero, so content that changes where
-/// nothing moves on screen while the camera moves (here the sky) is
-/// resolved at the resting blend. The oracle is the requirement of Frame
-/// item 11, "Camera motion rearms the whole view", with the resolve's blend
-/// at full strength: in the frame the camera steps, the sky changes; its
-/// neighbourhood is uniform, so the error left is `survives(1)` = 0 of the
-/// step, plus the stores' rounding. At the resting blend `survives(0)`,
-/// 0.868 of it, would be left.
-#[test]
-fn a_camera_step_rearms_the_whole_view() {
-    let Some(gpu) = gpu() else { return };
-    let (error, step, rounding) = the_sky_changes_after_a_camera_step(&gpu, 0);
-    let bound = survives(1.) * step + rounding;
-    eprintln!(
-        "TAA, the sky changing as the camera steps: error {error} of a step {step}, against {bound}"
-    );
-    assert!(
-        error <= bound,
-        "TAA left {error} of the sky's step {step} in the frame the camera stepped, above {bound}: the camera test did not re-arm the whole view"
-    );
-}
-
-/// #816. Plausible defect: the recovery hold is not carried from frame to
-/// frame (it lasts the frame that armed it), so a change soon after a
-/// re-arming event with nothing re-arming it since, here half a hold after
-/// the camera stopped, is resolved at the resting blend. The oracle is the
-/// spec's hold (Frame item 11, "a twelve-frame recovery hold"; `HOLD`),
-/// which ramps from full strength down over its frames (`sgl-post-fx`
-/// PROVENANCE.md, "Motion-adaptive TAA", Responsive inputs: "where the
-/// other holds ramp"): `HOLD / 2` frames after the step the hold left is
-/// half of it, strength 0.5, and the sky's uniform neighbourhood leaves
-/// `survives(0.5)` = 0.415 of the step, plus the stores' rounding. A hold
-/// of a frame leaves `survives(0)`, 0.868 of it, and any hold that ends by
-/// then leaves more than 0.415.
-#[test]
-fn the_hold_lasts_its_frames_after_a_camera_step() {
-    let Some(gpu) = gpu() else { return };
-    let after = HOLD / 2;
-    let (error, step, rounding) = the_sky_changes_after_a_camera_step(&gpu, after);
-    let strength = (HOLD - after) as f32 / HOLD as f32;
-    let bound = survives(strength) * step + rounding;
-    eprintln!(
-        "TAA, the sky changing {after} frames after the camera stepped: error {error} of a step {step}, against {bound}"
-    );
-    assert!(
-        error <= bound,
-        "TAA left {error} of the sky's step {step} {after} frames after the camera stepped, above {bound}: the hold did not last"
-    );
 }
 
 /// #816's jumps: a card 0.5 m square at `DEPTH`, `scale` times as far,
@@ -3106,21 +2956,10 @@ fn the_sky_a_far_surface_leaves_is_a_disocclusion() {
     );
 }
 
-/// #1025 (D-157, M-23). Plausible defect: identical-depth (`Δd = 0`) in-place
-/// shading edits at rest (`Scene::set_instance_material_override` hit-flashes,
-/// equal-luminance hue swaps, and tint edits on high-contrast patterned
-/// surfaces) left unmarked, so motion-adaptive TAA's resting `box_strength`
-/// (0.1) and `hull_strength` (0.5) swallow ~45% of a 1-frame hit flash, smear
-/// equal-luma hue swaps for several frames, and ghost patterned tint edits
-/// beyond the hold.
-/// Oracle: with M-23 `stands` footprints active, a 1-frame hit flash (`0.5 ->
-/// 2.0 -> 0.5`) hits `2.0` on frame 0 and returns to `0.5` on frame 1 within
-/// `stores`; an equal-luminance red-to-cyan tint swap reaches its new red
-/// channel (`0.05`) on frame 0 within `stores`; and a high-contrast striped
-/// card (`[0.2, 0.9]` strips) tinted `1.0 -> 0.5` settles within the
-/// full-strength unclipped exponential decay bound
-/// `0.88^(HOLD + 1) * (0.9 * 0.5) ≈ 0.0856` of an identically tinted resting
-/// reference under TAA by the end of `HOLD`.
+/// #1025 (D-157, M-23). Pose and depth cannot identify a hit flash,
+/// equal-luminance hue swap or tint change. Check the new colour on the
+/// frame of the edit and compare the striped card with a separately
+/// rendered card that has always worn that tint.
 fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
     use sgl_3d::MaterialOverride;
     let Some(gpu) = device(method) else { return };
@@ -3230,11 +3069,8 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
         failures.bounded(&rig, format!("{method:?} equal-luma hue swap"));
     }
 
-    // 3. High-contrast striped card tint (`1.0 -> 0.5`) under TAA: without
-    // M-23 `stands`, `local_span` suppresses the outer hull clamp and resting
-    // feedback (`alpha = 0.964`) leaves ~0.122 max error after HOLD; with
-    // `stands`, full-strength feedback (`alpha = 0.88`) decays an unclipped
-    // step of `0.9 * 0.5 = 0.45` to at most `0.88^(HOLD + 1) * 0.45 ≈ 0.0856`.
+    // 3. Retain the previous filter's response deadline. Once a new
+    // period has been acquired compare again with just rounding error.
     if method == Antialiasing::Taa {
         let px_m = VIEW.pixel_metres(4.0);
         let striped = Shape::grating(Vec2::new(2.4, 1.6), 0.0, 0.2, 0.9, 1.5 * px_m, 3.0 * px_m);
@@ -3287,10 +3123,25 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
             frame += 1;
         }
         let final_err = error(&rig.antialiased(), &ref_rig.antialiased(), &inside).max;
-        let decay_bound = (1. - FEEDBACK).powi((HOLD + 1) as i32) * (0.9 * 0.5);
+        let decay_bound = 0.88_f32.powi((HOLD + 1) as i32) * (0.9 * 0.5);
         failures.check(final_err <= decay_bound, || {
             format!(
                 "Taa striped card tint residual after HOLD is {final_err}, above full-strength decay bound {decay_bound}"
+            )
+        });
+        for _ in HOLD..JITTER_CYCLE {
+            rig.render(frame);
+            ref_rig.render(frame);
+            frame += 1;
+        }
+        let acquired = error(&rig.antialiased(), &ref_rig.antialiased(), &inside);
+        // Two complete sets taken in different cyclic orders can round
+        // differently at intermediate stores.
+        let rounding = 2. * JITTER_CYCLE as f32 * HALF_STEP * 0.45;
+        failures.check(acquired.max <= rounding, || {
+            format!(
+                "After one period the tint differs by {} at {:?}",
+                acquired.max, acquired.worst
             )
         });
         failures.bounded(&rig, "Taa striped card tint");
@@ -3300,8 +3151,7 @@ fn material_override_flash_and_tint_resolve_at_rest(method: Antialiasing) {
 }
 every_method!(material_override_flash_and_tint_resolve_at_rest);
 
-/// Guards T-35 coherent 5-tap '+' cross shading-change rejection end to end in
-/// `sgl-3d`: a stationary camera views a high-contrast tiled wall (bright tiles
+/// A stationary camera views a high-contrast tiled wall (bright tiles
 /// separated by dark grout strips) lit by a `Scene::set_light` point light
 /// alongside an unlit silhouette card outside the light's range. After settling
 /// past `SETTLE + HOLD`, stepping the point light intensity down 10x and
@@ -3471,7 +3321,7 @@ fn a_flickering_light_over_a_high_contrast_floor_at_rest_never_inverts_grout_and
         }
     }
     assert!(
-        max_right_drift < 0.03,
+        max_right_drift == 0.,
         "unlit silhouette card outside the flickering light's range drifted by {max_right_drift:.4} in SDR"
     );
     let mut failures = Failures::default();

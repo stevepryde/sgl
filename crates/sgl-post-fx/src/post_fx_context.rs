@@ -372,6 +372,11 @@ impl PostFXContext {
         &self.cameras.prev
     }
 
+    /// Current clip space to the previous camera's clip space.
+    pub(crate) fn clip_transform(&self) -> &[f32; 16] {
+        &self.cameras.curr_clip_to_prev_clip
+    }
+
     pub fn get_supported_features(&self) -> &SupportedDeviceFeatures {
         &self.supported_features
     }

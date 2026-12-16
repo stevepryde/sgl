@@ -18,7 +18,7 @@ mod scenario;
 
 use scenario::geometry::Pose;
 use scenario::image;
-use scenario::rig::{HALF_STEP, Rig, Shape, gpu};
+use scenario::rig::{Rig, Shape, gpu};
 use scenario::temporal::{
     CARD, DEPTH, Failures, JITTER_CYCLE, SETTLE, SKY, Scenario, VIEW, background, still,
 };
@@ -54,15 +54,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
 /// update loop does, marks it. The fixture: a card drawn through
 /// `GAIN_SHADER` at gain 1 and instance data 0, before the background, the
 /// camera still, with the parameters and instance data rewritten unchanged
-/// every frame. The oracle is case 4's
-/// (`scenario_temporal_antialiasing`, `taa_holds_still_at_rest`): at rest
-/// TAA blends in the current frame at 1 - 0.88 times Filament's alpha floor
-/// 0.3 and clips its history at Filament's variance floor 0.1 (Frame item
-/// 10 of `specs/sgl3d-architecture.md`; `sgl-post-fx` PROVENANCE.md,
-/// "Motion-adaptive TAA"), so in its blend space v / (1 + v) a pixel moves
-/// from one frame to the next by at most (0.036 + 0.964 x 0.1) of the
-/// fixture's contrast, plus a half-float step for each frame's store, over
-/// the two jitter cycles after the resolve settled. The region: the pixels
+/// every frame. Each settled pixel must repeat exactly. Check where
 /// the card's outline crosses whose box grown by 2 px lies inside the
 /// background, so each blends the card and the background alone.
 #[test]
@@ -117,17 +109,12 @@ fn a_still_shader_surface_holds_taas_resting_bound() {
         }
     }
     let sdr = |v: f32| v / (1. + v);
-    let [low, high] = rig.radiance_range();
-    let feedback = (1. - 0.88) * 0.3;
-    let bound = (feedback + (1. - feedback) * 0.1) * (sdr(high) - sdr(low)) + 2. * high * HALF_STEP;
     let stability = image::stability(&resolved, &region, sdr);
-    eprintln!(
-        "TAA at rest, a still shader card's outline: {stability:?} against the bound {bound}"
-    );
+    eprintln!("TAA at rest, a still shader card's outline: {stability:?}");
     let mut failures = Failures::default();
-    failures.check(stability.max_step <= bound, || {
+    failures.check(stability.max_step == 0., || {
         format!(
-            "TAA at rest changed a pixel of a still shader card's outline by {} in its blend space, above the resting blend's {bound}",
+            "TAA at rest changed a pixel of a still shader card's outline by {} in its blend space",
             stability.max_step
         )
     });
@@ -158,13 +145,7 @@ enum Change {
 /// `removing_a_masked_batch_keeps_the_rest_of_the_views_history`: a still
 /// grating of sub-pixel strips filling the view 8 m away, the camera still,
 /// a static card 4 m away to the left, changed once the resolve has
-/// settled. The oracle is case 4's (`scenario_temporal_antialiasing`,
-/// `taa_holds_still_at_rest`): at rest TAA blends in the current frame at
-/// 1 - 0.88 times Filament's alpha floor 0.3 and clips its history at
-/// Filament's variance floor 0.1, so in its blend space a pixel moves from
-/// one frame to the next by at most (0.036 + 0.964 x 0.1) of the fixture's
-/// contrast, plus a half-float step for each frame's store, from the frame
-/// before the change through a jitter cycle after it. The region: the
+/// settled. Check that every settled sample repeats exactly on the
 /// pixels the strips' edges cross whose box grown by 8 px meets the card
 /// in none of its places and shapes. Whether the pixels the card left show
 /// no ghost is case 9's (`scenario_temporal_antialiasing`), where depth
@@ -227,15 +208,12 @@ fn a_changed_instance_keeps_the_rest_of_the_views_history(change: Change) {
         }
     }
     let sdr = |v: f32| v / (1. + v);
-    let [low, high] = rig.radiance_range();
-    let feedback = (1. - 0.88) * 0.3;
-    let bound = (feedback + (1. - feedback) * 0.1) * (sdr(high) - sdr(low)) + 2. * high * HALF_STEP;
     let stability = image::stability(&resolved, &region, sdr);
-    eprintln!("TAA after a card {change:?}, away from it: {stability:?} against the bound {bound}");
+    eprintln!("TAA after a card {change:?}, away from it: {stability:?}");
     let mut failures = Failures::default();
-    failures.check(stability.max_step <= bound, || {
+    failures.check(stability.max_step == 0., || {
         format!(
-            "a card {change:?} changed a still strip's edge, away from it, by {} in TAA's blend space, above the resting blend's {bound}",
+            "a card {change:?} changed a still strip's edge, away from it, by {} in TAA's blend space",
             stability.max_step
         )
     });

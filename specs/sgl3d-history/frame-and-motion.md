@@ -29,10 +29,8 @@ for one frame (V-5).
 | `HistoryFrame::visibility_changed` | `CameraHistory::begin` | `FrameInput::visibility_mask` differs from the last finished frame's and history is valid | when a frame with the new mask is finished | TAA's `rigid_object_motion` only; FSR never sees it |
 | `Scene::rigid_objects_changed()` | `Scene::footprint_stands` (`Instances::raise_view_wide`), for a live change its footprints cannot mark | see M-9 | a finished frame, for what was raised before it began (`Scene::finish_frame`) | TAA's `rigid_object_motion` only; FSR never sees it |
 | Instance footprints (`Scene::footprints`) | `Scene::add_instance`, `set_instance`, `set_model`, `set_material`, `set_instance_material_override` | see M-23 | a finished frame begun after the edit (`Footprints::finish_frame`) | the transparent stage's temporal composition, into the temporal masks |
-| TAA camera motion | `PostFx::begin` (`TemporalAntiAliasing::camera_moved`) | see T-20 | per frame | TAA's `camera_motion` only |
-| G-buffer motion: UV motion RG, depth motion B, its validity A | geometry passes, the sky, masked sprites' depth pass (M-21), the receiver pass | every pixel, every frame | per frame | TAA (scaled to NDC as it reads it, M-18), FSR, motion blur, TAA's motion reach, ambient occlusion, the reflection methods |
+| G-buffer motion: UV motion RG, depth motion B, its validity A | geometry passes, the sky, masked sprites' depth pass (M-21), the receiver pass | every pixel, every frame | per frame | TAA (scaled to NDC as it reads it, M-18), FSR, motion blur, ambient occlusion, the reflection methods |
 | Temporal masks: reactive, transparency and composition | the transparent stage's draws (M-11, M-16, M-17a–c, M-21, M-22, M-23) | while `Effective::temporal_masks` | cleared by the first writer each frame | FSR always; TAA's responsive masks |
-| TAA motion reach | `stages/antialiasing/reach.rs` | every frame TAA runs | per frame | TAA's neighbourhood motion |
 | Jitter (`HistoryFrame::camera.jitter`) | the DiligentFX context's `prepare` (TAA) or FSR's `prepare` | TAA: zero on its reset frames; FSR: every frame | committed with the camera at `finish_frame` | raster, the DiligentFX previous camera, the cull stage's pyramid reprojection |
 
 ### Camera history and resets
@@ -172,7 +170,7 @@ for one frame (V-5).
 
 -  **Rule.** When `Effective::taa` changes, the view creates a new DiligentFX context, which
   starts without history; when neither TAA nor Crystal SSR runs it drops the context. A new
-  context discards TAA's accumulation and closest-motion history, its previous depth and
+  context discards TAA's integrated colour, incoming samples and visibility, previous depth and
   Crystal SSR's histories, and its first frame is unjittered (F-7). TAA and Crystal SSR ramp
   up from the next frame.
 -  **Raised by.** The antialiasing setting, TAA taking over while FSR is chosen but not
@@ -224,12 +222,12 @@ for one frame (V-5).
 - **Guard.** `upscaled_restarts` (`tests/sgl-3d/tests/scenario_fsr_upscaling.rs`).
 - **Status.** Rule.
 
-#### F-9 TAA's view-wide re-arm signal
+#### F-9 View-wide TAA invalidation
 
 -  **Rule.** TAA's `rigid_object_motion` is the scene's rigid-change signal (M-9) or a
   changed visibility mask (F-10), held until the frame is finished: the changes of the frame
-  that no motion vector describes and no footprint marks (M-23). Camera motion reaches TAA
-  separately (T-20). TAA's use of the signal is T-21.
+  that no motion vector describes and no footprint marks (M-23). Rebuild the estimate
+  from current samples (T-3). Camera motion comes from the surface vectors.
 - **Raised by.** See M-9 and F-10.
 - **Stays triggered while.** See M-9 and F-10.
 -  **Source.** SGL3D's own. Code: `stages/antialiasing/mod.rs` (`Antialiasing::encode`),
@@ -239,13 +237,13 @@ for one frame (V-5).
 
 ### Scene signals handed to TAA
 
-#### F-10 A changed visibility mask re-arms TAA across the view
+#### F-10 A changed visibility mask invalidates TAA across the view
 
 -  **Rule.** When `FrameInput::visibility_mask` differs in any of its 32 bits from the last
   finished frame's and history is valid, `HistoryFrame::visibility_changed` is true and
   TAA's `rigid_object_motion` is raised for the whole view, whether or not any drawn
   material uses the switched bits. It stays true on every frame until a frame with the new
-  mask is finished; a reset frame reports false. TAA then recovers over its hold.
+  mask is finished; a reset frame reports false. TAA starts a fresh integration.
 - **Raised by.** A game switching visibility groups: interior and exterior sets, toggled props, signs blinking by group.
 -  **Stays triggered while.** The game changes a bit every frame or every few frames,
   including a bit no material uses: the whole view never reaches TAA's resting stability.
@@ -455,8 +453,7 @@ for one frame (V-5).
   (`ffxFsr3UpscalerContextDispatch`: a null reactive or transparency-and-composition
   resource takes `INTERNAL_DEFAULT_REACTIVITY` ), so FSR upscales as with masks cleared and
   nothing drawn into them, and the frame makes no targets and runs no pass to clear them
-  (#975). TAA needs them in no frame after a mark: the mask hold travels in its history
-  (T-25). FSR's frames after one read the zero default, as they read masks cleared before.
+  (#975). TAA applies marks to that frame's histories directly (T-3). FSR's frames after one read the zero default, as they read masks cleared before.
   The targets are made in the view's first frame that binds them and kept, unbound, while
   TAA or FSR runs at that render size: 2 bytes a render pixel, 1.8 MB at 1280×720 and 16.6
   MB at 3840×2160. They are released when neither runs or a resize replaces the targets. The
@@ -522,7 +519,6 @@ for one frame (V-5).
 - Receiver pass: rebuilds the surface every frame it runs.
 - Transmission copy and volume layers: made again every frame that needs them.
 - Temporal masks: cleared by the first writer of every frame that binds them (F-15).
-- TAA motion reach: computed from the frame's motion every frame TAA runs; dropped when TAA stops.
 - Motion blur: keeps only the frame count for its noise.
 - Sky: draws colour and motion from the frame's camera alone.
 - Aerial volume: computed whole every frame it is in effect, so a cut, a resize, a new device or an
@@ -709,13 +705,12 @@ M-17a–c).
   leaves no footprint (removing any prior pending stand for that instance). A finished frame
   clears what was raised before it rendered (`Scene::begin_frame` records the count raised,
   `Scene::finish_frame` commits it); what is raised after a frame began stays raised for the
-  next. While it is raised, TAA's `rigid_object_motion` re-arms full rejection over the
-  whole view (T-21), which recovers over TAA's hold. Why view-wide for these: past the cap,
+  next. While it is raised, TAA's `rigid_object_motion` invalidates the
+  whole view (T-3). Why view-wide for these: past the cap,
   drawing every footprint would cost more than the frame it protects; a displaced mesh's
   footprint is not where it was drawn; and an in-place change has no motion of its own and
   its previous neighbourhood may already hold it, so neither the depth test nor any
-  per-pixel rule sees it (T-17,
-  `taa_adaptive_resting_thin_occluder_departure_does_not_leave_a_ghost` ).
+  per-pixel rule can reliably detect it.
 -  **Raised by.** Spawning, showing or swapping more than the cap allows before one frame (a
   level or a wide area streamed in or out at once, a game's first frame of a large scene);
   an edit of a material more visible instances draw with than the cap allows; any live
@@ -775,8 +770,7 @@ M-17a–c).
   is a colour, nothing turns. Scope: every sky pixel.
 - **Raised by.** Every frame; a game turning `Backdrop::Environment::yaw` adds the turn.
 -  **Stays triggered while.** Nothing. A turning panorama is motion, as a turning camera is:
-  TAA arms the hold where it moves 0.01 px a frame or more (T-22, T-23) and reprojects it,
-  and FSR and motion blur follow it.
+  TAA reprojects it (T-3). FSR and motion blur follow it.
 -  **Known limits.** The turn is the f32 difference of the two yaws: a yaw the game lets
   grow without wrapping loses precision in the panorama's sampling and its motion alike.
 -  **Source.** Diligent's `EnvMap.psh` `GetMotionVector` , Bevy's background motion vectors
@@ -797,25 +791,20 @@ M-17a–c).
 
 #### M-10b A backdrop's brightness, colour or environment changes without motion or mask
 
--  **Rule.** A change of the backdrop's brightness, its colour, the environment its panorama
-  comes from, or between a colour and a panorama is a shading change: the sky writes only
-  M-10's motion and marks neither temporal mask. TAA follows it through its box at the
-  strength the pixel has (at rest each resolve leaves at most (1 − 0.1)(1 − 0.036) = 0.868
-  of a change where the neighbourhood is uniform); FSR through its own shading-change and
-  luminance tests. A turn of the panorama's yaw is motion (M-10). Scope: the sky's pixels.
-- **Raised by.** A game fading, recolouring or swapping the backdrop.
--  **Stays triggered while.** The backdrop keeps changing: at rest the sky trails a
-  continuous fade by the relaxed blend, about 5 frames to halve a step.
--  **Source.** Diligent's `EnvMap.psh` and Bevy's background motion vectors write the
-  camera's motion only and mark nothing. AMD's FSR documentation
-  (`super-resolution-upscaler.md`, "Transparency and composition mask") offers that mask for
-  shading motion vectors do not match, such as texture animation; SGL3D does not mark the
-  sky: a backdrop change is the same over every neighbourhood of the sky, which the box
-  follows, and FSR detects shading change itself. Settled by the 2026-11-18 history audit
-  (O-11). Code: `stages/opaque/backdrop.wgsl` (`backdrop_color`, `sky_motion` ).
--  **Guard.** `a_backdrop_that_changes_at_rest_converges_through_the_box`
-  (`tests/sgl-3d/tests/scenario_history_taa.rs`): a colour step at rest converges within the
-  resting blend's bound every frame.
+- **Rule.** TAA compares the visible backdrop with the previous finished
+  frame. Colour, map identity (including a map ending), brightness, the
+  atmosphere, eye altitude and the lights above the atmosphere affect the
+  sky independently of its motion. Drop the affected background samples
+  immediately (T-3). Turning a panorama alone is motion (M-10). FSR uses
+  its own luminance and shading change detection.
+- **Raised by.** A game editing, fading or swapping the backdrop, or
+  moving a sun.
+- **Stays triggered while.** A visible source changes between frames.
+- **Source.** `view::post_fx`, `stages/opaque/backdrop.wgsl` and the
+  sky-view inputs. Neither sky motion nor the two masks describe these edits.
+- **Guard.** `a_backdrop_edit_is_visible_on_its_first_frame` and
+  `a_moving_sun_updates_sky_without_resetting_opaque_detail` in
+  `scenario_history_taa`.
 - **Status.** Rule.
 
 #### M-19 Probe captures and shadow views carry no motion
@@ -910,7 +899,7 @@ M-17a–c).
   footprint at or in front of the opaque depth, its cut-out texels included, since the edit
   may have cut out texels that showed in the last submitted frame and the frame before
   marked nothing there. Scope: the material's pixels. Recovery: the frame after the change
-  (TAA then holds them as T-25 says).
+  (TAA resumes integration under T-3).
 -  **Raised by.** Water and scrolling normal layers; a game shader that reads `ctx.time` or
   `ctx.phase` ; a game editing a shader's parameters or an instance's shader data; an
   in-world screen whose producer view renders; a mirror or water plane whose material names
@@ -1036,7 +1025,7 @@ M-17a–c).
   their buffers, and an old look's own placement where its facing or sizing changed, until a
   frame begun after the edit is finished, then frees them), and raises nothing view-wide.
   Scope: the batch's pixels, this frame's and the last's. Recovery: the frame after the
-  batch stops changing, TAA's hold rejecting what its marks left (T-28).
+  batch stops changing, TAA starts a new estimate (T-3).
 -  **Raised by.** A game moving, adding, removing, clearing or animating (a flipbook's
   `region` ) masked sprites; restyling or removing a masked batch.
 -  **Stays triggered while.** The game calls `Scene::set_sprites` with different sprites
@@ -1067,7 +1056,7 @@ M-17a–c).
   writes reactive = its alpha, capped at 0.9, and transparency and composition = its alpha,
   accumulated as the blended draws accumulate theirs (M-11). Moving, removing or restyling a
   blended batch needs nothing more: every frame that drew a pixel of it marked that pixel,
-  which arms TAA's hold for when it is gone (T-28).
+  interrupting TAA's accumulation there (T-3).
 - **Raised by.** Every blended sprite drawn, moving or not.
 - **Stays triggered while.** The sprite is on screen, every frame by design.
 -  **Source.** As M-11 (AMD FidelityFX SDK 1.1.4: alpha as reactivity for alpha-blended
@@ -1095,6 +1084,11 @@ M-17a–c).
   bounds for opaque and masked meshes that drew with that material (D-218).
   These changes can occur without a depth or motion change. A repeated
   write of the same values marks nothing.
+  Publishing a live reflection cube can also replace a receiver's light at
+  unchanged depth. Mark its influence box once on publication, using the
+  same depth-tested projection and retirement as a changed mesh. Capturing
+  individual faces leaves the displayed cube and its history intact. The
+  browser smoke test checks the last published colour under each refresh pace.
   Sample bounds and visibility groups with the submitted and in-flight poses,
   so an intervening material, model or deformation edit cannot redirect an old
   footprint. Keep the vacated mesh bounds, transform and group until a frame
@@ -1121,7 +1115,7 @@ M-17a–c).
   is not marked every frame, leaves none and raises the view-wide signal instead (M-9). Each
   stand is kept once per frame window and retired when a frame begun after the edit is
   finished. Scope: the live or vacated pixels and TAA's 3x3 neighbourhood
-  of them. Recovery: TAA's mask hold, 12 frames after the frame that marked them (T-25); FSR
+  of them. TAA resumes sampling after the mark (T-3). FSR
   removes its locks and tightens its box there in that frame (U-26, U-45).
 -  **Raised by.** Spawns, showings, hidings, removals, model swaps, moving a static instance, geometry
   replacement, drawing-changing material edits, and material override edits (hit flashes,
@@ -1131,8 +1125,8 @@ M-17a–c).
 -  **Known limits.** Where an instance stands is marked whatever lies in front of it, so one
   that appears behind a surface marks that surface's pixels it projects to. A vacated
   mesh marks the whole projected rectangle, including holes and gaps, but
-  skips pixels in front of its nearest depth. A moving instance moved from its submitted pose leaves none: its motion vectors arm
-  the pixels it covers and leaves (T-22, T-9, T-23). FSR3 reads the mask undilated (U-45).
+  skips pixels in front of its nearest depth. A moving instance moved from its submitted pose leaves none: its motion vectors
+  and depth identify the surface (T-3). FSR3 reads the mask undilated (U-45).
 -  **Source.** SGL3D's own (simplified to live `stands` only in [D-157](../decisions.md) after
   D-151's TAA reconstruction/YCoCg variance + hull clipping removed the need for the
   stood-state geometry pipeline and deferred ray-source frees). AMD FidelityFX SDK 1.1.4
@@ -1175,29 +1169,6 @@ M-17a–c).
 - **Status.** Rule.
 
 ### Consumers' own thresholds
-
-#### M-14 TAA's motion reach
-
--  **Rule.** Every frame TAA runs, the reach takes the G-buffer's motion in render pixels,
-  clamps each vector to 2 tiles (64 px, `TILE_SIZE` = 32), and writes for each 32 px tile
-  the largest motion in its 3×3 tile neighbourhood; TAA arms its recovery hold where that is
-  at least 1 px a frame (T area). Motion beyond 64 px reads as 64 px.
-- **Raised by.** Camera motion (every tile), any mover.
--  **Stays triggered while.** Anything moves at 1 px a frame or more: a slow continuous
-  mover keeps the 96 px around it armed every frame, and a camera turning at 1 px a frame or
-  more keeps the whole view armed.
--  **Known limits.** A pixel a surface left is armed only while the surface is still within
-  its 3x3 tile neighbourhood, so a deforming surface or a moving instance moved from its
-  submitted pose (which leaves no footprint, M-23) that moves more than about a tile (32 px)
-  a frame leaves its old outline to the depth test and the categorical sky (T-23).
--  **Source.** Wicked Engine 4323a33 motion-blur tile passes after McGuire et al. 2012; the
-  clamp is McGuire's, which Wicked omits. Code: `stages/antialiasing/reach.rs`
-  (`Reach::encode`), `shading/motion_tiles.wgsl` (`motionblur_velocity`,
-  `motionblur_neighborhoodMaxVelocity` ).
--  **Guard.** `at_rest_taa_holds_silhouettes_beyond_the_reach_of_motion_still` ,
-  `at_rest_taa_holds_silhouettes_within_the_reach_of_slow_motion_still`
-  (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
-- **Status.** Rule.
 
 #### M-15 Motion blur's thresholds
 

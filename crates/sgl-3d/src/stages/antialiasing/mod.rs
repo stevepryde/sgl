@@ -135,6 +135,7 @@ impl Antialiasing {
         let color = &ctx.targets.composite;
         if ctx.effective.taa {
             let post_fx = post_fx.unwrap();
+            let responsive = Responsive::of(ctx);
             post_fx.temporal_anti_aliasing(
                 ctx.device,
                 ctx.queue,
@@ -146,9 +147,7 @@ impl Antialiasing {
                 // groups the frame's mask switched (F-10). Camera motion is
                 // `PostFx::begin`'s; footprints reach it through the masks.
                 ctx.scene.rigid_objects_changed() || ctx.history.visibility_changed,
-                Responsive {
-                    masks: ctx.targets.temporal_masks(),
-                },
+                responsive,
                 ctx.timing,
             );
             Completed::Taa

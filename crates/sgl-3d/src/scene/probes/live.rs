@@ -6,6 +6,7 @@
 use super::{Baked, CollectionMetadata, Placement, ProbeMetadata, translated_frame};
 use crate::content::identity::{Identity, LiveSpecularProbeId};
 use crate::content::live_specular_probe::LiveSpecularProbe;
+use crate::scene::footprints::Departure;
 use crate::scene::{Scene, SceneError};
 use glam::Vec3;
 
@@ -191,6 +192,14 @@ impl Scene {
         };
         let held = self.probes.as_mut().expect("a live probe's collection");
         held.live[index].captured = Some(center);
+        // A new cube changes the receivers, even if its source was off
+        // screen. Only publication replaces the light seen by the view.
+        let probe = held.live[index].probe;
+        self.footprints.mark_bounds(Departure {
+            bounds: [probe.influence.min, probe.influence.max],
+            pose: probe.world_to_local.inverse(),
+            group: 0,
+        });
         self.write_live_record(queue, index);
     }
 

@@ -18,8 +18,8 @@
 //! `shading::SCENE_COLOR`'s bound, the surface's depth and
 //! motion at the render size (the Surface contract), the camera's
 //! projection and the frames since history restarted.
-//! Writes: its tile targets (`view::motion_tiles`, the passes it shares with
-//! TAA's motion reach) and the blurred frame, at the frame's size.
+//! Writes: its tile targets (`view::motion_tiles`) and the blurred frame,
+//! at the frame's size.
 //! Honours: the effective shutter (`Settings::motion_blur` and
 //! `FrameInput::motion_blur`); without one it does not run.
 //! Timing group: `motion blur`.

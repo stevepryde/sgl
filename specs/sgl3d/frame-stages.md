@@ -477,7 +477,9 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    (`super-resolution-upscaler.md` 131, 192–194).
    Hidden or removed instances and emptied models mark both masks over
    their previous mesh bounds (D-217). Edits to base RGB, emission or
-   unlit mode use those bounds for the affected meshes (D-218). The same pass draws a triangle
+   unlit mode use those bounds for the affected meshes (D-218). A live
+   specular probe marks its influence bounds when it publishes a cube.
+   The same pass draws a triangle
    per visible rectangle with a viewport at its nearest depth. The view
    uses its stable projection so no jitter phase can miss a thin strip.
    Distortion, last, changes what its pixels show while their motion stays
@@ -490,76 +492,23 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    HDR frame at the render size, before both of its readers.
 11. **Antialiasing**: TAA or FSR, from render size to scene size, reprojected
    by the surface's depth and motion. FSR reads the exposure.
-   SGL3D's TAA opts into `sgl-post-fx`'s `MOTION_ADAPTIVE_HISTORY` with
-   `TemporalStabilityFactor = 0.88`: Filament's motion-adaptive history
-   rectification and feedback (revision
-   `35db9f6597d2dfa337245129ee9b684dd03796d9`, Apache-2.0), retaining partial
-   rectification at rest and restoring full rejection on camera motion,
-   local surface motion, depth disocclusion and invalid history. The effects
-   library's other flag combinations retain their existing behavior.
-   If all nine current samples and history agree in a bounded RGB
-   channel, adaptive TAA preserves that input channel directly (D-219). Current
-   and previous depth neighborhoods bound jitter-explainable depth changes,
-   in normalized reversed depth under either projection convention. The
-   expected previous depth is the surface's own: history is consistent when
-   it matches the camera reprojection or, where its depth motion is valid,
-   its view depth plus that motion (the adapter passes the G-buffer's B and A
-   as the motion input's Z and W), so a surface whose depth motion is valid
-   is not rejected for moving in depth. A
-   twelve-frame recovery hold travels in the closest-motion history's B
-   channel (RGBA16F instead of RG16F only for this flag: eight extra bytes per
-   pixel across the pair); W carries the responsive masks' hold (below),
-   initialized to zero. Camera motion rearms the
-   whole view: `PostFx::begin` decides it on the CPU from the unjittered
-   views and projections of this frame and the last, element by element
-   within eight f32 rounding steps of each element's magnitude, and of the
-   eye's distance from the render origin for the view's translation, whose
-   cancelling sums carry that rounding (`TemporalAntiAliasing::camera_moved`),
-   so a camera at rest anywhere from
-   the render origin is at rest, and passes it as `camera_motion`.
-   `TemporalAntiAliasingAttribs::rigid_object_motion` also rearms the whole
-   view, for live changes no motion vector describes that no footprint marks
-   (item 9; the scene retains them until a submitted frame): additions,
-   showings, model and same-ID geometry replacements, a static instance moved,
-   a moving instance moved where its last submitted pose does not apply,
-   material overrides, and material edits that change what an instance draws
-   (`SurfaceMaterial::draws_other_geometry`), where they would take the
-   pending footprints past their cap or change a live instance drawn with a
-   game shader that displaces its vertices and is not marked every frame; the
-   frame's `FrameInput::visibility_mask` sets it too where it differs from
-   the last submitted frame's (the camera history's), whichever materials use
-   the groups it switched. Every other live change without a motion vector
-   marks where the instance stands through the masks, while hiding, removal and
-   emptying a model mark its vacated mesh bounds ([D-217](../decisions.md)). A moving
-   instance moved from its submitted pose, identical state writes and
-   procedural material deformation do not set it: their motion vectors arm
-   the pixels they cover and leave (the pixel's own motion, the
-   closest-motion search and the reach below), which covers what moves up
-   to a tile a frame; what moves faster leaves its old outline to the depth
-   test and the categorical sky. Local surface motion and depth confidence
-   additionally transport recovery without anything moving suppressing
-   stabilization throughout the world. The hold never bypasses rejection. Depth's magnitude
-   does not select the rejection strength (Filament's sky override is not
-   ported, #791); the sky, the far plane's exact depth, is a categorical
-   disocclusion in both directions, where a whole 3x3 neighbourhood changes
-   to or from it. Content that changes at a pixel with no motion vector of
-   its own raises TAA's rejection there. TAA reads the masks of item 9 and
-   takes the largest value of either over the pixel's 3x3 neighbourhood, as
-   FSR dilates them, so a pixel at the jittered edge of still marked content
-   is marked on every frame: while a pixel is marked it rectifies and feeds
-   back in proportion to the mask, and for the recovery hold after it is no
-   longer marked at full strength, so what the content left behind is
-   rejected however dim the content was. It also reads the reach of moving surfaces:
-   the largest motion in the tile neighbourhood about the pixel (the
-   reduction motion blur uses, run on the frame's motion at the render
-   size). Where that is at least the speed its own closest-motion search
-   covers (a pixel a frame), it arms the recovery hold, so a pixel a
-   surface moving up to a tile (32 pixels) a frame has just left is
-   rejected whatever moved it; slower motion is the search's. Reprojection
-   and the depth test keep the pixel's own motion. Pixels unmarked and
-   beyond the reach keep their resting stability. No new
-   full-size history pair or target is allocated; the reach's tile targets,
-   1/32 of the render size, are held while TAA runs.
+   Native TAA reconstructs linear HDR once in `sgl-post-fx` at render size.
+   Each valid sample track integrates one full period of jitter with equal
+   phase weights in bounded HDR. Show the running estimate during acquisition,
+   then refresh it from the next complete set. A repeated, identical period
+   must give the same displayed pixels. This is a property of a sample track,
+   independent of whether the camera moved.
+   Reproject by unjittered motion. Constrain resampled history to the current
+   neighbourhood and reject it on loss of visibility, a cut, or an explicit
+   change without usable motion. The masks from item 9 identify local changes.
+   Compare backdrop colour, intensity, source and procedural sky inputs
+   with the last finished frame.
+   An edit invalidates tracks that include background. Panorama rotation
+   has its own motion. Discontinuities that cannot be localized restart
+   accumulation.
+   History, sample placement and the limits of the estimator are specified in
+   [the temporal register](../sgl3d-history/taa.md). No additional pass,
+   supersampled frame or deferred readback is involved.
 12. **HDR effect**: while `FrameInput::hdr_effect` names an effect the
    scene holds (`Scene::add_hdr_effect`), the game's function over the
    antialiased frame at the scene size, after TAA or FSR (SMAA, in post,

@@ -125,7 +125,7 @@ fn frame(
 ) -> i64 {
     let mut encoder = device.create_command_encoder(&Default::default());
     targets.begin_depth(device, true);
-    fx.prepare(device, &mut encoder, SIZE, index, index > 0);
+    fx.prepare(device, SIZE, index, index > 0);
     let before = textures();
     fx.begin(
         device,

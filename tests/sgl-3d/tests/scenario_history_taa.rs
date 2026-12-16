@@ -1,10 +1,5 @@
-//! TAA's history rules settled by the 2026-11-18 history audit
-//! (`specs/sgl3d-history.md`): the history clip on content flat in a
-//! channel (T-13, O-10), and the sky's motion under a turning backdrop
-//! (M-10, O-11). Scenario harness suite (`specs/testing.md`, "SGL3D
-//! scenario harness"); each test runs alone by name. The resolve's mask
-//! dilation (T-25, B-15) is guarded at the resolve, in `sgl-post-fx`'s
-//! `taa_adaptive_a_pixel_at_the_jittered_edge_of_still_marked_content_keeps_its_strength`.
+//! Native TAA on RGB textures, panorama motion and changes in backdrop
+//! illumination. The isolated filter tests live in `sgl-post-fx-tests`.
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
 
@@ -18,52 +13,49 @@ use sgl_3d::settings::Antialiasing;
 use sgl_3d::{Backdrop, Camera};
 
 /// A 64-texel square image whose red varies from texel to texel (a fixed
-/// hash, bytes 40 to 220) and whose green and blue are `flat`.
-fn red_noise(flat: u8) -> sgl_3d::asset::Image {
+/// hash, bytes 40 to 220), with two constant channels.
+fn red_noise(green: u8, blue: u8) -> sgl_3d::asset::Image {
     let image = ::image::RgbaImage::from_fn(64, 64, |x, y| {
         let hash =
             (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)).wrapping_mul(2_654_435_761);
         let red = 40 + (hash >> 24) % 181;
-        ::image::Rgba([red as u8, flat, flat, 255])
+        ::image::Rgba([red as u8, green, blue, 255])
     });
     sgl_3d::asset::Image::Rgba8(image)
 }
 
-/// T-13 (O-10 of the 2026-11-18 history audit). Plausible defect: a change
-/// to the history's round trip or to the box (a lossy history format, a
-/// colour space or clip target the neighbourhood's samples do not hold)
-/// leaves a channel that is flat over the neighbourhood a rounding step off
-/// its zero-width box at rest, and the clip, which moves every channel
-/// together towards the neighbourhood mean (Godot's `clip_aabb`), then
-/// pulls the other channels' history with it every frame: the flicker
-/// Filament's minimum box half-width (`kMinBoxHalfWidth`, `taa.md`) was
-/// added against. The fixture: an unlit card at rest whose red varies
-/// texel to texel at about a pixel a texel, so jitter moves its red from
-/// frame to frame, with green and blue flat, judged where the card fills
-/// the neighbourhood the resolve reads. The oracle is equivalence:
-/// green and blue are flat, so their history equals their sample and the
-/// box leaves them alone; the red the resolve writes is then the same
-/// whatever level they are flat at, 0 (exact in every store) or 128 or 255
-/// (rounded by the stores), at every pixel of every frame.
+/// A colour transform or a radial clip can move red when a constant
+/// channel rounds differently. Hold blue at white so changing green
+/// leaves the HDR weights the same. Check every tick, including warmup.
 #[test]
 fn a_channel_flat_at_rest_leaves_the_others_alone() {
     let Some(gpu) = gpu() else { return };
-    // 64 texels across 64 px at DEPTH.
-    let size = Vec2::splat(64. * px());
-    let pose = Pose::at(Vec3::new(0., 0., -DEPTH));
+    let (size, pose, card) = texture_card();
     let reds = |flat: u8| -> Vec<Vec<f32>> {
         let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
-        rig.add_textured(size, red_noise(flat), pose);
+        rig.add_textured(size, red_noise(flat, 255), pose);
         rig.look(still(0));
         (0..SETTLE + 2 * JITTER_CYCLE)
             .map(|frame| {
                 rig.render(frame);
                 let image = rig.read(DiagnosticTarget::Antialiased);
-                image.texels.iter().map(|texel| texel[0]).collect()
+                card.iter().map(|pixel| image.at(pixel)[0]).collect()
             })
             .collect()
     };
     let exact = reds(0);
+    for flat in [128, 255] {
+        for (t, (a, b)) in exact.iter().zip(reds(flat)).enumerate() {
+            for (p, (x, y)) in card.iter().zip(a.iter().zip(b)) {
+                assert_eq!(*x, y, "green {flat} frame {t} pixel {p:?}");
+            }
+        }
+    }
+}
+
+fn texture_card() -> (Vec2, Pose, Region) {
+    let size = Vec2::splat(64. * px());
+    let pose = Pose::at(Vec3::new(0., 0., -DEPTH));
     let camera = VIEW.camera(still(0));
     let corner = |x: f32, y: f32| pose.position + Vec3::new(x * size.x, y * size.y, 0.) / 2.;
     let outline = VIEW
@@ -77,39 +69,67 @@ fn a_channel_flat_at_rest_leaves_the_others_alone() {
             ],
         )
         .unwrap();
-    // The pixels whose box grown by 2 px (the bicubic fetch's reach) lies on
-    // the card, where green and blue are flat over the neighbourhood.
     let card = Region::from_fn(VIEW.size, |p| coverage(&outline, p, 2.) >= 1.);
-    for flat in [128, 255] {
-        let rounded = reds(flat);
-        let mut worst = (0f32, 0, [0; 2]);
-        for (frame, (a, b)) in exact.iter().zip(&rounded).enumerate() {
-            for pixel in card.iter() {
-                let i = (pixel[1] * VIEW.size[0] + pixel[0]) as usize;
-                let off = (a[i] - b[i]).abs();
-                if off > worst.0 {
-                    worst = (off, frame, pixel);
+    (size, pose, card)
+}
+
+// On the same coloured card change both constant channels, including
+// across red. This changes the peak and therefore the expected weights.
+// Integrate the actual raster inputs in f64 in one batch, independently
+// of the GPU's incremental half-float state. A clip or arithmetic RGB
+// average changes red. Altering a constant channel is also a defect.
+#[test]
+fn an_hdr_texture_keeps_flat_channels_and_integrates_red() {
+    let Some(gpu) = gpu() else { return };
+    let (size, pose, card) = texture_card();
+    for flat in [0, 128, 255] {
+        let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+        rig.add_textured(size, red_noise(flat, flat), pose);
+        rig.look(still(0));
+        let mut sums = vec![[0f64; 2]; card.len()];
+        let mut acquired: Option<scenario::image::Image> = None;
+        for t in 0..=JITTER_CYCLE * 3 {
+            rig.render(t);
+            let image = rig.read(DiagnosticTarget::Antialiased);
+            let raster = rig.read(DiagnosticTarget::Composite);
+            for (p, sum) in card.iter().zip(&mut sums) {
+                let i = (p[1] * VIEW.size[0] + p[0]) as usize;
+                let [r, g, b, _] = raster.texels[i].map(f64::from);
+                let actual = image.texels[i];
+                assert_eq!(
+                    actual[1..3],
+                    raster.texels[i][1..3],
+                    "flat {flat} pixel {p:?} tick {t}"
+                );
+                if (1..=JITTER_CYCLE).contains(&t) {
+                    let scale = 1. + r.max(g).max(b);
+                    sum[0] += r / scale;
+                    sum[1] += 1. / scale;
+                }
+                if t == 0 {
+                    assert_eq!(actual[0], r as f32);
+                    continue;
+                }
+                let mean = sum[0] / sum[1];
+                // One accumulated weight and one colour store per step.
+                let rounding = 2. * f64::from(t.min(JITTER_CYCLE)) * f64::from(HALF_STEP) * mean;
+                assert!(
+                    (f64::from(actual[0]) - mean).abs() <= rounding,
+                    "flat {flat} tick {t} pixel {p:?} red {} expected {mean} ±{rounding}",
+                    actual[0]
+                );
+                if let Some(ref first) = acquired {
+                    assert_eq!(
+                        actual[..3],
+                        first.texels[i][..3],
+                        "flat {flat} tick {t} pixel {p:?}"
+                    );
                 }
             }
+            if t == JITTER_CYCLE {
+                acquired = Some(image);
+            }
         }
-        eprintln!(
-            "green and blue flat at {flat}: largest difference in red from flat at 0 {} (frame {}, pixel {:?}) over {} pixels",
-            worst.0,
-            worst.1,
-            worst.2,
-            card.len()
-        );
-        // Under YCoCg clipping, Y mixes R, G and B, so the f32 RGB->YCoCg->RGB
-        // round trip of a flat channel can differ by one binary16 rounding step
-        // (HALF_STEP, ~5e-4 vs the 0.17 excursion of an O-10 flat-channel clip
-        // defect).
-        assert!(
-            worst.0 <= HALF_STEP,
-            "green and blue flat at {flat} changed the resolved red by {} at frame {} pixel {:?} (above HALF_STEP {HALF_STEP}, O-10)",
-            worst.0,
-            worst.1,
-            worst.2
-        );
     }
 }
 
@@ -127,9 +147,8 @@ fn sky_motion(now: &Camera, before: &Camera, turn: f32, pixel: Vec2) -> Vec2 {
     (pixel - then) / size
 }
 
-/// A fifth of TAA's still-pixel classification (0.01 px) at this view's
-/// width, in UV: motion the resolve could mistake for movement exceeds it.
-const STILL_UV: f32 = 0.01 / 5. / VIEW.size[0] as f32;
+/// Residual jitter over two thousandths of a pixel is significant here.
+const STILL_UV: f32 = 0.002 / VIEW.size[0] as f32;
 
 /// The backdrop's yaw at a frame: none for a colour.
 type Yaw<'a> = &'a dyn Fn(u32) -> Option<f32>;
@@ -217,54 +236,75 @@ fn a_turning_backdrop_moves_the_sky() {
     }
 }
 
-/// M-10b (O-11 of the 2026-11-18 history audit): a change of the backdrop's
-/// colour, brightness or panorama is a shading change, which writes no
-/// motion and marks no mask, and TAA follows it at rest through its box.
-/// Plausible defect: the sky's history kept against the change (a rule that
-/// trusts the sky's history more, or holds it), so a backdrop fade or swap
-/// trails for seconds. The fixture: the camera still before a colour
-/// backdrop alone, which steps from `SKY` to 0.2 once the hold has expired.
-/// The oracle is analytic, with the spec's resting blend (Frame item 11):
-/// every pixel's 3x3 neighbourhood is uniform, so its box has no extent
-/// and each resolve leaves at most (1 - 0.1)(1 - 0.12 x 0.3) of the step
-/// in the blend space v / (1 + v) (case 14's `survives(0)`), plus the
-/// rounding of TAA's two stores.
+/// M-10b. The backdrop writes neither motion nor a mask for a change of
+/// brightness. A completed estimate must not outlive the old backdrop.
 #[test]
-fn a_backdrop_that_changes_at_rest_converges_through_the_box() {
+fn a_backdrop_edit_is_visible_on_its_first_frame() {
     let Some(gpu) = gpu() else { return };
     let after = 0.2;
-    let sdr = |v: f32| v / (1. + v);
-    let survives: f32 = (1. - 0.1) * (1. - 0.12 * 0.3);
     let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
     rig.admit(after);
     rig.look(still(0));
-    let mut worst = (f32::NEG_INFINITY, 0, 0., 0.);
     for frame in 0..SETTLE + JITTER_CYCLE {
         if frame == SETTLE {
             rig.views[0].input.backdrop = Backdrop::Color([after; 3]);
         }
         rig.render(frame);
-        let Some(n) = (frame + 1).checked_sub(SETTLE).filter(|&n| n > 0) else {
-            continue;
-        };
-        let bound = survives.powi(n as i32) * (sdr(after) - sdr(SKY)) + 2. * after * HALF_STEP;
-        let image = rig.antialiased();
-        for pixel in pixels(VIEW.size) {
-            let off = (sdr(image.value(pixel)) - sdr(after)).abs();
-            if off - bound > worst.0 {
-                worst = (off - bound, n, off, bound);
+        let expected = if frame >= SETTLE { after } else { SKY };
+        for (i, pixel) in rig.antialiased().texels.iter().enumerate() {
+            for &v in &pixel[..3] {
+                assert!(
+                    (v - expected).abs() <= expected * HALF_STEP,
+                    "pixel {i}, tick {frame}, {v} vs {expected}"
+                );
             }
         }
     }
-    let (excess, n, off, bound) = worst;
-    eprintln!(
-        "backdrop step at rest: largest distance from the new colour {off} against {bound}, {n} resolves after it"
-    );
-    assert!(
-        excess <= 0.,
-        "{n} resolves after the backdrop changed the sky is {off} from it in the blend space, above the resting blend's {bound} (M-10b)"
-    );
-    let mut failures = scenario::temporal::Failures::default();
-    failures.bounded(&rig, "backdrop step at rest");
-    failures.assert();
+}
+
+/// A sun at a new azimuth changes the sky table without a camera,
+/// brightness or exposure change. The sky must come from this composite
+/// while the fully covered interior of the textured card keeps its
+/// independently integrated colour. A global reset fails the latter.
+#[test]
+fn a_moving_sun_updates_sky_without_resetting_opaque_detail() {
+    use sgl_3d::{DirectionalLight, FrameEnvironment, Sky};
+    let Some(gpu) = gpu() else { return };
+    let (size, pose, card) = texture_card();
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
+    rig.add_textured(size, red_noise(0, 255), pose);
+    rig.look(still(0));
+    let input = &mut rig.views[0].input;
+    input.backdrop = Backdrop::Environment {
+        yaw: 0.,
+        brightness: 1.,
+    };
+    input.environment = FrameEnvironment::Sky(Sky {
+        aerial_perspective: 0.,
+        ..Sky::default()
+    });
+    let sun = |x| DirectionalLight {
+        direction: Vec3::new(x, -0.25, 1.).normalize(),
+        illuminance: 4.,
+        ..DirectionalLight::default()
+    };
+    input.directional_lights[0] = Some(sun(-0.75));
+    for frame in 0..=JITTER_CYCLE {
+        rig.render(frame);
+    }
+    let settled = rig.read(DiagnosticTarget::Antialiased);
+    rig.views[0].input.directional_lights[0] = Some(sun(0.75));
+    rig.render(JITTER_CYCLE + 1);
+    let current = rig.read(DiagnosticTarget::Composite);
+    let out = rig.read(DiagnosticTarget::Antialiased);
+    // The card spans the middle 64 columns. Stay clear of its footprint.
+    let mut contrast = 0f32;
+    for p in pixels(VIEW.size).filter(|p| p[0] < 60 || p[0] >= 132) {
+        contrast = contrast.max((settled.at(p)[0] - current.at(p)[0]).abs());
+        assert_eq!(out.at(p)[..3], current.at(p)[..3], "sky pixel {p:?}");
+    }
+    assert!(contrast > HALF_STEP, "a new sun must change the sky");
+    for p in card.iter() {
+        assert_eq!(out.at(p)[..3], settled.at(p)[..3], "card pixel {p:?}");
+    }
 }

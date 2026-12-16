@@ -17,6 +17,7 @@ mod tests;
 mod traced_inputs;
 
 use crate::view::compile::Creator;
+use crate::{Backdrop, DirectionalLight, EnvironmentId, FrameEnvironment, Sky};
 use traced_inputs::TracedInputs;
 #[cfg(test)]
 pub(crate) use traced_inputs::{PACK_ENTRY, TRACED_INPUTS};
@@ -77,23 +78,74 @@ pub(crate) fn ssr_attribs() -> ScreenSpaceReflectionAttribs {
 /// minified textures as sharp as the resolved image.
 pub(crate) const TAA_MIP_BIAS: f32 = -0.5;
 
-/// TAA feature flags: Gaussian variance weighting, bicubic Catmull-Rom history
-/// sampling, YCoCg variance clipping, and motion-adaptive history.
-const TAA_FEATURE_FLAGS: temporal_anti_aliasing::FeatureFlags =
-    temporal_anti_aliasing::FeatureFlags(
-        temporal_anti_aliasing::FeatureFlags::GAUSSIAN_WEIGHTING.0
-            | temporal_anti_aliasing::FeatureFlags::BICUBIC_FILTER.0
-            | temporal_anti_aliasing::FeatureFlags::YCOCG_COLOR_SPACE.0
-            | temporal_anti_aliasing::FeatureFlags::MOTION_ADAPTIVE_HISTORY.0,
-    );
-
 /// What changes in a TAA frame without a motion vector of its own at the
 /// pixel, which raises its rejection there (Frame item 11).
 #[derive(Clone, Copy)]
 pub(crate) struct Responsive<'a> {
+    backdrop: Background,
     /// The reactive and the transparency and composition masks (R8, the
     /// render size), while the frame binds them (`SharedTargets`).
     pub masks: Option<&'a [wgpu::TextureView; 2]>,
+}
+
+/// Appearance inputs without the panorama yaw (already in the motion
+/// vectors) or changes to a light's shadows and fog (neither lights the sky).
+#[derive(Clone, Copy, PartialEq)]
+enum Background {
+    Color([f32; 3]),
+    Panorama {
+        map: EnvironmentId,
+        brightness: f32,
+    },
+    Sky {
+        brightness: f32,
+        sky: Sky,
+        radius: f32,
+        lights: [Option<SkyLight>; 2],
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SkyLight {
+    direction: glam::Vec3,
+    color: [f32; 3],
+    illuminance: f32,
+    disc: [f32; 4],
+}
+
+impl<'a> Responsive<'a> {
+    pub fn of(ctx: &super::frame::FrameContext<'a>) -> Self {
+        let input = ctx.input;
+        let frame = &ctx.values.frame;
+        let backdrop = match input.backdrop {
+            Backdrop::Color(rgb) => Background::Color(rgb),
+            Backdrop::Environment { brightness, .. } => match input.environment {
+                FrameEnvironment::Map(map) if ctx.scene.environments.slots.get(map).is_some() => {
+                    Background::Panorama { map, brightness }
+                }
+                FrameEnvironment::Sky(sky) => Background::Sky {
+                    brightness,
+                    sky: sky.resolved(),
+                    radius: frame.sky_camera_radius,
+                    lights: std::array::from_fn(|i| {
+                        input.directional_lights[i]
+                            .filter(DirectionalLight::is_on)
+                            .map(|light| SkyLight {
+                                direction: light.direction,
+                                color: light.color,
+                                illuminance: light.illuminance,
+                                disc: frame.sky_discs[i],
+                            })
+                    }),
+                },
+                _ => Background::Color([0.; 3]),
+            },
+        };
+        Self {
+            backdrop,
+            masks: ctx.targets.temporal_masks(),
+        }
+    }
 }
 
 pub(crate) struct PostFx {
@@ -119,9 +171,6 @@ pub(crate) struct PostFx {
     frame_index: u32,
     jitter: [f32; 2],
     reset_accumulation: bool,
-    /// Whether this frame's camera moved from the previous one's
-    /// (`TemporalAntiAliasing::camera_moved`), which TAA re-arms the view on.
-    camera_moved: bool,
 }
 
 /// What the next frame's effects need of a frame.
@@ -134,6 +183,8 @@ struct Rendered {
     receivers: bool,
     /// Whether its caller drew over Crystal SSR's result.
     drawn_over: bool,
+    /// Only recorded on a TAA resolve. Camera history handles panorama yaw.
+    backdrop: Option<Background>,
 }
 
 /// Diligent's shaders place view space in front of the camera at +z (`w =
@@ -255,7 +306,7 @@ impl PostFx {
             far_plane_depth: 0.,
             frame_index: 0,
             jitter: [0.; 2],
-            camera_moved: false,
+
             reset_accumulation: true,
         }
     }
@@ -282,7 +333,6 @@ impl PostFx {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         frame_index: u32,
         history_valid: bool,
@@ -299,6 +349,7 @@ impl PostFx {
             index: frame_index,
             receivers: false,
             drawn_over: false,
+            backdrop: None,
         });
         self.frame_index = frame_index;
         self.context.prepare_resources(
@@ -313,7 +364,7 @@ impl PostFx {
         );
         self.jitter = match &mut self.taa {
             Some(taa) => {
-                taa.prepare_resources(device, encoder, &self.context, TAA_FEATURE_FLAGS, 0);
+                taa.prepare_resources(device, &self.context, 0);
                 if self.reset_accumulation {
                     [0.; 2]
                 } else {
@@ -363,6 +414,7 @@ impl PostFx {
             index: self.frame_index,
             receivers,
             drawn_over: false,
+            backdrop: None,
         });
         self.far_plane_depth = projection.w_axis.z / FAR_PLANE;
         if traced {
@@ -410,7 +462,7 @@ impl PostFx {
             ),
             _ => camera,
         };
-        self.camera_moved = TemporalAntiAliasing::camera_moved(&camera, &previous_camera);
+
         self.context
             .execute(&mut post_fx_context::RenderAttributes {
                 device,
@@ -522,7 +574,7 @@ impl PostFx {
             .get_accumulated_frame_srv(false, 0)
     }
 
-    /// DiligentFX TAA of `color`, the frame's linear HDR before bloom and
+    /// Native TAA of `color`, the frame's linear HDR before bloom and
     /// tone mapping, after `begin`, with the surface's `depth` and `motion`,
     /// the G-buffer's (current - previous UV, and its depth motion). Requires a context created with
     /// `taa`.
@@ -543,6 +595,15 @@ impl PostFx {
         timing: Option<&crate::timing::GpuTiming>,
     ) -> &wgpu::TextureView {
         let taa = self.taa.as_mut().expect("PostFx::new with TAA");
+        let background_changed = self
+            .history
+            .last()
+            .and_then(|h| h.backdrop)
+            .is_some_and(|previous| previous != responsive.backdrop);
+        self.history.leave(Rendered {
+            backdrop: Some(responsive.backdrop),
+            ..*self.history.left().expect("PostFx::begin before TAA")
+        });
         let held = responsive
             .masks
             .map(|[reactive, composition]| [reactive, composition]);
@@ -553,17 +614,12 @@ impl PostFx {
         // TAA frame, planned (`Renderer::compile`) or not: any later frame
         // may bind the masks or not, as what marks them comes and goes
         // (the register's F-15).
-        taa.prepare_responsive_variant(
-            device,
-            &self.context,
-            TAA_FEATURE_FLAGS,
-            if masks.is_empty() { 2 } else { 0 },
-        );
+        taa.prepare_responsive_variant(device, if masks.is_empty() { 2 } else { 0 });
         taa.execute(&mut temporal_anti_aliasing::RenderAttributes {
             device,
             queue,
             device_context: encoder,
-            post_fx_context: &mut self.context,
+            post_fx_context: &self.context,
             color_buffer_srv: color,
             depth_buffer_srv: depth,
             motion_vectors_srv: motion,
@@ -571,10 +627,8 @@ impl PostFx {
             taa_attribs: &TemporalAntiAliasingAttribs {
                 motion_scale: MOTION_SCALE,
                 reset_accumulation: u32::from(self.reset_accumulation),
-                temporal_stability_factor: 0.88,
+                background_changed,
                 rigid_object_motion: u32::from(rigid_object_motion),
-                camera_motion: u32::from(self.camera_moved),
-                ..Default::default()
             },
             accumulation_buffer_idx: 0,
             pass_timestamps: Some(&timestamps),

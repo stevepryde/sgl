@@ -1,4 +1,4 @@
-//! Deterministic HDR edge experiment. SGL_SCENARIO_DUMP saves the frame
+//! Per-pixel tests for deterministic HDR edges. SGL_SCENARIO_DUMP saves the frame
 //! measurements. The input oracle is point sampling at the projected
 //! jitter. The output reference is the area integral of the original
 //! geometry, independent of the samples, reconstruction and AA algorithm.
@@ -17,16 +17,8 @@ use sgl_3d::{
 };
 
 #[test]
-fn taa_wire() {
-    measure(Antialiasing::Taa, WIRE);
-}
-#[test]
-fn taa_sparse() {
-    measure(Antialiasing::Taa, SPARSE);
-}
-#[test]
 fn taa_slat() {
-    measure(Antialiasing::Taa, SLAT);
+    require_convergence(Antialiasing::Taa, SLAT);
 }
 #[test]
 fn fsr_quality_wire() {
@@ -37,8 +29,7 @@ fn fsr_quality_slat() {
     measure(Antialiasing::Fsr3, SLAT);
 }
 
-// These are explicit reproductions of the open defect. They run the
-// entire script before reporting all three independent failure modes.
+// Keep temporal stability, coverage and departure independent.
 #[derive(Default, Debug)]
 struct Accuracy {
     worst_step: f32,
@@ -170,12 +161,10 @@ fn require_convergence(method: Antialiasing, strip: Strip) {
 }
 
 #[test]
-#[ignore = "open #1138: exact convergence on a bright subpixel wire"]
 fn taa_convergence() {
     require_convergence(Antialiasing::Taa, WIRE);
 }
 #[test]
-#[ignore = "open #1138: gaps of three or more jitter phases"]
 fn taa_sparse_convergence() {
     require_convergence(Antialiasing::Taa, SPARSE);
 }
@@ -230,83 +219,21 @@ fn initial_fsr(x: u32, width: f32, fg: f32, bg: f32) -> f32 {
     (light / total) as f32
 }
 
-// Project the continuous strip onto the independent sample lattice,
-// integrating the radius-one Blackman-Harris window in double precision.
-// This gives the finite-sample answer, distinct from ideal box coverage.
-// A biased or displaced blur can conserve width and still fail here.
-fn taa_samples((_, width, fg, bg): Strip) -> [[f64; 192]; 16] {
-    let mut samples = [[0.; 192]; 16];
+// Independently integrate a box on the specified raster sites in f64.
+// Neighbouring edges can cancel in a width measurement. Here each
+// pixel must receive exactly the fraction of the point set it covers.
+fn strip_integral(strip: Strip, x: u32, frame: u32) -> f64 {
+    let (_, width, fg, bg) = strip;
+    let n = frame.min(16);
+    let a = left(x / 12);
+    let hits = (1..=n)
+        .filter(|&tick| {
+            let px = x as f32 + 0.5 - screen_jitter(Antialiasing::Taa, tick).x;
+            (a..a + width).contains(&px)
+        })
+        .count() as f64;
     let bounded = |v: f32| f64::from(v) / (1. + f64::from(v));
-    for n in 1..=16u32 {
-        let jx = f64::from(n.reverse_bits()) / 4294967296. - 0.5;
-        let jy = 0.5 - f64::from((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) / 27.;
-        // Marginalize the circular window in Y. The strip's radiance
-        // does not depend on the vertical coordinate.
-        let columns = [-1., 0., 1.].map(|x| {
-            [-1., 0., 1.]
-                .into_iter()
-                .map(|y| {
-                    let radius = (x - jx).hypot(y - jy);
-                    if radius >= 1. {
-                        return 0.;
-                    }
-                    let theta = std::f64::consts::PI * radius;
-                    0.35875
-                        + 0.48829 * theta.cos()
-                        + 0.14128 * (2. * theta).cos()
-                        + 0.01168 * (3. * theta).cos()
-                })
-                .sum::<f64>()
-        });
-        let norm: f64 = columns.iter().sum();
-        for (x, out) in samples[n as usize - 1].iter_mut().enumerate() {
-            let u = x as f64 + 0.5 - jx - f64::from(left(x as u32 / 12));
-            let covered: f64 = columns
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| (0.0..f64::from(width)).contains(&(u + *i as f64 - 1.)))
-                .map(|(_, w)| w)
-                .sum();
-            *out = bounded(bg) + covered / norm * (bounded(fg) - bounded(bg));
-        }
-    }
-    samples
-}
-
-// Independent controls for the same periodic input. The unclipped
-// exponential filter has an exact periodic steady state, obtained by
-// summing the geometric series over all *earlier cycles*. It generally
-// oscillates even when the camera and scene are constant. These are
-// reference signals, not a copy of the adaptive resolve or a tolerance.
-fn controls(strip: Strip, dump: &Dump) {
-    let samples = taa_samples(strip);
-    let mut previous = [0.; 192];
-    let mut peak = 0f64;
-    // Resting confidence in the temporal history register.
-    let retention = 0.964_f64;
-    let norm = (1. - retention) / (1. - retention.powi(16));
-    let mean: [f32; 192] =
-        std::array::from_fn(|x| (samples.iter().map(|v| v[x]).sum::<f64>() / 16.) as f32);
-    dump.floats("phase-mean", &mean);
-    for t in 0usize..=16 {
-        let phase = t % 16;
-        let reference: [f64; 192] = std::array::from_fn(|x| {
-            (0..16)
-                .map(|lag| samples[(phase + 16 - lag) % 16][x] * retention.powi(lag as i32) * norm)
-                .sum()
-        });
-        if t > 0 {
-            for (a, b) in reference.iter().zip(previous) {
-                peak = peak.max((a - b).abs());
-            }
-            dump.floats(
-                &format!("phase-{phase:02}-ema"),
-                &reference.map(|v| v as f32),
-            );
-        }
-        previous = reference;
-    }
-    eprintln!("Taa {} unclipped exponential max step {peak:.7}", strip.0);
+    (hits * bounded(fg) + (f64::from(n) - hits) * bounded(bg)) / f64::from(n)
 }
 
 // The integral over one cell divided by contrast is its apparent
@@ -503,9 +430,15 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     let mut display = DisplaySteps::default();
     let mut worst = 0f32;
     let mut worst_at = [0; 4];
-    if method == Antialiasing::Taa {
-        controls((name, width, fg, bg), &dump);
-    }
+    // The vertical edges have the same footprint on every row. The
+    // first complete set is also the expected answer for every repeat.
+    let samples = (method == Antialiasing::Taa).then(|| {
+        std::array::from_fn::<_, 16, _>(|tick| {
+            std::array::from_fn::<_, 192, _>(|x| {
+                strip_integral((name, width, fg, bg), x as u32, tick as u32 + 1)
+            })
+        })
+    });
     for (stage, count) in [
         ("settle", 6 * cycle),
         ("still", 2 * cycle),
@@ -587,32 +520,23 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                 let y = i as u32 / 192;
                 let expected = ideal[x as usize];
                 let settled = matches!(stage, "settle" | "still");
-                // A TAA sample's 3x3 neighbourhood never touches a strip
-                // in the outer two columns of a cell before the pan.
-                if settled && method == Antialiasing::Taa && !(2..10).contains(&(x % 12)) {
-                    // T-26. Invert the stored history fraction into
-                    // the number of old samples relative to one new sample.
-                    // Test one transition from the actual quantized state.
-                    let old_samples = previous.as_ref().map_or(0., |prev| {
-                        let prior = prev.texels[i][3];
-                        prior / (1. - prior)
-                    });
-                    let n = old_samples + 1.;
-                    let expected_confidence = (n / (n + 1.)).min(0.964);
-                    let a = colour[3];
-                    // binary16 spacing on [0.5, 1), plus projection roundoff.
-                    let bound = 0.5 * HALF_STEP + 4. * f32::EPSILON;
-                    assert!(
-                        (a - expected_confidence).abs() <= bound,
-                        "{name} confidence frame {frame} ({x},{y}): {a}, expected {expected_confidence}"
-                    );
-                }
                 for (channel, &v) in colour[..3].iter().enumerate() {
                     assert!(
                         v.is_finite() && v >= 0.,
                         "{method:?} frame {frame} at {x},{y}: {v}"
                     );
                     let actual = sdr(v);
+                    if method == Antialiasing::Taa && settled && frame > 0 {
+                        let wanted =
+                            samples.as_ref().unwrap()[(frame.min(16) - 1) as usize][x as usize];
+                        // Each contribution rounds the mass and the mean
+                        // to binary16. Bound both stores for each site.
+                        let error = 2. * f64::from(frame.min(16)) * f64::from(HALF_STEP) * wanted;
+                        assert!(
+                            (f64::from(actual) - wanted).abs() <= error,
+                            "{name} frame {frame} ({x},{y},{channel}) got {actual}, expected {wanted} within {error}"
+                        );
+                    }
                     if frame == 0 {
                         if method == Antialiasing::Taa {
                             assert_eq!(v, source.texels[i][channel], "TAA reset ({x},{y})");
@@ -628,7 +552,7 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                     }
                     let error = (actual - expected).abs();
                     if (method == Antialiasing::Taa && settled && !(2..10).contains(&(x % 12)))
-                        || (stage == "gone" && tick == count)
+                        || (stage == "gone" && (method == Antialiasing::Taa || tick == count))
                     {
                         assert!(
                             error <= 2. * HALF_STEP * expected,
@@ -648,8 +572,13 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
                         let prior_error = prior - previous_ideal[x as usize];
                         error_step = error_step.max((actual - expected - prior_error).abs());
                         let delta = (actual - prior).abs();
-                        if stage == "still" {
-                            // Same one-eighth full-scale budget as the cage test.
+                        if method == Antialiasing::Taa && settled && frame > cycle {
+                            assert_eq!(
+                                v, prev.texels[i][channel],
+                                "{name} changed after a complete period on frame {frame} at ({x},{y},{channel})"
+                            );
+                        } else if stage == "still" {
+                            // FSR Quality has the cage test's one-eighth budget.
                             assert!(
                                 delta < 1. / 8.,
                                 "{method:?} {name} frame {frame} ({x},{y},{channel}) step {delta}"
@@ -899,20 +828,19 @@ fn grille(method: Antialiasing, cycles: u32) {
     );
     // The single-cycle switch case measures response only.
     let change = (cycles >= 3).then(|| display.measure(cycle));
-    // Use the same six-frame removal window as the reflected pillars.
-    // In this interval every input row would have seen the lit opening
-    // at least twice. No frame after that may bring the light back.
+    // TAA sees the explicit change to the backdrop on the same frame.
+    // FSR keeps the reflected-pillars six-frame observation window.
+    let first = if method == Antialiasing::Taa { 0 } else { 5 };
     let limit = 2. * HALF_STEP * sdr(DARK);
     assert!(
         worst_error < baseline
             && change.as_ref().is_none_or(DisplayChange::settled)
-            && after[5..].iter().all(|&v| v <= limit),
-        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {change:?}, expected <= {limit} from frame six, got {after:?}"
+            && after[first..].iter().all(|&v| v <= limit),
+        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, display {change:?}, expected <= {limit} from offset {first}, got {after:?}"
     );
 }
 
 #[test]
-#[ignore = "open #1138: stationary diagonal opening and light change"]
 fn taa_diagonal_convergence() {
     grille(Antialiasing::Taa, 8);
 }
@@ -924,7 +852,6 @@ fn fsr_quality_diagonal_convergence() {
 }
 
 #[test]
-#[ignore = "open #1138: light change after the first jitter cycle"]
 fn taa_first_cycle_light_change() {
     grille(Antialiasing::Taa, 1);
 }
@@ -969,13 +896,38 @@ fn taa_constant_hdr_channel_at_depth_edges() {
 // Halton in render pixels. Positive Y is down on screen. Diligent's
 // vertical offset is in projection space, AMD supplies screen offsets.
 fn screen_jitter(method: Antialiasing, frame: u32) -> Vec2 {
-    if method == Antialiasing::Taa && frame == 0 {
-        return Vec2::ZERO;
+    if method == Antialiasing::Taa {
+        if frame == 0 {
+            return Vec2::ZERO;
+        }
+        // 2D Sobol direction table, first sixteen points in binary
+        // index order. Values are translated to stratum centres and
+        // the projection's Y translation is inverted in screen space.
+        const NET: [[u8; 2]; 16] = [
+            [0, 0],
+            [8, 8],
+            [4, 12],
+            [12, 4],
+            [2, 10],
+            [10, 2],
+            [6, 6],
+            [14, 14],
+            [1, 15],
+            [9, 7],
+            [5, 3],
+            [13, 11],
+            [3, 5],
+            [11, 13],
+            [7, 9],
+            [15, 1],
+        ];
+        let [x, y] = NET[(frame % 16) as usize].map(f32::from);
+        return Vec2::new(x - 7.5, 7.5 - y) / 16.;
     }
     let n = frame % method_cycle(method) + 1;
     let x = n.reverse_bits() as f32 / 4294967296. - 0.5;
     let y = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
-    Vec2::new(x, if method == Antialiasing::Taa { -y } else { y })
+    Vec2::new(x, y)
 }
 
 // No lights, textures or screen-space shading. Six display pixels span
@@ -1260,15 +1212,10 @@ fn ribs(method: Antialiasing, strict: bool) {
 }
 
 #[test]
-fn taa_ribs() {
-    ribs(Antialiasing::Taa, false);
-}
-#[test]
 fn fsr_quality_ribs() {
     ribs(Antialiasing::Fsr3, false);
 }
 #[test]
-#[ignore = "open #1138: TAA loses coverage when several ribs miss together"]
 fn taa_ribs_convergence() {
     ribs(Antialiasing::Taa, true);
 }

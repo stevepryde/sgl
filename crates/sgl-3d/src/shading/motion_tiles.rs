@@ -1,7 +1,6 @@
 //! The motion's tile maximum and its 3x3 tile neighbourhood maximum
-//! (`motion_tiles.wgsl`, Wicked Engine's motion blur tile passes), which
-//! motion blur and TAA's motion reach each run on their own targets
-//! (`view::motion_tiles`).
+//! (`motion_tiles.wgsl`, Wicked Engine's motion blur tile passes), used
+//! by motion blur (`view::motion_tiles`).
 use super::Module;
 
 pub(crate) static MOTION_TILES: Module = Module {

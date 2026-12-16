@@ -1490,7 +1490,7 @@ fn warm_pillars() -> Asset {
 //    must be strictly temporally invariant on a glossy floor (r = 0.12) across
 //    16 frames (`max_delta == 0.0` — fails when SpatialReconstruction rotates
 //    its Bayer kernel by `uiFrameIndex`).
-// 2. With Antialiasing::Taa (16 Halton jitter phases) on a grazing glossy floor
+// 2. With Antialiasing::Taa (16 Sobol jitter phases) on a grazing glossy floor
 //    (r = 0.0 and r = 0.12) reflecting a high-contrast vertical stripe wall,
 //    settled stationary temporal RMS and max step over 16 jitter phases must
 //    stay low, paired with fast clearing when the reflected wall is hidden.
@@ -1551,7 +1551,7 @@ fn crystal_stationary_floor_stability_and_departure_under_taa_jitter() {
         );
     }
 
-    // Part 2: Grazing floor under TAA (16 Halton jitter phases) at r = 0.0 and r = 0.12,
+    // Part 2: Grazing floor under TAA (16 Sobol jitter phases) at r = 0.0 and r = 0.12,
     // paired with Part 3 (instant pillar removal convergence so stability is not freezing).
     for floor_roughness in [0.0f32, 0.12] {
         let Some(mut frames) = Frames::new(
@@ -2321,10 +2321,17 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
         previous = now;
     }
     eprintln!("strip/bar peak {peak}, step {step:?}");
-    assert!(
-        step.into_iter().all(|s| s < 1. / 8.),
-        "subpixel flash: {step:?}"
-    );
+    if aa == settings::Antialiasing::Taa {
+        assert_eq!(
+            step, [0.; 2],
+            "native TAA pulsed after four complete periods"
+        );
+    } else {
+        assert!(
+            step.into_iter().all(|s| s < 1. / 8.),
+            "subpixel flash: {step:?}"
+        );
+    }
     f.scene
         .set_instance(
             &f.queue,

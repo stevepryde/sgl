@@ -135,7 +135,7 @@ impl Instance {
     }
 }
 
-/// Enough to reproject a vacated mesh even after its slot is reused.
+/// Bounds of a vacated mesh or an area whose shading has been replaced.
 pub(crate) struct Departure {
     pub bounds: [Vec3; 2],
     pub pose: Mat4,
@@ -180,10 +180,17 @@ impl Footprints {
             return;
         }
         for mark in instance.departures(material) {
-            if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
-                self.overflow = true;
+            self.mark_bounds(mark);
+            if self.overflow {
                 return;
             }
+        }
+    }
+
+    pub(super) fn mark_bounds(&mut self, mark: Departure) {
+        if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
+            self.overflow = true;
+        } else if !self.overflow {
             self.departures.push(mark);
         }
     }

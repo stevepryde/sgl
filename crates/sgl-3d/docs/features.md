@@ -637,17 +637,21 @@ every one as a job for the game's worker threads
   visible surfaces, so hidden or off-screen geometry can disappear from its
   search. Thin silhouettes get priority over sky. Changes to the effective
   search radius after clamping restart AO history.
-- **Antialiasing**: SGL's DiligentFX-derived TAA in `sgl-post-fx`, SMAA at
+- **Antialiasing**: native TAA in `sgl-post-fx`, SMAA at
   SMAA 2.8's Low, Medium, High or Ultra preset, or AMD FSR3.1 temporal upscaling (no frame generation).
-  TAA checks surface continuity before responding to a lighting change
-  and confirms persistent colour changes across jittered samples.
-  A constant HDR channel stays unchanged even as the other channels vary.
+  TAA takes one sample per pixel per frame. A complete 16-frame period
+  resolves thin detail on corresponding pixels. Fractional motion
+  reprojects and bounds history against the new neighbourhood. Both
+  paths preserve constant channels in linear HDR. Backdrop edits,
+  including a moving sun in a procedural sky, refresh the affected sky.
   TAA and FSR3 both measure motion between unjittered positions. A stationary
   surface writes zero motion even when its depth varies across the screen.
   For both TAA and FSR3, hiding or removing an instance marks its vacated
   mesh bounds for a frame, including gaps within each projected rectangle.
   Changing a material’s base RGB, emission or unlit mode marks those
-  bounds for meshes using that material.
+  bounds for meshes using that material. Publishing a live specular probe
+  marks its projected influence bounds for one frame. A probe published
+  every frame therefore limits history reuse throughout that region.
   FSR3 limits colour history independently per channel and retains more
   detail on thin edges when the new sample has little weight. SGL uses
   this output directly on native and WebGPU.

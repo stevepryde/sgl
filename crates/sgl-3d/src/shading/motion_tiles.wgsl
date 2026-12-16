@@ -3,9 +3,7 @@
 // Generation Post Processing in Call of Duty: Advanced Warfare") and McGuire
 // et al. 2012 ("A Reconstruction Filter for Plausible Motion Blur"). Motion
 // blur (stages/motion_blur.wgsl) reduces its blur vectors with them at the
-// scene size after antialiasing, and TAA's motion reach
-// (stages/antialiasing/reach.rs) the frame's motion in pixels at the render
-// size before it, each on its own targets (view/motion_tiles.rs).
+// scene size after antialiasing (view/motion_tiles.rs).
 //
 // Ports Wicked Engine 4323a33 WickedEngine/shaders/
 // motionblur_tileMaxVelocity_horizontalCS.hlsl,

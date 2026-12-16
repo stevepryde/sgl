@@ -171,7 +171,45 @@ direct integration measured 0.21967 fast-motion smear and 0.01871
 slow-motion flicker. The existing limits were 0.17940 and 0.01743.
 [AMD SDK denoiser](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/sdk/include/FidelityFX/gpu/denoiser).
 
-## Motion-adaptive TAA
+## Native TAA (#1139)
+
+SGL owns the sample sequence and `TemporalAA.wgsl`. The Rust effect
+interface and pipeline plumbing retain their DiligentFX origin. The
+earlier TAA adaptations above and the motion-adaptive resolve below
+describe the retired implementation, including its historical licences.
+Bevy, Godot and three.js TRAA served as comparison implementations only.
+
+The design separates sampling, reprojection, history validation and
+accumulation as in [Yang, Liu and Salvi, §§3–4](https://www.leiy.cc/publications/TAA/TemporalAA.pdf).
+The [centred Sobol sites](https://pbr-book.org/4ed/Sampling_and_Reconstruction/Sobol_Samplers)
+cover each of 16 equal horizontal and vertical strata and every cell of
+a 4×4 partition once. For a matched track let `m = max(r,g,b)` at each
+sample. Accumulate the mean colour with mass `16/(1+m)`. Dividing the
+sum of `rgb/(1+m)` by the sum of `1/(1+m)` gives the inverse of averaging
+the homogeneous coordinates together. The common scale preserves tiny
+weights in binary16. Rebuilding a period in the same order reproduces
+its rounding. A repeated period on a valid track has zero recurring step.
+This says nothing about detail between all the sample locations.
+
+The two RGBA16Float histories hold the displayed result and the incoming
+estimate with its mass. RGBA16Uint stores per-site visibility, the two
+periods' brightness bounds and acquisition state. Each has two parities,
+48 bytes per render pixel in total. Depth gathers use a non-filtering
+sampler on WebGPU. Only colour history uses linear filtering for fractional
+reprojection. See [T-1 through T-3](../../specs/sgl3d-history/taa.md) for
+the validity rules and independent geometry and lighting tests.
+
+The release `streaming` example with `walk --frames 192 --hardware-ray-tracing`
+on Apple M5 Metal at 1920×1080 measured 192 frames after 35 streaming
+frames on each build. GPU medians and 95th percentiles in milliseconds
+for this route were
+
+| Build | TAA median | TAA p95 | Frame median | Frame p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous SGL, `cc7e784e` | 1.117 | 1.216 | 5.284 | 7.074 |
+| Native TAA, #1139 | 0.869 | 0.982 | 5.115 | 6.846 |
+
+## Retired motion-adaptive TAA
 
 `MOTION_ADAPTIVE_HISTORY` follows Filament revision
 `35db9f6597d2dfa337245129ee9b684dd03796d9`,

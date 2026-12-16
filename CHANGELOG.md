@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` native TAA now integrates a full jitter period and responds directly to backdrop edits. Publishing a live specular probe marks its influence bounds in the temporal masks. No game-code changes are needed.
+
+- `sgl-post-fx` replaces TAA feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and masks as [documented](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.
+
 - `sgl-3d` now writes zero motion for identical clip positions even at varying depths. No game-code changes are needed.
 
 - `sgl-3d` TAA and `sgl-post-fx` adaptive TAA preserve constant HDR channels at contrasting edges. No game-code changes are needed.

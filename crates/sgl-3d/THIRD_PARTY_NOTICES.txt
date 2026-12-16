@@ -940,8 +940,7 @@ wiRenderer.cpp's sphere about a spot light's cone, in stages/light_culling.wgsl,
 view/clusters/volumes.rs and probe_culling.wgsl, its motion blur (motionblur_tileMaxVelocity_horizontalCS.hlsl,
 motionblur_tileMaxVelocity_verticalCS.hlsl, motionblur_neighborhoodMaxVelocityCS.hlsl,
 motionblurCS.hlsl and globals.hlsli's BayerMatrix8 and dither) in
-stages/motion_blur.wgsl and shading/motion_tiles.wgsl, whose tile passes TAA's
-motion reach also runs, its depth of field (depthOfFieldHF.hlsli,
+stages/motion_blur.wgsl and shading/motion_tiles.wgsl, its depth of field (depthOfFieldHF.hlsli,
 depthoffield_tileMaxCOC_horizontalCS.hlsl, depthoffield_tileMaxCOC_verticalCS.hlsl,
 depthoffield_neighborhoodMaxCOCCS.hlsl, depthoffield_prepassCS.hlsl,
 depthoffield_mainCS.hlsl, depthoffield_postfilterCS.hlsl, depthoffield_upsampleCS.hlsl

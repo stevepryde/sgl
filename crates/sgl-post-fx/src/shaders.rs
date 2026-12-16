@@ -42,8 +42,7 @@ const MODULES: &[(&str, &str)] = modules![
     "PostProcess/ScreenSpaceReflection/private/SSR_ComputeSpatialReconstruction.wgsl",
     "PostProcess/ScreenSpaceReflection/private/SSR_ComputeTemporalAccumulation.wgsl",
     "PostProcess/ScreenSpaceReflection/private/SSR_ComputeBilateralCleanup.wgsl",
-    "PostProcess/TemporalAntiAliasing/public/TemporalAntiAliasingStructures.wgsl",
-    "PostProcess/TemporalAntiAliasing/private/TAA_ComputeTemporalAccumulation.wgsl",
+    "TemporalAA.wgsl",
 ];
 
 /// The module of an upstream file name (`"SSR_Common.fxh"`,

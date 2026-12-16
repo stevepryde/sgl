@@ -1196,3 +1196,12 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   As in Wicked Engine's `visibility_velocityCS.hlsl`, divide each
   position by its own w before subtracting. Keep the homogeneous
   calculation for M-1's limit and for points behind the previous camera.
+
+- **D-221 — Integrate complete sample periods in native TAA (#1139).**
+  A fixed exponential blend assigns unequal weights to recurring phases.
+  Replace the accumulation and camera-dependent recovery policies with a
+  single per-pixel estimator. Reuse the previous motion target for the
+  incoming period. A complete estimate costs one period of observations.
+  Reprojection and change detection must respond before that period ends.
+  The effect owns the math. SGL3D identifies backdrop edits because the
+  samples alone can also describe an undersampled repeating pattern.
