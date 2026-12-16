@@ -923,9 +923,12 @@ async fn configuration(
     }
     // FSR runs on a device requested with its features, and otherwise
     // reports why not: a fallback there, or a silent one anywhere, fails.
-    if settings.antialiasing == Antialiasing::Fsr3
-        && ((rendered.antialiasing == settings.antialiasing) == rendered.fsr_error.is_some()
-            || (fsr_requested && rendered.antialiasing != settings.antialiasing))
+    let chosen = settings
+        .antialiasing
+        .resolve(settings.preset == RenderPreset::Low);
+    if chosen == Antialiasing::Fsr3
+        && ((rendered.antialiasing == chosen) == rendered.fsr_error.is_some()
+            || (fsr_requested && rendered.antialiasing != chosen))
     {
         return Err(format!(
             "FSR chosen{}: {:?} in effect with reason {:?}",
@@ -3149,6 +3152,7 @@ async fn smoke(report: &mut String) -> Result<(), String> {
     let mut scene = Scene::new(&device, &queue);
     let content = add_content(&device, &queue, &mut scene)?;
     let high = Settings {
+        antialiasing: Antialiasing::Taa,
         screen_space_reflections: ScreenSpaceReflections::Full,
         ambient_occlusion: AmbientOcclusionQuality::High,
         ..Settings::default()
@@ -3208,7 +3212,7 @@ async fn smoke(report: &mut String) -> Result<(), String> {
         (
             "FSR3 Quality",
             Settings {
-                antialiasing: Antialiasing::Fsr3,
+                antialiasing: Antialiasing::Preset,
                 fsr_quality: FsrQuality::Quality,
                 ..high
             },

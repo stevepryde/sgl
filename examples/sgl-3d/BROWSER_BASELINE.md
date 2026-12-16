@@ -221,8 +221,9 @@ which library goes first.
   soft shadows and anisotropic filtering off; three.js renders directly).
 - *opening*: the baseline's textured grid (16 materials with 512² PNG
   textures, 257 objects of 768 triangles, 32 blended and 32 moving, eight
-  point lights, a sun with four 2048² cascades) at SGL's High defaults: TAA,
-  bloom, RCAS sharpening, soft shadows, 8× anisotropic filtering and the
+  point lights, a sun with four 2048² cascades) at SGL's High defaults with
+  native TAA (matching three.js `traa`), bloom, RCAS sharpening, soft shadows,
+  8× anisotropic filtering and the
   neutral tone map. three.js: `RenderPipeline` with velocity MRT, `bloom`,
   `traa`, `sharpen` after `renderOutput`, `CSMShadowNode`, `NeutralToneMapping`
   and anisotropy 8.

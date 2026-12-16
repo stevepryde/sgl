@@ -1192,3 +1192,16 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   baselines to each method's render size, and removes the obsolete exact
   sub-render-pixel Quality `#[ignore]` reproductions. See
   [FSR3 history rules](sgl3d-history/fsr3.md).
+
+- **D-225 — FSR3 Quality as the High preset antialiasing default.**
+  With `sp-fidelity` 0.3.8 (`D-224`), FSR3 Quality at 1080p runs faster overall
+  than native TAA (4.275 vs 4.899 ms total frame on M5 Metal) while retaining
+  subpixel detail better in real scenes. `Antialiasing::Preset` now resolves to
+  `Antialiasing::Fsr3` (at the existing default `FsrQuality::Quality`) on
+  `RenderPreset::High` and stays `Antialiasing::Smaa` on `RenderPreset::Low`.
+  Devices created without `graphics_device::fsr_features(&adapter)` or lacking
+  FSR3's required features/limits continue to fall back automatically to
+  `Antialiasing::Taa` (reported via `View::antialiasing_in_effect` and
+  `View::fsr_error`). `graphics_device::fsr_features` remains separate from
+  `graphics_device::features` so callers and tests can still request a minimal
+  feature set, and games that want native TAA set `Antialiasing::Taa`.

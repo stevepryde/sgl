@@ -835,6 +835,7 @@ mod sharpening_tests {
         // Preset, requested antialiasing, whether FSR runs on the device,
         // upscaling, sharpening, and whether the frame is sharpened.
         let cases = [
+            (high, A::Preset, true, off, S::Preset, true),
             (high, A::Preset, false, off, S::Preset, true),
             (high, A::Smaa, false, off, S::Preset, true),
             (high, A::Off, false, off, S::Preset, true),
@@ -887,6 +888,38 @@ mod sharpening_tests {
             let resolved = resolve(&settings, &input, SceneContent::default(), device(false));
             assert_eq!(resolved.sharpness, Some(effective), "sharpness {sharpness}");
         }
+    }
+
+    // Plausible defects: `Antialiasing::Preset` on High stays on TAA instead of
+    // selecting FSR3 Quality, fails to fall back to TAA when FSR is not running,
+    // leaks FSR onto Low (which must stay SMAA), or overrides an explicit TAA
+    // choice when FSR is available.
+    #[wasm_bindgen_test(unsupported = test)]
+    fn antialiasing_preset_selects_fsr3_on_high_and_smaa_on_low() {
+        let high = Settings::default();
+        assert_eq!(high.antialiasing.resolve(false), A::Fsr3);
+        assert_eq!(high.antialiasing.resolve(true), A::Smaa);
+        assert_eq!(
+            sizing(&high).fsr,
+            Some(crate::settings::FsrQuality::Quality)
+        );
+        assert_eq!(antialiasing(&high, true), A::Fsr3);
+        assert_eq!(antialiasing(&high, false), A::Taa);
+
+        let low = Settings {
+            preset: RenderPreset::Low,
+            ..Settings::default()
+        };
+        assert_eq!(sizing(&low).fsr, None);
+        assert_eq!(antialiasing(&low, true), A::Smaa);
+        assert_eq!(antialiasing(&low, false), A::Smaa);
+
+        let explicit_taa = Settings {
+            antialiasing: A::Taa,
+            ..Settings::default()
+        };
+        assert_eq!(sizing(&explicit_taa).fsr, None);
+        assert_eq!(antialiasing(&explicit_taa, true), A::Taa);
     }
 }
 

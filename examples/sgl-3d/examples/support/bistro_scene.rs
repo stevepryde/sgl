@@ -292,7 +292,6 @@ pub fn asset_path(directory: &std::path::Path, name: &str) -> Result<std::path::
 /// The example's default settings.
 pub fn settings() -> Settings {
     Settings {
-        antialiasing: Antialiasing::Taa,
         atmosphere: false,
         ..Default::default()
     }

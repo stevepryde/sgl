@@ -291,8 +291,10 @@ impl Startup {
                 dynamic_gi: DynamicGiQuality::Off,
                 ..Default::default()
             },
-            // High's defaults: TAA, bloom, sharpening, soft shadows, 8x aniso.
+            // High's defaults with native TAA (matching three.js traa): bloom,
+            // sharpening, soft shadows, 8x aniso.
             Some("opening") => Settings {
+                antialiasing: Antialiasing::Taa,
                 dynamic_gi: DynamicGiQuality::Off,
                 ..Default::default()
             },

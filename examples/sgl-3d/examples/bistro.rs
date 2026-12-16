@@ -21,7 +21,7 @@ mod native {
         InstanceState, Mobility, RayData, Renderer, Scene, SceneOptions, View, ViewFrame,
         ViewOutput, asset,
         environment::{EnvironmentMap, PmremAtlas},
-        settings::{Antialiasing, DynamicGiQuality},
+        settings::{Antialiasing, DynamicGiQuality, RenderPreset},
         timing::GpuTiming,
     };
 
@@ -437,7 +437,11 @@ mod native {
         } else {
             wgpu::Features::empty()
         };
-        let fsr_features = if settings.antialiasing == Antialiasing::Fsr3 {
+        let fsr_features = if settings
+            .antialiasing
+            .resolve(settings.preset == RenderPreset::Low)
+            == Antialiasing::Fsr3
+        {
             sgl_3d::graphics_device::fsr_features(&adapter)
         } else {
             wgpu::Features::empty()

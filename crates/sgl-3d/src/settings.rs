@@ -11,12 +11,12 @@ pub enum RenderPreset {
     Low,
 }
 
-/// Preset is TAA on High and SMAA on Low. TAA is DiligentFX's temporal
-/// anti-aliasing: the frame renders with sub-pixel jitter and resolves into a
-/// history before bloom and tone mapping. `Fsr3` is AMD FSR3.1 temporal
-/// upscaling, using the [`FsrQuality`] render size; TAA replaces it where the
-/// device cannot run it
+/// Preset is FSR3 (`FsrQuality::Quality`) on High and SMAA on Low. `Fsr3` is
+/// AMD FSR3.1 temporal upscaling, using the [`FsrQuality`] render size; `Taa`
+/// replaces it where the device cannot run it
 /// ([`View::antialiasing_in_effect`](crate::View::antialiasing_in_effect)).
+/// `Taa` is SGL's native temporal anti-aliasing: the frame renders with
+/// sub-pixel jitter and resolves into a history before bloom and tone mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Antialiasing {
     #[default]
@@ -36,7 +36,7 @@ impl Antialiasing {
     pub fn resolve(self, low: bool) -> Self {
         match self {
             Self::Preset if low => Self::Smaa,
-            Self::Preset => Self::Taa,
+            Self::Preset => Self::Fsr3,
             other => other,
         }
     }
