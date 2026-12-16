@@ -26,14 +26,16 @@ support (`D-51`); add no promises or process for outside users.
 
 ## Model routing
 
-- **GPT-6.3 Astra** (`gpt-6.3-astra`) handles architecture reviews, including
-  independent reviews (`AR-10`) and periodic architecture passes.
-- **Gemini 4 Carbon** (`gemini-4-carbon`) handles change plans, big design
-  decisions (`specs/decisions.md`) and spec amendments (`AR-9`).
-- **Gemini 4 Neon (`gemini-4-neon`):** implementation, bug fixes, tests, doc
-  updates, and bounded refactors from a settled plan or issue.
+- **GPT-6.3 Astra** (`gpt-6.3-astra`) handles architecture planning (`Mode 1`),
+  design decisions (`specs/decisions.md`), spec amendments (`AR-9`), and
+  independent architecture reviews (`AR-10`, `Mode 2`).
+- **Gemini 4 Neon (`gemini-4-neon`)** or **Claude Fable 5.2 (`claude-fable-5-2`)**
+  provides the second opinion on architecture plans, and **Gemini 4 Neon**
+  handles implementation, bug fixes, tests, doc updates, and bounded refactors
+  from a settled plan or issue.
 - Use the `sgl-architect` skill for change plans and architecture passes.
-  Send review requests directly to Astra.
+  Send planning and review requests to Astra, and get a second opinion from
+  Neon or Fable.
 
 ## Read by task
 

@@ -38,8 +38,9 @@ libraries and libudev.
   plausibly use is not built.
   Preserve the game/library boundary in [architecture](specs/architecture.md).
   Plan a feature, setting, public type, port or refactor with the
-  [architect skill](.agents/skills/sgl-architect/SKILL.md) on Gemini 4 Carbon
-  before building it, and put its architecture fit in the issue.
+  [architect skill](.agents/skills/sgl-architect/SKILL.md) on GPT-6.3 Astra
+  (with Gemini 4 Neon or Claude Fable as a second opinion) before building it,
+  and put its architecture fit in the issue.
 - Breaking changes are an expected part of SGL's evolution. Prefer a clear
   API over compatibility shims, and give consumer agents actionable migration
   instructions in [CHANGELOG.md](CHANGELOG.md). Every consumer-visible change
@@ -137,7 +138,7 @@ Agents plan, implement, review and land every change ([D-50](specs/decisions.md)
 only where it adds something, such as work that needs a visible home while
 unfinished, or a change the owner has asked to see before it lands.
 
-1. **Plan** (Carbon). The issue holds the plan and stays the record of why.
+1. **Plan** (Astra, with Neon or Fable as a second opinion). The issue holds the plan and stays the record of why.
 2. **Implement** (Neon). Work on a branch from the tip of `origin/main`. Run the
    focused checks ([Validate](#validate)) on the final commit, push the
    branch, and report what changed, the evidence, what was run, anything not

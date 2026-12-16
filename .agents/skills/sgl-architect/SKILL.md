@@ -15,8 +15,10 @@ Two modes:
 - **Mode 2 — Architecture pass**, run periodically, to find and remove drift.
 
 **Model routing** follows [AGENTS.md](../../../AGENTS.md#model-routing).
-Use GPT-6.3 Astra (`gpt-6.3-astra`) for Mode 2 and independent architecture
-reviews (AR-10). Mode 1 covers change planning and spec amendments (AR-9).
+Use GPT-6.3 Astra (`gpt-6.3-astra`) for Mode 1 change planning, spec amendments
+(AR-9), Mode 2 architecture passes, and independent architecture reviews (AR-10).
+Use Gemini 4 Neon (`gemini-4-neon`) or Claude Fable (`claude-fable-5-2`) for a
+second opinion on Mode 1 plans.
 
 ## Core principles
 
