@@ -1181,3 +1181,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   D-217's saved bounds by material for changes to base RGB, emission or
   unlit mode. This costs no additional texture or pass. As for removals,
   gaps inside a projected rectangle can lose history for a frame.
+
+- **D-219 — Preserve constant HDR channels in adaptive TAA (#1138).**
+  At a depth edge with varying green, identical red input and red
+  history at 8192 drifted to 8164 after twenty frames. The bounded
+  colour is near one, where inversion amplifies rounding. Return the
+  current channel directly when the entire RGB neighbourhood and
+  history agree on that channel. Keep the other channels' feedback,
+  confidence and rejection unchanged.

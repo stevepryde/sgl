@@ -538,6 +538,21 @@ pixel's motion hold is set to 12.
   (`tests/sgl-3d/tests/scenario_sprites.rs`).
 - **Status.** Rule.
 
+#### T-36 Constant HDR channels
+
+- **Rule.** When the current 3×3 RGB range collapses to the bounded
+  history value in one channel, preserve that channel from the current
+  HDR input. Other channels, confidence, holds and masks are unchanged.
+- **Raised by.** A bright component shared by contrasting surfaces.
+  Near one, inverting a rounded bounded colour magnifies the error.
+- **Stays triggered while.** That channel agrees across history and
+  the whole neighbourhood. With distinct HDR values that round to
+  the same bounded f32, the current sample wins.
+- **Source.** D-219, preservation of a constant by a normalized filter.
+- **Guard.** `taa_constant_hdr_channel_at_depth_edges` in
+  `scenario_temporal_accuracy`.
+- **Status.** Rule.
+
 ### Recovery hold
 
 #### T-19 Carrying the hold

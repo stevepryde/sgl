@@ -129,6 +129,85 @@ fn initial_fsr(x: u32, width: f32, fg: f32, bg: f32) -> f32 {
     (light / total) as f32
 }
 
+// Project the continuous strip onto the independent sample lattice,
+// integrating the radius-one Blackman-Harris window in double precision.
+// This gives the finite-sample answer, distinct from ideal box coverage.
+// A biased or displaced blur can conserve width and still fail here.
+fn taa_samples((_, width, fg, bg): Strip) -> [[f64; 192]; 16] {
+    let mut samples = [[0.; 192]; 16];
+    let bounded = |v: f32| f64::from(v) / (1. + f64::from(v));
+    for n in 1..=16u32 {
+        let jx = f64::from(n.reverse_bits()) / 4294967296. - 0.5;
+        let jy = 0.5 - f64::from((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) / 27.;
+        // Marginalize the circular window in Y. The strip's radiance
+        // does not depend on the vertical coordinate.
+        let columns = [-1., 0., 1.].map(|x| {
+            [-1., 0., 1.]
+                .into_iter()
+                .map(|y| {
+                    let radius = (x - jx).hypot(y - jy);
+                    if radius >= 1. {
+                        return 0.;
+                    }
+                    let theta = std::f64::consts::PI * radius;
+                    0.35875
+                        + 0.48829 * theta.cos()
+                        + 0.14128 * (2. * theta).cos()
+                        + 0.01168 * (3. * theta).cos()
+                })
+                .sum::<f64>()
+        });
+        let norm: f64 = columns.iter().sum();
+        for (x, out) in samples[n as usize - 1].iter_mut().enumerate() {
+            let u = x as f64 + 0.5 - jx - f64::from(left(x as u32 / 12));
+            let covered: f64 = columns
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (0.0..f64::from(width)).contains(&(u + *i as f64 - 1.)))
+                .map(|(_, w)| w)
+                .sum();
+            *out = bounded(bg) + covered / norm * (bounded(fg) - bounded(bg));
+        }
+    }
+    samples
+}
+
+// Independent controls for the same periodic input. The unclipped
+// exponential filter has an exact periodic steady state, obtained by
+// summing the geometric series over all *earlier cycles*. It generally
+// oscillates even when the camera and scene are constant. These are
+// reference signals, not a copy of the adaptive resolve or a tolerance.
+fn controls(strip: Strip, dump: &Dump) {
+    let samples = taa_samples(strip);
+    let mut previous = [0.; 192];
+    let mut peak = 0f64;
+    // Resting confidence in the temporal history register.
+    let retention = 0.964_f64;
+    let norm = (1. - retention) / (1. - retention.powi(16));
+    let mean: [f32; 192] =
+        std::array::from_fn(|x| (samples.iter().map(|v| v[x]).sum::<f64>() / 16.) as f32);
+    dump.floats("phase-mean", &mean);
+    for t in 0usize..=16 {
+        let phase = t % 16;
+        let reference: [f64; 192] = std::array::from_fn(|x| {
+            (0..16)
+                .map(|lag| samples[(phase + 16 - lag) % 16][x] * retention.powi(lag as i32) * norm)
+                .sum()
+        });
+        if t > 0 {
+            for (a, b) in reference.iter().zip(previous) {
+                peak = peak.max((a - b).abs());
+            }
+            dump.floats(
+                &format!("phase-{phase:02}-ema"),
+                &reference.map(|v| v as f32),
+            );
+        }
+        previous = reference;
+    }
+    eprintln!("Taa {} unclipped exponential max step {peak:.7}", strip.0);
+}
+
 // The integral over one cell divided by contrast is its apparent
 // strip width. The centroids of all cells should follow a two-pixel
 // pan even when edge errors of opposite signs cancel in the integral.
@@ -328,6 +407,9 @@ fn measure(method: Antialiasing, (name, width, fg, bg): Strip) -> Option<Accurac
     let mut report = Accuracy::default();
     let mut worst = 0f32;
     let mut worst_at = [0; 4];
+    if method == Antialiasing::Taa {
+        controls((name, width, fg, bg), &dump);
+    }
     for (stage, count) in [
         ("settle", 6 * cycle),
         ("still", 2 * cycle),
@@ -570,4 +652,210 @@ fn taa_extinguished_strips() {
 #[test]
 fn fsr_quality_extinguished_strips() {
     extinguish(Antialiasing::Fsr3);
+}
+
+// A luminous opening can disappear between raster samples, or because
+// the light behind it went out. The latter changes no mesh, material,
+// mask or camera. No temporal filter may retain the light indefinitely.
+fn grille(method: Antialiasing, cycles: u32) {
+    let Some(gpu) = device(method) else { return };
+    let lens = View {
+        size: [24, 12],
+        ..VIEW
+    };
+    let mut rig = Rig::new(&gpu, lens, method, LIGHT);
+    rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+    let px = lens.pixel_metres(DEPTH);
+    let slope = 0.25;
+    // Keep all samples away from edge ties, including the TAA reset.
+    let start = 12. + 97. / 256.;
+    let end = start + 0.75;
+    for (a, b) in [(-12., start), (end, 36.)] {
+        let mut panel = Shape::card(Vec2::new(b - a, 16.) * px, 0., DARK);
+        for p in &mut panel.quads[0].corners {
+            p.x += ((a + b) * 0.5 - 12.) * px + slope * (6. * px - p.y);
+        }
+        rig.add_static(&panel, Pose::at(Vec3::NEG_Z * DEPTH), 0);
+    }
+    let opening = [
+        Vec2::new(start, 0.),
+        Vec2::new(end, 0.),
+        Vec2::new(end + 3., 12.),
+        Vec2::new(start + 3., 12.),
+    ];
+    let truth: Vec<_> = (0..288)
+        .map(|i| {
+            let a = scenario::geometry::coverage(&opening, [i % 24, i / 24], 0.);
+            sdr(DARK) + a * (sdr(LIGHT) - sdr(DARK))
+        })
+        .collect();
+    let cycle = method_cycle(method);
+    let off = cycle * cycles + 3;
+    let mut dump = Dump::new(&format!("temporal_accuracy_{method:?}_diagonal_{cycles}"));
+    dump.floats("lit-ideal", &truth);
+    let mut previous: Option<Image> = None;
+    let mut peak = 0f32;
+    let mut worst_error = 0f32;
+    let mut baseline = 0f32;
+    let mut after = vec![0f32; cycle as usize];
+    let mut at = [0; 3];
+    for frame in 0..off + cycle {
+        if frame == off {
+            rig.views[0].input.backdrop = sgl_3d::Backdrop::Color([DARK; 3]);
+        }
+        rig.render(frame);
+        let source = rig.read(DiagnosticTarget::Composite);
+        let resolved = rig.read(DiagnosticTarget::Antialiased);
+        assert_eq!(
+            source.size,
+            if method == Antialiasing::Taa {
+                lens.size
+            } else {
+                [16, 8]
+            }
+        );
+        assert_eq!(resolved.size, lens.size);
+        let phase = format!("{frame:03}");
+        dump.floats(
+            &format!("{phase}-composite"),
+            bytemuck::cast_slice(&source.texels),
+        );
+        dump.floats(
+            &format!("{phase}-resolved"),
+            bytemuck::cast_slice(&resolved.texels),
+        );
+        let scale = 24. / source.size[0] as f32;
+        let n = frame % cycle + 1;
+        // Radical inverse of the three trits of the phase, with the
+        // sign chosen for the two projection conventions (Y down).
+        let jy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
+        let jx = n.reverse_bits() as f32 / 4294967296. - 0.5;
+        let (jx, jy) = match method {
+            Antialiasing::Taa if frame == 0 => (0., 0.),
+            Antialiasing::Taa => (jx, -jy),
+            _ => (jx, jy),
+        };
+        for (i, c) in source.texels.iter().enumerate() {
+            let x = i as u32 % source.size[0];
+            let y = i as u32 / source.size[0];
+            let t = scale * ((x as f32 + 0.5 - jx) - slope * (y as f32 + 0.5 - jy));
+            let expected = if frame < off && (start..end).contains(&t) {
+                LIGHT
+            } else {
+                DARK
+            };
+            assert_eq!(
+                c[..3],
+                [expected; 3],
+                "{method:?} tick {frame} sample ({x},{y}) at {t}"
+            );
+        }
+        let mut step_max = 0f32;
+        let mut error_max = 0f32;
+        for (i, c) in resolved.texels.iter().enumerate() {
+            let x = i % 24;
+            let y = i / 24;
+            let centre = x as f32 + 0.5 - slope * (y as f32 + 0.5);
+            let single = if (start..end).contains(&centre) {
+                LIGHT
+            } else {
+                DARK
+            };
+            for (channel, &v) in c[..3].iter().enumerate() {
+                assert!(v.is_finite() && v >= 0.);
+                let ideal = if frame >= off { sdr(DARK) } else { truth[i] };
+                let error = (sdr(v) - ideal).abs();
+                let step = previous
+                    .as_ref()
+                    .map_or(0., |p| (sdr(v) - sdr(p.texels[i][channel])).abs());
+                error_max = error_max.max(error);
+                step_max = step_max.max(step);
+                if frame >= off {
+                    let residual = &mut after[(frame - off) as usize];
+                    *residual = residual.max(error);
+                } else if frame + 1 == off && cycles < 3 {
+                    worst_error = worst_error.max(error);
+                    baseline = baseline.max((sdr(single) - truth[i]).abs());
+                } else if cycles >= 3 && frame >= off - 2 * cycle {
+                    if step > peak {
+                        peak = step;
+                        at = [frame, x as u32, y as u32];
+                    }
+                    worst_error = worst_error.max(error);
+                    baseline = baseline.max((sdr(single) - truth[i]).abs());
+                }
+            }
+        }
+        dump.metric(
+            phase,
+            serde_json::json!({"lit":frame<off,"max_step":step_max,"max_error":error_max}),
+        );
+        previous = Some(resolved);
+    }
+    eprintln!(
+        "{method:?} slit max step {peak} at {at:?}, error {worst_error} vs {baseline}, switch {after:?}"
+    );
+    // Use the same six-frame removal window as the reflected pillars.
+    // In this interval every input row would have seen the lit opening
+    // at least twice. No frame after that may bring the light back.
+    let limit = 2. * HALF_STEP * sdr(DARK);
+    assert!(
+        worst_error < baseline && peak == 0. && after[5..].iter().all(|&v| v <= limit),
+        "{method:?} max error {worst_error} vs centre {baseline}, step {peak} at {at:?}, expected <= {limit} from frame six, got {after:?}"
+    );
+}
+
+#[test]
+#[ignore = "open #1138: stationary diagonal opening and light change"]
+fn taa_diagonal_convergence() {
+    grille(Antialiasing::Taa, 8);
+}
+
+#[test]
+#[ignore = "open #1138: stationary diagonal opening and light change"]
+fn fsr_quality_diagonal_convergence() {
+    grille(Antialiasing::Fsr3, 8);
+}
+
+#[test]
+#[ignore = "open #1138: light change after the first jitter cycle"]
+fn taa_first_cycle_light_change() {
+    grille(Antialiasing::Taa, 1);
+}
+
+// Both surfaces emit the same red radiance. Only green identifies the
+// silhouette. Rounding the bounded colour to half loses all headroom
+// at 8192 / 8193, even though every input red is exactly representable.
+#[test]
+fn taa_constant_hdr_channel_at_depth_edges() {
+    let Some(gpu) = device(Antialiasing::Taa) else {
+        return;
+    };
+    let mut rig = Rig::new(&gpu, LENS, Antialiasing::Taa, DARK);
+    let px = LENS.pixel_metres(DEPTH);
+    const RED: f32 = 8192.;
+    for (shape, depth, green) in [
+        (
+            Shape::card(Vec2::new(500., 36.) * px, 0., DARK),
+            2. * DEPTH,
+            DARK,
+        ),
+        (strips(px, WIRE.1, LIGHT), DEPTH, LIGHT),
+    ] {
+        let (_, materials) = rig.add_editable(&shape, Pose::at(Vec3::NEG_Z * depth), 0);
+        for id in materials {
+            let mut mat = rig.scene.material(id).unwrap();
+            mat.base = [RED, green, 0., 1.];
+            rig.scene.set_material(&rig.gpu.queue, id, mat).unwrap();
+        }
+    }
+    for frame in 0..64 {
+        rig.render(frame);
+        let raw = rig.read(DiagnosticTarget::Composite);
+        let aa = rig.read(DiagnosticTarget::Antialiased);
+        for (i, (input, c)) in raw.texels.iter().zip(&aa.texels).enumerate() {
+            assert_eq!(input[0], RED);
+            assert_eq!(c[0], RED, "tick {frame}, ({},{}) red", i % 192, i / 192);
+        }
+    }
 }

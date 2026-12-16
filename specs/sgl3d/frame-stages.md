@@ -496,7 +496,9 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    `35db9f6597d2dfa337245129ee9b684dd03796d9`, Apache-2.0), retaining partial
    rectification at rest and restoring full rejection on camera motion,
    local surface motion, depth disocclusion and invalid history. The effects
-   library's other flag combinations retain their existing behavior. Current
+   library's other flag combinations retain their existing behavior.
+   If all nine current samples and history agree in a bounded RGB
+   channel, adaptive TAA preserves that input channel directly (D-219). Current
    and previous depth neighborhoods bound jitter-explainable depth changes,
    in normalized reversed depth under either projection convention. The
    expected previous depth is the surface's own: history is consistent when

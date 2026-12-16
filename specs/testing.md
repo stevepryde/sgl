@@ -95,8 +95,8 @@ An error in one stage can cancel an error in another.
 ### Temporal accuracy
 
 Run `SGL_REQUIRE_GPU=1 cargo test -p sgl-3d-tests --test scenario_temporal_accuracy -- --include-ignored --test-threads=1 --nocapture`
-for the full acceptance check. The named `convergence` tests reproduce
-open #1138. They require zero change in each resolved RGB channel over
+for the full acceptance check. The ignored convergence and light-change
+cases reproduce open #1138. They require zero change in each resolved RGB channel over
 two complete jitter cycles, apparent strip width within one sample of
 its geometric width, and a uniform wall after removal to half precision.
 The regular suite alone does **not** establish convergence.
@@ -119,6 +119,22 @@ row-major native-endian floats. Depth (R), motion and composite each
 have four values per render pixel (192×12 or 128×8 at Quality). Resolved
 colour has four per display pixel (192×12). The ideal is one 192-value
 row repeated vertically, in the grey fixture's `c / (1 + c)` space.
+
+For TAA, `phase-mean.f32` and `phase-NN-ema.f32` give two independent
+controls over those same 192 columns. Both integrate the Blackman-Harris
+sample footprints directly from geometry. One weights the 16 phases
+equally. The other solves the periodic steady state of an exponential
+blend at resting confidence with no clipping or rejection. A nonzero
+step there measures variation intrinsic to that blend. Compare the
+actual resolve against both controls and the geometric ideal separately.
+
+The diagonal case uses a 24×12 view of a three-quarter-pixel opening.
+Its input oracle intersects each jittered point with the two sloping
+edges. The output reference clips the opening to each pixel. Changing
+only the backdrop to the panels' colour must clear all residual light
+within the reflected-pillar test's six frames. The diagonal dump holds
+the full 24×12 lit reference, as well as each tick's composite (16×8 at
+Quality) and resolved image. The dark reference is uniform.
 
 ## SGL3D scenario harness
 

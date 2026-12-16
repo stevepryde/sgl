@@ -694,3 +694,11 @@ max 8-bit image delta 2/255 at 1 pixel of 2.07M, mean 0.00034):
   `taa_responsive_mask_dilation_across_tile_boundaries_and_odd_extent`, and
   `taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue` alongside
   the full `sgl-post-fx` and `sgl-3d` TAA scenario suites.
+
+### Constant channels in adaptive TAA (D-219)
+
+For a constant channel the normalized reconstruction, RGB box and
+temporal blend have the same fixed point. Use the input directly where
+the current RGB bounds both equal the bounded history channel. This
+avoids amplifying roundoff in the inverse at high radiance. SGL change
+to the DiligentFX-derived resolve, with no new resources or pass.

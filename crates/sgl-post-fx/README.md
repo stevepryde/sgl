@@ -77,6 +77,7 @@ licences, source revisions and the blue-noise table source from which
   Adaptive TAA distinguishes lighting changes on one surface from jitter
   across a thin edge. It checks the existing depth samples and confirms
   persistent colour changes in the existing motion history.
+  It preserves constant HDR channels without an inverse tone-map round trip.
 - Both effects read colour at most 65504, binary16's largest finite value,
   as FSR2 clamps its input, so a texel of +infinity leaves their outputs
   finite (DFX-46).

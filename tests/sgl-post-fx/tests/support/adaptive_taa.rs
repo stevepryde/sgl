@@ -2807,27 +2807,41 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
         cache: None,
     });
 
-    let write_depth = |encoder: &mut wgpu::CommandEncoder, near_pixels: &[(u32, u32)]| {
-        let view = depth_sized(&device, encoder, size, far_d);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+    let edge = (22u32, 6u32);
+    let plane = (6u32, 6u32);
+    let write_depth =
+        |encoder: &mut wgpu::CommandEncoder, near_pixels: &[(u32, u32)], change: bool| {
+            let view = depth_sized(&device, encoder, size, far_d);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        pass.set_pipeline(&depth_pipe);
-        for &(nx, ny) in near_pixels {
-            pass.set_scissor_rect(nx, ny, 1, 1);
-            pass.draw(0..3, 0..1);
-        }
-        drop(pass);
-        view
-    };
+                ..Default::default()
+            });
+            pass.set_pipeline(&depth_pipe);
+            for &(nx, ny) in near_pixels {
+                pass.set_scissor_rect(nx, ny, 1, 1);
+                pass.draw(0..3, 0..1);
+            }
+            if change {
+                // Both probes now lie 0.0005 behind their old far surface.
+                // At each, the whole 3x3 has this depth. Even the smallest
+                // previous depth was 0.2, so T-18 rejects half at both.
+                let d = far_d - 0.0005;
+                pass.set_viewport(0., 0., size[0] as f32, size[1] as f32, d, d);
+                for (x, y) in [edge, plane] {
+                    pass.set_scissor_rect(x - 1, y - 1, 3, 3);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            drop(pass);
+            view
+        };
 
     // Rescue pixel (15, 14): frame 0 has near_d at its 3x3 neighbor (16, 15) ONLY
     // (across the 15|16 boundary), while frame 1 has near_d at (15, 14).
@@ -2839,7 +2853,7 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
     let interior = (6u32, 14u32);
 
     let mut enc = device.create_command_encoder(&Default::default());
-    let depth_f0 = write_depth(&mut enc, &[(16, 15)]);
+    let depth_f0 = write_depth(&mut enc, &[(16, 15), (edge.0 + 1, edge.1 + 1)], false);
     // For disoccluded pixel, fill a 3x3 block of near_d on frame 1 so its own
     // current_min == current_max == near_d (jitter_explainable == 0) AND it
     // has no far_d in its current neighborhood, forcing genuine disocclusion.
@@ -2852,15 +2866,22 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
             ));
         }
     }
-    let depth_f1 = write_depth(&mut enc, &f1_near);
+    let depth_f1 = write_depth(&mut enc, &f1_near, true);
     queue.submit([enc.finish()]);
 
     let fill_color = |v: f32| {
-        let vals: Vec<f32> = [v, v, v, 1.0]
+        let mut vals: Vec<f32> = [v, v, v, 1.0]
             .into_iter()
             .cycle()
             .take((size[0] * size[1] * 4) as usize)
             .collect();
+        // Identical colour discontinuity in the two histories, but
+        // only one had a depth edge. At zero jitter a diagonal sample
+        // is outside the reconstruction kernel of the centre.
+        for (x, y) in [edge, plane] {
+            let i = 4 * ((y + 1) * size[0] + (x + 1)) as usize;
+            vals[i..i + 3].fill(0.8);
+        }
         texels_sized(
             &device,
             &queue,
@@ -2941,6 +2962,17 @@ fn taa_adaptive_disocclusion_fast_path_and_gather_neighbor_rescue() {
     );
     let px = |p: (u32, u32)| out[(p.1 * size[0] + p.0) as usize];
 
+    // Inverting T-26 gives the retained weight. T-18 halves it,
+    // and the settled edge may not reintroduce rejected history.
+    let flat = px(plane);
+    let boundary = px(edge);
+    // Pre-rejection confidence lies between full and resting feedback
+    // (0.88..0.964). Allow one half step on either side after inversion.
+    let retained = 2. - 1. / boundary[3];
+    assert!(
+        (0.439..=0.483).contains(&retained) && (boundary[0] - flat[0]).abs() < 5e-3,
+        "partial disocclusion restored history at an edge {boundary:?} vs flat {flat:?}, retained {retained}"
+    );
     // Disoccluded pixel: disocclusion == 1.0 -> Alpha == 0 -> confidence resets to 0.5
     // and output equals current color (0.8).
     let d_px = px(disoccluded);

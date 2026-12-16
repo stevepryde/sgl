@@ -157,6 +157,7 @@ struct TAAConstants
 
 struct PixelStatistic
 {
+    CenterHDR: vec3<f32>,
     Mean:     vec3<f32>,
     StdDev:   vec3<f32>,
     // PROVENANCE.md, Motion-adaptive TAA (#792): Filament's min/max box,
@@ -461,7 +462,8 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let c10 = HDRToSDR(SampleCurrColor(vec2<i32>(x1, y0)));
     let c20 = HDRToSDR(SampleCurrColor(vec2<i32>(x2, y0)));
     let c01 = HDRToSDR(SampleCurrColor(vec2<i32>(x0, y1)));
-    let c11 = HDRToSDR(SampleCurrColor(vec2<i32>(x1, y1)));
+    let center_hdr = SampleCurrColor(vec2<i32>(x1, y1));
+    let c11 = HDRToSDR(center_hdr);
     let c21 = HDRToSDR(SampleCurrColor(vec2<i32>(x2, y1)));
     let c02 = HDRToSDR(SampleCurrColor(vec2<i32>(x0, y2)));
     let c12 = HDRToSDR(SampleCurrColor(vec2<i32>(x1, y2)));
@@ -541,6 +543,7 @@ fn ComputePixelStatisticYCoCgSDR(PixelCoord: vec2<i32>, ViewportDim: vec2<i32>, 
     let JitterShift = clamp(GradX * JitterPx.x + GradY * JitterPx.y, -0.5 * CrossSpan, 0.5 * CrossSpan);
 
     var Desc: PixelStatistic;
+    Desc.CenterHDR = center_hdr;
     Desc.Filtered = RGBToYCoCg(DeringedRGB);
     Desc.RGBMin = RGBMin;
     Desc.RGBMax = RGBMax;
@@ -1019,7 +1022,12 @@ fn ComputeTemporalAccumulationPS(VSOut: FullScreenTriangleVSOutput) -> PSOutput
     let current_weight = (1.0 - g_TAA.Attribs.TemporalStabilityFactor) * alpha_strength;
     let rejection = max(disocclusion, shading_residual * TAA_ADAPTIVE_SHADING_REJECTION);
     let Alpha = min(RGBHDRPrevColor.a, max(1.0 - current_weight - MotionDiffRejection, 0.0)) * (1.0 - rejection);
-    let output = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, history, Alpha)));
+    // D-219: preserve a constant channel exactly. Near bounded one,
+    // the inverse curve amplifies even one rounding step. Select the
+    // current sample so this cannot restore rejected history.
+    let constant = (PrevRGB == PixelStat.RGBMin) & (PrevRGB == PixelStat.RGBMax);
+    let blended = SDRToHDR(YCoCgToRGB(mix(YCoCgSDRCurrColor, history, Alpha)));
+    let output = select(blended, PixelStat.CenterHDR, constant);
     var pending_code = 0.0;
     if shading_down >= shading_up && shading_down > 0.0 {
         pending_code = -1.0 - shading_down;
