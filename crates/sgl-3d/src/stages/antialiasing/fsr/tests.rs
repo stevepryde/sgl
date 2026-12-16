@@ -852,8 +852,8 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
 // Run two full jitter cycles on a plane, with the physical sample
 // positions computed independently of the SDK's jitter helper.
 fn quality_sequence(
-    binding: &'static str,
-    sample: impl Fn(f32, f32) -> [f32; 4],
+    captures: &'static [(bool, &str)],
+    sample: impl Fn(u32, f32, f32) -> [f32; 4],
 ) -> Option<Vec<Vec<u8>>> {
     use sp_fidelity_wgpu::{FfxWgpuObject, readback::Readback};
     use std::{cell::RefCell, rc::Rc};
@@ -885,7 +885,10 @@ fn quality_sequence(
     let captured = Rc::new(RefCell::new(Vec::new()));
     let sink = captured.clone();
     fsr.observe_jobs(Box::new(move |job| {
-        if job.after {
+        for &(after, binding) in captures {
+            if job.after != after {
+                continue;
+            }
             for r in &job.resources {
                 if r.binding == binding
                     && let FfxWgpuObject::Texture(t) = r.object
@@ -903,8 +906,9 @@ fn quality_sequence(
         let n = tick % 18 + 1;
         let dx = n.reverse_bits() as f32 / 4294967296. - 0.5;
         let dy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
-        let samples: [[f32; 4]; 192] =
-            std::array::from_fn(|i| sample((i % 16) as f32 + 0.5 - dx, (i / 16) as f32 + 0.5 - dy));
+        let samples: [[f32; 4]; 192] = std::array::from_fn(|i| {
+            sample(tick, (i % 16) as f32 + 0.5 - dx, (i / 16) as f32 + 0.5 - dy)
+        });
         let color = test_support::hdr_texture(&device, &queue, SIZE, &samples);
         let mut encoder = device.create_command_encoder(&Default::default());
         fsr.dispatch(
@@ -925,9 +929,53 @@ fn quality_sequence(
         queue.submit([encoder.finish()]);
         fsr.settle(true);
     }
-    let captures = Readback::read_all(&device, captured.take());
-    assert_eq!(captures.len(), 36);
-    Some(captures)
+    let images = Readback::read_all(&device, captured.take());
+    assert_eq!(images.len(), 36 * captures.len());
+    Some(images)
+}
+
+// A deliberately changing HDR frame distinguishes the two history buffers.
+// Observe the actual sampled texture before accumulation and the linear
+// output afterwards. A stale parity, a clear or a presentation transfer
+// function in the feedback path must change at least one RGB half.
+// Alpha carries locks in history and has no corresponding output value.
+#[test]
+fn fsr_reads_the_last_completed_linear_frame() {
+    let Some(images) = quality_sequence(
+        &[
+            (false, "r_internal_upscaled_color"),
+            (true, "rw_upscaled_output"),
+        ],
+        |tick, x, y| {
+            let r = [4., 0.03125, 0.5][tick as usize % 3];
+            [r, x / 16., y / 16., 1.]
+        },
+    ) else {
+        return;
+    };
+    // The first red plane is above white. Catch a clamp on both stores
+    // that would leave their bytes equal while losing the HDR signal.
+    for pixel in images[1].chunks_exact(8) {
+        assert!((test_support::half(&pixel[..2]) - 4.).abs() <= 4. / 1024.);
+    }
+    for (tick, frames) in images.chunks_exact(2).enumerate().skip(1) {
+        let previous = &images[2 * tick - 1];
+        assert_eq!(previous.len(), 24 * 18 * 8);
+        assert_eq!(frames[0].len(), previous.len());
+        for (i, (read, written)) in frames[0]
+            .chunks_exact(8)
+            .zip(previous.chunks_exact(8))
+            .enumerate()
+        {
+            assert_eq!(
+                &read[..6],
+                &written[..6],
+                "tick {tick}, ({},{})",
+                i % 24,
+                i / 24
+            );
+        }
+    }
 }
 
 // The jittered point samples of an affine grey ramp differ each frame.
@@ -937,7 +985,7 @@ fn quality_sequence(
 // known value. Offsetting a stored entry by the previous jitter a
 // second time moves the ramp even though its current entry is correct.
 fn affine_luma_history(lags: usize) {
-    let Some(captures) = quality_sequence("rw_luma_history", |x, _| {
+    let Some(captures) = quality_sequence(&[(true, "rw_luma_history")], |_, x, _| {
         let v = 0.0625 + x / 64.;
         [v, v, v, 1.]
     }) else {
@@ -986,7 +1034,7 @@ fn fsr_prior_luma_reconstructs_the_affine_ramp() {
 #[test]
 #[ignore = "open #1138: FSR3 changes the hue and apparent width of HDR filaments"]
 fn fsr_keeps_the_hue_of_hdr_filaments() {
-    let Some(captures) = quality_sequence("rw_upscaled_output", |x, y| {
+    let Some(captures) = quality_sequence(&[(true, "rw_upscaled_output")], |_, x, y| {
         let red = if (y - 6.75).abs() < 0.125 || (x - 10.5).abs() < 0.25 {
             256.
         } else {

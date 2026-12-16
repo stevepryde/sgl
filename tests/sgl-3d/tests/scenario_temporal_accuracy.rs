@@ -399,14 +399,7 @@ fn inputs(rig: &Rig, (name, width, fg, bg): Strip, sample: Sample) -> (Image, Im
     );
     let [render_width, _] = render;
     let scale = 192. / render_width as f32;
-    let cycle = method_cycle(method);
-    // Halton base 2 is bit reversal. Projection shifts right by
-    // jitter, so a pixel samples that far to its left.
-    let jitter = if frame == 0 && method == Antialiasing::Taa {
-        0.
-    } else {
-        (frame % cycle + 1).reverse_bits() as f32 / 4294967296. - 0.5
-    };
+    let jitter = screen_jitter(method, frame).x;
     let source = rig.read(DiagnosticTarget::Composite);
     let motion = rig.read(DiagnosticTarget::Motion);
     let depth = rig.read(DiagnosticTarget::Depth);
@@ -840,13 +833,7 @@ fn grille(method: Antialiasing, cycles: u32) {
             bytemuck::cast_slice(&resolved.texels),
         );
         let scale = 24. / source.size[0] as f32;
-        let n = frame % cycle + 1;
-        let jy = vertical_jitter(method, frame);
-        let jx = if method == Antialiasing::Taa && frame == 0 {
-            0.
-        } else {
-            n.reverse_bits() as f32 / 4294967296. - 0.5
-        };
+        let [jx, jy] = screen_jitter(method, frame).to_array();
         for (i, c) in source.texels.iter().enumerate() {
             let x = i as u32 % source.size[0];
             let y = i as u32 / source.size[0];
@@ -979,15 +966,100 @@ fn taa_constant_hdr_channel_at_depth_edges() {
     }
 }
 
-fn vertical_jitter(method: Antialiasing, frame: u32) -> f32 {
-    // Radical inverse of the three trits of the phase. Screen Y points down.
-    let n = frame % method_cycle(method) + 1;
-    let jy = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
-    match method {
-        Antialiasing::Taa if frame == 0 => 0.,
-        Antialiasing::Taa => -jy,
-        _ => jy,
+// Halton in render pixels. Positive Y is down on screen. Diligent's
+// vertical offset is in projection space, AMD supplies screen offsets.
+fn screen_jitter(method: Antialiasing, frame: u32) -> Vec2 {
+    if method == Antialiasing::Taa && frame == 0 {
+        return Vec2::ZERO;
     }
+    let n = frame % method_cycle(method) + 1;
+    let x = n.reverse_bits() as f32 / 4294967296. - 0.5;
+    let y = ((n % 3) * 9 + (n / 3 % 3) * 3 + n / 9) as f32 / 27. - 0.5;
+    Vec2::new(x, if method == Antialiasing::Taa { -y } else { y })
+}
+
+// No lights, textures or screen-space shading. Six display pixels span
+// four render pixels at Quality. On the aligned board no phase crosses
+// an edge. The displaced board crosses horizontal and vertical edges on
+// different phases, exposing a reversed axis or a factor-of-two error.
+// The input oracle is geometric membership at the physical sample point.
+// It never reads the renderer's jitter or antialiased result.
+fn checkerboard_inputs(method: Antialiasing) {
+    let Some(gpu) = device(method) else { return };
+    let lens = View {
+        size: [96, 54],
+        ..VIEW
+    };
+    let px = lens.pixel_metres(DEPTH);
+    let size = if method == Antialiasing::Fsr3 {
+        [64, 36]
+    } else {
+        lens.size
+    };
+    let scale = 96. / size[0] as f32;
+    let cycle = method_cycle(method);
+    for shift in [Vec2::ZERO, Vec2::new(0.211, 0.319)] {
+        let mut rig = Rig::new(&gpu, lens, method, 0.0625);
+        rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+        rig.views[0].settings.soft_shadows = sgl_3d::settings::SoftShadows::Off;
+        rig.views[0].settings.ray_traced_shadows = false;
+        let mut board = Shape {
+            quads: vec![],
+            blend: None,
+        };
+        for row in 1..8 {
+            for col in 1..15 {
+                if (row + col) % 2 == 0 {
+                    let centre = Vec2::new(6. * col as f32 + 3., 6. * row as f32 + 3.) + shift;
+                    let offset = Vec3::new(centre.x - 48., 27. - centre.y, 0.) * px;
+                    let mut tile = Shape::card(Vec2::splat(6. * px), 0., 0.5).quads[0];
+                    tile.corners = tile.corners.map(|p| p + offset);
+                    board.quads.push(tile);
+                }
+            }
+        }
+        rig.add_static(&board, Pose::at(Vec3::NEG_Z * DEPTH), 0);
+        // Cross the phase wrap, including TAA's initially unjittered frame.
+        for tick in 0..=cycle {
+            rig.render(tick);
+            let color = rig.read(DiagnosticTarget::Composite);
+            let depth = rig.read(DiagnosticTarget::Depth);
+            let motion = rig.read(DiagnosticTarget::Motion);
+            assert_eq!(color.size, size);
+            assert_eq!(depth.size, size);
+            assert_eq!(motion.size, size);
+            assert_eq!(rig.read(DiagnosticTarget::Exposure).texels[0][0], 1.);
+            let jitter = screen_jitter(method, tick);
+            for (i, c) in color.texels.iter().enumerate() {
+                let x = i as u32 % size[0];
+                let y = i as u32 / size[0];
+                let p = (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - jitter) * scale;
+                let [col, row] = ((p - shift) / 6.).floor().as_ivec2().to_array();
+                let tile = (1..15).contains(&col) && (1..8).contains(&row) && (col + row) % 2 == 0;
+                let rgb = if tile { 0.5 } else { 0.0625 };
+                let z = if tile { lens.near / DEPTH } else { 0. };
+                let velocity = [0., 0., 0., if tile { 1. } else { 0. }];
+                assert!(
+                    c[..3] == [rgb; 3]
+                        && (depth.texels[i][0] - z).abs() <= 4. * f32::EPSILON * z
+                        && motion.texels[i] == velocity,
+                    "{method:?} tick {tick} ({x},{y}) at {p} shift {shift}, expected {rgb} z {z} motion {velocity:?}, got {c:?} z {} motion {:?}",
+                    depth.texels[i][0],
+                    motion.texels[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn taa_unlit_checkerboard_inputs() {
+    checkerboard_inputs(Antialiasing::Taa);
+}
+
+#[test]
+fn fsr_quality_unlit_checkerboard_inputs() {
+    checkerboard_inputs(Antialiasing::Fsr3);
 }
 
 // A complete 3×3 neighbourhood can sample three different ribs at
@@ -1076,7 +1148,7 @@ fn ribs(method: Antialiasing, strict: bool) {
                 bytemuck::cast_slice(&data.texels),
             );
         }
-        let jy = vertical_jitter(method, frame);
+        let jy = screen_jitter(method, frame).y;
         for (i, c) in source.texels.iter().enumerate() {
             let x = i as u32 % source.size[0];
             let y = i as u32 / source.size[0];
