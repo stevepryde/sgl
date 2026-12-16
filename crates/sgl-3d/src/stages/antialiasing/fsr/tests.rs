@@ -848,3 +848,120 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
         );
     }
 }
+
+// The jittered point samples of an affine grey ramp differ each frame.
+// At an unjittered pixel centre bilinear interpolation reconstructs
+// the same grey on every frame. With unit exposure, no motion and no
+// disocclusion, each of the four luma history entries therefore has a
+// known value. Offsetting a stored entry by the previous jitter a
+// second time moves the ramp even though its current entry is correct.
+fn affine_luma_history(lags: usize) {
+    use sp_fidelity_wgpu::{FfxWgpuObject, readback::Readback};
+    use std::{cell::RefCell, rc::Rc};
+    use wgpu::util::DeviceExt;
+    let Some((device, queue)) = test_support::fsr_device() else {
+        return;
+    };
+    const SIZE: [u32; 2] = [16, 12];
+    let mut fsr = super::Fsr::new(&device, [24, 18], SIZE).unwrap();
+    let depth = test_support::depth_texture(&device, &queue, SIZE, &[0.025; 192]);
+    let motion = test_support::hdr_texture(&device, &queue, SIZE, &[[0.; 4]; 192]);
+    let exposure = device.create_texture_with_data(
+        &queue,
+        &wgpu::TextureDescriptor {
+            label: Some("unit exposure"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &1f32.to_le_bytes(),
+    );
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let sink = captured.clone();
+    fsr.observe_jobs(Box::new(move |job| {
+        if job.after {
+            for r in &job.resources {
+                if r.binding == "rw_luma_history"
+                    && let FfxWgpuObject::Texture(t) = r.object
+                {
+                    sink.borrow_mut()
+                        .push(Readback::texture(job.device, job.encoder, t, r.mip));
+                }
+            }
+        }
+    }));
+    // A full 18-phase Quality cycle to establish history and a second
+    // to check, including the transition across the phase wrap.
+    for tick in 0..36u32 {
+        fsr.prepare(SIZE, tick != 0, false);
+        let x_offset = (tick % 18 + 1).reverse_bits() as f32 / 4294967296. - 0.5;
+        let samples: [[f32; 4]; 192] = std::array::from_fn(|i| {
+            let v = 0.0625 + (i % 16) as f32 / 64. + (0.5 - x_offset) / 64.;
+            [v, v, v, 1.]
+        });
+        let color = test_support::hdr_texture(&device, &queue, SIZE, &samples);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        fsr.dispatch(
+            &device,
+            &mut encoder,
+            &super::Inputs {
+                color: &color,
+                depth: &depth,
+                motion: &motion,
+                masks: None,
+                projection: perspective(1., 4. / 3., 0.1),
+                frame_time_ms: 1000. / 60.,
+                exposure: &exposure,
+            },
+            None,
+        )
+        .unwrap();
+        queue.submit([encoder.finish()]);
+        fsr.settle(true);
+    }
+    let captures = Readback::read_all(&device, captured.take());
+    assert_eq!(captures.len(), 36);
+    for (tick, frame) in captures.iter().enumerate().skip(18) {
+        // All samples are multiples of 1/2048, exactly representable
+        // in this range. Allow one binary16 step for the luma store.
+        for y in 0..12 {
+            for x in 0..16 {
+                for age in 0..lags {
+                    // The ramp extends only between the outermost sample
+                    // centres of that tick. Outside, the sampler holds
+                    // the nearest endpoint. Interior centres never move.
+                    let n = ((tick - age) % 18 + 1) as u32;
+                    let first = 1. - n.reverse_bits() as f32 / 4294967296.;
+                    let position = (x as f32 + 0.5).clamp(first, first + 15.);
+                    let expected = 0.0625 + position / 64.;
+                    let start = ((16 * y + x) * 4 + age) * 2;
+                    let actual = test_support::half(&frame[start..start + 2]);
+                    assert!(
+                        (actual - expected).abs() <= expected / 1024.,
+                        "tick {tick}, ({x},{y}), age {age}: expected {expected}, got {actual}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fsr_current_luma_reconstructs_the_affine_ramp() {
+    affine_luma_history(1);
+}
+
+#[test]
+#[ignore = "open #1138: retained luma drifts by the previous jitter"]
+fn fsr_prior_luma_reconstructs_the_affine_ramp() {
+    affine_luma_history(4);
+}

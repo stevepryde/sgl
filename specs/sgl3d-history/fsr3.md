@@ -444,8 +444,14 @@ displacement is zero; FSR3 uses it as U-45).
 - **Stays triggered while.** Nothing is rejected; moving and marked pixels have no shield.
 - **Source.** AMD `fsr3/luma_instability.h` (`LumaInstability`, `ComputeLumaInstabilityFactor`); faithful port
   (`sp-fidelity`).
-- **Guard.** None.
-- **Status.** Rule.
+- **Guard.** `fsr_current_luma_reconstructs_the_affine_ramp` and
+  `fsr_prior_luma_reconstructs_the_affine_ramp` read the job's four entries
+  directly. Run the latter explicitly with `--ignored`.
+- **Status.** Open #1138. The current sample is reconstructed on the
+  unjittered grid. Sampling that grid with the previous jitter shifts
+  older entries even at zero velocity. The original AMD shader does the
+  same. Correcting the lookup alone does not resolve coverage loss at
+  undersampled edges (U-48).
 
 #### U-50 Locks
 
