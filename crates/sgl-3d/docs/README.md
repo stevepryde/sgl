@@ -308,6 +308,22 @@ and an asynchronous readback.
   material chains also require an explicitly prepared decoded level-zero
   companion for rays and decals; SGL3D does not transcode them in the browser.
   Keep fetches, exports and bounded scene chunks game-owned.
+- Keep a luminous lens or inlay separate from its housing when filtering
+  must preserve a dark surface. A grazing pixel can span a whole atlas tile.
+  Even a padded black tile shares the last mip with its glowing neighbours.
+  Give the emitter its own material and mip chain and leave emission off the
+  housing. Check the result at the game's lowest render resolution.
+- Place a fixture's light using the transformed aperture, globe or wick.
+  Check the radius against nearby surfaces. A source inside a metal cap can
+  put a receiver centimetres from a steady inverse-square light. Check
+  visible emission, shadows and indirect light separately.
+- To isolate shimmer, fix simulation time and exposure and follow the
+  visible triangle, depth and pre-AA colour through a jitter cycle. Compare
+  the same samples with just the analytic light off, then with just material
+  emission off. A close pair of surfaces may be intentional. Confirm which
+  triangles actually compete at that pixel before moving geometry. If a
+  thin edge changes the nearest hit, check its projected coverage at render
+  resolution and the resolved result at display resolution.
 - Author normal maps green up, as glTF does: linear XYZ in RGB with Z in
   blue, +Y toward the image's top (decreasing V). Convert a DirectX
   (green-down) map at export by inverting green, and write Z for a
