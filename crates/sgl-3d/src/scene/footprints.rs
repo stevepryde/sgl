@@ -175,7 +175,7 @@ impl Footprints {
             && self.triangles + triangles <= MAX_FOOTPRINT_TRIANGLES
     }
 
-    fn mark(&mut self, instance: &Instance, material: Option<MaterialId>) {
+    pub(super) fn mark(&mut self, instance: &Instance, material: Option<MaterialId>) {
         if !instance.state.visible || self.overflow {
             return;
         }

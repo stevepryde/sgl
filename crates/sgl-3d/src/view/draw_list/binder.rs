@@ -19,6 +19,7 @@ pub(crate) struct Binder<'a> {
     /// missing.
     bound: bool,
     material: Option<MaterialId>,
+    fields: Option<(ShaderId, bool)>,
 }
 
 impl<'a> Binder<'a> {
@@ -30,6 +31,7 @@ impl<'a> Binder<'a> {
             pipeline: None,
             bound: false,
             material: None,
+            fields: None,
         }
     }
 
@@ -54,6 +56,18 @@ impl<'a> Binder<'a> {
         }
         let drawn = scene.drawn_material(material);
         let shader = drawn.values.shader.map(|shader| shader.shader);
+        // Group 1 can change between two materials of the same program:
+        // only one may have submitted a frame with that program.
+        if shader.is_some() || self.fields.is_some() {
+            let inputs = shader.and_then(|id| scene.shaders.get(id).unwrap().inputs.as_deref());
+            let first = !drawn.has_shader_history();
+            let fields = inputs.and(shader).map(|id| (id, first));
+            if fields != self.fields {
+                let group = inputs.map_or(&scene.scene_group, |i| scene.input_group(i, first));
+                pass.set_bind_group(1, group, &[]);
+                self.fields = fields;
+            }
+        }
         if self.pipeline != Some((variant, shader)) {
             self.bound = match (shader, variant.index()) {
                 (None, Some(index)) => {

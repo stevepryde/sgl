@@ -80,6 +80,14 @@ pub enum ForbiddenItem {
 /// Nothing is added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShaderError {
+    /// A declared resource is unused, incompatible or accessed from the wrong stage.
+    Input { slot: usize, reason: &'static str },
+    /// The complete pipeline layout would exceed a device limit.
+    Limit {
+        resource: &'static str,
+        required: u32,
+        limit: u32,
+    },
     /// The module does not parse against the contract: a syntax error, an
     /// unknown name (SGL3D's declarations beyond the contract are not the
     /// game's to read) or a type error. `line` and `column` count from 1 in
@@ -141,6 +149,15 @@ pub enum ShaderError {
 impl std::fmt::Display for ShaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Input { slot, reason } => write!(f, "shader input {slot}: {reason}"),
+            Self::Limit {
+                resource,
+                required,
+                limit,
+            } => write!(
+                f,
+                "shader needs {required} {resource}, device limit is {limit}"
+            ),
             Self::Parse {
                 message,
                 line,
@@ -182,3 +199,30 @@ impl std::fmt::Display for ShaderError {
 }
 
 impl std::error::Error for ShaderError {}
+
+/// A game module with its ordered initial GPU inputs. Both shader contracts
+/// accept a plain `ShaderSource` when no inputs are needed.
+pub struct ShaderProgram {
+    pub(crate) source: ShaderSource,
+    pub(crate) resources: Vec<super::identity::ShaderResourceId>,
+}
+
+impl ShaderSource {
+    /// Number the fields from zero. Their registered dimensions determine
+    /// the WGSL signatures of `shader_vertex_N` and `shader_input_N`.
+    pub fn with_resources(
+        self,
+        resources: impl Into<Vec<super::identity::ShaderResourceId>>,
+    ) -> ShaderProgram {
+        ShaderProgram {
+            source: self,
+            resources: resources.into(),
+        }
+    }
+}
+
+impl From<ShaderSource> for ShaderProgram {
+    fn from(source: ShaderSource) -> Self {
+        source.with_resources(Vec::new())
+    }
+}

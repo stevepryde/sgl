@@ -92,3 +92,40 @@ pub(crate) fn mirrors() -> Vec<super::layout_tests::Mirror> {
         ]
     )]
 }
+
+/// Group 0 shared by the pass and the game program's binding budget.
+pub(crate) fn frame_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    };
+    let uniform = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let texture = |sample_type| wgpu::BindingType::Texture {
+        sample_type,
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    [
+        entry(0, uniform),
+        entry(1, uniform),
+        entry(
+            2,
+            texture(wgpu::TextureSampleType::Float { filterable: true }),
+        ),
+        entry(3, texture(wgpu::TextureSampleType::Depth)),
+        entry(
+            4,
+            texture(wgpu::TextureSampleType::Float { filterable: false }),
+        ),
+        entry(
+            5,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        ),
+    ]
+}

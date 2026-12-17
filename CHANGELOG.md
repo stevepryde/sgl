@@ -20,6 +20,7 @@ docs and specs the entry links.
 - `sgl-3d::CaptureSession` adds offline HDR stills and video from multiple
   samples per frame, with `capture accumulate` and `capture resolve` GPU timings.
   No game-code changes are needed.
+- `sgl-3d` `Scene::add_shader` and `add_hdr_effect` now accept optional GPU textures and read-only buffers through `ShaderSource::with_resources`. Extend exhaustive `SceneError` and `ShaderError` matches for input errors and `DiagnosticTarget` matches for `TemporalComposition`.
 
 ## 0.20.0 — 2026-12-17
 

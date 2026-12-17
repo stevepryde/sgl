@@ -265,7 +265,7 @@ models, [`examples/water.rs`](../../../examples/sgl-3d/examples/water.rs) a lake
 chunks whose waves its own shader moves and whose surface receives
 screen-space reflections (its `dof-*` runs focus it with depth of field),
 [`examples/shaders.rs`](../../../examples/sgl-3d/examples/shaders.rs) vegetation bent by a wind
-shader and glass whose thickness varies across it,
+shader reading a texture and a storage buffer, and glass whose thickness varies across it,
 [`examples/volumes.rs`](../../../examples/sgl-3d/examples/volumes.rs) closed glass that absorbs
 over each view ray's path inside it, seen from outside and inside,
 [`examples/streaming.rs`](../../../examples/sgl-3d/examples/streaming.rs) a block world streamed

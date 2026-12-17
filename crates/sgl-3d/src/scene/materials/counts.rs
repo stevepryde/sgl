@@ -65,6 +65,19 @@ impl Counts {
         self.clearcoats > 0
     }
 
+    /// Count shader contributions separately, so a record change never
+    /// removes the coat required by a still-attached shader.
+    pub(super) fn count_shader(
+        &mut self,
+        shaders: &super::Shaders,
+        shader: Option<crate::ShaderId>,
+        by: isize,
+    ) {
+        if shader.is_some_and(|id| shaders.get(id).unwrap().may_coat) {
+            self.clearcoats = self.clearcoats.checked_add_signed(by).unwrap();
+        }
+    }
+
     /// Whether a material has anisotropy or a non-unit environment scale:
     /// the opaque stage writes the anisotropy target only while one does.
     pub fn holds_anisotropy(&self) -> bool {
@@ -106,9 +119,7 @@ impl Counts {
         if values.sheen_color.iter().any(|&channel| channel > 0.) {
             add(&mut self.sheens);
         }
-        // A custom `material_surface` shader can raise `clearcoat > 0` dynamically
-        // even when `values.clearcoat == 0`, so keep the 4-channel `MATERIAL` target.
-        if values.clearcoat > 0. || values.shader.is_some() {
+        if values.clearcoat > 0. {
             add(&mut self.clearcoats);
         }
         if values.anisotropy_strength > 0. || values.environment_scale != 1. {
@@ -220,18 +231,5 @@ mod tests {
         counts.count(&plain, false, -1);
         assert!(!counts.holds_clearcoat());
         assert!(!counts.holds_anisotropy());
-
-        // A material shader with record clearcoat == 0 can still raise clearcoat dynamically.
-        let shaded = SurfaceMaterial {
-            shader: Some(crate::MaterialShader {
-                shader: <crate::ShaderId as crate::content::identity::Identity>::issue(0, 1),
-                displacement_bound: 0.,
-            }),
-            ..plain
-        };
-        counts.count(&shaded, false, 1);
-        assert!(counts.holds_clearcoat());
-        counts.count(&shaded, false, -1);
-        assert!(!counts.holds_clearcoat());
     }
 }

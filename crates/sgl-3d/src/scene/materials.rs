@@ -76,6 +76,10 @@ impl Materials {
         }
     }
 
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.groups.device
+    }
+
     /// The device's binding tier, which a shader's programs are validated
     /// for.
     pub fn tier(&self) -> crate::shading::bind::BindingTier {

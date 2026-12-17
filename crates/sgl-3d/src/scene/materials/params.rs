@@ -91,6 +91,10 @@ impl ParamBlock {
         changed
     }
 
+    pub fn committed(&self) -> bool {
+        self.committed.is_some()
+    }
+
     /// Whether this frame's block differs from the last submitted frame's;
     /// false before the block was in one, which has no last submitted
     /// block.

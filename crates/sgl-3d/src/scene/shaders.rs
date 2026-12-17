@@ -2,17 +2,19 @@
 //! layout, with the `Scene` operations that add, read and remove them, set a
 //! material's parameter block and an instance's shader data (the
 //! architecture's Scene content, Shader).
+use super::shader_resources::Inputs;
 use super::slots::Slots;
 use super::static_edits::posed_bounds;
 use super::{Scene, SceneError};
 use crate::content::identity::{InstanceId, MaterialId, ShaderId};
 use crate::content::instance::Mobility;
-use crate::content::shader::{ShaderParamsLayout, ShaderSource};
+use crate::content::shader::{ShaderParamsLayout, ShaderProgram};
 
 pub(crate) struct Shader {
     /// The game's module, which its programs compose
     /// (`shading::programs::ProgramShader::Game`).
     pub source: String,
+    pub inputs: Option<Box<Inputs>>,
     pub label: String,
     pub layout: ShaderParamsLayout,
     /// Its `material_surface` reaches `scene_volume_path`, so its blended
@@ -21,6 +23,8 @@ pub(crate) struct Shader {
     /// One of its functions reads the frame's time from a context, so what
     /// its materials cast may change from frame to frame.
     pub reads_time: bool,
+    /// The surface may raise coat strength above the material record's.
+    pub may_coat: bool,
     /// The materials that name it.
     pub users: u32,
 }
@@ -28,6 +32,7 @@ pub(crate) struct Shader {
 #[derive(Default)]
 pub(crate) struct Shaders {
     pub slots: Slots<ShaderId, Shader>,
+    pub(super) active: Vec<ShaderId>,
 }
 
 impl Shaders {
@@ -35,11 +40,29 @@ impl Shaders {
         self.slots.get(id).ok_or(SceneError::UnknownShader)
     }
 
+    pub(super) fn for_inputs(&mut self, mut f: impl FnMut(&mut Inputs)) {
+        for &id in &self.active {
+            f(self.slots.get_mut(id).unwrap().inputs.as_mut().unwrap())
+        }
+    }
+
     /// Counts `by` more materials naming `id`, a live shader.
-    pub fn count(&mut self, id: Option<ShaderId>, by: i32) {
+    pub fn count(&mut self, id: Option<ShaderId>, material: MaterialId, by: i32) {
         if let Some(id) = id {
             let shader = self.slots.get_mut(id).expect("a named shader lives");
             shader.users = shader.users.checked_add_signed(by).unwrap();
+            if let Some(inputs) = &mut shader.inputs {
+                if by > 0 {
+                    inputs.materials.push(material);
+                } else {
+                    inputs.detach(material);
+                }
+                if shader.users == 0 {
+                    self.active.retain(|&active| active != id);
+                } else if shader.users == 1 && by > 0 {
+                    self.active.push(id);
+                }
+            }
         }
     }
 }
@@ -53,14 +76,20 @@ impl Scene {
     /// fails later; one it refuses adds nothing (`SceneError::Shader`).
     /// Materials name it through `SurfaceMaterial::shader`. Each geometry
     /// pipeline using the shader is compiled on its first frame or probe draw.
-    pub fn add_shader(&mut self, source: ShaderSource) -> Result<ShaderId, SceneError> {
-        let validated = crate::shading::shader::validate(&source.wgsl, self.materials.tier())?;
+    pub fn add_shader(&mut self, source: impl Into<ShaderProgram>) -> Result<ShaderId, SceneError> {
+        let validated = self.validate_program(
+            source.into(),
+            crate::shading::shader::resources::Usage::Material(self.materials.tier()),
+        )?;
+        let source = validated.source;
         Ok(self.shaders.slots.insert(Shader {
             source: source.wgsl,
+            inputs: validated.inputs,
             label: source.label,
             layout: validated.layout,
             reads_volume_path: validated.reads_volume_path,
             reads_time: validated.reads_time,
+            may_coat: validated.may_coat,
             users: 0,
         }))
     }
@@ -188,15 +217,13 @@ impl ShadingChanges {
                 ShadingChange::None
             };
         };
-        if material.parameters_changed() || self.edited.contains(&id) {
-            ShadingChange::Edited
-        } else if material.record_moves()
-            || picture
-            || scene
-                .shaders
-                .get(shader.shader)
-                .is_ok_and(|shader| shader.reads_time)
+        let shader = scene.shaders.get(shader.shader).expect("a live shader");
+        if material.parameters_changed()
+            || self.edited.contains(&id)
+            || shader.inputs.as_ref().is_some_and(|i| i.rejects())
         {
+            ShadingChange::Edited
+        } else if material.record_moves() || picture || shader.reads_time {
             ShadingChange::Continuous
         } else {
             ShadingChange::None

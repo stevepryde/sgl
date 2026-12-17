@@ -71,41 +71,9 @@ struct Pass {
 
 impl Pass {
     fn new(device: &wgpu::Device) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let uniform = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let texture = |sample_type| wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("HDR effect"),
-            entries: &[
-                entry(0, uniform),
-                entry(1, uniform),
-                entry(
-                    2,
-                    texture(wgpu::TextureSampleType::Float { filterable: true }),
-                ),
-                entry(3, texture(wgpu::TextureSampleType::Depth)),
-                entry(
-                    4,
-                    texture(wgpu::TextureSampleType::Float { filterable: false }),
-                ),
-                entry(
-                    5,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-            ],
+            entries: &crate::shading::hdr_effect::frame_entries(),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HDR effect"),
@@ -207,13 +175,27 @@ impl HdrEffectStage {
             ctx.compiler,
             "HDR effect",
             || {
-                let layout = pass.pipeline_layout.clone();
+                let layout = match &module.inputs {
+                    Some(inputs) => {
+                        ctx.device
+                            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("HDR effect with game inputs"),
+                                bind_group_layouts: &[Some(&pass.layout), Some(&inputs.layout)],
+                                immediate_size: 0,
+                            })
+                    }
+                    None => pass.pipeline_layout.clone(),
+                };
                 let source = program(&module.source);
                 let label = module.label.clone();
                 move |creator: &Creator<'_>| create_pipeline(creator, &layout, &source, &label)
             },
         )?;
-        pass.dispatch(ctx, effect, pipeline, frame, exposure);
+        let inputs = module
+            .inputs
+            .as_deref()
+            .map(|i| ctx.scene.input_group(i, false));
+        pass.dispatch(ctx, effect, pipeline, frame, exposure, inputs);
         pass.output.as_ref()
     }
 }
@@ -265,6 +247,7 @@ impl Pass {
         pipeline: &wgpu::RenderPipeline,
         frame: &wgpu::TextureView,
         exposure: &wgpu::TextureView,
+        inputs: Option<&wgpu::BindGroup>,
     ) {
         let size = frame.texture().size();
         let camera = ctx.input.camera;
@@ -321,6 +304,9 @@ impl Pass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        if let Some(group) = inputs {
+            pass.set_bind_group(1, group, &[]);
+        }
         pass.draw(0..3, 0..1);
     }
 

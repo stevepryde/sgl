@@ -124,6 +124,50 @@ into every raster, shadow, receiver, and capture pass over the contract in
   [`shaders.rs`](../../examples/sgl-3d/examples/shaders.rs),
   [`volumes.rs`](../../examples/sgl-3d/examples/volumes.rs).
 
+## GPU inputs for shaders and HDR effects
+
+Register each allocation once with `Scene::add_shader_resource`. Use the
+scene's device and keep your own handle for writes. Keep it live and
+unmapped until removal. Pass the handles in slot order to
+`scene.add_shader(source.with_resources([height, offsets]))` or
+`scene.add_hdr_effect(source.with_resources([height, offsets]))`.
+
+| `ShaderResource` | Required usage and contents | WGSL address |
+| --- | --- | --- |
+| `Texture2d` | `TEXTURE_BINDING`, single-sampled float, one layer | `vec2u(x, y)` |
+| `Texture2dArray` | Same, one or more layers | `vec3u(x, y, layer)` |
+| `Texture3d` | Same, volume | `vec3u(x, y, z)` |
+| `Buffer` | `STORAGE`, one or more whole `vec4f` elements | `u32` element index |
+
+In `material_vertex`, call `shader_vertex_0(ctx, vec2u(x, y))` with the
+unchanged vertex context. In `material_surface` or `hdr_effect`, call
+`shader_input_1(0u)` for the first offset. The suffix is the zero-based
+slot. Both return a `vec4f` and clamp the address. Textures use unfiltered
+loads at mip zero. Registration rejects missing or unused slots, incorrect
+stage or address types, and layouts over the device limits. At the WebGPU
+floor a material can read one texture and two buffers in its surface
+function and two buffers in its vertex function. Vertex reads reserve
+both current and previous bindings.
+
+Order game writes before SGL reads. Report each overwrite with
+`Scene::shader_resource_written` before rendering, even if changing slots.
+To preserve displacement motion, alternate allocations with
+`Scene::set_shader_resources` and keep the last submitted ones intact
+until `Renderer::finish_frame` commits the replacement. This selection
+applies to all materials using that shader. Cover every displacement with
+`MaterialShader::displacement_bound`. Each material uses current inputs for both
+positions until its first finished frame with that shader. Keep view outputs
+separate from inputs and previous vertex textures across all views.
+Overwriting a required previous input rejects history locally. So does a
+displacement swap when the surface reads `ctx.position` or `ctx.view_depth`.
+HDR reads only current inputs, selected with `Scene::set_hdr_effect_resources`.
+
+Clear the material's shader or omit the view's effect to stop drawing it.
+Remove unused programs and call `Scene::remove_shader_resource` when no
+program or pending vertex history needs the handle. See
+[wind](../../examples/sgl-3d/examples/support/wind.wgsl) and
+[its setup](../../examples/sgl-3d/examples/shaders.rs).
+
 ## HDR effects
 
 Games run a custom full-screen WGSL pass on a view's resolved linear HDR frame

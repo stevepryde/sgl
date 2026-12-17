@@ -283,6 +283,13 @@ them through unrefracted. A probe captured on an
   from depth layers of its deformed geometry (`Settings::volume_paths`),
   for absorption by finite glass or liquid. SGL3D ships no water, wind or
   glass. [Programmable surfaces](../README.md#programmable-surfaces).
+- **[GPU inputs](../README.md#gpu-inputs-for-shaders-and-hdr-effects)** for
+  either program accept float textures (2D, array, 3D) and read-only
+  storage buffers. Share a simulation across draws and views. Alternate
+  handles to preserve vertex motion without copying the field. Changes to
+  shading, including through displaced position or depth, reject local
+  history for that frame. Keep view outputs separate from current inputs
+  and retained vertex history.
 - **HDR effects** (`Scene::add_hdr_effect`, `FrameInput::hdr_effect`): the
   game's WGSL function at every pixel of a view's resolved HDR frame, with
   its linear colour before exposure, its view depth and distance along the
@@ -423,7 +430,7 @@ them through unrefracted. A probe captured on an
   and releases its shadow slots until its projection is finite. Static casters are
   cached per face, so a frame redraws a light's shadow only where something
   moved or changed in its range, including where a casting shader's
-  parameters change or, for a shader that reads the time, every frame the
+  parameters or bound GPU fields change or, for a shader that reads the time, every frame the
   time advances.
 - **Image-based lighting**: environment panoramas with prefiltered atlases
   (`environment::EnvironmentMap`, `Scene::add_environment`);
@@ -779,7 +786,8 @@ size, and record counts must fit `u32`.
 - **Diagnostics** feature: `Settings::diagnostics` turns layers off (culling
   among them), runs the frame probe and captures the tone-mapped target;
   `View::diagnostic_target` (among its targets `Antialiased`, the linear
-  HDR scene as antialiasing leaves it), `take_frame_probe_reports`,
+  HDR scene as antialiasing leaves it, and `TemporalComposition`, the local
+  R8 history rejection mask when present), `take_frame_probe_reports`,
   `diagnostic_draws` and `diagnostic_view_times` expose view data.
   `diagnostics::read_async` reads a target back (natively
   also blocking, `diagnostics::read`), and `diagnostics::read_map_async` a

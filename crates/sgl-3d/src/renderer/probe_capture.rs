@@ -186,6 +186,7 @@ impl Renderer {
         // Decals added since the last frame take their atlas first, and
         // decoded images their mip chains; materials take the frames their
         // meshes have now.
+        scene.prepare_capture_inputs();
         scene.upload_decals(device, queue);
         // Object records set since the last frame, which it draws.
         scene.instances.objects.upload(queue);

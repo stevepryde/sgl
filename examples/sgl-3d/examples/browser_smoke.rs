@@ -1406,12 +1406,53 @@ async fn render(
 async fn hdr_effect(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, String> {
     const WGSL: &str = "struct EffectParams { coefficient:vec4<f32>, }
 fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
- return color*exp(-params.coefficient.xyz*ctx.distance);
+ return color*exp(-params.coefficient.xyz*ctx.distance*shader_input_0(0u).x);
 }";
     let mut scene = Scene::new(device, queue);
+    // Start both panels at two metres. The far panel reaches ten
+    // metres only if vertex texture reads work on the browser device.
+    use wgpu::util::DeviceExt;
+    let depth = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("panel displacement"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::default(),
+        bytemuck::bytes_of(&8f32),
+    );
+    let depth = scene
+        .add_shader_resource(sgl_3d::ShaderResource::Texture2d(depth))
+        .map_err(|e| e.to_string())?;
+    const SHIFT: &str = "struct ShaderParams {unused:vec4f}
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var o=v;
+ o.position.z-=shader_vertex_0(ctx,vec2u()).x;
+ return o;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}";
+    let shift = scene
+        .add_shader(
+            ShaderSource {
+                label: "far panel".into(),
+                wgsl: SHIFT.into(),
+            }
+            .with_resources([depth]),
+        )
+        .map_err(|e| e.to_string())?;
     for (center, half) in [
         (Vec3::new(-10., 0., -2.), 10.),
-        (Vec3::new(50., 0., -10.), 50.),
+        (Vec3::new(50., 0., -2.), 50.),
     ] {
         let ids = scene
             .add_asset(
@@ -1433,6 +1474,17 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
                 },
             )
             .map_err(|e| format!("add_asset: {e}"))?;
+        if center.x > 0. {
+            let id = ids.materials[0];
+            let mut material = scene.material(id).map_err(|e| e.to_string())?;
+            material.shader = Some(MaterialShader {
+                shader: shift,
+                displacement_bound: 8.,
+            });
+            scene
+                .set_material(queue, id, material)
+                .map_err(|e| e.to_string())?;
+        }
         scene
             .add_instance(
                 device,
@@ -1442,13 +1494,26 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
             )
             .map_err(|e| format!("add_instance: {e}"))?;
     }
+    // If the GPU field is unavailable or substituted with black, the
+    // two panels stay equally bright and the attenuation oracle fails.
+    let density = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("medium density"),
+        usage: wgpu::BufferUsages::STORAGE,
+        contents: bytemuck::bytes_of(&[0.5f32, 0., 0., 0.]),
+    });
+    let field = scene
+        .add_shader_resource(sgl_3d::ShaderResource::Buffer(density))
+        .map_err(|e| e.to_string())?;
     let effect = scene
-        .add_hdr_effect(ShaderSource {
-            wgsl: WGSL.into(),
-            label: "attenuation".into(),
-        })
+        .add_hdr_effect(
+            ShaderSource {
+                wgsl: WGSL.into(),
+                label: "attenuation".into(),
+            }
+            .with_resources([field]),
+        )
         .map_err(|e| format!("add_hdr_effect: {e}"))?;
-    let coefficient = [0.15f32, 0.15, 0.15, 0.];
+    let coefficient = [0.3f32, 0.3, 0.3, 0.];
     let applied = scene
         .hdr_effect(
             effect,

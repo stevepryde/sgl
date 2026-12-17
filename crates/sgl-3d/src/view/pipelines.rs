@@ -38,20 +38,52 @@ use programs::{Program, ProgramSet};
 pub(crate) use retention::PipelineSpecialisations;
 pub(crate) use variant::{Alpha, Cull, Variant};
 
+/// All passes share their frame, material and optional fourth group with
+/// the layout specialised for a game's fields. Only group 1 changes.
+struct PassLayout {
+    ordinary: wgpu::PipelineLayout,
+    frame: wgpu::BindGroupLayout,
+    material: wgpu::BindGroupLayout,
+    extra: Option<wgpu::BindGroupLayout>,
+}
+
+impl PassLayout {
+    fn for_shader(&self, scene: &Scene, shader: Option<ShaderId>) -> wgpu::PipelineLayout {
+        let Some(inputs) = shader.and_then(|id| scene.shaders.get(id).unwrap().inputs.as_deref())
+        else {
+            return self.ordinary.clone();
+        };
+        let groups = [
+            Some(&self.frame),
+            Some(&inputs.layout),
+            Some(&self.material),
+            self.extra.as_ref(),
+        ];
+        scene
+            .materials
+            .device()
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("geometry with game inputs"),
+                bind_group_layouts: &groups[..3 + usize::from(self.extra.is_some())],
+                immediate_size: 0,
+            })
+    }
+}
+
 pub(crate) struct GeometryPipelines {
     /// Group 0 lit, then scene and material.
-    lit: wgpu::PipelineLayout,
+    lit: PassLayout,
     /// `lit`'s, then the blended group 3.
-    blended: wgpu::PipelineLayout,
+    blended: PassLayout,
     /// `lit`'s, then the shadow mask's group 3.
-    shadow_masked: wgpu::PipelineLayout,
+    shadow_masked: PassLayout,
     /// `lit`'s, then the contact mask's group 3.
-    contact_shadowed: wgpu::PipelineLayout,
+    contact_shadowed: PassLayout,
     /// Group 0 shadow, then scene and material.
-    shadow: wgpu::PipelineLayout,
+    shadow: PassLayout,
     /// `shadow`'s, then the caster positions group 3, for the GPU-built
     /// cascades' casters.
-    pulled_shadow: wgpu::PipelineLayout,
+    pulled_shadow: PassLayout,
     /// The programs of materials without a shader.
     programs: ProgramSet,
     /// The programs of each shader a material names, dropped with their
@@ -81,7 +113,7 @@ pub(crate) struct GeometryPipelines {
 
 impl GeometryPipelines {
     /// The camera lighting's layout, with what `shadows` binds at group 3.
-    fn camera_layout(&self, shadows: CameraShadows) -> &wgpu::PipelineLayout {
+    fn camera_layout(&self, shadows: CameraShadows) -> &PassLayout {
         match shadows {
             CameraShadows::Maps => &self.lit,
             CameraShadows::ShadowMask => &self.shadow_masked,
@@ -106,12 +138,15 @@ impl GeometryPipelines {
     ) -> Self {
         let tier = lit.tier;
         let lit = &lit.layout;
-        let layout = |label, groups: &[&wgpu::BindGroupLayout]| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = |label, groups: &[&wgpu::BindGroupLayout]| PassLayout {
+            frame: groups[0].clone(),
+            material: groups[2].clone(),
+            extra: groups.get(3).copied().cloned(),
+            ordinary: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &groups.iter().map(|&group| Some(group)).collect::<Vec<_>>(),
                 immediate_size: 0,
-            })
+            }),
         };
         let limits = device.limits();
         let ambient_format = gbuffer::ambient_format(device);
@@ -361,7 +396,7 @@ impl GeometryPipelines {
                 "lit scene geometry",
             ),
         };
-        let layout = layout.clone();
+        let layout = layout.for_shader(scene, key.shader);
         let tier = self.tier;
         let programs = match key.shader {
             Some(id) => self

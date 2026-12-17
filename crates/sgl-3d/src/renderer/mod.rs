@@ -136,7 +136,8 @@ impl Renderer {
     ///
     /// For a view created from another renderer; for a view that draws a
     /// render texture `scene` does not hold, or one of another size or
-    /// format than its own; and for two views that draw one render texture.
+    /// format than its own, for two views that draw one render texture,
+    /// or for a game output texture used as a shader input by the frame.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -244,7 +245,7 @@ impl Renderer {
     ///
     /// # Panics
     ///
-    /// For a view created from another renderer.
+    /// For invalid views or conflicting outputs as in [Self::render].
     pub fn compile(
         &mut self,
         device: &wgpu::Device,
@@ -309,6 +310,7 @@ impl Renderer {
                 &mut encoder,
             );
         });
+        scene.discard_plan();
         Compilation {
             jobs,
             pending,

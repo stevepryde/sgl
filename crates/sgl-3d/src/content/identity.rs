@@ -102,3 +102,7 @@ identity!(
     /// (`FrameInput::outline`).
     SelectionId
 );
+identity!(
+    /// A GPU field registered for read-only access by a scene's shaders.
+    ShaderResourceId
+);

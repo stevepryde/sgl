@@ -97,8 +97,16 @@ impl Scene {
             values,
         )?;
         let shader = |values: &SurfaceMaterial| values.shader.map(|shader| shader.shader);
-        self.shaders.count(shader(&old), -1);
-        self.shaders.count(shader(&values), 1);
+        if shader(&old) != shader(&values) {
+            self.materials
+                .counts
+                .count_shader(&self.shaders, shader(&old), -1);
+            self.materials
+                .counts
+                .count_shader(&self.shaders, shader(&values), 1);
+            self.shaders.count(shader(&old), id, -1);
+            self.shaders.count(shader(&values), id, 1);
+        }
         self.render_textures.count(old.emission_render_texture, -1);
         self.render_textures
             .count(values.emission_render_texture, 1);
@@ -136,8 +144,11 @@ impl Scene {
         self.edited();
         let values = self.materials.get(id)?.values;
         self.materials.remove(&mut self.rays, id)?;
-        self.shaders
-            .count(values.shader.map(|shader| shader.shader), -1);
+        let shader = values.shader.map(|s| s.shader);
+        self.materials
+            .counts
+            .count_shader(&self.shaders, shader, -1);
+        self.shaders.count(shader, id, -1);
         self.render_textures
             .count(values.emission_render_texture, -1);
         self.planar_reflectors.count(values.planar_reflector, -1);

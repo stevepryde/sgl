@@ -109,6 +109,12 @@ impl Material {
         self.bound.maps.occlusion_specular()
     }
 
+    /// The parameter block and vertex inputs start together whenever
+    /// this material gains or changes its shader.
+    pub fn has_shader_history(&self) -> bool {
+        self.params.as_ref().is_some_and(ParamBlock::committed)
+    }
+
     /// Whether its shader's parameter block differs from the last
     /// submitted frame's; false without a shader.
     pub fn parameters_changed(&self) -> bool {

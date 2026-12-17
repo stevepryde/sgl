@@ -344,7 +344,8 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
 
 -  **Rule.** `render` records what the frame draws (`Scene::begin_frame`, which returns the
   frame's attempt id): each instance's pose, model, visibility and shader data, each
-  deformation's slot and revision, each material's shader parameter block, and the
+  deformation's slot and revision, each material's shader parameter block,
+  registered shader input identities (M-8a), and the
   rigid-change signal's, the instance footprints' and static edits' marks up to it.
   `finish_frame` commits that record, and only for the attempt the scene last began and has
   not finished (`Scene::finish_frame(attempt)`); an instance added or a block created since
@@ -712,6 +713,32 @@ deformation and skips exchanging position slots.
   (`renderer/shader_tests.rs`).
 - **Status.** Rule.
 
+#### M-8a Registered vertex fields
+
+- **Rule.** All views take the same scene input snapshot (F-12, F-13).
+  A vertex reads the handle committed at finish, or the current one on
+  each material's first use of that shader, even when another material has
+  committed it. Rebinding retains the old handle without copying its data.
+  Detaching its last committed material retires that snapshot, even if a
+  new material has joined. Discarding an attempt preserves the committed
+  snapshot. A notified overwrite of a committed field makes its old
+  revision unavailable.
+  Use current inputs for the lost displacement and mark only the affected
+  material in temporal composition (M-16), including vacated bounds of
+  displaced or masked meshes (M-23). Surface reads and vertex reads that
+  can change more than position mark coverage when their handles change.
+  A position-only swap also marks coverage if the surface reads displaced
+  `position` or `view_depth`, including through helpers. Otherwise intact
+  displacement needs motion alone. Treat uncertain outputs as shading
+  changes. A finished replacement restores history. HDR effects read
+  current inputs only.
+- **Raised by.** Rewriting a field still needed for motion or changing a shading input.
+- **Stays triggered while.** The game repeats those changes every frame.
+- **Source.** SGL scene submission contract, as for M-8.
+- **Guard.** `scenario_shader_resources` and
+  `a_new_material_does_not_pin_the_departed_materials_vertex_history`.
+- **Status.** Rule.
+
 #### M-9 The scene's rigid-change signal
 
 -  **Rule.** The scene raises `rigid_objects_changed` for a live change no motion vector
@@ -908,7 +935,8 @@ deformation and skips exchanging position slots.
   data does, its users' footprints (M-23) covering the edit that gave the material its
   shader), or the shader data of an instance of a model drawn with it differs from that
   instance's in the last submitted frame (`Instances::shader_data_edited`), in that frame
-  alone; or it names a render texture (`SurfaceMaterial::emission_render_texture`) whose
+  alone; a shading input changes (including vertex varyings) or a vertex input loses history (M-8a);
+  or it names a render texture (`SurfaceMaterial::emission_render_texture`) whose
   picture may differ from the one its surfaces showed in the last finished frame
   (`RenderTextures::changed`): a render since that frame drew into the texture or
   `Scene::set_render_texture` replaced it, or the same held for that frame, whose consumers

@@ -942,3 +942,33 @@ fn a_zero_normal_from_the_vertex_function_keeps_the_normal_it_was_given() {
         }
     }
 }
+
+#[test]
+fn only_shaders_that_can_add_clearcoat_widen_the_material_target() {
+    use crate::shading::gbuffer::material_format;
+    use wgpu::TextureFormat::{Rg8Unorm, Rgba8Unorm};
+    let Some(mut h) = Harness::new(settings()) else {
+        return;
+    };
+    let _ordinary = h.material(opaque());
+    let material = h.material(opaque());
+    let format =
+        |scene: &Scene| material_format(super::effective::gbuffer_targets(scene, false).coated);
+    let (shader, _) = test_support::field_shader(&h.device, &mut h.scene);
+    test_support::set_shader(&mut h.scene, &h.queue, material, (shader, 0.5));
+    assert_eq!(format(&h.scene), Rg8Unorm);
+    let coat = h
+        .scene
+        .add_shader(ShaderSource {
+            label: "dynamic clearcoat".into(),
+            wgsl: test_support::TEST_SHADER.replace(
+                "out.emission=",
+                "if params.lift > 0. { out.clearcoat=params.lift; } out.emission=",
+            ),
+        })
+        .unwrap();
+    test_support::set_shader(&mut h.scene, &h.queue, material, (coat, 0.5));
+    assert_eq!(format(&h.scene), Rgba8Unorm);
+    test_support::set_shader(&mut h.scene, &h.queue, material, (shader, 0.5));
+    assert_eq!(format(&h.scene), Rg8Unorm);
+}

@@ -5,12 +5,14 @@
 //! (`validate`).
 use super::Module;
 
+mod calls;
 mod contracts;
 mod derivatives;
 mod loops;
+pub(crate) mod resources;
 mod tokens;
 mod validate;
-pub(crate) use validate::{validate, validate_hdr_effect};
+pub(crate) use validate::validate;
 
 /// The structs a game's module takes and returns.
 pub(crate) static SHADER_CONTRACT: Module = Module {

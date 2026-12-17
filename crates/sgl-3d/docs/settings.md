@@ -195,7 +195,7 @@ is done (its algorithm and internal parameters) is SGL3D's.
   default, set through `Scene::set_material`), its parameter block (`Scene::set_shader_parameters`, zeros by
   default), an instance's shader data (`Scene::set_instance_shader_data`,
   zero by default) and a mesh's per-vertex data
-  (`PreparedModel::with_shader_data`). Content, not settings: a shader
+  (`PreparedModel::with_shader_data`), plus optional [GPU inputs](../README.md#gpu-inputs-for-shaders-and-hdr-effects) shared by shader. Content, not settings: a shader
   changes what a surface is, never how SGL3D renders it.
 
 With the `diagnostics` feature, `Settings::diagnostics` holds investigation

@@ -6,12 +6,13 @@ use super::slots::Slots;
 use super::{Scene, SceneError};
 use crate::content::hdr_effect::HdrEffect;
 use crate::content::identity::HdrEffectId;
-use crate::content::shader::{ShaderParamsLayout, ShaderSource};
+use crate::content::shader::{ShaderParamsLayout, ShaderProgram};
 
 pub(crate) struct HdrEffectModule {
     /// The game's module, which its program composes
     /// (`shading::hdr_effect::program`).
     pub source: String,
+    pub inputs: Option<Box<super::shader_resources::Inputs>>,
     pub label: String,
     pub layout: ShaderParamsLayout,
 }
@@ -19,6 +20,7 @@ pub(crate) struct HdrEffectModule {
 #[derive(Default)]
 pub(crate) struct HdrEffects {
     pub slots: Slots<HdrEffectId, HdrEffectModule>,
+    pub(super) active: Vec<HdrEffectId>,
 }
 
 impl HdrEffects {
@@ -38,12 +40,20 @@ impl Scene {
     /// (`SceneError::Shader`). Each view creates its pipeline on the first
     /// frame that applies it, or in the job `Renderer::compile` queues for
     /// that frame.
-    pub fn add_hdr_effect(&mut self, source: ShaderSource) -> Result<HdrEffectId, SceneError> {
-        let layout = crate::shading::shader::validate_hdr_effect(&source.wgsl)?;
+    pub fn add_hdr_effect(
+        &mut self,
+        source: impl Into<ShaderProgram>,
+    ) -> Result<HdrEffectId, SceneError> {
+        let validated = self.validate_program(
+            source.into(),
+            crate::shading::shader::resources::Usage::Effect,
+        )?;
+        let source = validated.source;
         Ok(self.hdr_effects.slots.insert(HdrEffectModule {
             source: source.wgsl,
             label: source.label,
-            layout,
+            layout: validated.layout,
+            inputs: validated.inputs,
         }))
     }
 
@@ -51,6 +61,7 @@ impl Scene {
     /// none, and each view drops its pipeline at its next frame.
     pub fn remove_hdr_effect(&mut self, id: HdrEffectId) -> Result<(), SceneError> {
         self.hdr_effects.get(id)?;
+        self.hdr_effects.active.retain(|&active| active != id);
         self.hdr_effects.slots.remove(id);
         Ok(())
     }

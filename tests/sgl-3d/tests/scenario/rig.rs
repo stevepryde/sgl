@@ -697,7 +697,7 @@ impl Rig {
         self.add_placed_as(shape, pose, group, shaded, Mobility::Moving)
     }
 
-    fn add_placed_as(
+    pub(crate) fn add_placed_as(
         &mut self,
         shape: &Shape,
         pose: Pose,

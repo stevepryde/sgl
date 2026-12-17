@@ -163,6 +163,16 @@ pub enum SceneError {
     /// The shader was removed, or another scene issued its identity; or a
     /// material names such a shader.
     UnknownShader,
+    /// Missing or foreign resource handle.
+    UnknownShaderResource,
+    /// A current input or submitted vertex history needs the resource.
+    ShaderResourceInUse,
+    /// A GPU allocation already has a handle. Reuse it to track writes.
+    ShaderResourceAlias,
+    /// Unsupported resource shape or access.
+    InvalidShaderResource(&'static str),
+    /// An edit must replace the whole list.
+    ShaderInputCount { expected: usize, given: usize },
     /// A material names the shader.
     ShaderInUse,
     /// The render texture was removed, or another scene issued its
@@ -315,6 +325,13 @@ impl std::fmt::Display for SceneError {
             Self::LightRegionOutside => "light region does not fit the installed grid",
             Self::InvalidDynamicGiVolume => {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
+            }
+            Self::UnknownShaderResource => "the shader resource is not in this scene",
+            Self::ShaderResourceInUse => "a shader, effect or submitted vertex field still needs the resource",
+            Self::ShaderResourceAlias => "reuse the existing handle for this GPU allocation",
+            Self::InvalidShaderResource(reason) => reason,
+            Self::ShaderInputCount { expected, given } => {
+                return write!(f, "expected {expected} shader inputs, got {given}");
             }
             Self::UnknownShader => "the shader is not in this scene",
             Self::ShaderInUse => "a material names the shader",

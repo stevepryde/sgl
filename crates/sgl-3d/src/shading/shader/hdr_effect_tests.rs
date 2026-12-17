@@ -3,7 +3,15 @@
 //! refusal the HDR effect contract gives each kind of module, and the
 //! layout naga gives `EffectParams`. CPU only: naga parses and validates
 //! the program.
-use super::validate_hdr_effect;
+fn validate_hdr_effect(source: &str) -> Result<crate::shader::ShaderParamsLayout, ShaderError> {
+    super::validate(
+        &mut source.to_owned(),
+        super::resources::Usage::Effect,
+        &[],
+        &wgpu::Limits::default(),
+    )
+    .map(|v| v.layout)
+}
 use crate::content::shader::{
     ForbiddenItem, HDR_EFFECT_PARAMS_MAX_BYTES, ShaderError, ShaderParamField,
 };

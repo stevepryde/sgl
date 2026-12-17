@@ -1158,6 +1158,43 @@ pub(crate) struct TestShaderParams {
     pub unused: f32,
 }
 
+pub(crate) fn field_buffers(
+    device: &wgpu::Device,
+    scene: &mut crate::Scene,
+) -> [crate::ShaderResourceId; 2] {
+    std::array::from_fn(|_| {
+        scene
+            .add_shader_resource(crate::ShaderResource::Buffer(device.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("displacement"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                },
+            )))
+            .unwrap()
+    })
+}
+
+/// A vertex field shared by the compile and warm-frame fixtures. Alternate
+/// registered allocations so both motion parities have to stay cached.
+pub(crate) fn field_shader(
+    device: &wgpu::Device,
+    scene: &mut crate::Scene,
+) -> (crate::ShaderId, [crate::ShaderResourceId; 2]) {
+    let fields = field_buffers(device, scene);
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                wgsl: TEST_SHADER.replace("let along=", "let along=shader_vertex_0(ctx,0u).x+"),
+                label: "test field".into(),
+            }
+            .with_resources([fields[0]]),
+        )
+        .unwrap();
+    (shader, fields)
+}
+
 /// `TEST_SHADER` added to `scene`.
 pub(crate) fn add_test_shader(scene: &mut crate::Scene) -> crate::ShaderId {
     scene

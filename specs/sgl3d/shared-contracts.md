@@ -237,7 +237,8 @@ trace tests `gbuffer_lit`. Source completion reads material occlusion through
 unlit one. The normal target (`NORMAL`, Rgba16Float) records the mapped base
 normal in RG and the coat normal in BA (its clearcoat normal map's, else the geometry
 normal), both signed octahedral. The material target (`MATERIAL_BASE`, Rg8Unorm while no
-material in the scene has a clearcoat, else `MATERIAL_COATED`, Rgba8Unorm) records the
+material has a clearcoat or a surface shader that may change its strength,
+else `MATERIAL_COATED`, Rgba8Unorm) records the
 base's perceptual roughness and reflectance at grazing incidence, F90 (`surface_f90`), in RG,
 and when coated the coat's strength and perceptual roughness, each with its map, in BA; when
 uncoated, B loads 0 and `gbuffer_material` forces coat roughness to 0. The anisotropy target
@@ -1348,8 +1349,8 @@ and
 `scene_depth` , `scene_depth_behind` , and `scene_volume_path` , which returns a
 `VolumePath` : its `length` and its `bound` , one of the `VOLUME_*` constants the contract
 declares), and `SCENE_DEPTH_FAR` , what they return at the sky, and `projected_view_depth`
-from `shading/view_depth.wgsl` , which the HDR effect contract shares; nothing else SGL3D
-declares is its contract. A program composes exactly one shader provider,
+from `shading/view_depth.wgsl` , which the HDR effect contract shares. Both contracts also
+expose [registered shader inputs](#registered-shader-inputs) when declared. A program composes exactly one shader provider,
 `shader_default.wgsl` (functions that return their argument) with `shader_inputs_none.wgsl`
 (a zero parameter block and zero instance data, no binding, and a `Fragment` without a
 game's interpolants), or the game's module, last, after `shader_inputs_bound.wgsl` (group
@@ -1383,6 +1384,35 @@ sampling provider differs only in function bodies that name SGL3D's own declarat
 reserved, and the layout tests validate it with a game's module).
 `Scene::shader_parameters_layout` returns naga's layout of `ShaderParams` for the game's
 Rust mirror ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).
+
+### Registered shader inputs
+
+`ShaderSource::with_resources` declares an ordered list of scene handles
+shared by the materials of one shader or by one HDR effect. Register a
+single-sampled float 2D, array or 3D texture, or a read-only storage array
+of float4s. Order writes before rendering and report in-place writes.
+`shading` validates the module against isolated accessor signatures and
+then its actual programs. `shader_input_N` reads the current element in
+the surface or effect. `shader_vertex_N` takes the vertex context first
+and selects its frame. Both use integer coordinates at mip zero, clamped
+to the field. No user bindings or write access. Reject stale, conflicting,
+unused or incompatible inputs and over-budget layouts before drawing.
+A game-owned view output must not alias a texture read by any view's
+material, vertex history or HDR effect. Reject that frame before encoding.
+Compilation releases its unsubmitted snapshot without changing history.
+
+Only these shaders specialise group 1. Geometry needs object records in
+both stages but the source and shader data only at vertices, and no ray
+instances. Reserve the largest pass-specific group 3 and the full tier's
+map table. Bind prior handles for vertex reads alone. HDR uses a separate
+group 1 after its unchanged frame inputs. Cache recurring current and previous
+binding combinations across independently alternating fields. Grow on
+demand up to 16 groups per program, evicting the least recently selected.
+Release groups on resource removal, last use or scene buffer replacement.
+Only effects with active caches need retirement at frame finish.
+`DiagnosticTarget::TemporalComposition` exposes the local R8 history
+rejection mask when present. Geometry
+and HDR pipelines use their existing compile slots and pass order.
 
 ## HDR effect contract
 

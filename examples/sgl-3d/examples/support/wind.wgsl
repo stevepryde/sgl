@@ -19,11 +19,16 @@ fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->Mate
  var out=v;
  let height=v.shader_data.y;
  let gust=0.6+0.4*sin(WIND_TAU*(params.wind.w*ctx.phase+ctx.instance.x));
- let bend=params.wind.z*height*height*gust;
+ let cell=vec2u(floor(ctx.model[3].xz+vec2(32.)))%vec2u(2);
+ let strength=shader_vertex_0(ctx,cell).r;
+ out.custom.x=strength;
+ let bend=params.wind.z*height*height*gust*strength;
  out.position+=vec3(params.wind.x,0.,params.wind.y)*bend;
  return out;
 }
 
 fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
- return s;
+ var out=s;
+ out.base_color*=shader_input_1(select(0u,1u,ctx.custom.x>0.75));
+ return out;
 }

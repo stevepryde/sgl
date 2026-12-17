@@ -569,6 +569,17 @@ function then places the deformed vertex, in every pass that draws it
 ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).
 ## Programmable surfaces
 
+A shader may read registered resources through SGL-provided accessors.
+The game controls writes. SGL tracks the last committed inputs for motion
+until `finish_frame` commits their replacements. A first write contributes
+no artificial motion. Displaced motion uses the previous submitted state.
+When that state is unavailable, reject affected history locally. An
+abandoned frame never advances the previous state.
+
+The displacement bound covers every input. Masked casters use the current
+field, and input changes advance the affected local shadow revisions.
+Resources add no pass and change no ray intersection or ray material.
+
 A game's shader (`Scene::add_shader`; D-35)
 is one WGSL module that a material names, which SGL3D composes into its
 own programs ([Shader contract](shared-contracts.md)): never a pipeline,
@@ -721,8 +732,8 @@ and the hardware path's BLASes) see the rest geometry and the plain
 record, as no reference engine's rays evaluate a material's functions,
 and a masked shader whose coverage differs from its base map's is cut out
 of rays by the map; probe captures hold the capture's instant; and a
-static instance's local-light shadow layers hold the displacement at
-their draw, while the cascades, drawn every frame, animate.
+static instance's local-light shadow layers refresh when its shader inputs
+change, while cascades draw every frame.
 
 ## Material mip chains
 

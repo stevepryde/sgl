@@ -2,7 +2,17 @@
 //! the validation it runs (`validate`), on both binding tiers: the typed
 //! refusal the contract gives each kind of module, and the layout naga gives
 //! `ShaderParams`. CPU only: naga parses and validates every program.
-use super::validate;
+fn validate(
+    source: &str,
+    tier: BindingTier,
+) -> Result<super::validate::ValidatedShader, ShaderError> {
+    super::validate(
+        &mut source.to_owned(),
+        super::resources::Usage::Material(tier),
+        &[],
+        &wgpu::Limits::default(),
+    )
+}
 use crate::content::shader::{
     ForbiddenItem, SHADER_PARAMS_MAX_BYTES, ShaderError, ShaderParamField,
 };

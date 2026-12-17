@@ -143,11 +143,15 @@ fn add_shader(
     scene: &mut Scene,
     wgsl: &str,
     label: &str,
+    fields: &[sgl_3d::ShaderResourceId],
 ) -> Result<sgl_3d::ShaderId, Box<dyn Error>> {
-    let shader = scene.add_shader(ShaderSource {
-        wgsl: wgsl.into(),
-        label: label.into(),
-    })?;
+    let shader = scene.add_shader(
+        ShaderSource {
+            wgsl: wgsl.into(),
+            label: label.into(),
+        }
+        .with_resources(fields),
+    )?;
     let layout = scene.shader_parameters_layout(shader)?;
     if layout.size as usize != size_of::<Params>() || layout.fields.len() != 1 {
         return Err(format!("{label}: ShaderParams is not one vec4: {layout:?}").into());
@@ -185,11 +189,49 @@ fn plant(
 fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Scene, Box<dyn Error>> {
     let gpu = (device, queue);
     let mut scene = Scene::new(device, queue);
-    let wind = add_shader(&mut scene, include_str!("support/wind.wgsl"), "wind")?;
+    // One spatial wind field shared by every blade and canopy, and a
+    // palette selected by the strength of the wind. A simulation can
+    // instead write these allocations in a compute pass before render.
+    use wgpu::util::DeviceExt;
+    let gust = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("gust strength"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: wgpu::TextureFormat::R8Unorm,
+            dimension: wgpu::TextureDimension::D2,
+            sample_count: 1,
+            mip_level_count: 1,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::default(),
+        &[140, 255, 210, 165],
+    );
+    let palette = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("leaf tints"),
+        usage: wgpu::BufferUsages::STORAGE,
+        contents: bytemuck::cast_slice(&[[0.8f32, 0.95, 0.75, 1.], [1., 1., 0.95, 1.]]),
+    });
+    let inputs = [
+        scene.add_shader_resource(sgl_3d::ShaderResource::Texture2d(gust))?,
+        scene.add_shader_resource(sgl_3d::ShaderResource::Buffer(palette))?,
+    ];
+    let wind = add_shader(
+        &mut scene,
+        include_str!("support/wind.wgsl"),
+        "wind",
+        &inputs,
+    )?;
     let glass = add_shader(
         &mut scene,
         include_str!("support/glass.wgsl"),
         "tinted glass",
+        &[],
     )?;
     // The ground, tree trunks and a backdrop wall behind the glass.
     let plain = |name: &str, base: [f32; 4], roughness: f32| Material {

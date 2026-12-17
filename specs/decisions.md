@@ -1228,3 +1228,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   writes finite RGBA16F before metering, the HDR effect and display. Only
   the dedicated session owns the scene, probes and targets used for capture
   ([frame stages](sgl3d/frame-stages.md), F-18).
+
+- **D-228 — Read-only game fields (#1105).** Follow Bevy 9d12036
+  (`examples/shader/storage_buffer.rs`, MIT) in sharing GPU assets by
+  handle. Keep SGL's validated composition and submission history.
+  Specialise raster group 1 to reclaim fragment slots used for rays,
+  keeping map capacity and ordinary draws intact. A producer can alternate
+  allocations for motion or explicitly invalidate an overwritten revision.

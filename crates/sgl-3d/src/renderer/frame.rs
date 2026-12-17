@@ -109,6 +109,21 @@ pub(super) fn render(
 ) -> u64 {
     #[cfg(feature = "diagnostics")]
     shared.ray_frames.begin();
+    for frame in views.iter() {
+        if let ViewOutput::Texture(output) = frame.output {
+            assert!(
+                !scene.samples_output(
+                    output.texture(),
+                    views.iter().filter_map(|v| v
+                        .input
+                        .hdr_effect
+                        .as_ref()
+                        .map(crate::HdrEffect::effect))
+                ),
+                "ViewOutput::Texture aliases a live shader input. Use a separate output texture."
+            );
+        }
+    }
     let planning = shared.compiler.planning();
     let attempt = scene.begin_frame(device, queue);
     let mut scratch = std::mem::take(&mut shared.frame);
@@ -240,6 +255,11 @@ fn frame(
             Some(primary) => secondary(effective, primary),
             None => effective,
         };
+        if effective.hdr_effect
+            && let Some(effect) = frame.input.hdr_effect
+        {
+            scene.prepare_effect_inputs(effect.effect(), attempt);
+        }
         let primary = *primary_effective.get_or_insert(effective);
         begun.push(Some((history, effective)));
         let held = &mut frame.view.reflected;

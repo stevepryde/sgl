@@ -37,6 +37,7 @@ pub(crate) mod ray_class;
 pub(crate) mod rays;
 pub(crate) mod render_textures;
 pub(crate) mod selections;
+pub(crate) mod shader_resources;
 pub(crate) mod shaders;
 pub(crate) mod shadow_clusters;
 mod slots;
@@ -98,6 +99,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // 1 MiB (#893, as `View`).
 pub struct Scene {
     ray_data: RayData,
+    fields: shader_resources::Fields,
     pub(crate) shaders: shaders::Shaders,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
@@ -225,6 +227,7 @@ impl Scene {
         let bound = Self::buffers(&instances, &rays);
         Self {
             ray_data: options.ray_data,
+            fields: Default::default(),
             shaders: shaders::Shaders::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),
             selections: selections::Selections::default(),
@@ -300,6 +303,7 @@ impl Scene {
         if buffers != self.bound {
             self.scene_group = scene_group(device, &self.scene_layout, &buffers);
             self.bound = buffers;
+            self.shaders.for_inputs(|i| i.clear_groups());
         }
     }
 
@@ -338,14 +342,13 @@ impl Scene {
             .map(|mesh| self.drawn_material(mesh.material))
             .filter(|material| material.shader_casts())
             .map(|material| {
-                let shader = material.values.shader.expect("a shader casts");
+                let id = material.values.shader.expect("a shader casts").shader;
+                let shader = self.shaders.get(id).expect("live shader");
                 CasterShading {
-                    reads_time: self
-                        .shaders
-                        .get(shader.shader)
-                        .is_ok_and(|shader| shader.reads_time)
-                        || material.coverage_moves(),
-                    parameters: material.parameters,
+                    reads_time: shader.reads_time || material.coverage_moves(),
+                    parameters: material
+                        .parameters
+                        .max(shader.inputs.as_ref().map_or(0, |i| i.revision)),
                 }
             })
             .reduce(|a, b| CasterShading {
@@ -385,6 +388,7 @@ impl Scene {
     pub(crate) fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> u64 {
         self.upload_decals(device, queue);
         self.candidates.upload(device, queue);
+        self.begin_shader_inputs();
         self.materials.prepare_frame(queue, &self.rays);
         self.instances
             .prepare_frame(queue, &self.models, &self.materials, &mut self.deformations);
@@ -618,6 +622,8 @@ impl Scene {
         }
         self.frame.open = None;
         self.instances.finish_frame(&self.models);
+        self.shaders.for_inputs(|i| i.finish());
+        self.finish_effect_inputs(attempt);
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();

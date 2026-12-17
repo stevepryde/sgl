@@ -19,6 +19,7 @@ impl View {
         Some(match target {
             DiagnosticTarget::Depth => &targets.depth,
             DiagnosticTarget::Normal => &targets.normal,
+            DiagnosticTarget::TemporalComposition => &targets.temporal_masks()?[1],
             DiagnosticTarget::Motion => &targets.motion,
             DiagnosticTarget::SourceId => return targets.captured_source_id(),
             DiagnosticTarget::Composite => &targets.composite,

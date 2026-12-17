@@ -26,8 +26,8 @@ pub use content::dynamic_gi::{DYNAMIC_GI_MAX_CASCADES, DynamicGiVolume};
 pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
     DecalId, DecalImageId, EnvironmentId, HdrEffectId, InstanceId, LightId, LiveSpecularProbeId,
-    MaterialId, ModelId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId, SpriteBatchId,
-    SpriteImageId,
+    MaterialId, ModelId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId,
+    ShaderResourceId, SpriteBatchId, SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
 pub use content::light::{Light, LightCookie, LightShape};
@@ -42,7 +42,7 @@ pub use content::model::{AssetIds, ModelMesh};
 pub use content::outline::Outline;
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
-pub use content::shader::{MaterialShader, ShaderSource};
+pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};
 pub use content::transient::FogVolume;
 pub use content::{
     animation, asset, baked_specular_probe, deformation, environment, geometry, spring_bones,
@@ -65,6 +65,7 @@ pub use renderer::{
 };
 pub use scene::light_grid::PreparedLightRegion;
 pub use scene::rays::acceleration::RayTracingStats;
+pub use scene::shader_resources::ShaderResource;
 pub use scene::{PreparedModel, PreparedModelOptions, RayData, Scene, SceneError, SceneOptions};
 pub use settings::ToneMapping;
 pub use stages::shadows::local::LocalShadowStats;

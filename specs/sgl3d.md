@@ -318,6 +318,21 @@ settings SGL3D has today.
    (AR-3, RD-3); the top tier is the best implemented quality.
    `SceneResolution` Hd/FullHd fit within 1280×720 and 1920×1080 physical
    pixels, preserving aspect ratio without upscaling.
+   A new optional effect is inactive for existing content and presets. A game
+   can turn it off at runtime independently of unrelated effects. An unused
+   feature adds no work to existing draws, no feature-only preparation,
+   pipeline compilation, uploads, passes, synchronization, resident GPU
+   resources or history. On disable, stop scheduling its work and relinquish
+   its private targets and references once in-flight use permits. Resources
+   still needed by other consumers stay live. Enabling one effect does not
+   implicitly enable the rest.
+
+   Apply this to ordinary materials in mixed scenes too. Do not spend their
+   binding slots, widen common vertex or G-buffer records, force a split
+   pass, or run extra per-pixel logic for another material's effect. An
+   explicit asset or submission can be the opt-in. Keep variants demand-
+   driven and bounded. Distinguish retained reusable compiled programs from
+   live effect data and report both.
 7. **S3D-7 — Existing consumers.** Existing 2D/browser consumers and headless
    core/net builds keep working. SGL3D builds for `wasm32-unknown-unknown` and
    renders on WebGPU in the browser lane, both in the required check

@@ -96,6 +96,7 @@ struct Fixture {
     input: FrameInput,
     output: wgpu::TextureView,
     cube: (crate::InstanceId, InstanceState),
+    field: (crate::ShaderId, [crate::ShaderResourceId; 2]),
     /// A skinned character posed every frame.
     character: crate::InstanceId,
     /// A shadowed light that casts every other frame, so its atlas place
@@ -107,17 +108,22 @@ struct Fixture {
     frames: u32,
 }
 
+fn traced_device(trace: &std::path::Path) -> Option<(wgpu::Instance, wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = test_support::adapter_of(&instance)?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: crate::graphics_device::features(&adapter),
+        required_limits: crate::graphics_device::limits(&adapter),
+        trace: wgpu::Trace::Directory(trace.to_path_buf()),
+        ..Default::default()
+    }))
+    .unwrap();
+    Some((instance, device, queue))
+}
+
 impl Fixture {
     fn new(trace: &std::path::Path) -> Option<Self> {
-        let instance = wgpu::Instance::default();
-        let adapter = test_support::adapter_of(&instance)?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: crate::graphics_device::features(&adapter),
-            required_limits: crate::graphics_device::limits(&adapter),
-            trace: wgpu::Trace::Directory(trace.to_path_buf()),
-            ..Default::default()
-        }))
-        .unwrap();
+        let (instance, device, queue) = traced_device(trace)?;
         let settings = Settings {
             antialiasing: settings::Antialiasing::Taa,
             bloom: settings::Bloom::Off,
@@ -160,7 +166,20 @@ impl Fixture {
             (id, state)
         };
         let flat = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        place(&mut scene, floor(), flat, Mobility::Static);
+        let floor = scene.add_asset(&device, &queue, floor()).unwrap();
+        let field = test_support::field_shader(&device, &mut scene);
+        test_support::set_shader(&mut scene, &queue, floor.materials[0], (field.0, 0.5));
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: flat,
+                    ..InstanceState::new(floor.model)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
         let at = Mat4::from_translation;
         place(
             &mut scene,
@@ -312,6 +331,7 @@ impl Fixture {
             input,
             output,
             cube,
+            field,
             character,
             blinking,
             probe,
@@ -388,6 +408,13 @@ impl Fixture {
             None,
         );
         self.queue.submit([encoder.finish()]);
+        // Prepare the next displacement while this submission still
+        // owns the pending snapshot. A 30 Hz simulation on a 60 Hz display
+        // needs all four (current, previous) pairs after warm-up.
+        let (shader, fields) = self.field;
+        self.scene
+            .set_shader_resources(shader, &[fields[(self.frames as usize / 2) % 2]])
+            .unwrap();
         self.renderer.finish_frame(&mut self.scene);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -594,5 +621,72 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     }
     drop(capture);
     drop(fixture);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// Independent two- and three-frame simulation ticks visit twelve distinct
+// current/previous bindings. Isolate the scene and the actual lazy bind
+// lookup from command encoding and its driver allocations.
+#[test]
+fn independent_vertex_fields_reuse_every_binding_after_warmup() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-field-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let material = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .materials[0];
+    let a = test_support::field_buffers(&device, &mut scene);
+    let b = test_support::field_buffers(&device, &mut scene);
+    let fields = |frame: usize| [a[frame / 2 % 2], b[frame / 3 % 2]];
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                wgsl: test_support::TEST_SHADER.replace(
+                    "let along=",
+                    "let along=shader_vertex_0(ctx,0u).x+shader_vertex_1(ctx,0u).x+",
+                ),
+                label: "independent displacement fields".into(),
+            }
+            .with_resources(fields(0)),
+        )
+        .unwrap();
+    test_support::set_shader(&mut scene, &queue, material, (shader, 0.5));
+    // Settle the material and start the first cycle with its true predecessor.
+    scene.test_frame(&device, &queue);
+    let mut cycle = || {
+        for tick in 1..=12 {
+            let next = fields(tick);
+            for (id, previous) in next.into_iter().zip(fields(tick - 1)) {
+                if id != previous {
+                    scene.shader_resource_written(id).unwrap();
+                }
+            }
+            scene.set_shader_resources(shader, &next).unwrap();
+            let attempt = scene.begin_frame(&device, &queue);
+            let inputs = scene
+                .shaders
+                .get(shader)
+                .unwrap()
+                .inputs
+                .as_deref()
+                .unwrap();
+            std::hint::black_box(scene.input_group(inputs, false));
+            scene.finish_frame(attempt);
+        }
+    };
+    let cold = trace().len();
+    cycle();
+    let warm = trace();
+    assert_eq!(count(&warm[cold..], "CreateBindGroup"), 12);
+    assert_eq!(test_support::allocations(cycle), 0);
+    assert_eq!(count(&trace()[warm.len()..], "CreateBindGroup"), 0);
+    drop((scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(&directory);
 }

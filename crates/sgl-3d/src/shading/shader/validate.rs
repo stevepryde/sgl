@@ -22,7 +22,9 @@ use super::super::hdr_effect;
 use super::super::programs::{
     GAME_MODULE_HEADER, GeometryForm, ProgramShader, caster_program, geometry_program,
 };
+use super::calls::reaches;
 use super::contracts::{Contract, HDR_EFFECT, MATERIAL, Type};
+use super::resources::{self, Input, Kind, Usage};
 use super::tokens::{declared_names, leading_directive, tokens};
 use super::{CONTRACT_NAMES, SHADER_DEFAULT, derivatives, loops};
 use crate::content::shader::{ForbiddenItem, ShaderError, ShaderParamField, ShaderParamsLayout};
@@ -33,6 +35,8 @@ use std::sync::OnceLock;
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedShader {
     pub layout: ShaderParamsLayout,
+    pub inputs: Vec<Input>,
+    pub may_coat: bool,
     /// `material_surface` reaches `scene_volume_path`, itself or through a
     /// function it calls: the shader reads its volume path, so its blended
     /// materials' meshes are drawn into the volume layers.
@@ -117,37 +121,47 @@ struct Parsed {
     params: naga::Handle<naga::Type>,
 }
 
-/// `source`, a game's material shader module, validated for a device of
-/// `tier`.
-pub(crate) fn validate(source: &str, tier: BindingTier) -> Result<ValidatedShader, ShaderError> {
+/// Validate untrusted source in isolation before composing the real inputs.
+pub(crate) fn validate(
+    source: &mut String,
+    usage: Usage,
+    kinds: &[Kind],
+    limits: &wgpu::Limits,
+) -> Result<ValidatedShader, ShaderError> {
+    let (contract, tier) = match usage {
+        Usage::Material(tier) => (&MATERIAL, tier),
+        Usage::Effect => (&HDR_EFFECT, BindingTier::Basic),
+    };
+    let signatures = resources::signatures(kinds, usage);
     let Parsed {
         module,
         info,
         params,
-    } = parse_checked(&MATERIAL, source)?;
-    if let Some(function) = reaches(&module, "material_vertex", &CONTRACT_FUNCTIONS) {
+    } = parse_checked(contract, source, &signatures)?;
+    if usage != Usage::Effect
+        && let Some(function) = reaches(&module, "material_vertex", &CONTRACT_FUNCTIONS)
+    {
         return Err(ShaderError::SceneDepthInVertex { function });
     }
-    let reads_volume_path = reaches(&module, "material_surface", &[VOLUME_PATH]).is_some();
-    let reads_time = reads_time(&module, &info);
-    let layout = finish(&MATERIAL, source, tier, &module, params)?;
+    let inputs = resources::compose(&module, &info, source, kinds, usage, limits)?;
     Ok(ValidatedShader {
-        layout,
-        reads_volume_path,
-        reads_time,
+        layout: finish(contract, source, tier, &module, params)?,
+        inputs,
+        may_coat: usage != Usage::Effect
+            && changes_output(&module, "material_surface", |field| field == "clearcoat"),
+        reads_volume_path: usage != Usage::Effect
+            && reaches(&module, "material_surface", &[VOLUME_PATH]).is_some(),
+        reads_time: usage != Usage::Effect && reads_time(&module, &info),
     })
-}
-
-/// `source`, a game's HDR effect module, validated: its parameter block's
-/// layout. Its one program is the same on either binding tier.
-pub(crate) fn validate_hdr_effect(source: &str) -> Result<ShaderParamsLayout, ShaderError> {
-    let Parsed { module, params, .. } = parse_checked(&HDR_EFFECT, source)?;
-    finish(&HDR_EFFECT, source, BindingTier::Basic, &module, params)
 }
 
 /// The checks of `contract` on `source` up to its parameter block's layout
 /// and its programs.
-fn parse_checked(contract: &Contract, source: &str) -> Result<Parsed, ShaderError> {
+fn parse_checked(
+    contract: &Contract,
+    source: &str,
+    signatures_wgsl: &str,
+) -> Result<Parsed, ShaderError> {
     let tokens = tokens(source);
     if let Some(directive) = leading_directive(&tokens) {
         return Err(ShaderError::Forbidden {
@@ -180,7 +194,7 @@ fn parse_checked(contract: &Contract, source: &str) -> Result<Parsed, ShaderErro
     {
         return Err(ShaderError::MissingFunction { name });
     }
-    let module = parse_against_contract(contract, source)?;
+    let module = parse_against_contract(contract, source, signatures_wgsl)?;
     let info = validator()
         .validate(&module)
         .map_err(|error| validation(&error))?;
@@ -192,7 +206,9 @@ fn parse_checked(contract: &Contract, source: &str) -> Result<Parsed, ShaderErro
         if !game(&name) {
             continue;
         }
-        if discards(&function.body) {
+        if any_statement(&function.body, &|stmt| {
+            matches!(stmt, naga::Statement::Kill)
+        }) {
             return Err(ShaderError::Discard { function: name });
         }
     }
@@ -235,7 +251,20 @@ fn finish(
 /// its code reads TIME (`is_animated()`, scene_shader_forward_clustered.cpp
 /// 250–252). Every read of a struct member is an access by constant index.
 fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
-    let timed = |ty: naga::Handle<naga::Type>, index: u32| {
+    reads_context(module, info, None, |context, member| {
+        matches!(context, "VertexContext" | "SurfaceContext") && matches!(member, "time" | "phase")
+    })
+}
+
+/// Resolve member accesses through local copies, pointers and helper calls.
+/// With a root, ignore reads in functions the entry point cannot reach.
+pub(super) fn reads_context(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    root: Option<&str>,
+    reads: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let matches_member = |ty: naga::Handle<naga::Type>, index: u32| {
         let ty = match module.types[ty].inner {
             naga::TypeInner::Pointer { base, .. } => base,
             _ => ty,
@@ -243,12 +272,13 @@ fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
         let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else {
             return false;
         };
-        matches!(
-            module.types[ty].name.as_deref(),
-            Some("VertexContext" | "SurfaceContext")
-        ) && members
+        let Some(context) = module.types[ty].name.as_deref() else {
+            return false;
+        };
+        members
             .get(index as usize)
-            .is_some_and(|member| matches!(member.name.as_deref(), Some("time" | "phase")))
+            .and_then(|member| member.name.as_deref())
+            .is_some_and(|member| reads(context, member))
     };
     module.functions.iter().any(|(handle, function)| {
         let info = &info[handle];
@@ -257,12 +287,15 @@ fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
                 return false;
             };
             match &info[base].ty {
-                naga::proc::TypeResolution::Handle(ty) => timed(*ty, index),
+                naga::proc::TypeResolution::Handle(ty) => matches_member(*ty, index),
                 naga::proc::TypeResolution::Value(naga::TypeInner::Pointer { base, .. }) => {
-                    timed(*base, index)
+                    matches_member(*base, index)
                 }
                 naga::proc::TypeResolution::Value(_) => false,
             }
+        }) && root.is_none_or(|root| {
+            let name = function.name.as_deref().unwrap_or_default();
+            name == root || reaches(module, root, &[name]).is_some()
         })
     })
 }
@@ -316,8 +349,13 @@ fn validation(error: &dyn std::error::Error) -> ShaderError {
 
 /// `source` composed after `contract`'s modules and the functions it may
 /// call, parsed: a parse error placed in the game's source.
-fn parse_against_contract(contract: &Contract, source: &str) -> Result<naga::Module, ShaderError> {
+fn parse_against_contract(
+    contract: &Contract,
+    source: &str,
+    signatures: &str,
+) -> Result<naga::Module, ShaderError> {
     let mut program = compose(contract.context);
+    program.push_str(signatures);
     program.push_str(GAME_MODULE_HEADER);
     let before = program.matches('\n').count() as u32;
     program.push_str(source);
@@ -433,16 +471,94 @@ fn signatures(
     Ok(params)
 }
 
-/// Whether `block` discards.
-fn discards(block: &naga::Block) -> bool {
-    block.iter().any(|statement| match statement {
-        naga::Statement::Kill => true,
-        naga::Statement::Block(inner) => discards(inner),
-        naga::Statement::If { accept, reject, .. } => discards(accept) || discards(reject),
-        naga::Statement::Switch { cases, .. } => cases.iter().any(|case| discards(&case.body)),
-        naga::Statement::Loop {
-            body, continuing, ..
-        } => discards(body) || discards(continuing),
+fn any_statement(block: &naga::Block, test: &impl Fn(&naga::Statement) -> bool) -> bool {
+    use naga::Statement as S;
+    block.iter().any(|stmt| {
+        test(stmt)
+            || match stmt {
+                S::Block(inner) => any_statement(inner, test),
+                S::If { accept, reject, .. } => {
+                    any_statement(accept, test) || any_statement(reject, test)
+                }
+                S::Switch { cases, .. } => cases.iter().any(|case| any_statement(&case.body, test)),
+                S::Loop {
+                    body, continuing, ..
+                } => any_statement(body, test) || any_statement(continuing, test),
+                _ => false,
+            }
+    })
+}
+
+/// Recognise the contract's pass-through and copy-and-edit idioms. A
+/// reconstructed result, a returned helper result or an escaping pointer
+/// may change any field. Never infer preservation from spelling alone.
+pub(super) fn changes_output(
+    module: &naga::Module,
+    entry: &str,
+    relevant: impl Fn(&str) -> bool,
+) -> bool {
+    use naga::{Expression as E, Statement as S};
+    let (_, f) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some(entry))
+        .unwrap();
+    let naga::TypeInner::Struct { members, .. } = &module.types[f.arguments[0].ty].inner else {
+        unreachable!()
+    };
+    let expr = &f.expressions;
+    let argument = |id| matches!(expr[id], E::FunctionArgument(0));
+    let loaded_local = |id| {
+        if let E::Load { pointer } = expr[id]
+            && let E::LocalVariable(local) = expr[pointer]
+            && f.local_variables[local].ty == f.arguments[0].ty
+        {
+            Some(local)
+        } else {
+            None
+        }
+    };
+    // A direct copy must dominate every read. Track only unconditional
+    // initialisers before control flow or a load of the whole result.
+    let mut copies = HashSet::new();
+    for stmt in f.body.iter() {
+        match *stmt {
+            S::Store { pointer, value } if argument(value) => {
+                if let E::LocalVariable(local) = expr[pointer] {
+                    copies.insert(local);
+                }
+            }
+            S::Emit(ref range) if range.clone().any(|id| loaded_local(id).is_some()) => break,
+            S::Block(_) | S::If { .. } | S::Switch { .. } | S::Loop { .. } | S::Return { .. } => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Strip vector component and array accesses down to the field of
+    // the returned struct. Passing a pointer can write through a helper.
+    let touches = |mut id| {
+        let mut field = None;
+        loop {
+            match expr[id] {
+                E::AccessIndex { base, index } => {
+                    id = base;
+                    field = Some(index as usize);
+                }
+                E::Access { base, .. } => id = base,
+                E::LocalVariable(local) if copies.contains(&local) => {
+                    return field.is_none_or(|i| relevant(members[i].name.as_deref().unwrap()));
+                }
+                _ => return false,
+            }
+        }
+    };
+    any_statement(&f.body, &|stmt| match *stmt {
+        S::Return { value: Some(id) } => {
+            !argument(id) && !loaded_local(id).is_some_and(|local| copies.contains(&local))
+        }
+        S::Store { pointer, value } => !argument(value) && touches(pointer),
+        S::Call { ref arguments, .. } => arguments.iter().copied().any(touches),
         _ => false,
     })
 }
@@ -476,64 +592,6 @@ fn params_layout(
             })
             .collect(),
     })
-}
-
-/// The function that calls one of `targets` where `root` reaches one,
-/// itself or through a function it calls. `material_vertex` may reach no
-/// scene depth function: scene depth is the surface function's, and the
-/// binding it reads is the blended draws' fragment stage's alone, so a
-/// vertex stage that reads it would fail when its pipeline is created.
-fn reaches(module: &naga::Module, root: &str, targets: &[&str]) -> Option<String> {
-    let named = |handle: naga::Handle<naga::Function>| {
-        module.functions[handle].name.clone().unwrap_or_default()
-    };
-    let mut pending: Vec<_> = module
-        .functions
-        .iter()
-        .filter(|&(handle, _)| named(handle) == root)
-        .map(|(handle, _)| handle)
-        .collect();
-    let mut seen = HashSet::new();
-    while let Some(handle) = pending.pop() {
-        if !seen.insert(handle) {
-            continue;
-        }
-        let mut callees = Vec::new();
-        calls(&module.functions[handle].body, &mut callees);
-        for callee in callees {
-            if targets.contains(&named(callee).as_str()) {
-                return Some(named(handle));
-            }
-            pending.push(callee);
-        }
-    }
-    None
-}
-
-/// The functions `block` calls, at any depth, into `callees`.
-fn calls(block: &naga::Block, callees: &mut Vec<naga::Handle<naga::Function>>) {
-    for statement in block.iter() {
-        match statement {
-            naga::Statement::Call { function, .. } => callees.push(*function),
-            naga::Statement::Block(inner) => calls(inner, callees),
-            naga::Statement::If { accept, reject, .. } => {
-                calls(accept, callees);
-                calls(reject, callees);
-            }
-            naga::Statement::Switch { cases, .. } => {
-                for case in cases {
-                    calls(&case.body, callees);
-                }
-            }
-            naga::Statement::Loop {
-                body, continuing, ..
-            } => {
-                calls(body, callees);
-                calls(continuing, callees);
-            }
-            _ => {}
-        }
-    }
 }
 
 /// The names SGL3D's programs on a device of either binding tier declare

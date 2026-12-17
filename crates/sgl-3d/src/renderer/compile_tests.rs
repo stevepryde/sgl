@@ -1110,7 +1110,7 @@ impl Level {
         mapped.materials[0].base_texture = Some(crate::asset::MaterialTexture::new(0));
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
-        let shader = test_support::add_test_shader(scene);
+        let (shader, _) = test_support::field_shader(device, scene);
         test_support::set_shader(scene, queue, shaded.materials[0], (shader, 0.5));
         let mut deforming = test_support::cube();
         for mesh in &mut deforming.meshes {
@@ -2467,4 +2467,94 @@ fn every_stage_compiles_in_jobs_for_offline_capture() {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     assert_eq!(held(), ordinary);
+}
+
+#[test]
+fn planning_releases_unsubmitted_vertex_inputs() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let (shader, [a, b]) = test_support::field_shader(&level.device, &mut level.scene);
+    test_support::set_shader(&mut level.scene, &level.queue, level.opaque, (shader, 0.5));
+    level.render(&Level::input(0.));
+    level.scene.set_shader_resources(shader, &[b]).unwrap();
+    drop(level.compile(&Level::input(0.1)));
+    // A is still the last submitted vertex input, even while B is current.
+    assert!(matches!(
+        level.scene.remove_shader_resource(a),
+        Err(crate::SceneError::ShaderResourceInUse)
+    ));
+    level.scene.set_shader_resources(shader, &[a]).unwrap();
+    level.scene.remove_shader_resource(b).unwrap();
+}
+
+#[test]
+fn an_earlier_output_cannot_overwrite_a_later_views_effect_input() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let output = crate::view::targets::target(&level.device, "first output", SIZE, FORMAT);
+    let texture = level
+        .scene
+        .add_shader_resource(crate::ShaderResource::Texture2d(output.texture().clone()))
+        .unwrap();
+    let effect = level
+        .scene
+        .add_hdr_effect(
+            crate::ShaderSource {
+                label: "read earlier output".into(),
+                wgsl: "struct EffectParams { unused:vec4f }
+               fn hdr_effect(c:vec3f,ctx:EffectContext,p:EffectParams)->vec3f {
+                   return shader_input_0(vec2u()).rgb;
+               }"
+                .into(),
+            }
+            .with_resources([texture]),
+        )
+        .unwrap();
+    let first = Level::input(0.);
+    let mut second = first;
+    second.hdr_effect = Some(level.scene.hdr_effect(effect, &[0; 16]).unwrap());
+    let other = level.output.create_view(&Default::default());
+    let mut view = View::new(
+        &level.renderer,
+        &level.device,
+        &level.queue,
+        FORMAT,
+        SIZE,
+        1.,
+        &level.settings,
+    )
+    .unwrap();
+    let mut encoder = level.device.create_command_encoder(&Default::default());
+    let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        level.renderer.render(
+            &level.device,
+            &level.queue,
+            &mut encoder,
+            &mut level.scene,
+            &mut [
+                ViewFrame {
+                    view: &mut level.view,
+                    input: &first,
+                    settings: &level.settings,
+                    output: ViewOutput::Texture(&output),
+                    timing: None,
+                },
+                ViewFrame {
+                    view: &mut view,
+                    input: &second,
+                    settings: &level.settings,
+                    output: ViewOutput::Texture(&other),
+                    timing: None,
+                },
+            ],
+        );
+    }))
+    .expect_err("the first view would overwrite the second view's input");
+    let message = refusal
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| refusal.downcast_ref::<String>().map(String::as_str));
+    assert!(message.is_some_and(|s| s.contains("ViewOutput::Texture aliases a live shader input")));
 }
