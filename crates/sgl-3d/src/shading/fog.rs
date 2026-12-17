@@ -2,6 +2,10 @@
 //! the fog stage reads, and the spacing of the froxel volume's slices.
 use crate::content::transient::FogVolume;
 
+/// Lit compute uses eight textures, injection three more, leaving five
+/// local RGBA fields on the portable tier.
+pub(crate) const MAX_FIELDS: usize = 5;
+
 /// Where among a volume's slices (0 to 1 across them) a point `view_depth`
 /// metres deep lies, the volume reaching `length` metres: fog.wgsl's
 /// `fog_slice_unit`, the inverse of its `fog_slice_depth`, which spaces the

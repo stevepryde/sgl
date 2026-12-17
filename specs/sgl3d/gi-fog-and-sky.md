@@ -78,6 +78,27 @@ probe captures and ray hits have none. A sampler indexes the integrated
 volume at its point's frame UV and planar view depth, never its distance
 along the view ray: the slices already hold transmittance and in-scatter
 along that ray.
+
+Bounded fields add local extinction, scattering and emission only along
+the visible part of the ray inside their bounds. Absent fields preserve
+today's fog. Changed or retired fields leave no stale emissive trail.
+With atmosphere and `Settings::fog_fields` (allowed by default), a
+`FogField` can be the only medium. At the existing fog quality, injection
+adds the current fields after ordinary reprojection and before filtering
+and the single front-to-back integral (D-232). Only intersecting steps
+within the opaque column bounds sample mip zero. Clip against the
+oriented box, reflected medium plane and nearest opaque endpoint among
+the pixels that can read the step through interpolation and filtering.
+At a silhouette this conservatively shortens the medium for adjacent
+rays. Weight by the covered fraction of the visible step so interpolation
+to the endpoint does not attenuate the contribution twice. Use the
+centre ray and interval midpoint except during offline capture (V-9).
+Sum extinction, albedo times extinction
+under the same lighting, and independent linear emission per metre.
+At zero extinction the integrated source is exactly source times length.
+Neither GI nor another temporal consumer is enabled. Without fields or
+when suspended, no field bindings, uploads, jobs or dispatches are needed.
+
 Under a procedural sky the same volume holds the air's aerial perspective
 (`Sky::aerial_perspective`), so distance haze has one owner and no draw
 samples a second texture. The sky stage computes an aerial volume over the

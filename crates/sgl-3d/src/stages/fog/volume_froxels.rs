@@ -107,7 +107,7 @@ fn gather(
 /// its corners' froxels while it lies in front of the camera, where its
 /// projection lies within theirs, and otherwise the whole frame up to its
 /// farthest corner's slice.
-fn bounds(
+pub(super) fn bounds(
     corners: &[Vec3; 8],
     view_from_world: Mat4,
     froxel_volume: &FroxelVolumeUniform,

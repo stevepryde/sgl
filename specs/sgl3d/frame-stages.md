@@ -387,6 +387,8 @@ targets or commands. Time active compute under `water field`.
    [D-179](../decisions.md)). Godot fills its whole volume before its opaque
    pass; bounding the columns by the scene's depth is Unreal's documented
    practice for its volumetric fog (`r.VolumetricFog.ConservativeDepth`).
+   Textured volumes inject into the spare froxels after ordinary history
+   and before the optional filter and integration (V-11).
 7. **Masked sprites, receivers and volume layers**: while the camera draws a
    masked sprite batch, the transparent stage first draws those batches'
    depth over the opaque depth, tested nearer or equal and written, and

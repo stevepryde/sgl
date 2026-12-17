@@ -236,7 +236,8 @@ goes beside it (AO-11).
 
 The fog keeps its last froxel volume, unfiltered, in one of two alternating volumes, and blends
 each froxel with where it was last frame by a fixed 0.9, after Godot. It has no neighbourhood clamp
-or change test, so moving lights and fog volumes trail rather than reject. A continuously running
+or change test, so moving lights and ordinary boxes trail. Textured fields bypass this blend
+(V-11). A continuously running
 game drops it only by resets, resizes and frames without fog, and in a planar reflector's reflected
 view at the froxels wholly behind the reflector's plane (V-6, F-17), and froxel by froxel where the
 last frame's opaque depth left the medium unlit (V-10); a changing `Fog::length` keeps it
@@ -264,8 +265,8 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Rule.** A frame reprojects only when the other volume holds the frame whose history count is one
   less, at any length (V-3); otherwise its whole volume takes no history and no jitter.
 - **Raised by.** Fog off for a frame: `Settings::atmosphere` or `FrameInput::atmosphere` off; no
-  medium with no fog volumes (a zero `Fog::density`, or a `Fog::start` at or beyond the volume's
-  reach, `length` of view depth along the frame's corner ray); a `Fog::length` that is not positive
+  ordinary boxes, active fields or visible frame medium (zero `Fog::density` or `Fog::start` at
+  or beyond the corner ray's reach at `length` of view depth); a `Fog::length` that is not positive
   and finite; or a camera without `perspective`'s projection (`renderer/effective.rs`, `fog`).
 - **Stays triggered while.** Nothing: one frame.
 - **Source.** SGL3D's own. Code: `src/stages/fog/volumes.rs` (`Holds::frame`).
@@ -309,15 +310,15 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
   (`src/stages/fog/tests.rs`), for the integrated volume alone.
 - **Status.** Rule.
 
-#### V-5 A retried frame does not reproject the filtered volume
+#### V-5 A retried frame does not reproject scratch
 
-- **Rule.** When the slice filter runs it overwrites the other volume, which is then recorded as
+- **Rule.** Field injection and the slice filter overwrite the other volume, which is then recorded as
   holding this frame, so a frame retried after submission without `finish_frame` does not take it as
   its predecessor. This is the History contract's second exception, named in the History contract
   ("What a frame commits").
 - **Raised by.** A submitted frame retried without `finish_frame`.
 - **Stays triggered while.** Nothing: one frame.
-- **Source.** SGL3D's own. Code: `src/stages/fog.rs` (`VolumetricFog::encode`), `src/stages/fog/volumes.rs` (`Holds::filtered`).
+- **Source.** SGL3D's own. Code: `src/stages/fog.rs` (`VolumetricFog::encode`), `src/stages/fog/volumes.rs` (`Holds::overwritten`).
 - **Guard.** `a_submitted_filtered_frame_is_not_reprojected_as_previous_on_retry` (`src/stages/fog/tests.rs`).
 - **Status.** Rule.
 
@@ -340,11 +341,12 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Rule.** Where a froxel reprojects, it keeps 0.9 of its history (`TEMPORAL_REPROJECT_AMOUNT`) with
   no neighbourhood clamp, depth test or lighting-change test.
 - **Raised by.** Every reprojecting frame.
-- **Stays triggered while.** Always: moving lights, lights switched on or off and moving fog volumes
+- **Stays triggered while.** Always: moving lights, lights switched on or off and moving ordinary boxes
   leave trails that fade over 10 to 20 frames.
 - **Source.** Godot (`volumetric_fog_temporal_reproject_amount` default 0.9), faithful. Code:
   `src/stages/fog.rs` (`VolumetricFog::encode`), `src/stages/fog.wgsl` (`inject`).
-- **Guard.** None.
+- **Guard.** `field_intersections_are_current_and_leave_ordinary_history_intact` checks the blend
+  after a field edit and an extinction change.
 - **Status.** Rule.
 
 #### V-8 Non-finite froxels
@@ -362,11 +364,14 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Rule.** A reprojecting froxel samples at Godot's 16-entry Halton offset indexed by the frames
   since history restarted (modulo 16). A capture sample indexes the same table
   by its sample seed and jitters every lit froxel without reading history.
-  Other non-reprojecting froxels sample the centre.
+  For textured fields its XY offset selects the ray and Z selects a
+  site within each clipped interval. Other non-reprojecting froxels
+  sample the centre.
 - **Raised by.** Every reprojecting frame and offline sample.
 - **Stays triggered while.** Always.
 - **Source.** Modified: Godot indexes by the global frame number. Code: `src/stages/fog.rs` (`VolumetricFog::encode`).
-- **Guard.** `capture_jitters_across_a_fog_boundary_without_history`.
+- **Guard.** `capture_jitters_across_a_fog_boundary_without_history`,
+  `capture_samples_a_depth_ramp_inside_a_clipped_field_step`.
 - **Status.** Rule.
 
 #### V-10 History only from froxels the last frame lit
@@ -388,6 +393,18 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Guard.** `a_froxel_a_wall_uncovers_takes_the_medium_at_once`,
   `a_wall_bounds_its_columns_and_leaves_the_frame_as_whole_columns_do`
   (`src/stages/fog/tests/bounds.rs`). None guards a moving camera's taps at the bound.
+- **Status.** Rule.
+
+#### V-11 Textured fog is current at every intersection
+
+- **Rule.** Only ordinary fog enters V-7. After reprojection, inject current
+  field samples into the other volume. Never reproject that result. As
+  with V-5, overwriting the previous volume precludes its use on retry.
+- **Raised by.** Active fields, including static ones. Edits, movement,
+  in-place writes, suspension and retirement leave no field history to
+  invalidate and reject no ordinary fog history in a finished sequence.
+- **Source.** SGL3D adaptation of Godot's injection (D-232).
+- **Guard.** `scenario_fog_fields` compares edited fields with a fresh view.
 - **Status.** Rule.
 
 ## Dynamic GI

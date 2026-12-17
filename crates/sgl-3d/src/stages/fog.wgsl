@@ -42,8 +42,8 @@
 //   fogged once (the architecture's Frame, "Planar reflections"). SGL3D's
 //   own; Godot has no planar reflections.
 // - A fog volume is a box with a FogMaterial's density, albedo and edge
-//   fade; emission (the frame medium's too), height falloff, density
-//   textures, negative density and other shapes are not ported. The box's
+//   fade. Textured boxes add independent emission in fog/fields.wgsl.
+//   Negative density and other shapes are not ported. The ordinary box's
 //   0.1 m cull fade applies under the edge fade too, where Godot drops it
 //   for a material that reads SDF, so a volume without edge fade still ends
 //   at its box, where Godot's pow(0, 0) is undefined.
@@ -247,6 +247,8 @@ const FOG_TAP_SLACK:f32=.001;
 @group(1) @binding(7) var source_map:texture_3d<f32>;
 @group(1) @binding(8) var dest_map:texture_storage_3d<rgba16float,write>;
 override filter_axis:u32=0u;
+// Specialised away for ordinary fog, whose source vanishes at zero density.
+override fog_emission:bool=false;
 // Integration: this frame's froxels and the volume it integrates them into,
 // and the sky stage's aerial volume (stages/sky/aerial_view_lut.wgsl) and its
 // sampler, which it composes the fog over while aerial perspective is in
@@ -276,6 +278,14 @@ const FOG_HALTON:array<vec3<f32>,FOG_TEMPORAL_FRAMES>=array(
  vec3(.9375,.25925926,.12),
  vec3(.03125,.59259259,.32),
 );
+
+// Only a capture changes the ray and sample site without reprojection.
+fn fog_sample_offset(reproject:bool)->vec3<f32> {
+ if reproject || froxels.frame>=FOG_TEMPORAL_FRAMES {
+  return FOG_HALTON[froxels.frame%FOG_TEMPORAL_FRAMES];
+ }
+ return vec3(.5);
+}
 
 // The fog energy at or below which Godot leaves a light out of the medium,
 // shadow lookup and all (volumetric_fog_process.glsl's light loops).
@@ -355,28 +365,28 @@ fn fog_scene_light(index:u32,position:vec3<f32>,view_ray:vec3<f32>,pixel:vec2<f3
  return light*henyey_greenstein(dot(view_ray,sample.direction),froxels.anisotropy)*fog_energy;
 }
 
-// The slices of a froxel volume of `slices` that a pixel reads whose opaque
-// depth is the device depth `depth` at the frame position `ndc`: every one
-// where it shows the sky (the far depth, reversed-Z 0), which takes the
-// fog's last slice, or lies at or beyond the fog's length, where the aerial
-// slices and the last hold the whole column; else through the slice holding
-// its view depth and FOG_GUARD_SLICES more.
-fn fog_pixel_slices(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
+// Ordinary bounds keep the farthest read slice plus guard slices.
+// After reprojection, the field variant reuses the two scratch maps for
+// the nearest reader depth, in metres. Positive f32 bits order as u32.
+override field_endpoints:bool=false;
+fn fog_pixel_bound(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
+ let whole=select(slices,bitcast<u32>(froxels.length),field_endpoints);
  if !(depth>0.) {
-  return slices;
+  return whole;
  }
  let point=vec4(ndc,depth,1.);
  let view_depth=-dot(froxels.view_z_from_ndc,point)/dot(froxels.view_w_from_ndc,point);
- // A depth that is not a number, or not in front of the camera, reads the
- // whole column.
  if !(view_depth>0. && view_depth<froxels.length) {
-  return slices;
+  return whole;
+ }
+ if field_endpoints {
+  return bitcast<u32>(view_depth);
  }
  let unit=fog_slice_unit(view_depth,1./froxels.length);
  return min(slices,u32(unit*f32(slices))+1u+FOG_GUARD_SLICES);
 }
 // Each froxel column's own reach: the most slices any pixel of the opaque
-// depth under it reads (fog_pixel_slices). A column covers the pixels whose
+// depth under it reads (fog_pixel_bound). A column covers the pixels whose
 // centres lie in it; the footprint takes every pixel it touches.
 @compute @workgroup_size(8,8,1) fn bound_columns(@builtin(global_invocation_id) id:vec3<u32>) {
  let columns=froxels.size.xy;
@@ -388,24 +398,25 @@ fn fog_pixel_slices(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
  let first=id.xy*pixels/columns;
  let end=min(((id.xy+vec2(1u))*pixels+columns-vec2(1u))/columns,pixels);
  let extent=end-min(first,end);
- var reach=0u;
- // A footprint wider than the loops reach is read whole.
+ var reach=select(0u,bitcast<u32>(froxels.length),field_endpoints);
+ // An oversized footprint keeps ordinary fog and omits fields safely.
  if any(extent>vec2(FOG_COLUMN_PIXELS)) {
-  reach=slices;
+  reach=select(slices,0u,field_endpoints);
  }
  // At most FOG_COLUMN_PIXELS a side (AR-12), ending once a pixel reads the
  // whole column.
  for(var y=0u;y<FOG_COLUMN_PIXELS;y++) {
-  if y>=extent.y || reach>=slices {
+  if y>=extent.y || select(reach>=slices,reach==0u,field_endpoints) {
    break;
   }
   for(var x=0u;x<FOG_COLUMN_PIXELS;x++) {
-   if x>=extent.x || reach>=slices {
+   if x>=extent.x || select(reach>=slices,reach==0u,field_endpoints) {
     break;
    }
    let pixel=first+vec2(x,y);
    let uv=(vec2<f32>(pixel)+vec2(.5))/vec2<f32>(pixels);
-   reach=max(reach,fog_pixel_slices(fog_froxel_ndc(uv),textureLoad(opaque_depth,pixel,0),slices));
+   let bound=fog_pixel_bound(fog_froxel_ndc(uv),textureLoad(opaque_depth,pixel,0),slices);
+   reach=select(max(reach,bound),min(reach,bound),field_endpoints);
   }
  }
  textureStore(column_reach,id.xy,vec4(reach,0u,0u,0u));
@@ -422,7 +433,10 @@ fn fog_pixel_slices(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
   return;
  }
  let last=vec2<i32>(froxels.size.xy)-vec2(1);
- let reach=min(i32(froxels.bound_reach),FOG_BOUND_REACH);
+ // Fields reach every reconstruction and Gaussian tap, without the
+ // extra history tap. No contributor may see through a nearer reader.
+ let reach=min(i32(froxels.bound_reach),FOG_BOUND_REACH)-select(0,1,field_endpoints);
+ var endpoint=bitcast<u32>(froxels.length);
  var read=0u;
  var lit=0u;
  // (2 × FOG_BOUND_REACH + 1)² columns at most (AR-12).
@@ -434,13 +448,14 @@ fn fog_pixel_slices(ndc:vec2<f32>,depth:f32,slices:u32)->u32 {
     continue;
    }
    let slices=textureLoad(column_reach_map,at,0).r;
+   endpoint=min(endpoint,slices);
    lit=max(lit,slices);
    if away<=1 {
     read=max(read,slices);
    }
   }
  }
- textureStore(column_bounds,id.xy,vec4(read|(lit<<16u),0u,0u,0u));
+ textureStore(column_bounds,id.xy,vec4(select(read|(lit<<16u),endpoint,field_endpoints),0u,0u,0u));
 }
 // The slices of column `column` the frame's readers reach, and those the
 // stage lights and filters (spread_bounds).
@@ -464,6 +479,41 @@ fn fog_history_holds(unit:vec3<f32>)->bool {
   min(textureLoad(previous_bounds,vec2(low.x,high.y),0).r,textureLoad(previous_bounds,high.xy,0).r),
  )>>16u;
  return u32(high.z)<lit;
+}
+
+// Shared by ordinary injection and the current local fields.
+fn froxel_light(position:vec3<f32>,view_ray:vec3<f32>,pixel:vec2<f32>,unit:vec3<f32>,n0:vec2<f32>,n1:vec2<f32>,z0:f32,z1:f32,ambient:vec3<f32>)->vec3<f32> {
+ var light=vec3(0.);
+ for(var index=0u;index<FRAME_DIRECTIONAL_LIGHTS;index++) {
+  let directional=frame.directional_lights[index];
+  if directional.illuminance<=0. || directional.fog_energy<=FOG_ENERGY_CUTOFF {
+   continue;
+  }
+  let toward=normalize(directional.direction_to_light);
+  let shadow=directional_light_shadow(index,position,vec3(0.),pixel,SHADOW_RECEIVER_MEDIUM,false);
+  light+=directional.color*directional.illuminance*shadow*henyey_greenstein(dot(view_ray,toward),froxels.anisotropy)*directional.fog_energy;
+ }
+ light+=ambient;
+ // The squared diagonal of the froxel's bounding box in view space: its
+ // depth between its slice's ends, and across the frame, on each axis, the
+ // extent of its corners at both ends, which the frustum shears apart off
+ // its axis, so the bias is as large wherever the froxel lies on screen.
+ let high=max(max(n0*z0,n0*z1),max(n1*z0,n1*z1));
+ let low=min(min(n0*z0,n0*z1),min(n1*z0,n1*z1));
+ let lateral=(high-low)/froxels.projection.xy;
+ let froxel_square=dot(lateral,lateral)+(z1-z0)*(z1-z0);
+ // Its extent across the frame at the point's depth, along the view's
+ // right and up, in the world: a spot cookie's footprint, so the level it
+ // samples matches the froxel.
+ let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length)/froxels.projection.xy;
+ let froxel_dx=(froxels.world_from_view*vec4(extent.x,0.,0.,0.)).xyz;
+ let froxel_dy=(froxels.world_from_view*vec4(0.,extent.y,0.,0.)).xyz;
+ let range=cluster_range(position,pixel);
+ let end=range.first+range.lights;
+ for(var at=range.first;at<end;at++) {
+  light+=fog_scene_light(cluster_item(at),position,view_ray,pixel,froxel_square,froxel_dx,froxel_dy);
+ }
+ return light;
 }
 
 // The ambient light the medium scatters, the same at every froxel: one
@@ -519,9 +569,7 @@ var<workgroup> fog_ambient_light:vec3<f32>;
  }
  // Interactive disocclusions stay centred. Offline samples integrate
  // the current medium at different sites without a history contribution.
- if reproject_amount>0. || froxels.frame>=FOG_TEMPORAL_FRAMES {
-  unit=(vec3<f32>(id)+FOG_HALTON[froxels.frame%FOG_TEMPORAL_FRAMES])/size;
- }
+ unit=(vec3<f32>(id)+fog_sample_offset(reproject_amount>0.))/size;
  let position=froxel_world(unit);
  let view_ray=normalize(position-view.eye);
  let pixel=unit.xy*froxels.render_size;
@@ -548,35 +596,7 @@ var<workgroup> fog_ambient_light:vec3<f32>;
  }
  var light=vec3(0.);
  if density>.00005 {
-  for(var index=0u;index<FRAME_DIRECTIONAL_LIGHTS;index++) {
-   let directional=frame.directional_lights[index];
-   if directional.illuminance<=0. || directional.fog_energy<=FOG_ENERGY_CUTOFF {
-    continue;
-   }
-   let toward=normalize(directional.direction_to_light);
-   let shadow=directional_light_shadow(index,position,vec3(0.),pixel,SHADOW_RECEIVER_MEDIUM,false);
-   light+=directional.color*directional.illuminance*shadow*henyey_greenstein(dot(view_ray,toward),froxels.anisotropy)*directional.fog_energy;
-  }
-  light+=fog_ambient_light;
-  // The squared diagonal of the froxel's bounding box in view space: its
-  // depth between its slice's ends, and across the frame, on each axis, the
-  // extent of its corners at both ends, which the frustum shears apart off
-  // its axis, so the bias is as large wherever the froxel lies on screen.
-  let high=max(max(n0*z0,n0*z1),max(n1*z0,n1*z1));
-  let low=min(min(n0*z0,n0*z1),min(n1*z0,n1*z1));
-  let lateral=(high-low)/froxels.projection.xy;
-  let froxel_square=dot(lateral,lateral)+(z1-z0)*(z1-z0);
-  // Its extent across the frame at the point's depth, along the view's
-  // right and up, in the world: a spot cookie's footprint, so the level it
-  // samples matches the froxel.
-  let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length)/froxels.projection.xy;
-  let froxel_dx=(froxels.world_from_view*vec4(extent.x,0.,0.,0.)).xyz;
-  let froxel_dy=(froxels.world_from_view*vec4(0.,extent.y,0.,0.)).xyz;
-  let range=cluster_range(position,pixel);
-  let end=range.first+range.lights;
-  for(var at=range.first;at<end;at++) {
-   light+=fog_scene_light(cluster_item(at),position,view_ray,pixel,froxel_square,froxel_dx,froxel_dy);
-  }
+  light=froxel_light(position,view_ray,pixel,unit,n0,n1,z0,z1,fog_ambient_light);
  }
  var froxel=vec4(light*albedo,density);
  if !all_finite(froxel) {
@@ -745,7 +765,19 @@ fn store_integrated(position:vec3<u32>,value:vec4<f32>) {
   // Beer-Lambert over the step, and the light scattered within it,
   // integrated against its own extinction (Hillaire 2015).
   let transmittance=exp(-(depth-previous_depth)*ray_scale*froxel.a);
-  accumulated=vec4(accumulated.rgb+(froxel.rgb-froxel.rgb*transmittance)/max(froxel.a,.00001)*accumulated.a,accumulated.a*transmittance);
+  var source=(froxel.rgb-froxel.rgb*transmittance)/max(froxel.a,.00001);
+  if fog_emission {
+   // Stable (1-exp(-tau))/sigma down to sigma=0. At tau < .001
+   // omitting the quadratic term costs less than 2e-7 relative.
+   let step_length=(depth-previous_depth)*ray_scale;
+   let tau=step_length*froxel.a;
+   var weight=(1.-transmittance)/max(froxel.a,1e-30);
+   if tau<.001 {
+    weight=step_length*(1.-.5*tau);
+   }
+   source=froxel.rgb*weight;
+  }
+  accumulated=vec4(accumulated.rgb+source*accumulated.a,accumulated.a*transmittance);
   previous_depth=depth;
   stored=accumulated;
   if aerial {

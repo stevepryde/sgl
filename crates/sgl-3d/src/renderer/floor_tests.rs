@@ -226,6 +226,8 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
     let size = [32, 32];
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
     let mut scene = Scene::new(&device, &queue);
+    let field = test_support::fog_field(&device, &mut scene);
+    scene.update_fog_fields(&[field]).unwrap();
     // A game's shader, whose programs the tier's validation composed, on
     // the masked wall's casters and G-buffer and the bump glass's blended
     // draws, which take the scene depth on Extended.

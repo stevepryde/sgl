@@ -55,8 +55,8 @@ contract a game follows:
   every view drawn in it, and call `Renderer::finish_frame` once for every
   frame it renders and submits (F-3, F-12, F-13). A frame rendered and not
   finished, then rendered again as the same frame, restarts FSR (U-2) and
-  leaves filtered fog unreprojected for one frame (V-5); every other history
-  continues. A cut in a frame that is not finished holds until a frame is
+  leaves filtered or textured fog unreprojected for one frame (V-5).
+  Every other history continues. A cut in an unfinished frame holds until a frame is
   finished (F-1); a stage switched off in it restarts where it released its
   targets (F-4, F-5). Render
   every view that keeps

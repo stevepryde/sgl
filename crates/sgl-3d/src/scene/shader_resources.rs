@@ -1,7 +1,11 @@
 //! Game-owned allocations, shared by handle like Bevy 9d12036's
 //! examples/shader/storage_buffer.rs (MIT). SGL binds them read-only.
 //! The scene snapshots identities, never copies the underlying fields.
+mod fog;
 mod inputs;
+pub(crate) use fog::FogGroups;
+
+const MAX_GROUPS: usize = 16;
 pub(crate) use inputs::Inputs;
 pub(super) use inputs::Program;
 use inputs::{Cached, Slot};
@@ -50,6 +54,7 @@ impl Field {
 #[derive(Default)]
 pub(super) struct Fields {
     slots: Slots<Id, Field>,
+    fog: fog::Consumers,
 }
 
 impl Fields {
@@ -76,6 +81,12 @@ impl Scene {
     ) -> bool {
         if self.fields.slots.is_empty() {
             return false;
+        }
+        if self.transient.fog_fields.iter().any(|f| {
+            self.fog_texture(f.texture)
+                .is_ok_and(|v| v.texture() == output)
+        }) {
+            return true;
         }
         let materials = self
             .shaders
@@ -121,6 +132,18 @@ impl Scene {
             Texture2dArray(t) => (t, Dim::D2Array),
             Texture3d(t) => (t, Dim::D3),
         };
+        if dim == Dim::D3 {
+            let size = texture.size();
+            let largest = device.limits().max_texture_dimension_3d;
+            if [size.width, size.height, size.depth_or_array_layers]
+                .iter()
+                .any(|&side| side == 0 || side > largest)
+            {
+                return Err(SceneError::InvalidShaderResource(
+                    "3D texture size outside device limits",
+                ));
+            }
+        }
         if texture.dimension() != dim.compatible_texture_dimension()
             || (dim == Dim::D2 && texture.depth_or_array_layers() != 1)
             || texture.sample_count() != 1
@@ -151,6 +174,47 @@ impl Scene {
         Ok(fields.insert(Field::Texture(dim, view)))
     }
 
+    /// Replace up to five textured boxes on either tier. Empty retires all.
+    /// The list is independent of ordinary fog volumes. Invalid content
+    /// leaves the old list and its resource references in force.
+    pub fn update_fog_fields(&mut self, fields: &[crate::FogField]) -> Result<(), SceneError> {
+        if fields.len() > crate::shading::fog::MAX_FIELDS {
+            return Err(SceneError::DeviceLimit);
+        }
+        for field in fields {
+            if !super::transient::valid_volume(&field.volume)
+                || !field.emission.iter().all(|v| v.is_finite() && *v >= 0.)
+            {
+                return Err(SceneError::InvalidFogVolume);
+            }
+            self.fog_texture(field.texture)?;
+        }
+        if fields.is_empty() {
+            self.fields.fog.clear();
+        }
+        self.transient.fog_fields.clear();
+        self.transient.fog_fields.extend_from_slice(fields);
+        Ok(())
+    }
+
+    pub(crate) fn fog_texture(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
+        use wgpu::TextureFormat::*;
+        if let Field::Texture(Dim::D3, view) = self.fields.get(id)? {
+            // Registration checks usage, dimensionality and sampling.
+            // These linear four-channel formats filter on both tiers
+            // without optional device features.
+            if matches!(
+                view.texture().format(),
+                Rgba8Unorm | Rgba8Snorm | Rgba16Float
+            ) {
+                return Ok(view);
+            }
+        }
+        Err(SceneError::InvalidShaderResource(
+            "fog fields require a 3D Rgba8Unorm, Rgba8Snorm or Rgba16Float texture",
+        ))
+    }
+
     /// Unregister an allocation after its last consumer and vertex history
     /// have let it go. Evicts any dormant alternating group that held it.
     pub fn remove_shader_resource(&mut self, id: Id) -> Result<(), SceneError> {
@@ -171,6 +235,11 @@ impl Scene {
             .particles
             .as_ref()
             .is_some_and(|pool| pool.field.is_some_and(|field| ids.contains(&field)))
+            || self
+                .transient
+                .fog_fields
+                .iter()
+                .any(|f| ids.contains(&f.texture))
             || shaders
                 .chain(effects)
                 .any(|i| ids.iter().any(|&resource| i.uses(resource)))
@@ -193,6 +262,7 @@ impl Scene {
             }
         }
         for &resource in ids {
+            self.fields.fog.evict(resource);
             self.fields.slots.remove(resource);
         }
         if let Some(index) = water {

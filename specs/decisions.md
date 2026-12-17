@@ -1281,3 +1281,19 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   adding Half water beside the mirror took the median GPU frame from
   4.1 to 4.7 ms. The mirror alone kept its 65 timed passes and identical
   output. See [Reflections](sgl3d/surfaces-and-reflections.md).
+
+- **D-232 — Local fog fields (#1113).** Godot 4.7.2's local texture
+  coordinates and additive source enter SGL3D's existing fog integral.
+  Pack radiance per metre and density together to fit five boxes on Basic.
+  Keep emission independent of density for luminous clear media. Integrate
+  the covered fraction of each step to preserve thin slabs without amplifying
+  mixed-depth columns, and extend the final slice to `Fog::length`. Spend one
+  injection dispatch reusing the previous volume after reprojection so
+  arbitrary GPU writes never trail or flush ordinary history. Reuse the
+  reach and consumed bounds maps for two reductions to the nearest opaque
+  reader. This conservatively clips silhouettes without allocating another
+  grid or exceeding Basic's binding budget. In the offscreen scene at
+  1080p with High fog on M5 Metal, adding the rotating plume to ordinary
+  fog changed median GPU injection from 1.287 to 1.960 ms over 35 timed
+  frames, filtering from 0.181 to 0.180 ms and integration from 0.094
+  to 0.095 ms.

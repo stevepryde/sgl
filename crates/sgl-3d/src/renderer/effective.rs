@@ -329,6 +329,7 @@ pub(super) struct SceneContent {
     pub capture: bool,
     pub ray_data: RayData,
     pub fog_volumes: bool,
+    pub fog_fields: bool,
     /// A blended receiver of screen-space reflections.
     pub receivers: bool,
     /// A dynamic GI volume.
@@ -352,6 +353,7 @@ impl SceneContent {
             capture: false,
             ray_data: scene.ray_data(),
             fog_volumes: !scene.transient.fog_volume_corners.is_empty(),
+            fog_fields: !scene.transient.fog_fields.is_empty(),
             receivers: scene.materials.counts.holds_receivers(),
             dynamic_gi_volume: scene.dynamic_gi[0].is_some(),
             glow: scene.transient.glow_count > 0,
@@ -481,6 +483,7 @@ pub(super) fn resolve(
     // narrows it to whether the stage runs (`shadow_stages`).
     let contact_shadows =
         Some(settings.contact_shadows).filter(|&level| level != ContactShadows::Off && perspective);
+    let fog_fields = settings.fog_fields && content.fog_fields;
     let dynamic_gi = dynamic_gi(settings, content.ray_data);
     let world_space = world_space(settings, content.ray_data, screen_space.is_some());
     let source_id = world_space != WorldSpaceReflections::Off
@@ -518,7 +521,13 @@ pub(super) fn resolve(
         fused: fused_supported && !disable.fused_opaque,
         occlusion_culling,
         local_lights: !disable.local_lights,
-        fog: fog(settings, input, content.fog_volumes, perspective),
+        fog: fog(
+            settings,
+            input,
+            content.fog_volumes || fog_fields,
+            perspective,
+        ),
+        fog_fields,
         fog_filter: settings.fog_filter,
         aerial_perspective: aerial_perspective(input, perspective),
         dynamic_gi: dynamic_gi.rays().filter(|_| content.dynamic_gi_volume),

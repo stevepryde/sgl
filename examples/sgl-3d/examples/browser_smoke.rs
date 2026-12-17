@@ -89,6 +89,8 @@ use sgl_3d::{
     },
     timing::GpuTiming,
 };
+#[path = "support/fog_plume.rs"]
+mod fog_plume;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
@@ -691,6 +693,10 @@ fn add_content(
             }],
         )
         .map_err(|e| format!("update_fog_volumes: {e}"))?;
+    let plume = fog_plume::plume(device, queue, scene).map_err(|e| e.to_string())?;
+    scene
+        .update_fog_fields(&[plume])
+        .map_err(|e| e.to_string())?;
     scene
         .set_baked_specular_probes(device, queue, &[probe(bc)])
         .map_err(|e| format!("set_baked_specular_probes: {e}"))?;

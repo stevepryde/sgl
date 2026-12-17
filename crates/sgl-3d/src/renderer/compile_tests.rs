@@ -415,6 +415,142 @@ impl Level {
     }
 }
 
+// Registry handles can disappear while a bind group still owns the GPU
+// allocation. Count backend textures after submission completes, without
+// running the former consumer again.
+#[test]
+fn retiring_a_fog_texture_releases_it_even_in_an_idle_view() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let mut input = Level::input(0.);
+    input.atmosphere = true;
+    let a = test_support::fog_field(&level.device, &mut level.scene);
+    let b = test_support::fog_field(&level.device, &mut level.scene);
+    level.scene.update_fog_fields(&[a]).unwrap();
+    level.render(&input);
+    let textures = || {
+        level
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        level.device.get_internal_counters().hal.textures.read()
+    };
+    let active = textures();
+    level.scene.update_fog_fields(&[b]).unwrap();
+    level.scene.remove_shader_resource(a.texture).unwrap();
+    assert_eq!(textures(), active - 1);
+}
+
+// Both the dense grid and the inactive stand-in own the same number of
+// textures. Check their actual dimensions as well as live resources.
+#[test]
+fn resizing_then_suspending_field_only_fog_releases_the_grid() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let mut input = Level::input(0.);
+    input.atmosphere = true;
+    input.fog.density = 0.;
+    let field = test_support::fog_field(&level.device, &mut level.scene);
+    level.settings.antialiasing = crate::settings::Antialiasing::Off;
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    let baseline = level.held();
+    let sizes = |level: &Level| level.view.fog.test_volumes().map(|v| v.texture().size());
+    let idle = sizes(&level);
+    level.scene.update_fog_fields(&[field]).unwrap();
+    level.render(&input);
+    assert!(sizes(&level).iter().all(|s| s.depth_or_array_layers > 1));
+    level
+        .view
+        .resize(&level.device, [80, 60], 1., &level.settings);
+    level.settings.fog_fields = false;
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    assert_eq!(sizes(&level), idle);
+    let disabled = level.held();
+    assert_eq!(disabled.textures, baseline.textures);
+    assert_eq!(disabled.buffers, baseline.buffers);
+    assert_eq!(disabled.bind_groups, baseline.bind_groups);
+}
+
+// Refreshing a live specular probe caches the integrated fog texture in the
+// probe face groups; disabling field-only fog without resizing must evict
+// those groups so the dense grid is actually released.
+#[test]
+fn disabling_field_only_fog_after_probe_refresh_releases_the_grid_without_resize() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let mut input = Level::input(0.);
+    input.atmosphere = true;
+    input.fog.density = 0.;
+    let field = test_support::fog_field(&level.device, &mut level.scene);
+    level.add_probe(Vec3::new(0., 1., 0.), 0);
+    level.settings.antialiasing = crate::settings::Antialiasing::Off;
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    level.refresh(level.probes[0], &input);
+    let baseline = level.held();
+    let sizes = |level: &Level| level.view.fog.test_volumes().map(|v| v.texture().size());
+    let idle = sizes(&level);
+    level.scene.update_fog_fields(&[field]).unwrap();
+    level.render(&input);
+    level.refresh(level.probes[0], &input);
+    assert!(sizes(&level).iter().all(|s| s.depth_or_array_layers > 1));
+    level.settings.fog_fields = false;
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    assert_eq!(sizes(&level), idle);
+    let disabled = level.held();
+    assert_eq!(disabled.textures, baseline.textures);
+    assert_eq!(disabled.buffers, baseline.buffers);
+    assert!(disabled.bind_groups <= baseline.bind_groups);
+}
+
+// A suspended field must cost no pipeline or live binding. The device
+// report also catches retaining its inputs on disable, or allocating a
+// third scattering volume instead of reusing the consumed predecessor.
+#[test]
+fn fog_fields_compile_on_demand_and_release_their_inputs() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let field = test_support::fog_field(&level.device, &mut level.scene);
+    let mut input = Level::input(0.);
+    input.atmosphere = true;
+    input.fog.density = 0.01;
+    level.settings.antialiasing = crate::settings::Antialiasing::Off;
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    let ordinary = level.held();
+    level.scene.update_fog_fields(&[field]).unwrap();
+    level.settings.fog_fields = false;
+    level.render(&input);
+    assert_eq!(ordinary, level.held());
+    level.settings.fog_fields = true;
+    let jobs = level.compile_all(&input);
+    let ready = level.programs();
+    level.render(&input);
+    assert_eq!(level.programs(), ready);
+    let active = level.held();
+    assert!(jobs > 0 && active.compute_pipelines > ordinary.compute_pipelines);
+    assert_eq!(active.textures, ordinary.textures);
+    level.settings.fog_fields = false;
+    level.render(&input);
+    let disabled = level.held();
+    eprintln!("fog fields: {jobs} jobs. {ordinary:?} -> {active:?} -> {disabled:?}");
+    assert_eq!(disabled.buffers, ordinary.buffers);
+    assert_eq!(disabled.bind_groups, ordinary.bind_groups);
+    assert_eq!(disabled.textures, ordinary.textures);
+}
+
 // Plausible defects: a view that applies no HDR effect paying for the stage
 // (a target, buffer, pipeline or bind group made at the view, or at a
 // scene's first effect, or kept after its last frame with one), or an
@@ -998,6 +1134,7 @@ fn taa() -> Stages {
             "temporal composition of moving surfaces",
             "transmission",
             "volumetric fog",
+            "volumetric fog fields",
             "world-space reflection rays",
             "world-space reflections",
         ],
@@ -1149,6 +1286,8 @@ impl Level {
         let mut level = Self::on(stages.gpu, test_support::cube())?;
         let (device, queue) = (&level.device, &level.queue);
         let scene = &mut level.scene;
+        let field = test_support::fog_field(device, scene);
+        scene.update_fog_fields(&[field]).unwrap();
         let place = |scene: &mut Scene, instance, at: Vec3| {
             let state = crate::InstanceState {
                 pose: Mat4::from_translation(at),

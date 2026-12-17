@@ -223,6 +223,17 @@ cannot fit a u32 draw/index. Glow grows geometrically only up to the device's
 buffer limit; mist and fog grow to the requested record count. The scene keeps
 the mist as given; each view's transparent stage orders it back to front from
 its own eye and uploads it to a buffer of its own in each frame it draws it.
+
+`Scene::update_fog_fields` atomically replaces up to five textured boxes,
+independent of ordinary volumes. Each `FogField` uses a `FogVolume` for
+placement, size in metres, density scale, albedo and optional edge fade
+(zero gives a hard edge), and a nonnegative linear RGB emission scale.
+A registered filterable linear RGBA 3D texture supplies emission in RGB
+and relative density in alpha. It stays in use even in a suspended view
+until replaced or removed. In-place writes follow `shader_resource_written`.
+A stale handle, incompatible texture, invalid box or excess count returns
+`SceneError` and leaves the list unchanged. Origin shifts move the boxes.
+
 The scene owns one optional [runtime light grid](gi-fog-and-sky.md#runtime-light-grid-d-211).
 The game installs its placement with `Scene::set_light_grid`, packs changed
 boxes off-thread with `PreparedLightRegion::new` and uploads them with

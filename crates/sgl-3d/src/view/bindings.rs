@@ -288,6 +288,7 @@ impl FrameBindings {
             id != scene.id
                 || !scene.has_live_probes()
                 || self.shadow_maps.directional != shadows.directional
+                || self.fog.0 != *fog.view
         }) {
             self.forget_refresh_groups();
         }

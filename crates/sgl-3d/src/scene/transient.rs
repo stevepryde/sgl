@@ -36,6 +36,8 @@ pub(crate) struct Transient {
     /// The world corners of each of the scene's fog volumes, in the records'
     /// order.
     pub fog_volume_corners: Vec<[Vec3; 8]>,
+    /// Textured boxes have no ordinary volume record or upload.
+    pub fog_fields: Vec<crate::FogField>,
     /// The fog volumes as the game gave them.
     fog_volume_list: Vec<FogVolume>,
     /// The records an update writes, kept between updates so that content
@@ -73,6 +75,7 @@ impl Transient {
             mist_positions: Vec::new(),
             fog_volumes: fog_volume_buffer(device, 1),
             fog_volume_corners: Vec::new(),
+            fog_fields: Vec::new(),
             fog_volume_list: Vec::new(),
             glow_records: Vec::new(),
             fog_volume_records: Vec::new(),
@@ -94,19 +97,7 @@ impl Transient {
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size),
         )?;
-        let valid = |volume: &FogVolume| {
-            let rotation = volume.rotation;
-            volume.center.is_finite()
-                && rotation.is_finite()
-                && rotation.length_squared() > 0.
-                && volume.size.is_finite()
-                && volume.size.min_element() > 0.
-                && [volume.density, volume.edge_fade]
-                    .into_iter()
-                    .chain(volume.albedo)
-                    .all(|value| value.is_finite() && value >= 0.)
-        };
-        if !volumes.iter().all(valid) {
+        if !volumes.iter().all(valid_volume) {
             return Err(SceneError::InvalidFogVolume);
         }
         if bytes > self.fog_volumes.size() {
@@ -230,7 +221,8 @@ impl Transient {
         let fog = self
             .fog_volume_list
             .iter()
-            .map(|volume| volume.center.to_array());
+            .map(|volume| volume.center.to_array())
+            .chain(self.fog_fields.iter().map(|f| f.volume.center.to_array()));
         glow.chain(heat)
             .chain(self.mist_positions.iter().copied())
             .chain(fog)
@@ -264,6 +256,9 @@ impl Transient {
         for position in &mut self.mist_positions {
             *position = moved(*position);
         }
+        for field in &mut self.fog_fields {
+            field.volume.center -= by;
+        }
         let mut volumes = std::mem::take(&mut self.fog_volume_list);
         for volume in &mut volumes {
             volume.center -= by;
@@ -295,6 +290,19 @@ fn record_bytes<T>(count: usize, limit: u64) -> Result<u64, SceneError> {
         return Err(SceneError::DeviceLimit);
     }
     Ok(bytes)
+}
+
+pub(super) fn valid_volume(volume: &FogVolume) -> bool {
+    let rotation = volume.rotation;
+    volume.center.is_finite()
+        && rotation.is_finite()
+        && rotation.length_squared() > 0.
+        && volume.size.is_finite()
+        && volume.size.min_element() > 0.
+        && [volume.density, volume.edge_fade]
+            .into_iter()
+            .chain(volume.albedo)
+            .all(|value| value.is_finite() && value >= 0.)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

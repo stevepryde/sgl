@@ -116,7 +116,7 @@ captures on the same renderer reuse the cached pipelines.
    occlusion and ray-traced shadows continue, as FSR does when it did not
    run in it. An abandoned encoder
    retains a pending fixed-to-automatic exposure reset. Retrying submitted
-   filtered fog without finishing resets the overwritten volume history.
+   fog with filtering or textured fields skips the overwritten history once.
 4. Set `FrameInput::camera_cut` on a camera cut. A view's history restarts
    itself then, after a resize that changes its targets, for a different
    scene, and after a finished frame of its scene that did not render it.
@@ -268,7 +268,7 @@ The examples live in the repository, not the published crate:
 <https://github.com/stevepryde/sgl/tree/main/examples/sgl-3d/examples>.
 [`examples/offscreen.rs`](../../../examples/sgl-3d/examples/offscreen.rs) is the loop to copy
 (`--decals` adds decals, `--motion-blur` motion blur, `--fog` volumetric
-fog, `--cookie` a spot light's cookie);
+fog, `--plume` animated density and emission, `--cookie` a spot light's cookie),
 [`examples/skinned.rs`](../../../examples/sgl-3d/examples/skinned.rs) adds a skinned, morphed glTF
 sampled and posed with `animation::Pose`,
 [`examples/spring_bones.rs`](../../../examples/sgl-3d/examples/spring_bones.rs) a ponytail and a

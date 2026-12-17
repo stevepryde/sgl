@@ -117,3 +117,31 @@ impl Default for FogVolume {
         }
     }
 }
+
+/// A textured local medium. RGB gives relative linear emission and alpha
+/// relative density. Set either scale to zero to use the other alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogField {
+    /// Placement and optical properties. Density scales alpha in inverse
+    /// metres. Zero edge fade gives an exact box, with no 0.1 m inset.
+    pub volume: FogVolume,
+    /// A registered filterable linear RGBA 3D texture, mip zero. Local
+    /// -size/2 maps to (0,0,0), +size/2 to (1,1,1).
+    pub texture: super::identity::ShaderResourceId,
+    /// Linear radiance per metre at unit RGB, independent of density.
+    pub emission: [f32; 3],
+}
+
+impl FogField {
+    /// A two-metre cube at the origin with unit scales and hard edges.
+    pub fn new(texture: super::identity::ShaderResourceId) -> Self {
+        Self {
+            volume: FogVolume {
+                edge_fade: 0.,
+                ..Default::default()
+            },
+            texture,
+            emission: [1.; 3],
+        }
+    }
+}

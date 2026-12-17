@@ -143,7 +143,7 @@ pub enum SceneError {
     InvalidHeatVertex,
     /// A fog volume's centre, rotation or size is not finite, its rotation is
     /// zero, its size not positive, or its density, albedo or edge fade
-    /// negative or not finite.
+    /// negative or not finite, or its emission scale is invalid.
     InvalidFogVolume,
     /// A mesh's influences or morph targets do not match its vertices, a
     /// vertex's weights are not finite and nonnegative with a finite positive sum,
@@ -319,7 +319,7 @@ impl std::fmt::Display for SceneError {
                 "heat vertices require finite positions, displacement within +/-32 pixels and weight in 0..=1"
             }
             Self::InvalidFogVolume => {
-                "fog volumes require a finite centre and rotation, a positive size and finite nonnegative density, albedo and edge fade"
+                "fog volumes require a finite centre and rotation, a positive size and finite nonnegative density, albedo, emission and edge fade"
             }
             Self::InvalidDeformation => {
                 "influences and morph targets must match their mesh's vertices, with finite nonnegative weights of finite positive sum, finite displacements, indices of at most 65535 and at most 256 morph targets a mesh"
@@ -338,7 +338,7 @@ impl std::fmt::Display for SceneError {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
             }
             Self::UnknownShaderResource => "the shader resource is not in this scene",
-            Self::ShaderResourceInUse => "a shader, effect, particle pool or submitted vertex field still needs the resource",
+            Self::ShaderResourceInUse => "a shader, effect, particle pool, fog field or submitted vertex field still needs the resource",
             Self::ShaderResourceAlias => "reuse the existing handle for this GPU allocation",
             Self::InvalidShaderResource(reason) => reason,
             Self::ShaderInputCount { expected, given } => {

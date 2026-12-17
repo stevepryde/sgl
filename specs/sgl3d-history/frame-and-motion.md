@@ -15,8 +15,8 @@ parameter blocks), the instance footprints and the rigid-change signal, committe
 `Renderer::finish_frame` . A continuously running game most often trips the visibility-mask
 signal (F-10), and the footprints of what it spawns, overrides or swaps (M-23), view-wide
 only past their cap or under a displacing shader (M-9); a frame that was rendered but not
-finished, then rendered again, restarts FSR (F-3, U-2) and leaves filtered fog unreprojected
-for one frame (V-5).
+finished, then rendered again, restarts FSR (F-3, U-2) and leaves fog unreprojected
+for one frame after filtering or textured fog field injection (V-5).
 
 ### Signals
 
@@ -112,8 +112,9 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
   ray-traced shadows from their kept run (frame count and the half of each pair it writes),
   the shadows' slots and seed too. A frame rendered again therefore reads and writes the
   same halves of every pair as the first rendering did. Two exceptions: FSR restarts (U-2),
-  and filtered fog does not reproject for one frame (V-5). Where the unfinished render
-  differs in kind from the next, the contract is narrower: an unfinished reset holds, so the
+  and fog does not reproject for one frame after filtering or textured fog field
+  injection (V-5). Where the unfinished render differs in kind from the next, the contract
+  is narrower: an unfinished reset holds, so the
   next render resets too (F-1); and a stage that did not run in the unfinished render
   restarts on the next where that render released its targets (F-4), as do TAA and Crystal
   where that render rebuilt their context for a different TAA flag (F-5). Each view settles

@@ -14,6 +14,9 @@ pub(super) struct Volumes {
     /// The froxels' (1×1×1 while only aerial perspective runs: no froxel
     /// volume is allocated for it).
     pub size: [u32; 3],
+    /// This grid served textured fields. Survives invalidating bindings
+    /// on resize, including a planning pass with no live groups yet.
+    pub used_fields: bool,
     /// The integrated volume's: the froxels' across, or the aerial volume's
     /// without the fog, and every slice of the frame's fog volume
     /// (`FogLayout::slices`).
@@ -24,7 +27,7 @@ pub(super) struct Volumes {
     /// The history frame count each of `scattering` holds.
     pub holds: Holds,
     /// Which of `scattering` the last integration read: the one its frame
-    /// wrote, or with the filter the other, which holds them filtered.
+    /// wrote, or the other after field injection or filtering.
     pub integrated_from: usize,
     /// Each column's integration.
     pub integrated: wgpu::TextureView,
@@ -42,7 +45,7 @@ pub(super) struct Volumes {
     /// Injection into `scattering[i]` from the other, with the scene's fog
     /// volume buffer and the reached froxels' buffer they bind, until either
     /// is replaced.
-    pub inject: Option<(wgpu::Buffer, wgpu::Buffer, [wgpu::BindGroup; 2])>,
+    inject: Option<(wgpu::Buffer, wgpu::Buffer, [wgpu::BindGroup; 2])>,
     /// Integration under `bounds[i]` of `scattering[j]`, at `[i][j]`,
     /// composing the aerial volume it binds (the sky stage's, or a
     /// stand-in), until that is replaced.
@@ -79,6 +82,7 @@ impl Volumes {
         );
         Self {
             size,
+            used_fields: false,
             integrated_size,
             scattering,
             holds: Holds::default(),
@@ -179,6 +183,67 @@ impl Volumes {
             .1[bounds][index]
     }
 
+    /// Both directions share a layout. The field dispatch reads the
+    /// newly injected medium and overwrites the consumed history.
+    pub fn bind_injection(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        fog_volumes: &wgpu::Buffer,
+        reached: &wgpu::Buffer,
+    ) {
+        if self
+            .inject
+            .as_ref()
+            .is_none_or(|(scene, bound, _)| scene != fog_volumes || bound != reached)
+        {
+            let groups = [0, 1].map(|index| {
+                let view = wgpu::BindingResource::TextureView;
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("volumetric fog injection"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: view(&self.scattering[1 - index]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: view(&self.scattering[index]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: fog_volumes.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: reached.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: view(&self.bounds[index]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: view(&self.bounds[1 - index]),
+                        },
+                    ],
+                })
+            });
+            self.inject = Some((fog_volumes.clone(), reached.clone(), groups));
+        }
+    }
+
     /// The bounds' groups over the opaque depth `depth`, made unless they
     /// bind it already: the columns' reach, and the spread into `bounds[i]`.
     pub fn bound_groups(
@@ -187,7 +252,11 @@ impl Volumes {
         layouts: &Layouts,
         uniform: &wgpu::Buffer,
         depth: &wgpu::TextureView,
-    ) -> (&wgpu::BindGroup, &[wgpu::BindGroup; 2]) {
+    ) -> (
+        &wgpu::BindGroup,
+        &[wgpu::BindGroup; 2],
+        &[wgpu::BindGroup; 2],
+    ) {
         let (volume_reach, bounds) = (&self.reach, &self.bounds);
         let make = || {
             let group = |label, layout, entries: [(u32, &wgpu::TextureView); 2]| {
@@ -223,7 +292,15 @@ impl Volumes {
             (depth.clone(), (reach, spread))
         };
         let (reach, spread) = self.bound.get(|bound| bound == depth, make);
-        (reach, spread)
+        (
+            reach,
+            spread,
+            &self
+                .inject
+                .as_ref()
+                .expect("bind_injection before bounds")
+                .2,
+        )
     }
 
     /// Lets go of the groups that bind the view's depth, which its resize
@@ -287,31 +364,8 @@ fn integrated(
     size: [u32; 3],
 ) -> (wgpu::TextureView, [[wgpu::BindGroup; 2]; 2]) {
     let integrated = volume(device, "integrated fog", size);
-    let view = wgpu::BindingResource::TextureView;
-    let filter_pass = |source, dest, bounds| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("volumetric fog filter"),
-            layout: filter_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: view(source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: view(dest),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: view(bounds),
-                },
-            ],
-        })
-    };
+    let filter_pass =
+        |source, dest, bounds| filter_group(device, filter_layout, uniform, source, dest, bounds);
     let filter = [0, 1].map(|index| {
         [
             filter_pass(&scattering[index], &integrated, &bounds[index]),
@@ -321,11 +375,45 @@ fn integrated(
     (integrated, filter)
 }
 
+pub(super) fn filter_group(
+    device: &wgpu::Device,
+    filter_layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    source: &wgpu::TextureView,
+    dest: &wgpu::TextureView,
+    bounds: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let view = wgpu::BindingResource::TextureView;
+
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("volumetric fog filter"),
+        layout: filter_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: view(source),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: view(dest),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: view(bounds),
+            },
+        ],
+    })
+}
+
 /// The history frame count and covered length each froxel volume holds.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Holds {
     frames: [Option<(u32, f32)>; 2],
-    /// The injection destination, distinct from the filtered destination.
+    /// The history destination, distinct from field and filter scratch.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     last_injected: usize,
 }
@@ -361,10 +449,10 @@ impl Holds {
         Some((index, previous))
     }
 
-    /// The filter overwrites the other volume too. A retry may follow a
+    /// The filter or field injection overwrites the other volume too. A retry may follow a
     /// submission without finish_frame, so it cannot assume that volume
     /// still contains the preceding camera's history.
-    pub fn filtered(&mut self, index: usize) {
+    pub fn overwritten(&mut self, index: usize) {
         self.frames[1 - index] = self.frames[index];
     }
 

@@ -97,6 +97,7 @@ struct Fixture {
     output: wgpu::TextureView,
     cube: (crate::InstanceId, InstanceState),
     water: crate::ShaderResourceId,
+    fog_fields: [crate::FogField; 4],
     field: (crate::ShaderId, [crate::ShaderResourceId; 2]),
     /// A skinned character posed every frame.
     character: crate::InstanceId,
@@ -143,6 +144,7 @@ impl Fixture {
         }
         let mut scene = Scene::new(&device, &queue);
         let water = scene.add_water_field(Default::default(), &[]).unwrap();
+        let fog_fields = std::array::from_fn(|_| test_support::fog_field(&device, &mut scene));
         let volumes = [
             crate::DynamicGiVolume {
                 origin: Vec3::new(-2., 0., -2.),
@@ -367,6 +369,7 @@ impl Fixture {
             input,
             output,
             cube,
+            fog_fields,
             field,
             water,
             character,
@@ -407,6 +410,18 @@ impl Fixture {
                 }],
             )
             .unwrap();
+        // Two independent ping-pong producers. Four recurring combinations
+        // defeat a cache sized only for the view's history parity.
+        let frame = self.frames as usize;
+        let mut fog = [
+            self.fog_fields[(frame / 2) % 2],
+            self.fog_fields[2 + (frame / 3) % 2],
+        ];
+        fog[0].volume.center.x = self.frames as f32 * 0.01;
+        let allocations = test_support::allocations(|| self.scene.update_fog_fields(&fog).unwrap());
+        if self.frames > 1 {
+            assert_eq!(allocations, 0, "moving or rebinding a warm fog field");
+        }
         let [fine, coarse] = self.volumes;
         let scrolled = crate::DynamicGiVolume {
             origin: fine.origin + Vec3::X * fine.spacing.x * (self.frames % 2) as f32,

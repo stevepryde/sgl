@@ -61,6 +61,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::mist::MIST,
         &crate::stages::transparent::sprites::SPRITES,
         &crate::stages::transparent::footprints::FOOTPRINTS,
+        &crate::stages::fog::fields::FIELDS,
         &crate::stages::fog::VOLUMETRIC_FOG,
         &crate::stages::transparent::heat::HEAT,
         &crate::stages::transparent::transmission::COPY,
@@ -405,6 +406,17 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 sprites::ADDITIVE_MASKED_FS_ENTRY,
                 sprites::PRESENT_FS_ENTRY,
                 sprites::FOOTPRINT_FS_ENTRY,
+            ],
+        ),
+        (
+            fog::fields::FIELDS.name,
+            vec![
+                fog::BOUND_COLUMNS_ENTRY,
+                fog::SPREAD_BOUNDS_ENTRY,
+                fog::INJECT_ENTRY,
+                fog::FILTER_FROXELS_ENTRY,
+                fog::INTEGRATE_ENTRY,
+                fog::fields::ENTRY,
             ],
         ),
         (
@@ -1105,6 +1117,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::stages::outline::mirrors())
     .chain(crate::stages::motion_blur::mirrors())
     .chain(super::motion_tiles::mirrors())
+    .chain([crate::stages::fog::fields::mirror()])
     .chain(crate::stages::fog::mirrors())
     .chain(super::dynamic_gi::mirrors())
     .chain(crate::stages::dynamic_gi::mirrors())

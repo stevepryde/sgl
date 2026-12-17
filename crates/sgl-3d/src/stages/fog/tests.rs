@@ -116,6 +116,87 @@ fn capture_jitters_across_a_fog_boundary_without_history() {
     }
 }
 
+// A whole depth ramp inside one integration step. Clamped linear
+// interpolation between two texels gives black over the first quarter,
+// white over the last and a mean of 1/2. Raster jitter cannot move the
+// central ray off this slab. A midpoint lookup gives 1/2 on every draw.
+#[test]
+fn capture_samples_a_depth_ramp_inside_a_clipped_field_step() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth ramp"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 2,
+        },
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        sample_count: 1,
+        mip_level_count: 1,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &[255, 0, 0, 0, 0, 0, 0, 0],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        texture.size(),
+    );
+    let mut field = crate::FogField::new(
+        scene
+            .add_shader_resource(crate::ShaderResource::Texture3d(texture))
+            .unwrap(),
+    );
+    field.volume.center.z = -4.;
+    field.volume.size = Vec3::new(4., 4., 0.1);
+    field.emission = [10.; 3];
+    scene.update_fog_fields(&[field]).unwrap();
+    let output = crate::view::targets::target(&device, "capture field", SIZE, gbuffer::COLOR);
+    let mut session = crate::CaptureSession::new(
+        &device,
+        &queue,
+        scene,
+        gbuffer::COLOR,
+        SIZE,
+        &settings(true),
+    )
+    .unwrap();
+    let mut mean = |count: u16| {
+        let request = crate::CaptureRequest::still(0, 0., count.try_into().unwrap());
+        let frame = pollster::block_on(session.capture(request, &output, None, |_, _| {
+            Ok::<_, ()>(input(Fog {
+                length: 16.,
+                ..Default::default()
+            }))
+        }))
+        .unwrap()
+        .read_hdr()
+        .unwrap();
+        frame.rgb[((SIZE[1] / 2) * SIZE[0] + SIZE[0] / 2) as usize][0]
+    };
+    // V-9 starts at 1/5 and 2/5 of the clipped interval. The latter
+    // samples 30% white. The next two sites are their mirror images,
+    // so those four samples integrate the symmetric ramp exactly.
+    near_capture(mean(1), 0., 0.001);
+    near_capture(mean(2), 0.15, 0.003);
+    near_capture(mean(4), 0.5, 0.003);
+}
+
+fn near_capture(value: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (value - expected).abs() < tolerance,
+        "{value} vs {expected}"
+    );
+}
+
 /// `frames` frames of `scene` seen as `input`, the first a camera cut.
 fn render(
     device: &wgpu::Device,
@@ -2584,4 +2665,120 @@ fn a_start_just_inside_the_farthest_corner_still_fogs_it() {
         "a start of {} m, inside the corner's {corner} m, leaves its sky clear: {fogged:?}",
         frame.fog.start
     );
+}
+
+// Field values leaking into the ordinary history would trail even
+// after removal. Count changed froxels before filtering and check the
+// spatial support against the bounds of the authored slab.
+#[test]
+fn field_intersections_are_current_and_leave_ordinary_history_intact() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("uniform field"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        sample_count: 1,
+        mip_level_count: 1,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &[255; 4],
+        Default::default(),
+        texture.size(),
+    );
+    let mut field = crate::FogField::new(
+        scene
+            .add_shader_resource(crate::ShaderResource::Texture3d(texture))
+            .unwrap(),
+    );
+    field.volume.center = -Vec3::Z * 4.;
+    field.volume.albedo = [0.; 3];
+    field.volume.density = 0.25;
+    let input = input(Fog {
+        length: 16.,
+        density: 0.125,
+        albedo: [0.; 3],
+        ..Default::default()
+    });
+    for quality in [FogQuality::Low, FogQuality::High] {
+        let settings = Settings {
+            fog_filter: false,
+            fog_quality: quality,
+            ..settings(true)
+        };
+        let mut counts = [0; 2];
+        for (index, side) in [1., 20.].into_iter().enumerate() {
+            field.emission = [1., 0., 0.];
+            field.volume.size = Vec3::new(side, side, 4.);
+            scene.update_fog_fields(&[field]).unwrap();
+            let mut renderer = render(&device, &queue, &mut scene, &input, &settings, 1);
+            // Change ordinary extinction and field emission at once. A
+            // rejected ordinary sample would take 0.625 rather than the
+            // V-7 blend (0.175). The field must take only the new value.
+            let mut next = input;
+            next.fog.density = 0.625;
+            field.emission = [0., 1., 0.];
+            scene.update_fog_fields(&[field]).unwrap();
+            let output = crate::view::targets::target(&device, "edited fog", SIZE, gbuffer::COLOR);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &mut scene,
+                &next,
+                &settings,
+                &output,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(&mut scene);
+            let [history, combined, _] = renderer.fog_volumes();
+            let history = texels(&read(&device, &queue, history));
+            let combined = texels(&read(&device, &queue, combined));
+            let changed = history
+                .iter()
+                .filter(|v| v[..3] != [0.; 3] || (v[3] - 0.175).abs() > 0.0002)
+                .count();
+            assert_eq!(changed, 0, "a field entered ordinary history");
+            assert!(
+                combined.iter().all(|v| v[0] == 0.),
+                "previous emission leaked"
+            );
+            let touched = combined.iter().filter(|v| v[1] > 0.).count();
+            counts[index] = touched;
+            // A centre inside the ordinary box must also lie in a
+            // nonempty ray interval of the field at these same bounds.
+            scene.update_fog_fields(&[]).unwrap();
+            scene
+                .update_fog_volumes(&device, &queue, &[field.volume])
+                .unwrap();
+            let ordinary = render(&device, &queue, &mut scene, &input, &settings, 1);
+            let boxes = texels(&read(&device, &queue, ordinary.fog_volumes()[0]));
+            let interior = boxes.iter().filter(|v| v[3] > 0.125).count();
+            assert!(interior > 0);
+            assert!(
+                boxes
+                    .iter()
+                    .zip(&combined)
+                    .all(|(b, f)| b[3] <= 0.125 || f[1] > 0.)
+            );
+            scene.update_fog_volumes(&device, &queue, &[]).unwrap();
+            eprintln!(
+                "{quality:?} {side}m field: {touched}/{} froxels, ordinary box {interior}, {changed} rejected or contaminated history texels",
+                history.len()
+            );
+        }
+        assert!(counts[0] > 0 && counts[0] < counts[1]);
+    }
 }

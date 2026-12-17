@@ -753,6 +753,22 @@ every one as a job for the game's worker threads
   is clear; fog volumes are unaffected), `Fog::length` its reach,
   `Settings::fog_quality` its resolution and `Settings::fog_filter` its
   blur; SGL3D spaces its slices and weights its history.
+- **Textured fog** uses the same lighting and integral. Register a
+  `ShaderResource::Texture3d` with `Scene::add_shader_resource`, then pass
+  up to five `FogField::new(id)` values to `Scene::update_fog_fields` on
+  either tier. Use `Rgba8Unorm`, `Rgba8Snorm` or `Rgba16Float` with
+  `TEXTURE_BINDING`. Linear clamped sampling maps mip zero across the
+  rotated `volume` box from local minimum to maximum. Alpha times
+  `volume.density` gives extinction per metre. RGB times `emission` gives
+  radiance per metre even at zero density. Negative samples clamp to zero.
+  Zero `volume.edge_fade` gives hard bounds. Positive fade attenuates both.
+  Finish GPU writes before rendering and call `shader_resource_written`
+  on in-place updates. Field changes appear without froxel history lag.
+  At silhouettes the nearest opaque depth clips all contributing fog
+  samples, which can shorten a plume beside a foreground edge.
+  Set `Settings::fog_fields = false` to suspend a view and keep ordinary
+  fog. Pass `&[]` to retire all fields before unregistering their textures.
+  Run `cargo run -p sgl-3d-examples --example offscreen -- --plume --frames 24`.
 - **Sprites**: batches of textured world-space quads, one instanced draw
   each (`Scene::add_sprite_batch`, `set_sprites`, `sprite::Sprite`):
   facing the view's image plane or upright along an axis

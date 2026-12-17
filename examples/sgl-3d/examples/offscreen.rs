@@ -18,8 +18,12 @@
 //! in a box over the cubes. `--cookie` makes the overhead spot project a
 //! window's panes (`LightCookie`, a pattern generated in code) onto the
 //! ground and, with `--fog`, through the haze.
+//! `--plume` animates a local 3D density and emission field beside the cube.
+//! Combine with `--fog` for ordinary haze and a denser untextured box too.
 //! Printed pixel measurements are diagnostics,
 //! not image QA.
+#[path = "support/fog_plume.rs"]
+mod fog_plume;
 #[path = "support/window_panes.rs"]
 mod window_panes;
 
@@ -33,91 +37,10 @@ use sgl_3d::{
     glam::{Mat4, Quat, Vec3},
     settings::{MotionBlur, RenderPreset, Settings},
 };
-use std::{error::Error, path::PathBuf};
-
-struct Options {
-    output: PathBuf,
-    frames: u32,
-    light: f32,
-    emission: f32,
-    anisotropy: f32,
-    alpha: bool,
-    decals: bool,
-    motion_blur: bool,
-    fog: bool,
-    cookie: bool,
-}
-impl Options {
-    fn parse() -> Result<Self, Box<dyn Error>> {
-        let mut options = Self {
-            output: "target/sgl-3d-offscreen.png".into(),
-            frames: 8,
-            light: 3.,
-            emission: 2.,
-            anisotropy: 0.,
-            alpha: false,
-            decals: false,
-            motion_blur: false,
-            fog: false,
-            cookie: false,
-        };
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--frames" => {
-                    options.frames = args.next().ok_or("--frames requires a count")?.parse()?
-                }
-                "--light" => {
-                    options.light = args
-                        .next()
-                        .ok_or("--light requires an intensity")?
-                        .parse()?
-                }
-                "--anisotropy" => {
-                    options.anisotropy = args
-                        .next()
-                        .ok_or("--anisotropy requires strength 0..1")?
-                        .parse()?;
-                }
-                "--emission" => {
-                    options.emission = args
-                        .next()
-                        .ok_or("--emission requires an intensity")?
-                        .parse()?
-                }
-                "--alpha" => options.alpha = true,
-                "--decals" => options.decals = true,
-                "--motion-blur" => options.motion_blur = true,
-                "--fog" => options.fog = true,
-                "--cookie" => options.cookie = true,
-                "--help" | "-h" => {
-                    println!(
-                        "offscreen [output.png] [--frames N] [--light F] [--emission F] [--anisotropy F] [--alpha] [--decals] [--motion-blur] [--fog] [--cookie]"
-                    );
-                    std::process::exit(0);
-                }
-                flag if flag.starts_with('-') => {
-                    return Err(format!("unknown option {flag}").into());
-                }
-                _ => options.output = arg.into(),
-            }
-        }
-        if options.frames == 0 {
-            return Err("--frames must be at least one".into());
-        }
-        if !(0.0..=1.0).contains(&options.anisotropy) {
-            return Err("anisotropy strength must be finite in 0..1".into());
-        }
-        if !options.light.is_finite()
-            || options.light < 0.
-            || !options.emission.is_finite()
-            || options.emission < 0.
-        {
-            return Err("light and emission intensities must be finite and nonnegative".into());
-        }
-        Ok(options)
-    }
-}
+use std::error::Error;
+#[path = "support/offscreen_options.rs"]
+mod options;
+use options::Options;
 
 fn material(base: [f32; 4], emissive: [f32; 3], metallic: f32, roughness: f32) -> Material {
     Material {
@@ -378,6 +301,10 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         let alpha = scene.add_asset(&device, &queue, alpha_content()?)?.model;
         scene.add_instance(&device, &queue, InstanceState::new(alpha), Mobility::Static)?;
     }
+    let plume = options
+        .plume
+        .then(|| fog_plume::plume(&device, &queue, &mut scene))
+        .transpose()?;
     if options.fog {
         // Denser haze in a box over the cubes, added to the frame's.
         scene.update_fog_volumes(
@@ -482,7 +409,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // The game's rendering settings; a game stores this value.
     let settings = Settings {
         preset: RenderPreset::Low,
-        atmosphere: options.fog,
+        atmosphere: options.fog || options.plume,
         motion_blur: if options.motion_blur {
             MotionBlur::Full
         } else {
@@ -526,7 +453,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // settings allow the atmosphere.
     frame.atmosphere = true;
     frame.fog = Fog {
-        density: 0.04,
+        density: if options.fog { 0.04 } else { 0. },
         anisotropy: 0.5,
         height: 2.,
         height_falloff: 0.5,
@@ -549,6 +476,13 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut first = Vec::new();
     for frame_index in 0..options.frames {
         let phase = frame_index as f32 / options.frames.max(2) as f32;
+        if let Some(mut field) = plume {
+            let turn = phase * std::f32::consts::TAU;
+            field.volume.rotation = Quat::from_rotation_y(turn);
+            field.volume.density = 0.8 + 0.4 * turn.sin();
+            field.emission = field.emission.map(|e| e * (1. + 0.5 * turn.cos()));
+            scene.update_fog_fields(&[field])?;
+        }
         moving.pose = Mat4::from_translation(Vec3::new(-0.5 + phase, 0.85, 0.))
             * Mat4::from_rotation_y(phase);
         scene.set_instance(&queue, instance, moving)?;

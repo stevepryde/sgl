@@ -30,6 +30,7 @@ share the workspace `glam`, so vectors and matrices cross boundaries directly.
 | Input | Convention |
 | --- | --- |
 | Positions, light ranges, fog/volume bounds | Metres, `+Y` up; call `Scene::move_origin` to keep large worlds near `(0, 0, 0)` |
+| [Textured fog](docs/features.md) | `Scene::update_fog_fields` takes up to five `FogField` boxes. Linear RGB emits radiance per metre, alpha scales density. Run [offscreen](../../examples/sgl-3d/examples/offscreen.rs) with `--plume`. |
 | Camera | Right-handed, local forward `-Z`; reversed-Z depth (`1` near, `0` far); `sgl_3d::perspective` builds infinite-far reversed-Z |
 | Shadow maps | Reversed-Z (clear `0`, nearer = greater); SGL3D splits and fits directional cascades from `DirectionalShadow { distance, cascades }` |
 | Matrix arrays | Column-major (`projection * view`); instance poses allow finite nonuniform or mirrored scale |

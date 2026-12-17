@@ -1,5 +1,5 @@
 //! Per-shader / per-HDR-effect input-history and bind-group cache management.
-use super::Fields;
+use super::{Fields, MAX_GROUPS};
 use crate::ShaderResourceId as Id;
 use crate::scene::SceneError;
 use crate::shader::{ShaderError, ShaderParamsLayout};
@@ -188,7 +188,6 @@ impl Inputs {
     /// Two independently alternating fields can need 4 × 4 pairs. Grow
     /// lazily up to that working set, then recycle the least recent slot.
     pub(super) fn select_group(&mut self, first: bool) {
-        const MAX_GROUPS: usize = 16;
         let target = usize::from(first);
         let mut empty = None;
         for (index, slot) in self.groups.iter().enumerate().skip(target) {

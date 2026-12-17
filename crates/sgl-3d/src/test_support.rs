@@ -1371,3 +1371,26 @@ fn the_allocation_count_sees_an_allocation() {
     });
     assert_eq!(made, 1);
 }
+
+/// A texture whose binding must participate in the real fog passes.
+pub(crate) fn fog_field(device: &wgpu::Device, scene: &mut crate::Scene) -> crate::FogField {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("local fog"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        },
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        sample_count: 1,
+        mip_level_count: 1,
+        view_formats: &[],
+    });
+    crate::FogField::new(
+        scene
+            .add_shader_resource(crate::ShaderResource::Texture3d(texture))
+            .unwrap(),
+    )
+}

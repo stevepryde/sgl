@@ -73,6 +73,11 @@ the runtime light grid and dynamic GI probe texture, filtered with its
 `linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
 Blended draws add seven and two in group 3 (below), for totals of 35 and 15.
 Compute sees eight textures in lit group 0, since only fragments read fog.
+Field injection reuses lit group 0 and the fog injection group with
+reversed parity (three sampled textures, two storage buffers and one
+storage texture). Only this dispatch adds a uniform and five filterable
+3D samples in group 2, for 16 sampled textures and seven storage buffers
+on either binding tier. No draw bindings change.
 The world-space trace binds 14 to its compute stage (with the receivers'
 depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
@@ -1223,8 +1228,8 @@ rendered again as the same frame (the same views, with the same stages in effect
 view's next frame continues every history from its last finished frame: nothing restarts,
 with two exceptions the register lists. FSR restarts (U-2), because AMD's context advances
 when a dispatch is recorded and cannot be taken back; and the fog does not reproject for one
-frame while its slice filter runs (V-5), because a submitted frame's filter overwrote the
-volume a retry would reproject. An unfinished render that differs in kind from the next is
+frame when field injection or the slice filter overwrote the volume a retry would
+reproject (V-5). An unfinished render that differs in kind from the next is
 covered more narrowly: a reset holds until a frame is finished, so after an unfinished reset
 (a cut among them) the next frame resets too, whatever its `camera_cut` says (F-1); and a
 stage that did not run in the unfinished render restarts on the next frame where that render
@@ -1408,7 +1413,7 @@ and selects its frame. Both use integer coordinates at mip zero, clamped
 to the field. No user bindings or write access. Reject stale, conflicting,
 unused or incompatible inputs and over-budget layouts before drawing.
 A game-owned view output must not alias a texture read by any view's
-material, vertex history or HDR effect. Reject that frame before encoding.
+material, vertex history, textured fog field or HDR effect. Reject that frame before encoding.
 Compilation releases its unsubmitted snapshot without changing history.
 
 Only these shaders specialise group 1. Geometry needs object records in
@@ -1419,6 +1424,9 @@ group 1 after its unchanged frame inputs. Cache recurring current and previous
 binding combinations across independently alternating fields. Grow on
 demand up to 16 groups per program, evicting the least recently selected.
 Release groups on resource removal, last use or scene buffer replacement.
+Fog injection follows the same limit per view. The scene can evict
+retired texture identities even in an idle view. Disabling fields or
+dropping a view releases its groups.
 Only effects with active caches need retirement at frame finish.
 `DiagnosticTarget::TemporalComposition` exposes the local R8 history
 rejection mask when present. Geometry

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Scene::update_fog_fields` adds local 3D density and emission
+  alongside fog boxes. Set `fog_fields: true` in exhaustive `Settings` literals.
 - `sgl-3d::Scene::add_water_field` adds persistent local waves, async surface
   samples and the `water field` GPU timing group. No game-code changes are needed.
 - `sgl-3d` vertex shaders retain motion from intact inputs when another
