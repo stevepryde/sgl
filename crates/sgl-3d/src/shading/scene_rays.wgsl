@@ -424,10 +424,12 @@ fn scene_vertex_shader_data(mesh:u32,vertex:u32)->vec4<f32> {
 fn scene_vertex_word(mesh:u32,vertex:u32)->u32 {
  return scene_source[mesh+SCENE_MESH_VERTICES]+vertex*PACKED_VERTEX_WORDS;
 }
+fn scene_triangle_at(indices:u32)->vec3<u32> {
+ return vec3(scene_source[indices],scene_source[indices+1u],scene_source[indices+2u]);
+}
 // The vertices of triangle `primitive` of the mesh whose record is at `mesh`.
 fn scene_triangle(mesh:u32,primitive:u32)->vec3<u32> {
- let indices=scene_source[mesh+SCENE_MESH_INDICES]+primitive*3u;
- return vec3(scene_source[indices],scene_source[indices+1u],scene_source[indices+2u]);
+ return scene_triangle_at(scene_source[mesh+SCENE_MESH_INDICES]+primitive*3u);
 }
 fn scene_vertex_words(mesh:u32,primitive:u32)->vec3<u32> {
  let triangle=scene_triangle(mesh,primitive);
@@ -520,6 +522,60 @@ fn scene_world_geometric(normal_matrix:mat4x4<f32>,positions:array<vec3<f32>,3>)
  let e2=positions[2]-positions[0];
  // Preserve the authored front side under mirrored instances, as raster does.
  return normalize((normal_matrix*vec4(cross(e1,e2),0.)).xyz);
+}
+// Lifts a surface point `position` along unit `normal` by a scale-adaptive
+// offset so rays clear f32 rounding on the receiver's plane. Ports NVIDIA
+// Falcor 759aad0's computeRayOrigin (Source/Falcor/Utils/Geometry/
+// GeometryHelpers.slang; BSD-3-Clause, src/LICENSE-falcor.txt), Wächter and
+// Binder (Ray Tracing Gems, ch. 6).
+fn scene_offset_ray_origin(position:vec3<f32>,normal:vec3<f32>,f_scale:f32,i_scale:f32)->vec3<f32> {
+ let origin=1./16.;
+ // Per-component integer offset to the bit representation of the position.
+ let i_off=vec3<i32>(normal*i_scale);
+ let i_pos=bitcast<vec3<f32>>(bitcast<vec3<i32>>(position)+select(i_off,-i_off,position<vec3(0.)));
+ // A small fixed offset near the origin, the scaled one elsewhere.
+ let f_off=normal*f_scale;
+ return select(i_pos,position+f_off,abs(position)<vec3(origin));
+}
+struct SceneReceiverPlane {
+ normal:vec3<f32>,
+ point:vec3<f32>,
+}
+// A raster ID holds the instance plus one and the triangle's first index
+// word, not a mesh ID. In prepare_model the first section table immediately
+// follows the mesh records, and index ranges increase in mesh order.
+// Binary search halves even a full u32 address space in 32 steps (AR-12).
+const SCENE_RECEIVER_SEARCH_STEPS:u32=32u;
+fn scene_receiver_plane(receiver:vec2<u32>)->SceneReceiverPlane {
+ if receiver.x==0u { return SceneReceiverPlane(vec3(0.),vec3(0.)); }
+ let index=receiver.x-1u;
+ let first=scene_instance_mesh(index);
+ var lo=0u;
+ var hi=(scene_source[first+SCENE_MESH_SECTIONS]-first)/SCENE_MESH_WORDS;
+ for(var step=0u;step<SCENE_RECEIVER_SEARCH_STEPS;step++) {
+  if hi-lo<=1u { break; }
+  let mid=(lo+hi)/2u;
+  if scene_source[first+mid*SCENE_MESH_WORDS+SCENE_MESH_INDICES]<=receiver.y {
+   lo=mid;
+  } else {
+   hi=mid;
+  }
+ }
+ if hi-lo!=1u { return SceneReceiverPlane(vec3(0.),vec3(0.)); }
+ // The receiver uses the current pose, even if a hit would use a
+ // retained deformation snapshot or the portable BVH omits it.
+ let mesh=first+lo*SCENE_MESH_WORDS;
+ let t=scene_triangle_at(receiver.y);
+ let positions=array(scene_shown_position(index,mesh,t.x),
+                     scene_shown_position(index,mesh,t.y),
+                     scene_shown_position(index,mesh,t.z));
+ let e1=positions[1]-positions[0];
+ let e2=positions[2]-positions[0];
+ let raw=(transpose(scene_instance_inverse(index))*vec4(cross(e1,e2),0.)).xyz;
+ let len_sq=dot(raw,raw);
+ if !(len_sq>0.) { return SceneReceiverPlane(vec3(0.),vec3(0.)); }
+ let point=(objects[index].model*vec4(positions[0],1.)).xyz;
+ return SceneReceiverPlane(raw*inverseSqrt(len_sq),point);
 }
 struct SceneRay {
  origin:vec4<f32>,

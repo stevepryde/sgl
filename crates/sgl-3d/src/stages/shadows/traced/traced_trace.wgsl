@@ -162,15 +162,7 @@ fn traced_ray_origin(position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,d
  if dot(normal,direction)<0. {
   n=select(-normal,coat_normal,dot(coat_normal,direction)>=0.);
  }
- let origin=1./16.;
- let f_scale=3./65536.;
- let i_scale=3.*256.;
- // Per-component integer offset to the bit representation of the position.
- let i_off=vec3<i32>(n*i_scale);
- let i_pos=bitcast<vec3<f32>>(bitcast<vec3<i32>>(position)+select(i_off,-i_off,position<vec3(0.)));
- // A small fixed offset near the origin, the scaled one elsewhere.
- let f_off=n*f_scale;
- return select(i_pos,position+f_off,abs(position)<vec3(origin));
+ return scene_offset_ray_origin(position,n,3./65536.,3.*256.);
 }
 
 // Low-discrepancy spatio-temporal sampler for soft-shadow light-disc draws:

@@ -570,7 +570,10 @@ Environment and probe specular always apply. On top of them:
   hits come first and may include camera-only objects. World rays fill
   opaque misses up to 1 km, reaching moving instances (`Moving`) or both
   static and moving instances (`All`). In either path, `All` resolves
-  escaped rays against the sharp reflection environment. Glossy hits select
+  escaped rays against the sharp reflection environment. A ray lifts off
+  its own opaque triangle (using the ray-source triangle plane prior to
+  custom vertex-shader displacement) and bounces off it before tracing if
+  directed inward. Glossy hits select
   material mips from the reflecting surface's roughness and the footprint
   at the hit. Mirrors (roughness up to 0.05) and cut-out tests use level zero.
 - **Hardware ray tracing** (opt-in): on a device with ray queries and with

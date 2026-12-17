@@ -6,8 +6,8 @@
 //! does not hold alone, whose leaves name entries. Two-level, as DXR and
 //! Vulkan acceleration structures, Bevy's ray-traced scene and Wicked
 //! Engine's hardware path are (Wald et al. 2003; Meister et al. 2021,
-//! §5.3.3). A deforming instance's entry, which only the hardware path
-//! reads, is written as any other.
+//! §5.3.3). Both reflection paths read a deforming receiver's entry.
+//! Only hardware rays can hit it.
 //!
 //! Entries set since the last traced frame are uploaded together, as Bevy
 //! 9d12036 uploads the instance slots that changed in one sparse update

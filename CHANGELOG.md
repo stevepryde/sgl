@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `WorldSpaceReflections`: grazing reflections through opaque
+  surfaces → reflections above the surface. No game-code changes are needed.
+
 ## 0.20.0 — 2026-12-17
 
 Move every SGL crate to `0.20.0` together and commit the updated `Cargo.lock`.

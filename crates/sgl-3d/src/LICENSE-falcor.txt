@@ -2,8 +2,9 @@ NVIDIA Falcor, https://github.com/NVIDIAGameWorks/Falcor
 Revision 759aad033ff610fb0d82c74f7e0a508d0096d5f2, LICENSE.md. SGL3D ports
 computeRayOrigin (Source/Falcor/Utils/Geometry/GeometryHelpers.slang, whose
 header reads "Copyright (c) 2015-23, NVIDIA CORPORATION. All rights reserved."
-under the same terms) into stages/shadows/traced/traced_trace.wgsl
-(traced_ray_origin).
+under the same terms) into shading/scene_rays.wgsl (scene_offset_ray_origin),
+used by stages/shadows/traced/traced_trace.wgsl (traced_ray_origin) and
+stages/reflections/world/world_reflections.wgsl (world_trace_ray).
 
 Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions

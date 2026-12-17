@@ -3338,3 +3338,384 @@ fn each_mirror_ray_reaches_the_virtual_ceiling() {
         }
     }
 }
+
+// The entire frustum sees the floor. Its mapped normal still faces the eye,
+// but the mirror direction points through the floor. Only the -Z wall can
+// separate this mirror's reflection from the blue sky.
+fn grazing_floor(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    open: bool,
+    roughness: f32,
+) -> MirrorScene {
+    use crate::asset::{Image, MaterialTexture};
+    let mut room = wall();
+    room.materials[0].base = [1., 0., 0., 1.];
+    let shell = &mut room.meshes[0];
+    for vertex in &mut shell.vertices {
+        vertex.position = (Vec3::from(vertex.position) * 16. + Vec3::Y * 8.).to_array();
+    }
+    shell.indices.retain(|&i| {
+        let normal = Vec3::from(shell.vertices[i as usize].normal);
+        normal != Vec3::NEG_Y && !(open && normal == Vec3::NEG_Z)
+    });
+    // A second mesh of the same model, with its own local vertex indices.
+    let mut base = plane([-8., 8.], [-8., 8.], 0., 1., 1., roughness);
+    let mut mesh = base.meshes.remove(0);
+    for vertex in &mut mesh.vertices {
+        vertex.tangent = [1., 0., 0., -1.];
+        vertex.uv = [vertex.position[0], vertex.position[2]];
+    }
+    mesh.material = 1;
+    room.meshes.push(mesh);
+    let mut metal = base.materials.remove(0);
+    metal.normal_texture = Some(MaterialTexture::new(0));
+    room.materials.push(metal);
+    room.images.push(Image::Rgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([128, 105, 254, 255]),
+    )));
+    let mut scene = Scene::new(device, queue);
+    let (_, mirror) = test_support::add_static(device, queue, &mut scene, room);
+    let eye = Vec3::Y;
+    let mut input = FrameInput::new(Camera {
+        eye,
+        view: glam::camera::rh::view::look_at_mat4(eye, -4. * Vec3::Z, Vec3::Y),
+        projection: crate::perspective(0.1, 1., 0.1),
+    });
+    let blue = test_support::environment([0, 0, 255, 255], &[0, 0, 0, 0, 0, 0x3c, 0, 0x3c]);
+    input.environment =
+        crate::FrameEnvironment::Map(scene.add_environment(device, queue, &blue).unwrap());
+    input.reflection_environment.intensity = 1.;
+    input.camera_cut = true;
+    MirrorScene {
+        scene,
+        mirror,
+        input,
+    }
+}
+
+#[test]
+fn portable_grazing_world_rays_cannot_escape_through_the_floor() {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    // WebGPU's default limits and no optional features (Basic).
+    let gpu = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    check_grazing_floor(gpu, false);
+}
+
+#[test]
+fn hardware_grazing_world_rays_cannot_escape_through_the_floor() {
+    if let Some(gpu) = test_support::ray_tracing_device(|l| l) {
+        check_grazing_floor(gpu, true);
+    }
+}
+
+fn check_grazing_floor((device, queue): (wgpu::Device, wgpu::Queue), hardware: bool) {
+    let size = [64, 64];
+    let mut settings = mirror_settings(All);
+    settings.hardware_ray_tracing = hardware;
+    settings.diagnostics.ray_tracing = true;
+    let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+    for (open, roughness) in [(false, 0.), (true, 0.), (false, 0.15)] {
+        let mut frame = grazing_floor(&device, &queue, open, roughness);
+        render_mirror(
+            (&device, &queue),
+            &mut renderer,
+            &mut frame,
+            &settings,
+            size,
+        );
+        let world = renderer.world_reflections().unwrap();
+        let (radiance, grid) = world.test_radiance();
+        let colours = test_support::read_view(&device, &queue, radiance, grid);
+        // The unlit shell and the sky each supply a single unit channel.
+        // Interpolated vertex colour can round down one binary16 step.
+        let (lit, dark) = if open { (2, 0) } else { (0, 2) };
+        let label = format!("hardware {hardware}, open {open}, roughness {roughness}");
+        for (i, p) in colours.iter().enumerate() {
+            assert!(
+                p[lit] >= 1. - 1. / 2048. && p[dark] == 0. && p[3] == 1.,
+                "{label}, ray {i}: {p:?}"
+            );
+        }
+        if roughness == 0. {
+            // A bad direction / PDF pair can lose all the resolve weight
+            // despite correct hits. The resolve floors channels at 1e-5.
+            let output = test_support::read_view(&device, &queue, world.output(), size);
+            for (i, p) in output.iter().enumerate() {
+                assert!(
+                    p[lit] > 0.99 && p[dark] < 0.001,
+                    "{label}, pixel {i}: {p:?}"
+                );
+            }
+        }
+        let work = renderer.take_ray_reports(&device)[0]
+            .world_reflections
+            .unwrap();
+        assert_eq!(work.rays, 1024, "{label}: {work:?}");
+        assert_eq!(work.hardware_queries > 0, hardware, "{label}: {work:?}");
+        assert_eq!(work.portable_queries > 0, !hardware, "{label}: {work:?}");
+    }
+}
+
+// Subdivided double-sided 1-metre floor tiles under a distant grazing wall:
+// f32 depth reconstruction can place `p.y` slightly below `y = 0`, so a
+// direction bounced barely above the plane would duck under the wall at
+// z = -94 without lifting the ray origin along the geometric normal.
+fn subdivided_grazing_corridor(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    open: bool,
+) -> MirrorScene {
+    use crate::asset::{Image, Material, MaterialTexture, Vertex};
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for iz in -96..=0_i32 {
+        for ix in -8..=8_i32 {
+            vertices.push(Vertex {
+                position: [ix as f32, 0., iz as f32],
+                normal: [0., 1., 0.],
+                uv: [ix as f32, iz as f32],
+                uv1: [0.; 2],
+                tangent: [1., 0., 0., -1.],
+                color: [1.; 4],
+            });
+        }
+    }
+    let cols = 17_u32;
+    for rz in 0..96_u32 {
+        for cx in 0..16_u32 {
+            let a = rz * cols + cx;
+            let b = a + 1;
+            let c = a + cols;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    let mut asset = floor();
+    asset.meshes[0].vertices = vertices;
+    asset.meshes[0].indices = indices;
+    let floor_mat = &mut asset.materials[0];
+    floor_mat.base = [1., 1., 1., 1.];
+    floor_mat.metallic = 1.;
+    floor_mat.roughness = 0.;
+    floor_mat.double_sided = true;
+    // Slight normal tilt so rays near the horizon bounce with tiny +Y slope.
+    floor_mat.normal_texture = Some(MaterialTexture::new(0));
+    asset.images.push(Image::Rgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([128, 123, 255, 255]),
+    )));
+    let mut scene = Scene::new(device, queue);
+    let (_, mirror) = test_support::add_static(device, queue, &mut scene, asset);
+    if !open {
+        // Keep the wall capture-visible only so hybrid SSR cannot hit it on
+        // screen and every floor pixel traces a world ray on both paths.
+        let mut wall_asset = floor();
+        wall_asset.materials[0] = Material {
+            base: [1., 0., 0., 1.],
+            unlit: true,
+            double_sided: true,
+            ..Default::default()
+        };
+        wall_asset.meshes[0].vertices = [
+            [-40., 0., -94.],
+            [40., 0., -94.],
+            [40., 80., -94.],
+            [-40., 80., -94.],
+        ]
+        .map(|position| Vertex {
+            position,
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+            uv1: [0.; 2],
+            tangent: [1., 0., 0., 1.],
+            color: [1.; 4],
+        })
+        .to_vec();
+        wall_asset.meshes[0].indices = vec![0, 1, 2, 0, 2, 3];
+        let wall_model = scene.add_asset(device, queue, wall_asset).unwrap().model;
+        let mut wall_state = InstanceState::new(wall_model);
+        wall_state.visible = false;
+        wall_state.capture_visible = true;
+        scene
+            .add_instance(device, queue, wall_state, Mobility::Static)
+            .unwrap();
+    }
+    let eye = Vec3::new(0., 3., 0.);
+    let mut input = FrameInput::new(Camera {
+        eye,
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0., 3., -1.), Vec3::Y),
+        projection: crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.125),
+    });
+    let blue = test_support::environment([0, 0, 255, 255], &[0, 0, 0, 0, 0, 0x3c, 0, 0x3c]);
+    input.environment =
+        crate::FrameEnvironment::Map(scene.add_environment(device, queue, &blue).unwrap());
+    input.reflection_environment.intensity = 1.;
+    input.camera_cut = true;
+    MirrorScene {
+        scene,
+        mirror,
+        input,
+    }
+}
+
+#[test]
+fn grazing_origin_lift_prevents_subdivided_floor_wall_leak() {
+    for hardware in [false, true] {
+        let Some((device, queue)) = (if hardware {
+            test_support::ray_tracing_device(|l| l)
+        } else {
+            test_support::device()
+        }) else {
+            continue;
+        };
+        let size = [128, 128];
+        let mut settings = mirror_settings(All);
+        settings.hardware_ray_tracing = hardware;
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        for open in [false, true] {
+            let mut frame = subdivided_grazing_corridor(&device, &queue, open);
+            render_mirror(
+                (&device, &queue),
+                &mut renderer,
+                &mut frame,
+                &settings,
+                size,
+            );
+            let world = renderer.world_reflections().unwrap();
+            let (radiance, grid) = world.test_radiance();
+            let colours = test_support::read_view(&device, &queue, radiance, grid);
+            // Every reduced-grid pixel strictly below the horizon (gy >= grid[1]/2 + 2)
+            // projects onto the subdivided floor at y = 0 for z in [-94, -1]; none may
+            // be skipped or miss the distant wall (sealed) / sky (open).
+            let (lit, dark) = if open { (2, 0) } else { (0, 2) };
+            for gy in (grid[1] / 2 + 2)..(grid[1] / 2 + 10) {
+                for gx in (grid[0] / 2 - 4)..(grid[0] / 2 + 4) {
+                    let p = colours[(gy * grid[0] + gx) as usize];
+                    assert!(
+                        p[3] == 1. && p[lit] > 0.9 && p[dark] < 0.01,
+                        "hardware {hardware}, open {open}, ({gx},{gy}): {p:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Translated to y = 1024 m: projecting onto the recovered triangle plane plus
+// a tight 16-ULP lift (~2 mm at 1 km) keeps grazing rays above the floor
+// without jumping over a 5 cm blocker 1 m ahead (unlike a 9.4 cm shadow lift).
+#[test]
+fn grazing_origin_lift_at_high_altitude_hits_low_blocker() {
+    use crate::asset::{Material, Vertex};
+    for hardware in [false, true] {
+        let Some((device, queue)) = (if hardware {
+            test_support::ray_tracing_device(|l| l)
+        } else {
+            test_support::device()
+        }) else {
+            continue;
+        };
+        let y0 = 1024.0_f32;
+        let mut asset = floor();
+        asset.meshes[0].vertices = [(-8., -8.), (8., -8.), (8., 8.), (-8., 8.)]
+            .map(|(x, z)| Vertex {
+                position: [x, y0, z],
+                normal: [0., 1., 0.],
+                uv: [x, z],
+                uv1: [0.; 2],
+                tangent: [1., 0., 0., -1.],
+                color: [1.; 4],
+            })
+            .to_vec();
+        let mat = &mut asset.materials[0];
+        mat.base = [1., 1., 1., 1.];
+        mat.metallic = 1.;
+        mat.roughness = 0.;
+        mat.double_sided = true;
+
+        let mut scene = Scene::new(&device, &queue);
+        let (_, mirror) = test_support::add_static(&device, &queue, &mut scene, asset);
+        // 5 cm tall unlit red curb at z = -1.0 resting right on y = 1024,
+        // capture-visible only so every floor pixel traces a world ray directly.
+        let mut curb_asset = floor();
+        curb_asset.materials[0] = Material {
+            base: [1., 0., 0., 1.],
+            unlit: true,
+            double_sided: true,
+            ..Default::default()
+        };
+        curb_asset.meshes[0].vertices = [
+            [-8., y0, -1.0],
+            [8., y0, -1.0],
+            [8., y0 + 0.05, -1.0],
+            [-8., y0 + 0.05, -1.0],
+        ]
+        .map(|position| Vertex {
+            position,
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+            uv1: [0.; 2],
+            tangent: [1., 0., 0., 1.],
+            color: [1.; 4],
+        })
+        .to_vec();
+        curb_asset.meshes[0].indices = vec![0, 1, 2, 0, 2, 3];
+        let curb_model = scene.add_asset(&device, &queue, curb_asset).unwrap().model;
+        let mut curb_state = InstanceState::new(curb_model);
+        curb_state.visible = false;
+        curb_state.capture_visible = true;
+        scene
+            .add_instance(&device, &queue, curb_state, Mobility::Static)
+            .unwrap();
+        // Eye 0.02 m above the y=1024 floor at z=0.9 looking toward (0, y0, -0.1)
+        // so floor pixels near z=0 reflect with +Y slope ~0.02 toward the
+        // 5 cm curb at z=-1 (height at z=-1 is ~0.02 m + 0.002 m < 0.05 m).
+        let eye = Vec3::new(0., y0 + 0.02, 0.9);
+        let mut input = FrameInput::new(Camera {
+            eye,
+            view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0., y0, -0.1), Vec3::Y),
+            projection: crate::perspective(0.04, 1., 0.1),
+        });
+        let blue = test_support::environment([0, 0, 255, 255], &[0, 0, 0, 0, 0, 0x3c, 0, 0x3c]);
+        input.environment =
+            crate::FrameEnvironment::Map(scene.add_environment(&device, &queue, &blue).unwrap());
+        input.reflection_environment.intensity = 1.;
+        input.camera_cut = true;
+        let mut frame = MirrorScene {
+            scene,
+            mirror,
+            input,
+        };
+        let size = [64, 64];
+        let mut settings = mirror_settings(All);
+        settings.hardware_ray_tracing = hardware;
+        let mut renderer = TestRenderer::for_test(&device, &queue, size, &settings);
+        render_mirror(
+            (&device, &queue),
+            &mut renderer,
+            &mut frame,
+            &settings,
+            size,
+        );
+        let world = renderer.world_reflections().unwrap();
+        let (radiance, grid) = world.test_radiance();
+        let colours = test_support::read_view(&device, &queue, radiance, grid);
+        // Center floor patch strictly in front of the curb (near z = 0): every
+        // pixel must hit the 5 cm red curb instead of jumping over it into blue sky.
+        for gy in (grid[1] / 2 + 4)..(grid[1] - 4) {
+            for gx in (grid[0] / 2 - 4)..(grid[0] / 2 + 4) {
+                let p = colours[(gy * grid[0] + gx) as usize];
+                assert!(
+                    p[3] == 1. && p[0] > 0.9 && p[2] < 0.01,
+                    "hardware {hardware}, y=1024 curb ({gx},{gy}): {p:?}"
+                );
+            }
+        }
+    }
+}

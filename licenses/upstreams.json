@@ -86,7 +86,7 @@
     "component": "NVIDIA Falcor",
     "path": "crates/sgl-3d/src/LICENSE-falcor.txt",
     "url": "https://raw.githubusercontent.com/NVIDIAGameWorks/Falcor/759aad033ff610fb0d82c74f7e0a508d0096d5f2/LICENSE.md",
-    "prefix": "NVIDIA Falcor, https://github.com/NVIDIAGameWorks/Falcor\nRevision 759aad033ff610fb0d82c74f7e0a508d0096d5f2, LICENSE.md. SGL3D ports\ncomputeRayOrigin (Source/Falcor/Utils/Geometry/GeometryHelpers.slang, whose\nheader reads \"Copyright (c) 2015-23, NVIDIA CORPORATION. All rights reserved.\"\nunder the same terms) into stages/shadows/traced/traced_trace.wgsl\n(traced_ray_origin).\n\n"
+    "prefix": "NVIDIA Falcor, https://github.com/NVIDIAGameWorks/Falcor\nRevision 759aad033ff610fb0d82c74f7e0a508d0096d5f2, LICENSE.md. SGL3D ports\ncomputeRayOrigin (Source/Falcor/Utils/Geometry/GeometryHelpers.slang, whose\nheader reads \"Copyright (c) 2015-23, NVIDIA CORPORATION. All rights reserved.\"\nunder the same terms) into shading/scene_rays.wgsl (scene_offset_ray_origin),\nused by stages/shadows/traced/traced_trace.wgsl (traced_ray_origin) and\nstages/reflections/world/world_reflections.wgsl (world_trace_ray).\n\n"
   },
   {
     "component": "Precomputed Atmospheric Scattering",

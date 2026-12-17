@@ -447,7 +447,18 @@ tiles holding a receiver, which cost the classification 0.12–0.14 ms for
 and takes the denoise passes from 0.27 ms to 0.006 at 1920×1080 on a
 route that traces no world-space ray ([D-181](../decisions.md)).
 A ray's direction, density and material cone spread have one owner,
-`world_reflections_lobe.wgsl`. For perceptual roughness r the spread in
+`world_reflections_lobe.wgsl`. The resolve evaluates the sampled GGX
+direction and its density together. Both paths recover the receiver's
+eye-facing triangle plane from its raster identity and current ray-source
+vertex positions (skipping degenerate rest triangles; custom vertex-shader
+displacement follows the existing ray limitation below), snap
+below-plane depth-rounded origins back onto that triangle plane, lift by a
+tight scale-adaptive ULP offset via `scene_offset_ray_origin` (Falcor
+`759aad0`, `computeRayOrigin`), and bounce inward directions off that plane
+before tracing (Godot `ed1daf0`, `screen_space_reflection.glsl` 140–143).
+Hits, hit decoding and escaped sky use the lifted origin and outgoing
+direction (#1135).
+For perceptual roughness r the spread in
 radians is max(0, r² − 0.05²), zero throughout the mirror range. This
 filters detail within each GGX sample while the directions and denoiser
 integrate the lobe. For both reaches and tracing paths, `shade_ray_hit`

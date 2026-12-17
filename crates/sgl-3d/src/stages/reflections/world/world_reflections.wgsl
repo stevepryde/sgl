@@ -27,6 +27,11 @@
 // LICENSE-amd-fidelityfx.txt) Hybrid Reflections sample traces its hardware
 // rays from theirs (samples/hybridreflections/shaders/Intersect.hlsl
 // 273–300).
+// The immediate second bounce follows Godot Engine (revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, MIT, see LICENSE-godot.txt),
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection.glsl
+// 140–143. Use the receiver triangle because depth neighbours can cross
+// silhouettes. Excluding that triangle already handles self-intersection.
 // Raster identity of each receiver's triangle, excluded from its own ray,
 // and its anisotropy/environment_scale texel (`gbuffer_environment_scale`).
 @group(3) @binding(6) var world_source_id:texture_2d<u32>;
@@ -55,13 +60,32 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
  let p=world_position(uv,receiver.depth);
  let v=normalize(world.eye.xyz-p);
  let ggx=world_reflection_ggx(v,receiver.normal,receiver.roughness,world_random(tracing,world.ray_sequence));
- let direction=normalize(ggx.xyz);
+ let receiver_id=textureLoad(world_source_id,pixel,0).xy;
+ // Resolve weights the first bounce by its BRDF / PDF. Keep that draw
+ // intact. The second bounce redirects the radiance lookup only.
+ var direction=normalize(ggx.xyz);
  output.direction_pdf=vec4(direction,ggx.w);
+ let plane=scene_receiver_plane(receiver_id);
+ let face=faceForward(plane.normal,-v,plane.normal);
+ let has_face=dot(face,face)>0.;
+ // Project depth-rounded points onto the recovered triangle plane when they
+ // sit below it within depth-rounding distance, then lift by a tight ULP
+ // offset (16 ULPs, ~2 mm at 1 km) so grazing rays clear adjacent triangles
+ // without jumping small nearby blockers (Falcor computeRayOrigin, Godot SSR).
+ var origin=p;
+ if has_face {
+  let plane_delta=dot(plane.point-p,face);
+  let snap_limit=max(.02,2e-3*length(world.eye.xyz-p));
+  let on_plane=select(p,p+face*plane_delta,plane_delta>0. && plane_delta<=snap_limit);
+  origin=scene_offset_ray_origin(on_plane,face,1./65536.,16.);
+  if dot(direction,face)<0. {
+   direction=normalize(reflect(direction,face));
+  }
+ }
  // Like DDGI, direct queries must reach distant geometry. Keep real hit
  // distances in R32Float for virtual depth, and world.range for sky alone.
  let limit=select(world.range,WORLD_FLT_MAX,world.direct!=0u);
- let ray=SceneRay(vec4(p,.01),vec4(direction,limit));
- let receiver_id=textureLoad(world_source_id,pixel,0).xy;
+ let ray=SceneRay(vec4(origin,.01),vec4(direction,limit));
  // One trace call site for both `All` (one nearest query) and `Moving`
  // (nearest moving hit followed by static any-hit visibility to that hit), so
  // the ray traversal and predicate are inlined once.
@@ -96,7 +120,7 @@ fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
    return output;
   }
  }
- let hit=scene_decode_hit(raw,p,direction);
+ let hit=scene_decode_hit(raw,origin,direction);
  let spread=world_reflection_spread(receiver.roughness);
  output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),spread),1.);
  output.length=hit.distance;

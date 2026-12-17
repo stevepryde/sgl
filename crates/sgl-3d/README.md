@@ -228,9 +228,11 @@ Direct reflections reach beyond 1 km and exclude `capture_visible = false`
 instances even on screen. Other views keep screen-space hits first and
 world rays for misses. See [reflections](docs/features.md#reflections).
 
-On both paths, glossy world reflections filter material maps by receiver
-roughness, hit distance, incidence and UV scale. Mirrors and masked visibility
-tests sample level 0.
+On both paths, world reflections lift their origin and stay above the
+reflecting triangle (prior to custom vertex-shader displacement) even when
+a normal map points the reflection into it. Glossy hits filter material
+maps by receiver roughness, hit distance, incidence and UV scale. Mirrors
+and masked visibility tests sample level 0.
 
 ## Binding tiers
 

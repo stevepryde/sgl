@@ -839,11 +839,13 @@ Wicked Engine's hardware path are (Wald et al. 2003; Meister et al. 2021, §5.3.
 instance has one entry in the instance list at its identity's index, holding what its object
 record lacks (its model's ray words and its inverse pose), written when what it holds
 changes (its pose, its model, that model's geometry or its hardware mesh mapping).
-The scene writes a deforming instance's entry the same way. Only the hardware
-path reads it: its unused BVH-root and padding words carry optional snapshot
-addresses in binding 2 holding the positions, normals and tangents of its last
-built BLAS, and its predicate and hit decode read that snapshot (falling back to
-the object record's current deformed slot when no snapshot is held). The list is never
+The scene writes a deforming instance's entry the same way. Both reflection
+paths read the model and inverse pose of a raster receiver. Only the hardware
+path traces deforming instances. Each such entry's unused BVH-root and padding
+words carry optional snapshot addresses in binding 2 for the positions, normals
+and tangents of the last built BLAS. The hardware predicate and hit decode read
+that snapshot (falling back to the object record's current deformed slot when
+no snapshot is held). The list is never
 rebuilt for a frame, and a hit names the index raster names, whose object record holds its
 pose, flags and material override. Two instance BVHs, static and moving, bound the
 capture-visible instances of each kind that do not deform by their posed model bounds, on a
