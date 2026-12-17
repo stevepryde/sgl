@@ -16,21 +16,31 @@ to build your own game—and, if it inspires you, your own library.
 
 ## Rendered with SGL
 
-Explore the [SGL render showcase](https://sgl.inspiredjourneys.dev) for actual
+Watch the 48-second **Thalassa Sanctum** showcase video on YouTube or explore
+the [SGL render showcase](https://sgl.inspiredjourneys.dev) for 4K stills,
 WebGPU captures, feature off/on comparisons, and a draggable split view.
-Click a PNG below for full resolution.
 
-[![Bistro: a sunlit cobblestone street, café terrace, and blue scooter rendered with SGL3D](https://sgl.inspiredjourneys.dev/renders/bistro-sunlit-4k.png)](https://sgl.inspiredjourneys.dev/renders/bistro-sunlit-4k.png)
+[![Thalassa Sanctum — Real-Time Rust & SGL 0.20 Showcase (Click to watch 4K video on YouTube)](https://sgl.inspiredjourneys.dev/renders/thalassa/2026-12-18/video-poster.jpg)](https://youtu.be/mk3B0wGcJmk)
+
+**Thalassa Sanctum · 4K video & interactive demo** ([Watch on YouTube ↗](https://youtu.be/mk3B0wGcJmk) · [Explore on the showcase ↗](https://sgl.inspiredjourneys.dev/?scene=thalassa) · [Source in sgl-tech ↗](https://github.com/stevepryde/sgl-tech)):
+an interactive alien volcanic fjord showcasing hardware ray tracing, High
+dynamic GI, world-space and planar reflections, traced shadows, FSR3 Quality,
+GPU wave simulation, shallow water caustics, a continuous underwater waterline
+(`WaterMedium`), Phillips-spectrum ocean swells, animated volumetric fog fields,
+HDR subframe `CaptureSession`, and spatial `sgl-audio`.
+
+[![Bistro: a sunlit cobblestone street, café terrace, and blue scooter rendered with SGL3D](https://sgl.inspiredjourneys.dev/renders/bistro-sunlit-4k.png)](https://sgl.inspiredjourneys.dev/?scene=bistro&feature=gi&view=split)
 
 **Bistro · 3840 × 2160**: detailed PBR materials, diffuse global illumination,
 ambient occlusion, and cascaded shadows.
 
-[![Sponza: sunlight across the atrium floor beneath ornate stone arches and colourful curtains rendered with SGL3D](https://sgl.inspiredjourneys.dev/renders/sponza.png)](https://sgl.inspiredjourneys.dev/renders/sponza.png)
+[![Sponza: sunlight across the atrium floor beneath ornate stone arches and colourful curtains rendered with SGL3D](https://sgl.inspiredjourneys.dev/renders/sponza.png)](https://sgl.inspiredjourneys.dev/?scene=sponza&feature=gi&view=split)
 
 **Sponza · 1920 × 1080**: diffuse global illumination, sunlight and shadows,
 and an authored local reflection probe for the covered gallery.
 
-Scenes: Amazon Lumberyard Bistro and Intel Sponza 2022 with the Curtains add-on.
+Scenes: Thalassa Sanctum ([sgl-tech](https://github.com/stevepryde/sgl-tech)),
+Amazon Lumberyard Bistro, and Intel Sponza 2022 with the Curtains add-on.
 [Capture details and full credits](assets/showcase/README.md).
 Render files are hosted on Cloudflare, outside Git. Scene assets are not distributed.
 
