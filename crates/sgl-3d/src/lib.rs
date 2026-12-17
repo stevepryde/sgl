@@ -67,6 +67,7 @@ pub use renderer::{
 pub use scene::light_grid::PreparedLightRegion;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::shader_resources::ShaderResource;
+pub use scene::water::{WaterField, WaterImpulse, WaterSample};
 pub use scene::{PreparedModel, PreparedModelOptions, RayData, Scene, SceneError, SceneOptions};
 pub use settings::ToneMapping;
 pub use stages::shadows::local::LocalShadowStats;

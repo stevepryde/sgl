@@ -724,9 +724,10 @@ deformation and skips exchanging position slots.
   new material has joined. Discarding an attempt preserves the committed
   snapshot. A notified overwrite of a committed field makes its old
   revision unavailable.
-  Use current inputs for the lost displacement and mark only the affected
-  material in temporal composition (M-16), including vacated bounds of
-  displaced or masked meshes (M-23). Surface reads and vertex reads that
+  Use current data only for each lost slot, retaining previous bindings for
+  every intact slot. Mark only the affected material in temporal composition
+  (M-16), including vacated bounds of displaced or masked meshes (M-23).
+  Surface reads and vertex reads that
   can change more than position mark coverage when their handles change.
   A position-only swap also marks coverage if the surface reads displaced
   `position` or `view_depth`, including through helpers. Otherwise intact
@@ -739,6 +740,20 @@ deformation and skips exchanging position slots.
 - **Guard.** `scenario_shader_resources` and
   `a_new_material_does_not_pin_the_departed_materials_vertex_history`.
 - **Status.** Rule.
+
+#### M-8b Local water displacement
+
+- **Rule.** A scene field keeps its simulation across cuts, missing views
+  and resizes. Only a finished attempt consumes queued inputs and promotes
+  its trial state. Retries replay from the same committed state. All views
+  see the same surface paired with the previous finished surface (M-8a).
+  An explicit reset discards queued steps, fractional time and impulses,
+  restarts flat and invalidates prior displacement for that field alone
+  until the next finish. Even a submitted reset leaves the finished state
+  and surface intact until promotion. Clear retired storage before sparse
+  reuse. A paused surface measures against itself.
+- **Guard.** `scenario_water_field` checks depth and motion across two views,
+  retries, pause, cuts, unfinished resets and two-field displacement.
 
 #### M-9 The scene's rigid-change signal
 

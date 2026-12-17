@@ -1514,13 +1514,22 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     }
     // If the GPU field is unavailable or substituted with black, the
     // two panels stay equally bright and the attenuation oracle fails.
-    let density = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("medium density"),
-        usage: wgpu::BufferUsages::STORAGE,
-        contents: bytemuck::bytes_of(&[0.5f32, 0., 0., 0.]),
-    });
+    // Drive the attenuation with the first crest of an otherwise
+    // paused field. The browser must compile the producer as a job,
+    // retain its result across renderers and map the same surface.
     let field = scene
-        .add_shader_resource(sgl_3d::ShaderResource::Buffer(density))
+        .add_water_field(Default::default(), &[])
+        .map_err(|e| e.to_string())?;
+    scene
+        .advance_water(
+            field,
+            0.01,
+            &[sgl_3d::WaterImpulse {
+                center: [0.125, 0.125],
+                radius: 0.5,
+                height: 0.5,
+            }],
+        )
         .map_err(|e| e.to_string())?;
     let effect = scene
         .add_hdr_effect(
@@ -1622,6 +1631,35 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             luma(&pixels, [SIZE[0] / 4, row]),
             luma(&pixels, [3 * SIZE[0] / 4, row]),
         ]);
+    }
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("browser floaters"),
+        size: 32,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let (send, receive) = futures_channel::oneshot::channel();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    scene
+        .sample_water(
+            field,
+            &[[0.125, 0.125], [0.375, 0.125]],
+            &mut encoder,
+            &readback,
+            move |_, samples| {
+                let _ = send.send(samples.map(|s| [s[0].height, s[1].height]));
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    queue.submit([encoder.finish()]);
+    let [crest, flank] = receive
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if (crest - 0.5).abs() > 1e-5 || (flank - 0.25).abs() > 1e-5 {
+        return Err(format!(
+            "water probes {crest}, {flank} missed the cosine crest"
+        ));
     }
     if let Some(error) = validation.pop().await {
         return Err(format!("validation error: {error}"));

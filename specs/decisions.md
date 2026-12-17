@@ -1257,3 +1257,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   dropped from 1,114,112 B to 112 B/step and median wall time fell from
   0.919 to 0.568 ms (GPU 0.197 → 0.309 ms); at 64 sparks CPU sprites were
   cheaper. A larger reservation costs storage without increasing dispatch size.
+
+- **D-230 — Local water state (#1107).** Factor the four-neighbour wave
+  in three.js r187 (MIT) into horizontal face velocity and height updates
+  for small waves at a specified depth. The original fixed-speed recurrence
+  cannot distinguish depths. Fix the timestep per field and carry fractional
+  time because alternating individually stable steps can amplify a mode.
+  Keep the finished state intact across trial substeps and publish one
+  surface for all views. Restrict dispatches to the expanding region
+  reachable from past inputs. Sparse wakes cost less than
+  basin-wide disturbances at both measured resolutions without a GPU scan
+  or feedback delay. See [Prepare](sgl3d/frame-stages.md) and M-8b.

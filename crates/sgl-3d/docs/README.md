@@ -231,6 +231,13 @@ map, and the picture has no mips.
 [Features](features.md#content),
 [`examples/monitor.rs`](../../../examples/sgl-3d/examples/monitor.rs).
 
+### A wake that persists off camera
+
+Use [local water](../README.md#local-water) for a pond, harbour or pool.
+Queue steps before rendering and use the returned shader input on a static
+grid. See [the wake example](../../../examples/sgl-3d/examples/support/wake.rs)
+for solid posts and a moving disturbance.
+
 ### A mirror or a water plane
 
 A flat surface that should mirror the scene, off-screen and moving things

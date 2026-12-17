@@ -96,6 +96,7 @@ struct Fixture {
     input: FrameInput,
     output: wgpu::TextureView,
     cube: (crate::InstanceId, InstanceState),
+    water: crate::ShaderResourceId,
     field: (crate::ShaderId, [crate::ShaderResourceId; 2]),
     /// A skinned character posed every frame.
     character: crate::InstanceId,
@@ -141,6 +142,7 @@ impl Fixture {
             return None;
         }
         let mut scene = Scene::new(&device, &queue);
+        let water = scene.add_water_field(Default::default(), &[]).unwrap();
         let volumes = [
             crate::DynamicGiVolume {
                 origin: Vec3::new(-2., 0., -2.),
@@ -338,6 +340,7 @@ impl Fixture {
             output,
             cube,
             field,
+            water,
             character,
             blinking,
             probe,
@@ -365,6 +368,17 @@ impl Fixture {
                 )
                 .unwrap();
         }
+        self.scene
+            .advance_water(
+                self.water,
+                1. / 60.,
+                &[crate::WaterImpulse {
+                    center: [8., 8.],
+                    radius: 1.,
+                    height: 0.02,
+                }],
+            )
+            .unwrap();
         let [fine, coarse] = self.volumes;
         let scrolled = crate::DynamicGiVolume {
             origin: fine.origin + Vec3::X * fine.spacing.x * (self.frames % 2) as f32,
@@ -848,5 +862,84 @@ fn intermittent_particle_visibility_keeps_live_depths_and_drops_retired_ones() {
         "retired depth view stayed pinned while pool was hidden ({views_without_taa} vs {views_with_taa})"
     );
     drop((output, view, scene, renderer, queue, device, instance));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// A pause that still advances, a fresh encoder or uniform upload for an
+// absent field, or a program cache pinning removed buffers shows up in
+// wgpu's actual command stream or live device objects.
+#[test]
+fn water_dispatches_only_for_steps_and_releases_its_storage() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-water-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let held = || {
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [
+            hub.buffers.num_allocated,
+            hub.bind_groups.num_allocated,
+            hub.compute_pipelines.num_allocated,
+        ]
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let mut water = crate::stages::water::Water::default();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let mut render = |scene: &mut Scene| {
+        let start = trace().len();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        water.encode(&compiler, (&device, &queue, &mut encoder), scene, None);
+        queue.submit([encoder.finish()]);
+        scene.test_frame(&device, &queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        trace()[start..].to_owned()
+    };
+    // Settle unrelated scene uploads before comparing command counts.
+    render(&mut scene);
+    let before = held();
+    let off = render(&mut scene);
+    let id = scene.add_water_field(Default::default(), &[]).unwrap();
+    let still = render(&mut scene);
+    assert_eq!(held()[2], before[2]);
+    let step = |s: &mut Scene| {
+        s.advance_water(
+            id,
+            0.01,
+            &[crate::WaterImpulse {
+                center: [4., 4.],
+                radius: 0.5,
+                height: 0.1,
+            }],
+        )
+        .unwrap();
+    };
+    step(&mut scene);
+    let on = render(&mut scene);
+    let active = held();
+    let paused = render(&mut scene);
+    assert_eq!(test_support::allocations(|| step(&mut scene)), 0);
+    let warm = render(&mut scene);
+    scene.remove_shader_resource(id).unwrap();
+    let removed = render(&mut scene);
+    let after = held();
+    assert!(active[0] > before[0] && active[1] > before[1] && active[2] > before[2]);
+    assert_eq!(&before[..2], &after[..2]);
+    for frame in [&off, &still, &paused, &removed] {
+        assert_eq!(count(frame, "DispatchWorkgroups"), 0);
+        assert_eq!(count(frame, "WriteBuffer"), 0);
+    }
+    for frame in [&on, &warm] {
+        assert_eq!(count(frame, "DispatchWorkgroups"), 2);
+        assert!(count(frame, "WriteBuffer") > 0);
+    }
+    for created in ["CreateBindGroup", "CreateBuffer", "CreateComputePipeline"] {
+        assert_eq!(count(&warm, created), 0);
+    }
+    drop((water, scene, compiler, queue, device, instance));
     let _ = std::fs::remove_dir_all(&directory);
 }

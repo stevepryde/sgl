@@ -46,6 +46,7 @@ pub(crate) mod sprites;
 pub(crate) mod static_edits;
 pub(crate) mod textures;
 pub(crate) mod transient;
+pub(crate) mod water;
 
 pub use error::SceneError;
 
@@ -101,6 +102,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Scene {
     ray_data: RayData,
     fields: shader_resources::Fields,
+    pub(crate) water: Vec<water::Field>,
     pub(crate) shaders: shaders::Shaders,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
@@ -231,6 +233,7 @@ impl Scene {
         Self {
             ray_data: options.ray_data,
             fields: Default::default(),
+            water: Vec::new(),
             shaders: shaders::Shaders::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),
             selections: selections::Selections::default(),
@@ -628,6 +631,9 @@ impl Scene {
             return false;
         }
         self.frame.open = None;
+        for field in &mut self.water {
+            field.finish();
+        }
         self.instances.finish_frame(&self.models);
         self.shaders.for_inputs(|i| i.finish());
         self.finish_effect_inputs(attempt);

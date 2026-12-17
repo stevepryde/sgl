@@ -220,6 +220,19 @@ clip, the crop, the bound of one level, the lookup and the reflected view's own 
 SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the coverage mask
 ([D-128](../decisions.md)).
 
+In primary Prepare before shader input selection, advance each local water
+field once for its queued steps, shared by all views. Keep height and
+horizontal face velocities on the GPU. Advance only the region reachable
+from impulses, growing by a full stencil radius per substep plus a one-cell
+halo for normals. Use one fixed interval per field, at most 10 ms and at
+most half a cell of travel at the wave speed. Accept up to eight intervals
+per call, report the accepted duration and drop the excess. Carry fractional
+time and up to 12 impulses until the next whole interval. Reject a queue
+over 64 whole intervals. Planning selects the same trial surfaces and
+temporal masks, then discards its snapshots without advancing the fields.
+A pause dispatches no simulation. No fields require no programs,
+targets or commands. Time active compute under `water field`.
+
 1. **Prepare**: upload scene changes (in the frame's primary view); advance the optional particle
    pool once for the requested step, even outside all cameras (`particle simulation`).
    With no step or burst there is no simulation dispatch. Then build the views; cull the camera's

@@ -1,6 +1,6 @@
 // The water example's waves (examples/water.rs): a game's shader
-// (Scene::add_shader), which SGL3D composes into its programs. SGL3D ships
-// no water: these equations are the example's.
+// (Scene::add_shader), which SGL3D composes into its programs. These Gerstner
+// equations are the example's.
 //
 // Six Gerstner waves (Tessendorf, "Simulating Ocean Water", SIGGRAPH 2001
 // course notes, section 3.1; Finch, "Effective Water Simulation from

@@ -74,6 +74,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::post::tone_map::TONE_MAP,
         &crate::stages::post::local_exposure::LOCAL_EXPOSURE_PASSES,
         &crate::stages::exposure::EXPOSURE,
+        &crate::stages::water::WATER,
         &crate::stages::deform::DEFORM,
         &crate::stages::mip_chains::MIP_CHAIN,
         &crate::stages::cull::CULL,
@@ -544,6 +545,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 exposure::COMPUTE_AVERAGE_ENTRY,
             ],
         ),
+        (crate::stages::water::WATER.name, vec!["advance", "publish"]),
         (deform::DEFORM.name, vec![deform::DEFORM_ENTRY]),
         (
             mip_chains::MIP_CHAIN.name,
@@ -882,6 +884,15 @@ fn wgsl_constant(module: &naga::Module, name: &str) -> Option<naga::Literal> {
 fn rust_mirrors_match_wgsl_layouts() {
     use super::uniforms::*;
     let mirrors = [
+        mirror!(
+            "water field",
+            "WaterStep",
+            crate::scene::water::Step,
+            [
+                start, end, side, count, masked, foam, spacing, depth, dt, decay, bound, gravity,
+                pad1, pad2, impulses
+            ]
+        ),
         #[cfg(feature = "diagnostics")]
         crate::view::ray_observation::mirror(),
         mirror!(

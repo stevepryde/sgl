@@ -192,9 +192,10 @@ settings SGL3D has today.
    Rejected setters retain the previous content. Finite signed scales remain valid.
    A game's material shaders (`Scene::add_shader`: WGSL vertex and surface
    functions SGL3D composes into its own programs) are its content, never
-   SGL3D's built-in look: SGL3D ships no water, wind or glass equations,
-   which live with the game and the examples. They are shading content, not
-   gameplay logic, which stays the game's. So is a game's HDR effect
+   SGL3D's built-in look. The game supplies water, wind and glass shading.
+   It can drive an optional GPU water field with timed disturbances and use
+   the resulting surface in its shaders. The game owns collision, buoyancy
+   and interactions. It also owns its HDR effect
    (`Scene::add_hdr_effect`: a WGSL function SGL3D runs over each view's
    resolved HDR frame, an underwater colour shift): the game supplies it
    and its parameters, SGL3D owns its pass, inputs, target and place.

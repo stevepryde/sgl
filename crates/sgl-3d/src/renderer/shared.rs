@@ -31,6 +31,7 @@ pub(super) struct Shared {
     pub prepare: Prepare,
     /// Builds the mip chains of the decoded images added since it last ran.
     pub mip_chains: MipChains,
+    pub water: crate::stages::water::Water,
     pub deform: Deform,
     /// The dynamic GI stage, shared by every view.
     pub dynamic_gi: DynamicGi,
@@ -80,6 +81,7 @@ impl Shared {
             pipelines,
             prepare: Prepare::default(),
             mip_chains: MipChains::default(),
+            water: Default::default(),
             deform: Deform::new(device),
             dynamic_gi,
             ray_form,

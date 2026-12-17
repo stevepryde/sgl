@@ -30,6 +30,16 @@ one are unchanged. It cannot be removed while a material names it.
 
 - **`set_…` replaces:** Nothing: a shader is replaced by removing it and adding another.
 
+### Local water
+
+A game adds a square, constant-depth field with a physical side length,
+resolution, maximum displacement and optional solid cells. The outer edge
+and solids close the flow. The field issues a shader resource handle. Games
+own placement, elapsed steps, local height impulses, interactions and
+gameplay. Foam is optional. Omitting steps pauses, removing the resource
+after detaching consumers releases the solver and both surfaces. Queueing
+no probes requires no query resources.
+
 ### HDR effect
 
 A game's WGSL module (`ShaderSource`): `struct EffectParams` and `hdr_effect` over the

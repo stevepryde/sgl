@@ -1,17 +1,20 @@
 //! Game-owned allocations, shared by handle like Bevy 9d12036's
 //! examples/shader/storage_buffer.rs (MIT). SGL binds them read-only.
 //! The scene snapshots identities, never copies the underlying fields.
+mod inputs;
+pub(crate) use inputs::Inputs;
+pub(super) use inputs::Program;
+use inputs::{Cached, Slot};
+
 use super::{Scene, SceneError, slots::Slots};
-use crate::shader::{ShaderError, ShaderParamsLayout};
 use crate::shading::{
     bind::group1,
     shader::{
         self,
-        resources::{self, Input, Kind, Usage},
+        resources::{self, Kind, Usage},
     },
 };
 use crate::{HdrEffectId, ShaderId, ShaderProgram, ShaderResourceId as Id};
-use std::sync::OnceLock;
 use wgpu::{BindGroupEntry, BindingResource, TextureViewDimension as Dim};
 
 /// A live allocation from the scene's device. Keep your own wgpu handle
@@ -152,6 +155,8 @@ impl Scene {
     /// have let it go. Evicts any dormant alternating group that held it.
     pub fn remove_shader_resource(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
+        let water = self.water.iter().position(|f| f.ids[0] == id);
+        let ids = water.map_or(std::slice::from_ref(&id), |i| &self.water[i].ids);
         let shaders = self
             .shaders
             .slots
@@ -165,22 +170,34 @@ impl Scene {
         if self
             .particles
             .as_ref()
-            .is_some_and(|pool| pool.field == Some(id))
-            || shaders.chain(effects).any(|i| i.uses(id))
+            .is_some_and(|pool| pool.field.is_some_and(|field| ids.contains(&field)))
+            || shaders
+                .chain(effects)
+                .any(|i| ids.iter().any(|&resource| i.uses(resource)))
         {
             return Err(SceneError::ShaderResourceInUse);
         }
-        for (_, s) in self.shaders.slots.iter_mut() {
-            if let Some(i) = &mut s.inputs {
-                i.evict(id)
+        let shaders = self
+            .shaders
+            .slots
+            .iter_mut()
+            .filter_map(|(_, s)| s.inputs.as_deref_mut());
+        let effects = self
+            .hdr_effects
+            .slots
+            .iter_mut()
+            .filter_map(|(_, e)| e.inputs.as_deref_mut());
+        for inputs in shaders.chain(effects) {
+            for &resource in ids {
+                inputs.evict(resource);
             }
         }
-        for (_, e) in self.hdr_effects.slots.iter_mut() {
-            if let Some(i) = &mut e.inputs {
-                i.evict(id)
-            }
+        for &resource in ids {
+            self.fields.slots.remove(resource);
         }
-        self.fields.slots.remove(id);
+        if let Some(index) = water {
+            self.water.swap_remove(index);
+        }
         Ok(())
     }
 
@@ -189,6 +206,11 @@ impl Scene {
     /// as its old self, including after an abandoned attempt.
     pub fn shader_resource_written(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
+        if self.water.iter().any(|f| f.ids[0] == id) {
+            return Err(SceneError::InvalidShaderResource(
+                "use reset_water to invalidate a water field",
+            ));
+        }
         self.shaders.for_inputs(|inputs| inputs.written(id));
         Ok(())
     }
@@ -208,7 +230,7 @@ impl Scene {
             inputs.begin();
             if inputs.committed_users > 0
                 && !inputs.marked
-                && inputs.slots.iter().any(|s| s.committed.is_none())
+                && inputs.slots.iter().any(|s| s.previous().is_none())
             {
                 inputs.marked = true;
                 // Lost displacement can uncover pixels outside the new
@@ -279,6 +301,7 @@ impl Scene {
                     input,
                     committed: None,
                     rendered: None,
+                    reset: false,
                 })
                 .collect();
             Box::new(Inputs {
@@ -305,15 +328,48 @@ impl Scene {
         })
     }
 
+    // A water handle names both allocations. Resolve new bindings too,
+    // including a program attached while a field was paused on its other half.
+    pub(crate) fn select_water_inputs(&mut self, render: bool) {
+        for field in &self.water {
+            let trial = field.trial.as_ref().filter(|_| render);
+            let current = field.ids[trial.map_or(field.current.surface, |t| t.state.surface)];
+            let select = |inputs: &mut Inputs| {
+                for slot in &mut inputs.slots {
+                    // Reset invalidates this attempt's previous binding only.
+                    // A plan or an abandoned attempt cannot erase history.
+                    if slot.committed.is_some_and(|id| field.ids.contains(&id)) {
+                        slot.reset = trial.is_some_and(|t| t.reset);
+                    }
+                    if field.ids.contains(&slot.current) && slot.current != current {
+                        slot.current = current;
+                        inputs.revision = super::next_generation();
+                    }
+                }
+            };
+            self.shaders.for_inputs(select);
+            for (_, effect) in self.hdr_effects.slots.iter_mut() {
+                if let Some(inputs) = &mut effect.inputs {
+                    select(inputs);
+                }
+            }
+        }
+    }
+
     /// Probe captures can precede frame preparation. Bind current fields
     /// without creating or advancing a submission snapshot.
     pub(crate) fn prepare_capture_inputs(&mut self) {
+        self.select_water_inputs(false);
         self.shaders.for_inputs(Inputs::select);
     }
 
     /// A discarded compile pass cannot become the next submission.
     pub(crate) fn discard_plan(&mut self) {
         self.frame.open = None;
+        for field in &mut self.water {
+            field.trial = None;
+        }
+        self.select_water_inputs(false);
         self.shaders.for_inputs(Inputs::discard);
     }
 
@@ -388,318 +444,4 @@ impl Scene {
             })
             .group
     }
-}
-
-pub(super) struct Program {
-    pub source: crate::ShaderSource,
-    pub layout: ShaderParamsLayout,
-    pub reads_time: bool,
-    pub may_coat: bool,
-    pub reads_volume_path: bool,
-    pub inputs: Option<Box<Inputs>>,
-}
-
-struct Slot {
-    input: Input,
-    current: Id,
-    // An overwrite clears just the no-longer-readable identity. The
-    // revision of the attempt itself remains for temporal rejection.
-    committed: Option<Id>,
-    rendered: Option<Id>,
-}
-
-struct Cached {
-    ids: Vec<Id>,
-    group: wgpu::BindGroup,
-}
-
-pub(crate) struct Inputs {
-    pub layout: wgpu::BindGroupLayout,
-    pub(super) materials: Vec<crate::MaterialId>,
-    slots: Vec<Slot>,
-    // Most recently selected first. Slot 1 is reserved only while a new
-    // material needs different previous bindings from established users.
-    groups: Vec<OnceLock<Cached>>,
-    separate_first: bool,
-    pub revision: u64,
-    // Attachments append in order. Each snapshot belongs to the prefix
-    // already attached when it was taken, even across post-submit edits.
-    rendered_users: usize,
-    committed_users: usize,
-    marked: bool,
-    usage: Usage,
-    // Only an effect in HdrEffects::active holds an attempt.
-    applied: Option<u64>,
-}
-
-impl Inputs {
-    fn uses(&self, id: Id) -> bool {
-        self.slots.iter().any(|s| {
-            s.current == id
-                || (s.input.vertex() && (s.committed == Some(id) || s.rendered == Some(id)))
-        })
-    }
-
-    fn evict(&mut self, id: Id) {
-        self.groups
-            .retain(|group| !group.get().is_some_and(|g| g.ids.contains(&id)));
-    }
-
-    pub(super) fn clear_groups(&mut self) {
-        // Scene buffers can grow between selection and encoding. Keep the
-        // selected slots available for lazy recreation in that same frame.
-        for group in &mut self.groups {
-            group.take();
-        }
-    }
-
-    pub(super) fn detach(&mut self, material: crate::MaterialId) {
-        let index = self
-            .materials
-            .iter()
-            .position(|&id| id == material)
-            .unwrap();
-        self.materials.remove(index);
-        if index < self.rendered_users {
-            self.rendered_users -= 1;
-            if self.rendered_users == 0 {
-                self.discard();
-            }
-        }
-        if index < self.committed_users {
-            self.committed_users -= 1;
-            if self.committed_users == 0 {
-                self.marked = false;
-                for slot in &mut self.slots {
-                    slot.committed = None;
-                }
-            }
-        }
-        if self.committed_users == 0 {
-            self.groups.clear();
-        }
-    }
-
-    fn replace(inputs: Option<&mut Self>, ids: &[Id], fields: &Fields) -> Result<(), SceneError> {
-        let expected = inputs.as_ref().map_or(0, |i| i.slots.len());
-        if ids.len() != expected {
-            return Err(SceneError::ShaderInputCount {
-                expected,
-                given: ids.len(),
-            });
-        }
-        let Some(inputs) = inputs else { return Ok(()) };
-        for (slot, (&id, s)) in ids.iter().zip(&inputs.slots).enumerate() {
-            if fields.get(id)?.kind() != s.input.kind {
-                return Err(ShaderError::Input {
-                    slot,
-                    reason: "replacement must match the registered buffer or texture dimension",
-                }
-                .into());
-            }
-        }
-        if !ids
-            .iter()
-            .copied()
-            .eq(inputs.slots.iter().map(|s| s.current))
-        {
-            for (s, &id) in inputs.slots.iter_mut().zip(ids) {
-                s.current = id;
-            }
-            inputs.revision = super::next_generation();
-        }
-        Ok(())
-    }
-
-    fn written(&mut self, id: Id) {
-        let mut changed = false;
-        for s in &mut self.slots {
-            if s.committed == Some(id) {
-                s.committed = None;
-            }
-            if s.rendered == Some(id) {
-                s.rendered = None;
-            }
-            changed |= s.current == id;
-        }
-        if changed {
-            self.revision = super::next_generation();
-        }
-    }
-
-    fn lost(&self) -> bool {
-        self.committed_users > 0
-            && self
-                .slots
-                .iter()
-                .any(|s| s.input.vertex() && s.committed.is_none())
-    }
-
-    /// Recoverable displacement has real motion. Surface changes and lost
-    /// vertex history additionally need the local temporal mask.
-    pub(crate) fn rejects(&self) -> bool {
-        self.lost()
-            || (self.committed_users > 0
-                && self
-                    .slots
-                    .iter()
-                    .any(|s| s.input.shades && s.committed != Some(s.current)))
-    }
-
-    fn bindings(&self, first: bool) -> impl Iterator<Item = (u32, Id)> + '_ {
-        let lost = first || self.lost();
-        self.slots.iter().flat_map(move |s| {
-            let previous = if lost {
-                s.current
-            } else {
-                s.committed.unwrap_or(s.current)
-            };
-            std::iter::once((s.input.binding, s.current))
-                .chain(s.input.vertex().then_some((s.input.binding + 1, previous)))
-        })
-    }
-
-    /// Two independently alternating fields can need 4 × 4 pairs. Grow
-    /// lazily up to that working set, then recycle the least recent slot.
-    fn select_group(&mut self, first: bool) {
-        const MAX_GROUPS: usize = 16;
-        let target = usize::from(first);
-        let mut empty = None;
-        for (index, slot) in self.groups.iter().enumerate().skip(target) {
-            if let Some(group) = slot.get() {
-                if group
-                    .ids
-                    .iter()
-                    .copied()
-                    .eq(self.bindings(first).map(|(_, id)| id))
-                {
-                    self.groups[target..=index].rotate_right(1);
-                    return;
-                }
-            } else {
-                empty = Some(index);
-            }
-        }
-        let index = empty.unwrap_or_else(|| {
-            if self.groups.len() < MAX_GROUPS {
-                self.groups.push(OnceLock::new());
-            } else {
-                self.groups.last_mut().unwrap().take();
-            }
-            self.groups.len() - 1
-        });
-        self.groups[target..=index].rotate_right(1);
-    }
-
-    fn select(&mut self) {
-        self.select_group(false);
-        self.separate_first = self.committed_users < self.materials.len()
-            && !self.lost()
-            && self
-                .slots
-                .iter()
-                .any(|s| s.input.vertex() && s.committed.is_some_and(|id| id != s.current));
-        if self.separate_first {
-            self.select_group(true);
-        }
-    }
-
-    fn discard(&mut self) {
-        self.rendered_users = 0;
-        for s in &mut self.slots {
-            s.rendered = None;
-        }
-    }
-
-    fn begin(&mut self) {
-        self.select();
-        self.rendered_users = self.materials.len();
-        for s in &mut self.slots {
-            s.rendered = Some(s.current);
-        }
-    }
-
-    pub(super) fn finish(&mut self) {
-        if self.rendered_users > 0 {
-            self.committed_users = std::mem::take(&mut self.rendered_users);
-            self.marked = false;
-            for s in &mut self.slots {
-                s.committed = s.rendered.take();
-            }
-        }
-    }
-}
-
-// A temporary binding key or a cloned history list would allocate even
-// with every GPU object cached. Measure just the scene work and lookups,
-// excluding wgpu's command encoder and the driver's allocations.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-fn alternating_input_snapshots_allocate_nothing_after_warmup() {
-    use crate::test_support;
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let material = scene
-        .add_asset(&device, &queue, test_support::cube())
-        .unwrap()
-        .materials[0];
-    let (shader, fields) = test_support::field_shader(&device, &mut scene);
-    test_support::set_shader(&mut scene, &queue, material, (shader, 0.5));
-    // Commit the material's initial parameter block just as a submitted
-    // frame does, before isolating the input-selection path.
-    scene.materials.prepare_frame(&queue, &scene.rays);
-    scene.materials.finish_frame();
-    let mut frame = |next| {
-        scene.begin_shader_inputs();
-        let inputs = scene
-            .shaders
-            .get(shader)
-            .unwrap()
-            .inputs
-            .as_deref()
-            .unwrap();
-        std::hint::black_box(scene.input_group(inputs, false));
-        if next != inputs.slots[0].current {
-            scene.shader_resource_written(next).unwrap();
-        }
-        scene.set_shader_resources(shader, &[next]).unwrap();
-        scene.shaders.for_inputs(Inputs::finish);
-    };
-    let mut cycle = || {
-        for next in [fields[0], fields[1], fields[1], fields[0]] {
-            frame(next);
-        }
-    };
-    cycle();
-    cycle();
-    let allocations = test_support::allocations(cycle);
-    assert_eq!(allocations, 0);
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-fn a_new_material_does_not_pin_the_departed_materials_vertex_history() {
-    use crate::test_support;
-    let Some((device, queue)) = test_support::device() else {
-        return;
-    };
-    let mut scene = Scene::new(&device, &queue);
-    let ids = scene
-        .add_materials(
-            &device,
-            &queue,
-            &[Default::default(), Default::default()],
-            &[],
-        )
-        .unwrap();
-    let plain = scene.material(ids[0]).unwrap();
-    let (shader, [a, b]) = test_support::field_shader(&device, &mut scene);
-    test_support::set_shader(&mut scene, &queue, ids[0], (shader, 0.5));
-    scene.test_frame(&device, &queue);
-    test_support::set_shader(&mut scene, &queue, ids[1], (shader, 0.5));
-    scene.set_material(&queue, ids[0], plain).unwrap();
-    scene.set_shader_resources(shader, &[b]).unwrap();
-    scene.remove_shader_resource(a).unwrap();
 }

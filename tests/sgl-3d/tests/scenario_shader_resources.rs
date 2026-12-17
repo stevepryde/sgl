@@ -615,6 +615,11 @@ fn full_basic_layout_can_disable_and_reactivate() {
     });
     rig.views[0].settings.shadow_quality = sgl_3d::settings::ShadowQuality::Low;
     let sample = |rig: &mut Rig, frame| {
+        // Compare shader allocations at equal GPU backlog. Otherwise the
+        // warmup can leave every statistics readback buffer in flight.
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
         let before = diagnostics::counters();
         rig.render(frame);
         let delta = diagnostics::counters().since(&before);

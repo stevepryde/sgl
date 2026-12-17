@@ -281,8 +281,13 @@ them through unrefracted. A probe captured on an
   inside that volume and what ends it (`scene_volume_path`: to the exit,
   an opaque object inside, or from the eye inside it), measured each frame
   from depth layers of its deformed geometry (`Settings::volume_paths`),
-  for absorption by finite glass or liquid. SGL3D ships no water, wind or
-  glass. [Programmable surfaces](../README.md#programmable-surfaces).
+  for absorption by finite glass or liquid. The game owns the
+  [material shader](../README.md#programmable-surfaces).
+- **[Local water](../README.md#local-water)** (`Scene::add_water_field`)
+  propagates wakes across a bounded, constant-depth basin. Closed cells
+  reflect ripples. Fixed steps carry fractional time between frames.
+  All views share height, slopes and optional foam.
+  Floaters can sample the finished surface asynchronously.
 - **[GPU inputs](../README.md#gpu-inputs-for-shaders-and-hdr-effects)** for
   either program accept float textures (2D, array, 3D) and read-only
   storage buffers. Share a simulation across draws and views. Alternate

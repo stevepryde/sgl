@@ -1420,6 +1420,17 @@ Only effects with active caches need retirement at frame finish.
 rejection mask when present. Geometry
 and HDR pipelines use their existing compile slots and pass order.
 
+### Water surface
+
+The registered storage buffer holds one float4 per cell in increasing local
+X then Z, at cell centres. X is height in metres, Y and Z the negative
+slopes (insert 1 between them and normalise for the up normal), W optional
+crest foam or zero. Clamp height to the authored displacement bound. The
+game includes this in its material bound. Asynchronous probes copy the
+nearest cell from the last finished step into caller-owned readback storage
+and report its accumulated simulation time. Completion follows submission
+and GPU progress, possibly several display frames later.
+
 ## HDR effect contract
 
 `shading/hdr_effect_contract.wgsl` declares what a game's HDR effect

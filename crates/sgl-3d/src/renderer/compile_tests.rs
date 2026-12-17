@@ -916,6 +916,7 @@ fn taa() -> Stages {
             "bloom",
             "cull",
             "deform",
+            "water field",
             "depth of field",
             "fused scene geometry and lighting",
             "instance footprints",
@@ -1112,7 +1113,20 @@ impl Level {
         mapped.materials[0].base_texture = Some(crate::asset::MaterialTexture::new(0));
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
+        let water = scene.add_water_field(Default::default(), &[]).unwrap();
+        scene
+            .advance_water(
+                water,
+                1. / 60.,
+                &[crate::WaterImpulse {
+                    center: [5., 5.],
+                    radius: 1.,
+                    height: 0.1,
+                }],
+            )
+            .unwrap();
         let (shader, _) = test_support::field_shader(device, scene);
+        scene.set_shader_resources(shader, &[water]).unwrap();
         test_support::set_shader(scene, queue, shaded.materials[0], (shader, 0.5));
         let mut deforming = test_support::cube();
         for mesh in &mut deforming.meshes {
@@ -2705,4 +2719,57 @@ fn particle_glow_marks_only_reactivity() {
     });
     assert!(peak[0].abs_diff(64) <= 1, "{peak:?}");
     assert_eq!(peak[1], 0);
+}
+
+// A paused surface needs no temporal composition. The first change to its
+// normals must plan that path even though the water dispatch itself is dry.
+#[test]
+fn advancing_paused_water_under_taa_creates_no_program_after_compile() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    level.settings.antialiasing = crate::settings::Antialiasing::Taa;
+    let scene = &mut level.scene;
+    scene.remove_instance(level.cubes[1]).unwrap();
+    scene.remove_instance(level.cubes[2]).unwrap();
+    let water = scene.add_water_field(Default::default(), &[]).unwrap();
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "water normals".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ let wave=shader_input_0(0u);
+ out.normal=normalize(vec3f(wave.y,1.,wave.z));
+ return out;
+}
+"#
+                .into(),
+            }
+            .with_resources([water]),
+        )
+        .unwrap();
+    test_support::set_shader(scene, &level.queue, level.opaque, (shader, 0.));
+    let input = Level::input(0.1);
+    level.render(&input);
+    level.render(&input);
+    level
+        .scene
+        .advance_water(
+            water,
+            0.01,
+            &[crate::WaterImpulse {
+                center: [0.125, 0.125],
+                radius: 0.5,
+                height: 0.1,
+            }],
+        )
+        .unwrap();
+    level.compile_all(&input);
+    let before = level.programs();
+    level.render(&input);
+    assert_eq!(level.programs(), before);
 }

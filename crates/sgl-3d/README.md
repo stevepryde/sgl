@@ -158,8 +158,9 @@ applies to all materials using that shader. Cover every displacement with
 `MaterialShader::displacement_bound`. Each material uses current inputs for both
 positions until its first finished frame with that shader. Keep view outputs
 separate from inputs and previous vertex textures across all views.
-Overwriting a required previous input rejects history locally. So does a
-displacement swap when the surface reads `ctx.position` or `ctx.view_depth`.
+Overwriting a required previous input rejects history locally. Other slots
+retain their displacement motion. A displacement swap also rejects history
+when the surface reads `ctx.position` or `ctx.view_depth`.
 HDR reads only current inputs, selected with `Scene::set_hdr_effect_resources`.
 
 Clear the material's shader or omit the view's effect to stop drawing it.
@@ -167,6 +168,46 @@ Remove unused programs and call `Scene::remove_shader_resource` when no
 program or pending vertex history needs the handle. See
 [wind](../../examples/sgl-3d/examples/support/wind.wgsl) and
 [its setup](../../examples/sgl-3d/examples/shaders.rs).
+
+## Local water
+
+`Scene::add_water_field(WaterField::default(), &[])` creates a 32 m square,
+2 m deep, with 128 cells per side. Pass a row-major boolean slice instead
+of `&[]` to block cells. The outer edges and blocked cells reflect waves.
+The field models small waves at constant depth. It does not move boats,
+resolve collisions or flood dry land.
+
+- Bind the returned `ShaderResourceId` once with `with_resources([field])`.
+  Cell `(x,z)` lies at `(x+0.5,z+0.5) * extent / resolution` metres.
+  Read `let w = shader_vertex_0(ctx, z * resolution + x);` in WGSL.
+  Add `w.x` to local Y, use `normalize(vec3f(w.y, 1., w.z))` for the normal
+  and `w.w` for foam. Include `WaterField::displacement_bound` (default
+  0.5 m) in the material bound. SGL manages previous inputs and writes.
+- Call `scene.advance_water(field, seconds, &impulses)` before rendering.
+  The field ticks every 10 ms or half a cell of wave travel, whichever is
+  shorter. Each call returns the seconds accepted, capped at eight ticks.
+  Excess time is dropped. Partial ticks carry over, including up to 12
+  signed cosine pulses total for the next tick. Each pulse applies once.
+  Queue up to 64 whole ticks per finished frame. Views share one update.
+  A retry starts at the last finish. Pausing takes no calls. Cuts, resize
+  and missing views leave the field intact.
+- `set_water_foam` toggles crest foam independently (default off).
+  `reset_water` restarts flat at time zero and discards pending disturbances
+  and fractional time. Only that field loses displacement history. To turn
+  the field off, detach or replace the shader inputs, finish outstanding
+  use and call `remove_shader_resource`.
+- For floaters, after `finish_frame` call `sample_water` with local XZ points,
+  a command encoder, an unmapped `MAP_READ | COPY_DST` buffer of 16 bytes
+  per point and a callback. Submit before the next render. The callback
+  receives the finished simulation time in seconds and nearest-cell
+  `WaterSample` values in request order. It runs when native device polling
+  or browser event processing completes the map, possibly several frames
+  later. Reuse the buffer after completion. Omitting queries costs no copies
+  or readback storage.
+
+Run `cargo run --release -p sgl-3d-examples --example water -- --run wake`
+for [static geometry](../../examples/sgl-3d/examples/support/wake.rs) and
+[the shader](../../examples/sgl-3d/examples/support/wake.wgsl).
 
 ## HDR effects
 

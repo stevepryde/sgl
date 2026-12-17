@@ -29,3 +29,4 @@ pub(crate) mod reflections;
 pub(crate) mod shadows;
 pub(crate) mod sky;
 pub(crate) mod transparent;
+pub(crate) mod water;

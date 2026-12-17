@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::Scene::add_water_field` adds persistent local waves, async surface
+  samples and the `water field` GPU timing group. No game-code changes are needed.
+- `sgl-3d` vertex shaders retain motion from intact inputs when another
+  input loses its history. No game-code changes are needed.
 - `sgl-3d` adds `Scene::set_particle_pool` and `step_particles` for GPU sparks
   with `particle simulation` and `particle culling` timings. Extend exhaustive
   `SceneError` matches for particle errors.

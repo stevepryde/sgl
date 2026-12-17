@@ -125,6 +125,12 @@ pub(super) fn render(
         }
     }
     let planning = shared.compiler.planning();
+    shared.water.encode(
+        &shared.compiler,
+        (device, queue, encoder),
+        scene,
+        views[0].timing,
+    );
     let attempt = scene.begin_frame(device, queue);
     let mut scratch = std::mem::take(&mut shared.frame);
     frame(

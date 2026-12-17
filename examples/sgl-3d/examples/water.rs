@@ -14,6 +14,10 @@
 //!
 //! `cargo run --release -p sgl-3d-examples --example water [-- --frames N] [--run NAME]... [--chunks N] [--morph] [--size WxH] [--every N]`
 //!
+//! `--run wake` drives a pair of impulses past the jetty posts for 1.5 s.
+//! `--run rain` spreads impacts across the same basin. Choose the grid
+//! with `--field-cells 256` or `--field-cells 512`.
+//!
 //! Renders each run below at `--size` (1920×1080 by default) through the
 //! public `Scene` and `Renderer` API and prints, per run, the median and
 //! 95th percentile GPU time of the frame and of the pass groups the water
@@ -49,6 +53,9 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
+#[path = "support/wake.rs"]
+mod wake;
+
 const SIZE: [u32; 2] = [1920, 1080];
 /// The size the `resize-and-cut` run switches to a third of the way through.
 const RESIZED: [u32; 2] = [1280, 720];
@@ -66,6 +73,13 @@ const MAP: u32 = 256;
 /// A water chunk's side, in metres, and its grid's cells along each side.
 const CHUNK: f32 = 16.;
 const CHUNK_CELLS: usize = 32;
+const POSTS: [(f32, f32); 5] = [
+    (-6., -10.),
+    (-6., -16.),
+    (-6., -22.),
+    (9., -12.),
+    (14., -30.),
+];
 /// The metres over which the waves repeat along x and z: each wave's
 /// vector is a whole multiple of 2π / PERIOD on each axis.
 const PERIOD: f32 = 64.;
@@ -91,6 +105,8 @@ const ORIGIN_MOVE: Vec3 = Vec3::new(2. * CHUNK, 0., -CHUNK);
 enum Waves {
     /// Its chunks' vertices by the shader, with the frame's time.
     Shader,
+    Wake,
+    Rain,
     /// Its chunks' vertices by the shader, with the time held at zero.
     Still,
     /// Its chunks' morph targets, weighted every frame (`--morph`).
@@ -137,6 +153,14 @@ fn runs(morph: bool) -> Vec<Run> {
     };
     vec![
         run("velvet", base),
+        Run {
+            waves: Waves::Wake,
+            ..run("wake", base)
+        },
+        Run {
+            waves: Waves::Rain,
+            ..run("rain", base)
+        },
         run(
             "ssr-off",
             with(|s| s.screen_space_reflections = ScreenSpaceReflections::Off),
@@ -333,13 +357,7 @@ fn world(transmissive: bool) -> Asset {
         quad(Vec3::new(-10., 0., -6.), Vec3::X * 6., Vec3::Y * 3., 7),
     ];
     // Posts standing in the water: a jetty's on the left, two on the right.
-    for (x, z) in [
-        (-6., -10.),
-        (-6., -16.),
-        (-6., -22.),
-        (9., -12.),
-        (14., -30.),
-    ] {
+    for (x, z) in POSTS {
         meshes.push(cuboid(
             Vec3::new(x, 0.25, z),
             Vec3::new(0.3, 4.5, 0.3),
@@ -888,7 +906,7 @@ impl Times {
             );
         }
         println!(
-            "  ray source {:.2} MB, geometry {:.2} MB; uploads {} bytes a frame for the water",
+            "  ray source {:.2} MB, geometry {:.2} MB; {} bytes of mesh or morph uploads per frame",
             self.ray_source as f64 / 1e6,
             self.geometry as f64 / 1e6,
             self.uploaded
@@ -901,6 +919,7 @@ impl Times {
             );
         }
         for group in [
+            "water field",
             "deform",
             "cull",
             "directional shadow",
@@ -934,6 +953,7 @@ impl Times {
 struct Options {
     frames: usize,
     chunks: usize,
+    field_cells: u32,
     size: [u32; 2],
     /// The frames written: every this many.
     every: usize,
@@ -970,7 +990,17 @@ fn render(
     };
     let mut chunks = None;
     let mut grid = None;
+    let mut field = None;
     match run.waves {
+        Waves::Wake | Waves::Rain => {
+            field = Some(wake::add(
+                &mut scene,
+                device,
+                queue,
+                water,
+                options.field_cells,
+            )?);
+        }
         Waves::Shader | Waves::Still => {
             let shader = scene.add_shader(ShaderSource {
                 wgsl: include_str!("support/gerstner.wgsl").into(),
@@ -1076,6 +1106,9 @@ fn render(
                 let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.;
                 times.edit([ms(start, prepared_at), ms(prepared_at, Instant::now())]);
             }
+        }
+        if let Some(id) = field {
+            wake::advance(&mut scene, id, index, run.waves == Waves::Rain)?;
         }
         let mut input = FrameInput::new(camera(index, run.orbit, size, origin));
         input.camera_cut = index == 0 || (run.resize_and_cut && index == 2 * frames / 3);
@@ -1185,6 +1218,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut options = Options {
         frames: 120,
         chunks: 64,
+        field_cells: 256,
         size: SIZE,
         every: 30,
         directory: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/water-example"),
@@ -1198,6 +1232,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 options.frames = args.next().ok_or("--frames requires a count")?.parse()?
             }
             "--run" => only.push(args.next().ok_or("--run requires a run's name")?),
+            "--field-cells" => {
+                options.field_cells = args
+                    .next()
+                    .ok_or("--field-cells requires a count")?
+                    .parse()?;
+                if !(2..=1024).contains(&options.field_cells) {
+                    return Err("expected 2..1024 cells".into());
+                }
+            }
             "--chunks" => {
                 options.chunks = args.next().ok_or("--chunks requires a count")?.parse()?
             }
