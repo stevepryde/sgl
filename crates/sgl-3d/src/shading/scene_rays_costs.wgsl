@@ -2,56 +2,56 @@
 // into one array texture, three RGBA layers per record. Workgroup totals
 // fit u32: even 32 shadow lanes each tracing 32 lights at the 65536-node
 // cap visit only 2^26 nodes. No regular entry point uses these resources.
+// Use a non-atomic workgroup array rather than threadgroup atomics: Apple M5
+// Metal drops occasional threadgroup atomicAdd updates on the first counter
+// word after hardware ray-query passes.
 @group(3) @binding(17) var scene_costs:texture_storage_2d_array<rgba32uint,write>;
-struct SceneGroupCosts {
- rays:atomic<u32>,
- hardware_queries:atomic<u32>,
- rejected_hits:atomic<u32>,
- retries:atomic<u32>,
- candidates:atomic<u32>,
- confirmed:atomic<u32>,
- hardware_exhausted:atomic<u32>,
- most_hardware_queries:atomic<u32>,
- portable_queries:atomic<u32>,
- visits:atomic<u32>,
- walk_exhausted:atomic<u32>,
- most_visits:atomic<u32>,
-}
-var<workgroup> scene_group_costs:array<SceneGroupCosts,2>;
+// Maximum workgroup size across all observed ray passes (DDGI 32, traced
+// shadows 32, world reflections 64; AR-12).
+const SCENE_COST_LANES:u32=64u;
+var<workgroup> scene_lane_costs:array<SceneRayWork,SCENE_COST_LANES>;
 fn scene_store_costs(index:u32,lane:u32,slot:u32,work:SceneRayWork) {
- atomicAdd(&scene_group_costs[slot].rays,work.rays);
- atomicAdd(&scene_group_costs[slot].hardware_queries,work.hardware_queries);
- atomicAdd(&scene_group_costs[slot].rejected_hits,work.rejected_hits);
- atomicAdd(&scene_group_costs[slot].retries,work.retries);
- atomicAdd(&scene_group_costs[slot].candidates,work.candidates);
- atomicAdd(&scene_group_costs[slot].confirmed,work.confirmed);
- atomicAdd(&scene_group_costs[slot].hardware_exhausted,work.hardware_exhausted);
- atomicMax(&scene_group_costs[slot].most_hardware_queries,work.most_hardware_queries);
- atomicAdd(&scene_group_costs[slot].portable_queries,work.portable_queries);
- atomicAdd(&scene_group_costs[slot].visits,work.visits);
- atomicAdd(&scene_group_costs[slot].walk_exhausted,work.walk_exhausted);
- atomicMax(&scene_group_costs[slot].most_visits,work.most_visits);
+ if lane<SCENE_COST_LANES {
+  scene_lane_costs[lane]=work;
+ }
  workgroupBarrier();
  if lane==0u {
+  var total=SceneRayWork();
+  for (var i=0u;i<SCENE_COST_LANES;i++) {
+   let w=scene_lane_costs[i];
+   total.rays+=w.rays;
+   total.hardware_queries+=w.hardware_queries;
+   total.rejected_hits+=w.rejected_hits;
+   total.retries+=w.retries;
+   total.candidates+=w.candidates;
+   total.confirmed+=w.confirmed;
+   total.hardware_exhausted+=w.hardware_exhausted;
+   total.most_hardware_queries=max(total.most_hardware_queries,w.most_hardware_queries);
+   total.portable_queries+=w.portable_queries;
+   total.visits+=w.visits;
+   total.walk_exhausted+=w.walk_exhausted;
+   total.most_visits=max(total.most_visits,w.most_visits);
+  }
   let width=textureDimensions(scene_costs).x;
   let pixel=vec2(index%width,index/width);
   textureStore(scene_costs,pixel,slot*3u+0u,vec4(
-   atomicLoad(&scene_group_costs[slot].rays),
-   atomicLoad(&scene_group_costs[slot].hardware_queries),
-   atomicLoad(&scene_group_costs[slot].rejected_hits),
-   atomicLoad(&scene_group_costs[slot].retries),
+   total.rays,
+   total.hardware_queries,
+   total.rejected_hits,
+   total.retries,
   ));
   textureStore(scene_costs,pixel,slot*3u+1u,vec4(
-   atomicLoad(&scene_group_costs[slot].candidates),
-   atomicLoad(&scene_group_costs[slot].confirmed),
-   atomicLoad(&scene_group_costs[slot].hardware_exhausted),
-   atomicLoad(&scene_group_costs[slot].most_hardware_queries),
+   total.candidates,
+   total.confirmed,
+   total.hardware_exhausted,
+   total.most_hardware_queries,
   ));
   textureStore(scene_costs,pixel,slot*3u+2u,vec4(
-   atomicLoad(&scene_group_costs[slot].portable_queries),
-   atomicLoad(&scene_group_costs[slot].visits),
-   atomicLoad(&scene_group_costs[slot].walk_exhausted),
-   atomicLoad(&scene_group_costs[slot].most_visits),
+   total.portable_queries,
+   total.visits,
+   total.walk_exhausted,
+   total.most_visits,
   ));
  }
+ workgroupBarrier();
 }

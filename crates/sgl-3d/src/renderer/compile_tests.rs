@@ -1621,7 +1621,11 @@ fn observed_ray_passes_match_ordinary_frames() {
                 "{work:?}"
             );
         }
-        assert_eq!(gi.primary.rays, u64::from(gi.rays + gi.fixed_rays));
+        assert_eq!(
+            gi.primary.rays,
+            u64::from(gi.rays + gi.fixed_rays),
+            "frame {frame} gi={gi:?}"
+        );
         assert!(plain.renderer.take_ray_reports(&plain.device).is_empty());
         assert!(
             plain
