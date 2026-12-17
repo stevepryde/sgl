@@ -15,42 +15,28 @@ docs and specs the entry links.
 
 ## Unreleased
 
-- `sgl-3d` hardware rays now budget recurring deformed BLAS rebuilds (retaining a coherent last-built pose snapshot when deferred while keeping raster animation current). No game-code changes are needed.
+## 0.20.0 — 2026-12-17
+
+Move every SGL crate to `0.20.0` together and commit the updated `Cargo.lock`.
+This release breaks direct `sgl-post-fx` `TemporalAntiAliasing` callers,
+updates `sgl-3d` ray diagnostics (`Diagnostics::ray_tracing` and
+`DynamicGiReport::{primary, visibility}`), and changes `sgl-3d`'s
+`RenderPreset::High` default antialiasing from native TAA to FSR3 Quality
+(falling back to TAA where unsupported): request
+`graphics_device::fsr_features(&adapter)` to run FSR3, or set
+`Antialiasing::Taa` to keep native TAA. Other crates need no game-code, data or
+settings changes.
+
 - `sgl-3d` `Antialiasing::Preset` on `RenderPreset::High` now resolves to `Antialiasing::Fsr3` (`FsrQuality::Quality`, falling back to `Taa` where unsupported) instead of `Antialiasing::Taa`; `RenderPreset::Low` stays `Smaa`. Request `graphics_device::fsr_features(&adapter)` to run FSR3, or set `Antialiasing::Taa` to keep native TAA.
-- `sgl-3d` `Antialiasing::Fsr3` updates to `sp-fidelity` 0.3.8, cutting FSR3 GPU time ~65% on Metal with zero steady-state GPU resource allocations and fixing viewport border clamping, prior luma jitter drift and single-hue HDR filament colour shifts. No game-code changes are needed.
-- `sgl-3d` `Antialiasing::Taa` now updates continuously, retains detail through visibility changes and refreshes pure sky on backdrop edits. Isolated wires can dim when jitter misses them. No game-code changes are needed.
-- `sgl-3d` now marks a published live reflection probe’s influence bounds for TAA and FSR3. No game-code changes are needed.
-- `sgl-post-fx` `TemporalAntiAliasing` replaces feature flags and feedback settings with one resolve. Use `taa.prepare_resources(&device, &context, index)`, pass motion and red-channel [masks](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.
-
-- `sgl-3d` now writes zero motion for identical clip positions even at varying depths. No game-code changes are needed.
-
-- `sgl-3d` TAA and `sgl-post-fx` TAA preserve constant HDR channels at contrasting edges. No game-code changes are needed.
-
-- `sgl-3d` `Scene::set_material` clears stale TAA and FSR3 colour after base RGB, emission or unlit mode edits. No game-code changes are needed.
-
-- `sgl-3d` TAA and FSR3 clear stale colour behind hidden and removed meshes. No game-code changes are needed.
-
-- `sgl-3d` `Antialiasing::Fsr3` now reduces thin-edge flicker in FSR3's
-  accumulator and removes the extra stability pass. No game-code changes are needed.
-- `sgl-3d` `Antialiasing::Fsr3` now limits colour history per channel to
-  prevent flashes on stationary edges and reflections. No game-code changes are needed.
-
-- `sgl-3d` diagnostics now count hardware and portable ray work per pass.
-  Read `DynamicGiReport::{primary, visibility}` for GI traversal counts and
-  `Renderer::take_ray_reports` for reflections and shadows.
-
-- `sgl-3d` `graphics_device::{features, limits}` now request native texture and
-  sampler arrays where available so ray hits share raster views. No game-code
-  changes are needed.
-
-- `sgl-3d` `WorldSpaceReflections::All` skips screen-space tracing with hardware
-  rays and no blended receivers. No game-code changes are needed.
-
-- `sgl-3d` `Settings::ray_traced_shadows` keeps local shadows on opaque
-  surfaces when the atlas overflows. No game-code changes are needed.
-
-- `sgl-3d` `WorldSpaceReflections` filters glossy hits by roughness and distance
-  instead of always sampling level 0. No game-code changes are needed.
+- `sgl-3d` `Antialiasing::Fsr3` updates to `sp-fidelity` 0.3.8, eliminating steady-state GPU resource allocations, limiting colour history per channel, reducing thin-edge flicker and fixing viewport border clamping, prior luma jitter drift and single-hue HDR filament colour shifts. No game-code changes are needed.
+- `sgl-3d` `Antialiasing::Taa` now updates continuously, preserves constant HDR channels at contrasting edges, retains detail through visibility changes and refreshes pure sky on backdrop edits; isolated wires can dim when jitter misses them. No game-code changes are needed.
+- `sgl-post-fx` `TemporalAntiAliasing` replaces feature flags, feedback settings and `camera_moved` (now detected internally) with one continuous resolve that preserves constant HDR channels; `TemporalAntiAliasingAttribs` drops `Pod`/`Zeroable`. Use `taa.prepare_resources(&device, &context, index)`, pass `(device, masks)` to `prepare_responsive_variant`, supply motion and red-channel [masks](crates/sgl-post-fx/README.md#native-taa-inputs) and use the input on `Pending`.
+- `sgl-3d` temporal motion and invalidation now write zero motion for identical clip positions at varying depths, clear stale TAA and FSR3 colour behind hidden and removed meshes and after `Scene::set_material` base RGB, emission or unlit mode edits, and mark a published live reflection probe's influence bounds. No game-code changes are needed.
+- `sgl-3d` hardware rays now budget recurring deformed BLAS rebuilds (retaining a coherent last-built pose snapshot when deferred while keeping raster animation current). No game-code changes are needed.
+- `sgl-3d` diagnostics add `Diagnostics::ray_tracing` and `Renderer::take_ray_reports` and replace `DynamicGiReport`'s `visibility_rays`, visit and `exhausted_queries` fields with `DynamicGiReport::{primary, visibility}` (`RayWork`). Add `ray_tracing: false` (or `..Default::default()`) to exhaustive `Diagnostics` literals and migrate `visibility_rays` readers to `visibility.rays` (`u64`).
+- `sgl-3d` `graphics_device::{features, limits}` now request native texture and sampler arrays where available so ray hits share raster views. No game-code changes are needed.
+- `sgl-3d` `WorldSpaceReflections` filters glossy hits by roughness and distance instead of always sampling level 0, and `WorldSpaceReflections::All` skips screen-space tracing with hardware rays and no blended receivers. No game-code changes are needed.
+- `sgl-3d` `Settings::ray_traced_shadows` keeps local shadows on opaque surfaces when the atlas overflows. No game-code changes are needed.
 
 ## 0.19.0 — 2026-12-12
 
