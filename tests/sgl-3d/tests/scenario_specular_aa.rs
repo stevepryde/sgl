@@ -277,13 +277,15 @@ fn run_minified_glossy_stationary_case(gpu: &Gpu, method: Antialiasing) {
         ..Default::default()
     });
 
-    // Settle through the 64-frame stationary accumulation ramp (four 16-phase
-    // Sobol cycles), then record 16 stationary jitter phases.
-    const SETTLE: u32 = 64;
+    // Settle before recording 16 stationary jitter phases: FSR3 Native AA
+    // settles within 12 frames (8-phase jitter), whereas continuous TAA caps
+    // confidence at 66⅔ on sample 67 (T-4) so 64 frames (four 16-phase Sobol
+    // cycles) reaches a near-settled stationary window.
+    let settle: u32 = if method == Antialiasing::Taa { 64 } else { 12 };
     const PHASES: usize = 16;
     let mut centre_frames: Vec<Vec<f32>> = Vec::with_capacity(PHASES);
 
-    for frame in 0..(SETTLE + PHASES as u32) {
+    for frame in 0..(settle + PHASES as u32) {
         input.camera_cut = frame == 0;
         input.elapsed_seconds = f64::from(frame) / 60.0;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -303,7 +305,7 @@ fn run_minified_glossy_stationary_case(gpu: &Gpu, method: Antialiasing) {
         gpu.queue.submit([encoder.finish()]);
         renderer.finish_frame(&mut scene);
 
-        if frame >= SETTLE {
+        if frame >= settle {
             let aa = read_rgba16f(
                 &gpu.device,
                 &gpu.queue,
