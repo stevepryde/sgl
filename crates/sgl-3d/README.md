@@ -96,7 +96,7 @@ See [SGL3D for game agents](docs/README.md#a-frame) for multi-view, in-world
 render textures, and planar mirrors/water, and [features.md](docs/features.md)
 for soft additive `Glow` intersections (GPU Gems 3 §23.4 metric fade over
 reversed-Z primary depth, supporting perspective, orthographic, and oblique
-planar-reflector projections), world-space sprites, bounded heat shimmer,
+planar-reflector projections), world-space sprites, [GPU sparks](docs/features.md#gpu-particles), bounded heat shimmer,
 cascaded `DynamicGiVolume`, baked and live specular reflection probes,
 and viewer-distance-attenuated `AmbientFloor`
 (`FrameInput::ambient_floor`) for sky-occluded interiors.
@@ -318,10 +318,10 @@ frames split each compute timing group into its own pass; untimed frames fuse
 consecutive compute dispatches within volumetric fog, Velvet, dynamic GI,
 ray-traced shadows, and world-space reflections. Timing groups by stage:
 
-- **Prepare & sky:** `deform`, `cull`; `sky transmittance`, `sky multiscattering`, `sky view`, `aerial perspective`, `sky environment`
+- **Prepare & sky:** `particle simulation`, `deform`, `cull`; `sky transmittance`, `sky multiscattering`, `sky view`, `aerial perspective`, `sky environment`
 - **GI, shadows & probes:** `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI blend`; `directional shadow cascade 0..3`, `local shadow layers`, `local shadows`; `probe refresh shadows`, `probe refresh faces`, `probe refresh filter`
 - **Opaque, RT/contact shadows & fog:** `depth prepass`, `opaque geometry + lighting` (or `geometry` + `opaque lighting`), `depth pyramid`, `cull late`, `depth prepass late` (`geometry late`), `ambient occlusion`; `ray-traced shadow rays`, `ray-traced shadow tile classification`, `ray-traced shadow filter`, `ray-traced shadow upsample`; `contact shadows`; `fog injection`, `fog filter`, `fog integration`
-- **Reflections & transparent:** `probe culling`, `reflection source completion`, Crystal `SSR` groups, Velvet `Godot SSR` groups, `world reflection classify`, `world reflection rays`, `world reflection denoise`, `reflection composition`; `receivers`, `volume layers`, `transmission copy`, `transparent`, `heat distortion`
+- **Reflections & transparent:** `probe culling`, `reflection source completion`, Crystal `SSR` groups, Velvet `Godot SSR` groups, `world reflection classify`, `world reflection rays`, `world reflection denoise`, `reflection composition`; `receivers`, `volume layers`, `transmission copy`, `particle culling`, `transparent` (including GPU sparks), `heat distortion`
 - **Offline capture only** — `capture accumulate` for each intermediate sample, `capture resolve` for the last
 - **Post & output:** `exposure`, `TAA` / `FSR3`, `HDR effect`, `depth of field`, `motion blur`, `bloom`, `local exposure`, `tone map`, `SMAA` (`SMAA edges`, `SMAA weights`, `SMAA blend`), `spatial upscaling`, `sharpening`, `outline`
 

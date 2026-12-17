@@ -5,6 +5,7 @@ pub(crate) mod effects;
 pub(crate) mod footprints;
 pub(crate) mod heat;
 pub(crate) mod mist;
+pub(crate) mod particles;
 pub(crate) mod sprites;
 pub(crate) mod transmission;
 pub(crate) mod volumes;
@@ -106,6 +107,7 @@ pub(crate) enum Beauty<'a> {
 pub(crate) struct Transparent {
     /// Glow pipelines and the group binding the current opaque depth and exposure.
     glow: Compiled<effects::Effects>,
+    pub particles: particles::Particles,
     /// The glow's group over the frame's depth and `exposure`, made with
     /// its programs and again when the targets are.
     glow_group: Alternating<wgpu::TextureView, wgpu::BindGroup>,
@@ -168,6 +170,7 @@ impl Transparent {
         Self {
             exposure: exposure.clone(),
             glow: Compiled::default(),
+            particles: Default::default(),
             glow_group: Alternating::default(),
             mist: Compiled::default(),
             sprites: Default::default(),
@@ -298,6 +301,7 @@ impl Transparent {
     /// copy and the targets their groups bind.
     pub fn resize(&mut self) {
         self.glow_group.forget();
+        self.particles.resize();
         if let Some(heat) = self.heat.ready_mut() {
             heat.release();
         }
@@ -427,6 +431,7 @@ impl Transparent {
         if !(masked
             || surfaces
             || sprites
+            || composite.particles
             || composite.glow
             || mist.is_some()
             || (masks && !cleared))
@@ -466,6 +471,15 @@ impl Transparent {
                 ctx.bindings.camera_unlit(),
                 depth_group,
                 &ctx.scene.transient,
+                masks,
+            );
+        }
+        if composite.particles {
+            self.particles.draw(
+                &mut pass,
+                ctx.scene,
+                ctx.bindings.camera_unlit(),
+                (ctx.device, &targets.depth, &self.exposure),
                 masks,
             );
         }

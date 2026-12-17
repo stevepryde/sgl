@@ -28,6 +28,7 @@ pub(crate) mod models;
 pub(crate) mod named_surfaces;
 pub(crate) mod objects;
 pub(crate) mod origin;
+pub(crate) mod particles;
 pub(crate) mod planar_reflectors;
 pub(crate) mod prepared;
 pub(crate) mod probe_grid;
@@ -161,6 +162,8 @@ pub struct Scene {
     pub(crate) deformation_edits: u64,
     /// Caller-authored glow, heat and mist geometry.
     pub(crate) transient: Box<transient::Transient>,
+    /// Device-resident sparks and their pending game step.
+    pub(crate) particles: Option<Box<particles::Pool>>,
     /// Sprite images and batches (`Scene::add_sprite_batch`).
     pub(crate) sprites: Box<sprites::Sprites>,
     /// Where live instances changed by an edit no motion vector describes
@@ -263,6 +266,7 @@ impl Scene {
             gi_edits: gi_edits::GiEdits::default(),
             deformation_edits: 0,
             transient: Box::new(transient::Transient::new(device)),
+            particles: None,
             sprites: Box::default(),
             footprints: Box::default(),
             static_edits: static_edits::StaticEdits::default(),
@@ -394,6 +398,9 @@ impl Scene {
             .prepare_frame(queue, &self.models, &self.materials, &mut self.deformations);
         self.static_edits.begin_frame();
         self.sprites.begin_frame();
+        if let Some(pool) = &mut self.particles {
+            pool.begin(queue);
+        }
         self.footprints.begin_frame();
         let attempt = next_generation();
         self.frame.open = Some(attempt);
@@ -627,6 +634,9 @@ impl Scene {
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();
+        if let Some(pool) = &mut self.particles {
+            pool.finish();
+        }
         self.footprints.finish_frame();
         self.static_edits.finish();
         if let Some(acceleration) = &mut self.acceleration {

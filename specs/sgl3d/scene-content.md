@@ -180,6 +180,18 @@ finished. A scene or batch without sprites holds no buffer for them.
 
 - **`set_…` replaces:** Its look (`set_sprite_batch`); its sprites (`set_sprites`), uploaded whole, identical sprites uploading nothing.
 
+### GPU particles
+
+One optional `ParticlePool` per scene for additive sparks. `Scene::set_particle_pool`
+validates capacity against buffer, storage binding and dispatch limits, replaces
+all particle state, and releases it on `None`. The game gives the simulation box,
+lifetime, colour, size, soft distance, gravity, drag and seed. An optional
+registered 3D float texture supplies velocity in the box, retained until replacement.
+`step_particles` queues one interval and burst until finished. A second pending
+request fails. Omission pauses. Admit the burst prefix that fits beside the
+previous live set, then advance both by the interval. Drop particles at lifetime
+or outside the box. Stopping emission alone leaves survivors moving.
+
 ### Live specular probe
 
 A specular probe the renderer captures and refreshes on the GPU during play: its placement

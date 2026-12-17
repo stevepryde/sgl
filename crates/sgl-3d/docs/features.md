@@ -764,6 +764,43 @@ propagate the result (`?`). A submission above the device's buffer limits
 (`DeviceLimit`) keeps the previous content. Fog also obeys the storage binding
 size, and record counts must fit `u32`.
 
+### GPU particles
+
+Use one optional `ParticlePool` for additive spray or sparks. The game owns
+the clock and events. Install it once, then request a step before rendering
+all cameras together. See the [sprites example](../../../examples/sgl-3d/examples/sprites.rs).
+
+```rust
+use sgl_3d::{ParticleBurst, ParticlePool, glam::Vec3};
+
+scene.set_particle_pool(Some(ParticlePool::new(
+    4096, [Vec3::splat(-8.), Vec3::splat(8.)],
+)))?;
+scene.step_particles(1. / 60., Some(ParticleBurst {
+    position: Vec3::ZERO, count: 128, velocity: Vec3::Y * 3., spread: 2.,
+}))?;
+```
+
+- The burst starts at the beginning of the interval. Its first particles
+  fill the slots free before the step. Excess is discarded. A given seed
+  repeats the initial velocities for the same sequence of requests.
+- Each step applies ballistic drift and gravity, then damps velocity by
+  `exp(-drag × seconds)`. Optionally register a `ShaderResource::Texture3d`
+  as `velocity_field`. RGB advects the centre in m/s at the starting cell,
+  mapping the box from minimum to maximum across mip zero. Finish producer
+  writes before render. Remove the pool before unregistering its field.
+- Use `step_particles(dt, None)` to let survivors expire at their lifetime
+  or as their centres leave the box. Skip the call to pause. Hidden views
+  never stop time. `move_origin` translates the box and its contents.
+- Only `finish_frame` consumes the request. Retry a dropped render or
+  `compile` without reissuing it. A second pending step returns
+  `SceneError::ParticleStepPending`. Replacing the pool starts empty.
+  `set_particle_pool(None)` releases all particle storage.
+- Camera-facing squares use additive glow with soft intersections, fog
+  and temporal reactivity. They cast no shadows and write no motion.
+  Reserve 100 bytes per slot plus 184 bytes per pool. Creation returns
+  `SceneError::ParticleCapacity` for zero or unsupported capacity.
+
 ## Tools
 
 - **GPU timing** per pass: `timing::GpuTiming`.

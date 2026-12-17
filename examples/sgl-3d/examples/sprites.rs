@@ -1,7 +1,7 @@
 //! Textured world-space sprites (`Scene::add_sprite_batch`): a field of
 //! foliage cards (masked, upright along +Y), hit markers that keep their
 //! size on screen (blended, an HDR tint so they glow), and an explosion
-//! whose flipbook frame the game advances each frame from a 4 by 4 sheet
+//! shedding GPU sparks. The game advances its flipbook from a 4 by 4 sheet
 //! (`SpriteRegion::cell`), all under an orbiting camera with TAA. Each batch
 //! is one instanced draw; the field never changes, so it is uploaded once.
 //!
@@ -169,6 +169,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // An explosion's flipbook, advanced by the game.
     let sheet = scene.add_sprite_image(&device, &queue, &flipbook())?;
     let explosion = scene.add_sprite_batch(&SpriteBatch::new(sheet))?;
+    // One burst. SGL keeps its live state for every camera.
+    let mut sparks = sgl_3d::ParticlePool::new(512, [Vec3::splat(-4.), Vec3::splat(4.)]);
+    sparks.seed = 17;
+    sparks.size = 0.035;
+    sparks.color = [6., 2., 0.35, 0.85];
+    sparks.drag = 0.8;
+    scene.set_particle_pool(Some(sparks))?;
     let size = [640, 360];
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sprites output"),
@@ -224,6 +231,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
             ..Sprite::new(p, Vec2::splat(0.08))
         });
         scene.set_sprites(&device, &queue, markers, &marked)?;
+        scene.step_particles(
+            1. / 60.,
+            (frame == 0).then_some(sgl_3d::ParticleBurst {
+                position: Vec3::new(0., 1.2, 0.),
+                velocity: Vec3::Y * 2.,
+                spread: 3.5,
+                count: 400,
+            }),
+        )?;
         let blast = Sprite {
             region: SpriteRegion::cell(4, 4, frame / 3),
             tint: [3., 3., 3., 1.],

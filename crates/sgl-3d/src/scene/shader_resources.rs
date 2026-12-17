@@ -50,6 +50,14 @@ pub(super) struct Fields {
 }
 
 impl Fields {
+    pub(super) fn velocity(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
+        match self.get(id)? {
+            Field::Texture(Dim::D3, view) => Ok(view),
+            _ => Err(SceneError::InvalidShaderResource(
+                "particle velocity requires a 3D texture",
+            )),
+        }
+    }
     fn get(&self, id: Id) -> Result<&Field, SceneError> {
         self.slots.get(id).ok_or(SceneError::UnknownShaderResource)
     }
@@ -154,7 +162,12 @@ impl Scene {
             .slots
             .iter()
             .filter_map(|(_, e)| e.inputs.as_deref());
-        if shaders.chain(effects).any(|i| i.uses(id)) {
+        if self
+            .particles
+            .as_ref()
+            .is_some_and(|pool| pool.field == Some(id))
+            || shaders.chain(effects).any(|i| i.uses(id))
+        {
             return Err(SceneError::ShaderResourceInUse);
         }
         for (_, s) in self.shaders.slots.iter_mut() {

@@ -240,6 +240,12 @@ impl Fixture {
             at(Vec3::new(0.6, 0.3, 0.4)) * Mat4::from_scale(Vec3::splat(0.2)),
             Mobility::Moving,
         );
+        scene
+            .set_particle_pool(Some(crate::ParticlePool::new(
+                128,
+                [Vec3::splat(-4.), Vec3::splat(4.)],
+            )))
+            .unwrap();
         let white = Image::Rgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])));
         let image = scene.add_sprite_image(&device, &queue, &white).unwrap();
         for (blend, x) in [
@@ -344,8 +350,21 @@ impl Fixture {
     /// places, the finer dynamic GI volume scrolled a spacing between two
     /// and a face of the probe refreshed, then lets the device free what
     /// nothing holds any more.
-    fn frame(&mut self) {
+    fn frame(&mut self, advance: bool) {
         self.frames += 1;
+        if advance {
+            self.scene
+                .step_particles(
+                    1. / 60.,
+                    Some(crate::ParticleBurst {
+                        position: Vec3::Y,
+                        count: 4,
+                        velocity: Vec3::Y,
+                        spread: 0.5,
+                    }),
+                )
+                .unwrap();
+        }
         let [fine, coarse] = self.volumes;
         let scrolled = crate::DynamicGiVolume {
             origin: fine.origin + Vec3::X * fine.spacing.x * (self.frames % 2) as f32,
@@ -481,13 +500,13 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         eprintln!("the Basic tier draws transmission without its copy");
     }
     for _ in 0..12 {
-        fixture.frame();
+        fixture.frame(true);
     }
     let held = fixture.held();
     let warm = trace().len();
     let steady = 6;
     for _ in 0..steady {
-        fixture.frame();
+        fixture.frame(true);
     }
     let all = trace();
     let frames = &all[warm..];
@@ -513,14 +532,34 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         "steady frames changed what the device holds"
     );
 
+    // Observe command recording, not just unchanged state. Dispatching
+    // the integrator at dt=0 would otherwise look like a pause.
+    assert!(frames.contains("particle simulation") && frames.contains("particle culling"));
+    fixture.frame(false);
+    let paused = trace();
+    let pause = &paused[all.len()..];
+    assert!(pause.contains("particle culling") && !pause.contains("particle simulation"));
+
+    // Stepping past the pool's lifetime stops culling and simulation work.
+    fixture.scene.step_particles(10., None).unwrap();
+    fixture.frame(false);
+    let after_expiry = trace().len();
+    fixture.scene.step_particles(1. / 60., None).unwrap();
+    fixture.frame(false);
+    let expired = trace();
+    let idle_slice = &expired[after_expiry..];
+    assert!(
+        !idle_slice.contains("particle simulation") && !idle_slice.contains("particle culling"),
+        "expired particle pool still scheduled simulation or culling"
+    );
     let traced = trace().len();
     fixture.resize([96, 80]);
     for _ in 0..4 {
-        fixture.frame();
+        fixture.frame(true);
     }
     assert!(count(&trace()[traced..], "CreateTextureView") > 0);
     fixture.resize(SIZE);
-    fixture.frame();
+    fixture.frame(true);
     let [_, _, textures, views] = fixture.held();
     let [.., steady_textures, steady_views] = held;
     assert!(
@@ -688,5 +727,126 @@ fn independent_vertex_fields_reuse_every_binding_after_warmup() {
     assert_eq!(test_support::allocations(cycle), 0);
     assert_eq!(count(&trace()[warm.len()..], "CreateBindGroup"), 0);
     drop((scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// Intermittent visibility across alternating TAA depth parity must keep both
+// live particle depth bind groups (zero recreations on reveal) and release the
+// retired depth view when TAA turns off while the pool is hidden (AR-14).
+#[test]
+fn intermittent_particle_visibility_keeps_live_depths_and_drops_retired_ones() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-particle-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut renderer = crate::Renderer::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    scene
+        .set_particle_pool(Some(crate::ParticlePool::new(
+            64,
+            [Vec3::splat(-2.), Vec3::splat(2.)],
+        )))
+        .unwrap();
+    scene
+        .step_particles(
+            1. / 60.,
+            Some(crate::ParticleBurst {
+                position: Vec3::ZERO,
+                count: 8,
+                velocity: Vec3::ZERO,
+                spread: 0.,
+            }),
+        )
+        .unwrap();
+    let mut settings = Settings {
+        preset: settings::RenderPreset::Low,
+        antialiasing: settings::Antialiasing::Taa,
+        ..Default::default()
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut view =
+        crate::View::new(&renderer, &device, &queue, format, SIZE, 1., &settings).unwrap();
+    let output = crate::view::targets::target(&device, "particle output", SIZE, format);
+    let look = |eye: Vec3, target: Vec3| {
+        FrameInput::new(Camera {
+            eye,
+            view: glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y),
+            projection: crate::perspective(1.0, SIZE[0] as f32 / SIZE[1] as f32, 0.1),
+        })
+    };
+    let facing = look(Vec3::Z * 4., Vec3::ZERO);
+    let away = look(Vec3::Z * 4., Vec3::Z * 8.);
+    let mut draw = |view: &mut crate::View, input: &FrameInput, settings: &Settings| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut scene,
+            &mut [crate::ViewFrame {
+                view,
+                input,
+                settings,
+                output: crate::ViewOutput::Texture(&output),
+                timing: None,
+            }],
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(&mut scene);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    // Warm both TAA depth parities (visible and hidden, warming TAA's masked
+    // and unmasked groups too).
+    for _ in 0..4 {
+        draw(&mut view, &facing, &settings);
+    }
+    for _ in 0..2 {
+        draw(&mut view, &away, &settings);
+    }
+    for _ in 0..2 {
+        draw(&mut view, &facing, &settings);
+    }
+    let warm = trace().len();
+    // 3 visible frames on parity 0 interspersed with hidden frames on parity 1,
+    // then reveal on parity 1: must create zero bind groups.
+    for step in 0..8 {
+        let input = if step % 2 == 0 || step == 7 {
+            &facing
+        } else {
+            &away
+        };
+        draw(&mut view, input, &settings);
+    }
+    let intermittent = trace();
+    assert_eq!(
+        count(&intermittent[warm..], "CreateBindGroup"),
+        0,
+        "intermittent particle visibility recreated a bind group"
+    );
+    let views_with_taa = instance
+        .generate_report()
+        .unwrap()
+        .hub_report()
+        .texture_views
+        .num_allocated;
+    // Turn TAA off while the pool is hidden: retired depth view must drop.
+    settings.antialiasing = settings::Antialiasing::Off;
+    view.resize(&device, SIZE, 1., &settings);
+    draw(&mut view, &away, &settings);
+    let views_without_taa = instance
+        .generate_report()
+        .unwrap()
+        .hub_report()
+        .texture_views
+        .num_allocated;
+    assert!(
+        views_without_taa < views_with_taa,
+        "retired depth view stayed pinned while pool was hidden ({views_without_taa} vs {views_with_taa})"
+    );
+    drop((output, view, scene, renderer, queue, device, instance));
     let _ = std::fs::remove_dir_all(&directory);
 }

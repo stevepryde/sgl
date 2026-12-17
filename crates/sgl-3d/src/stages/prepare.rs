@@ -28,7 +28,8 @@
 //! Honours: the effective local lights, temporal antialiasing (the shadow
 //! filter), atmosphere, culling, world-space reflections,
 //! dynamic GI, hardware ray tracing and ray-traced shadows.
-//! Timing groups: none.
+//! Timing groups: particle simulation.
+pub(crate) mod particles;
 use crate::content::dynamic_gi::Cascades;
 use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::rays::acceleration::RayTracingStats;
@@ -186,6 +187,7 @@ const NO_RAY_DATA: &str =
 
 #[derive(Default)]
 pub(crate) struct Prepare {
+    pub particles: particles::Simulation,
     /// The last rendered frame's hardware ray tracing.
     ray_tracing: RayTracingStats,
     /// The last rendered frame's rays trace in hardware: the scene holds

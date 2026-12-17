@@ -105,6 +105,8 @@ pub(crate) struct CompositeDraws {
     /// Glow is drawn: the scene holds some and effects draw (a diagnostics
     /// layer).
     pub glow: bool,
+    /// A particle box meeting this camera.
+    pub particles: bool,
     /// Mist is drawn: the scene holds some, in the frame's atmosphere.
     pub mist: bool,
     /// Heat distortion is drawn: the scene holds some and
@@ -124,6 +126,7 @@ impl CompositeDraws {
         self.blended
             || self.moving_surfaces
             || self.glow
+            || self.particles
             || self.mist
             || self.heat
             || self.sprites

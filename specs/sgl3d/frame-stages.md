@@ -220,7 +220,9 @@ clip, the crop, the bound of one level, the lookup and the reflected view's own 
 SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the coverage mask
 ([D-128](../decisions.md)).
 
-1. **Prepare**: upload scene changes (in the frame's primary view); build the views; cull the camera's
+1. **Prepare**: upload scene changes (in the frame's primary view); advance the optional particle
+   pool once for the requested step, even outside all cameras (`particle simulation`).
+   With no step or burst there is no simulation dispatch. Then build the views; cull the camera's
    sprite batches against its frustum by their bounds, each placed by the
    view depth of its bounds' centre (`view::sprites`), and its blended list
    on the CPU, which never merges two draws on either side of a blended
@@ -397,7 +399,11 @@ SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the c
    With hardware rays, `All` and no blended receiver in the view, omit the
    screen-space method and its incident draw, keeping planar pictures and
    tracing the remaining opaque reflections directly (D-213).
-9. **Transparent**: blended surfaces, transmissive ones among them,
+9. **Transparent**: reject a particle box outside the view before per-particle culling.
+   Once per admitted view, compact live indices against its jittered clip planes
+   (`particle culling`). Reuse that list for indirect additive quads beside glow
+   in both beauty draws, including its depth fade, fog and masks. Draw
+   blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It
    is drawn onto the composed frame and, while a screen-space method traces,
    into the reflection input before tracing, so reflections show it. Onto

@@ -189,6 +189,7 @@ pub(super) fn finish_view(
     transparent.encode_volumes(&mut ctx);
     transparent.order_mist(&ctx);
     transparent.order_sprites(&ctx);
+    transparent.particles.cull(&mut ctx);
     // The surfaces of the planar reflectors the view shows, which the
     // screen-space method's inputs leave untraced.
     let covered = reflections.mark(&mut ctx, (pictures, keeps_pictures));

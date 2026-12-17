@@ -335,6 +335,7 @@ pub(super) struct SceneContent {
     pub dynamic_gi_volume: bool,
     /// Glow, mist and heat distortion to draw.
     pub glow: bool,
+    pub particles: bool,
     pub mist: bool,
     pub heat: bool,
     /// A planar reflector's surface the view shows in this frame, which
@@ -353,6 +354,7 @@ impl SceneContent {
             receivers: scene.materials.counts.holds_receivers(),
             dynamic_gi_volume: scene.dynamic_gi[0].is_some(),
             glow: scene.transient.glow_count > 0,
+            particles: scene.particles.is_some(),
             mist: !scene.transient.mist_positions.is_empty(),
             heat: scene.transient.heat_count > 0,
             planar: false,
@@ -454,6 +456,7 @@ pub(super) fn resolve(
     // Frame item 9).
     let composite = CompositeDraws {
         glow: content.glow && !disable.effects,
+        particles: content.particles && !disable.effects,
         mist: content.mist && atmosphere(settings, input),
         heat: content.heat && settings.heat_distortion,
         ..CompositeDraws::default()

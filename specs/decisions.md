@@ -1242,3 +1242,18 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Specialise raster group 1 to reclaim fragment slots used for rays,
   keeping map capacity and ordinary draws intact. A producer can alternate
   allocations for motion or explicitly invalidate an overwritten revision.
+
+- **D-229 — Keep GPU sparks in two dense lists (#1112).** Adapt Wicked
+  Engine 4323a33's live-list swap and indirect draw. Wicked keeps one
+  in-place particle buffer plus dead and dual alive index lists (~72 B per
+  slot at 64 B records), which mutates live state on dispatch and cannot
+  retry an abandoned submission cleanly. Store whole records in two dense
+  lists (128 B per slot; +56 B/slot, ~0.9 MiB extra at 16,384 sparks) so
+  even a submitted, unfinished attempt cannot mutate a survivor in the
+  committed set, and track a conservative remaining burst lifetime on the
+  CPU so fully expired pools stop scheduling simulation, culling, and draw
+  work. Separate per-view compaction lets both cameras share a step and
+  reuse one scratch buffer. At 16,384 sparks on Apple M5 Metal, uploads
+  dropped from 1,114,112 B to 112 B/step and median wall time fell from
+  0.919 to 0.568 ms (GPU 0.197 → 0.309 ms); at 64 sparks CPU sprites were
+  cheaper. A larger reservation costs storage without increasing dispatch size.

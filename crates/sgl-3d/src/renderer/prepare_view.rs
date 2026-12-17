@@ -135,6 +135,9 @@ pub(super) fn begin_view(
         let metadata = crate::stages::frame_probe::metadata(*sizes, input, history);
         probe.begin(device, encoder, metadata);
     }
+    if primary {
+        prepare.particles.encode(compiler, encoder, scene, timing);
+    }
     let hardware = HardwareRays::of(
         &effective,
         scene,
@@ -218,6 +221,11 @@ pub(super) fn begin_view(
             .is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal)
     {
         fx.release_screen_space_reflections();
+    }
+    let mut effective = effective;
+    if effective.composite.particles {
+        effective.composite.particles =
+            crate::stages::transparent::particles::visible(scene, views);
     }
     // What marks the temporal masks in the view's frame, from the lists
     // prepare built, and so whether the frame binds them, where its

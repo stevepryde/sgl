@@ -1,3 +1,4 @@
+//! See also scenario_gpu_particles for game-stepped additive sparks.
 //! Sprite batches in the scenario harness (`specs/testing.md`, "SGL3D
 //! scenario harness"; the register's M-21 and M-22 in
 //! `specs/sgl3d-history.md`): a sprite moving across the view under TAA,

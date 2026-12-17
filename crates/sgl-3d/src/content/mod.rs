@@ -29,6 +29,7 @@ pub(crate) mod material;
 mod material_texture;
 pub(crate) mod model;
 pub(crate) mod outline;
+pub(crate) mod particles;
 pub(crate) mod planar_reflector;
 pub(crate) mod render_texture;
 pub mod shader;

@@ -460,7 +460,8 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
   (`Effective::temporal_masks`, settled after prepare from the view's lists,
   `stages::transparent::writers` ): its blended list holds a surface (M-11); its camera list
   holds a set of a material whose shading changes in this frame, or it shows a planar
-  reflector's picture (M-16); it draws glow, mist or heat (M-17a–c); it lists a blended
+  reflector's picture (M-16); it admits a particle box for additive glow or draws glow,
+  mist or heat (M-17a–c); it lists a blended
   sprite batch, a masked one that changed, or the footprint of one (M-21, M-22); or it lists
   an instance footprint (M-23), which it builds whenever TAA or FSR runs and the frame
   continues its history. Only a frame that binds them runs the temporal composition pass and
@@ -1015,7 +1016,11 @@ deformation and skips exchanging position slots.
 
 #### M-17b Glow marks reactivity by the light it adds to the displayed frame
 
--  **Rule.** While the frame has the temporal masks, additive glow writes reactive = max(r,
+-  **Rule.** GPU particles are additive glow. They write no depth or motion.
+  Current and previous centres stay relative to the same simulation box, which
+  moves with the origin. Steps continue independently of cuts, resizes and
+  visibility. Only a finished step replaces both positions (F-13).
+  While the frame has the temporal masks, additive glow writes reactive = max(r,
   g, b) × a, capped at 0.9, of its soft-faded radiance times the frame's exposure
   multiplier, and transparency and composition 0, accumulated as the blended draws
   accumulate theirs (M-11). The multiplier is the one the tone map and FSR apply: the fixed
@@ -1023,7 +1028,7 @@ deformation and skips exchanging position slots.
   rendered frame adapted to, since this frame's is metered from the frame the glow is drawn
   onto (it differs by one frame's adaptation step, and in a view's first frame of automatic
   exposure it is 0, so that frame's glow marks nothing; that frame restarts history anyway).
-- **Raised by.** Glow effects (`Scene::update_effects`), unless the effects diagnostics layer is off.
+- **Raised by.** Glow effects (`Scene::update_effects`, `Scene::step_particles`), unless the effects diagnostics layer is off.
 -  **Stays triggered while.** The glow is on screen, every frame by design; a glow whose
   displayed light, brightest channel times alpha, reaches 0.9 marks its pixels at the cap.
 -  **Source.** AMD FidelityFX SDK 1.1.4 sample `particlerender.hlsl` 249–254 (reactivity
@@ -1032,7 +1037,10 @@ deformation and skips exchanging position slots.
   `PrepareRgb` ); the 0.9 cap per AMD's documentation. Code: `stages/transparent/glow.wgsl`
   (`glow_soft_masked_fs`), `stages/transparent/effects.rs` (`Effects::depth_group`),
   `stages/exposure.rs` (`Exposure::view`).
--  **Guard.** `glow_marks_reactivity_by_what_it_adds_to_the_displayed_frame`
+-  **Guard.** `particle_glow_marks_only_reactivity` and
+  `particle_compaction_survives_planning_and_releases_its_buffers`
+  (`renderer/compile_tests.rs`), `scenario_gpu_particles`,
+  `glow_marks_reactivity_by_what_it_adds_to_the_displayed_frame`
   (`stages/transparent/composition_tests.rs`);
   `additive_effects_mark_fsr_reactivity_for_their_frame_only`
   (`stages/antialiasing/fsr/tests.rs`).

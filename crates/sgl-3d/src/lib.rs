@@ -40,6 +40,7 @@ pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRef
 pub use content::material::{AlphaMode, MaterialOverride, NormalLayer, SurfaceMaterial};
 pub use content::model::{AssetIds, ModelMesh};
 pub use content::outline::Outline;
+pub use content::particles::{ParticleBurst, ParticlePool};
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
 pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};

@@ -47,10 +47,23 @@ pub(crate) struct Effects {
 
 impl Effects {
     pub fn new(creator: &Creator<'_>, unlit: &wgpu::BindGroupLayout) -> Creation<Self> {
+        Self::pipelines(creator, unlit, None)
+    }
+
+    pub(super) fn pipelines(
+        creator: &Creator<'_>,
+        unlit: &wgpu::BindGroupLayout,
+        particles: Option<&wgpu::BindGroupLayout>,
+    ) -> Creation<Self> {
+        let root = if particles.is_some() {
+            &super::particles::DRAW
+        } else {
+            &GLOW
+        };
         let device = creator.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("additive glow"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&GLOW]).into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[root]).into()),
         });
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("soft effect depth"),
@@ -77,9 +90,10 @@ impl Effects {
                 },
             ],
         });
+        let layouts = [Some(unlit), Some(&depth_layout), particles];
         let soft_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("soft additive geometry"),
-            bind_group_layouts: &[Some(unlit), Some(&depth_layout)],
+            bind_group_layouts: &layouts[..2 + usize::from(particles.is_some())],
             immediate_size: 0,
         });
         let buffers = [Some(GLOW_LAYOUT.buffer)];
@@ -103,9 +117,13 @@ impl Effects {
                 layout: Some(&soft_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some(GLOW_VS_ENTRY),
+                    entry_point: Some(if particles.is_some() {
+                        "particle_vs"
+                    } else {
+                        GLOW_VS_ENTRY
+                    }),
                     compilation_options: Default::default(),
-                    buffers: &buffers,
+                    buffers: if particles.is_some() { &[] } else { &buffers },
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -188,6 +206,18 @@ impl Effects {
         if transient.glow_count == 0 {
             return;
         }
+        self.bind(pass, unlit, depth, masked);
+        pass.set_vertex_buffer(0, transient.glow.slice(..));
+        pass.draw(0..transient.glow_count, 0..1);
+    }
+
+    pub(super) fn bind(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        unlit: &wgpu::BindGroup,
+        depth: &wgpu::BindGroup,
+        masked: bool,
+    ) {
         pass.set_pipeline(if masked {
             &self.soft_glow_masked
         } else {
@@ -195,7 +225,5 @@ impl Effects {
         });
         pass.set_bind_group(0, unlit, &[]);
         pass.set_bind_group(1, depth, &[]);
-        pass.set_vertex_buffer(0, transient.glow.slice(..));
-        pass.draw(0..transient.glow_count, 0..1);
     }
 }

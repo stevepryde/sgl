@@ -38,6 +38,7 @@ mod micro_shadow_tests;
 pub(crate) mod motion_tiles;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod occlusion_tests;
+pub(crate) mod particles;
 pub(crate) mod planar_coverage;
 pub(crate) mod pmrem_filter;
 #[cfg(all(test, not(target_arch = "wasm32")))]

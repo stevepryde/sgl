@@ -907,6 +907,8 @@ fn taa() -> Stages {
             "ScreenSpaceReflection::ComputeIntersection",
             "TemporalAntiAliasing::ComputeTemporalAccumulation",
             "additive glow",
+            "particle simulation",
+            "particle visibility and glow",
             "ambient occlusion",
             "auto exposure",
             "backdrop",
@@ -1168,6 +1170,23 @@ impl Level {
         scene.update_heat_distortion(queue, &heat).unwrap();
         scene
             .update_mist(device, &[[0., -0.5, 0.], [1., -0.5, 1.]])
+            .unwrap();
+        scene
+            .set_particle_pool(Some(crate::ParticlePool::new(
+                128,
+                [Vec3::splat(-4.), Vec3::splat(4.)],
+            )))
+            .unwrap();
+        scene
+            .step_particles(
+                1. / 60.,
+                Some(crate::ParticleBurst {
+                    position: Vec3::Y,
+                    count: 4,
+                    velocity: Vec3::Y,
+                    spread: 0.5,
+                }),
+            )
             .unwrap();
         let sprite_image = scene
             .add_sprite_image(
@@ -2557,4 +2576,133 @@ fn an_earlier_output_cannot_overwrite_a_later_views_effect_input() {
         .copied()
         .or_else(|| refusal.downcast_ref::<String>().map(String::as_str));
     assert!(message.is_some_and(|s| s.contains("ViewOutput::Texture aliases a live shader input")));
+}
+
+// Read the actual indirect arguments, including a partial last workgroup.
+// A planning pass must preserve the request. The first burst is in the
+// frustum, the second inside the simulation box but outside the camera.
+#[test]
+fn particle_compaction_survives_planning_and_releases_its_buffers() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    level.settings.antialiasing = crate::settings::Antialiasing::Off;
+    level.settings.screen_space_reflections = crate::settings::ScreenSpaceReflections::Off;
+    let input = Level::input(0.);
+    for _ in 0..4 {
+        level.render(&input);
+    }
+    let plain = level.render(&input);
+    let before = level.held();
+    let mut pool = crate::ParticlePool::new(128, [Vec3::splat(-16.), Vec3::splat(16.)]);
+    pool.gravity = Vec3::ZERO;
+    pool.size = 0.5;
+    let burst = crate::ParticleBurst {
+        position: Vec3::Y,
+        velocity: Vec3::X,
+        spread: 0.,
+        count: 65,
+    };
+    for capacity in [0, u32::MAX] {
+        assert!(matches!(
+            level
+                .scene
+                .set_particle_pool(Some(crate::ParticlePool { capacity, ..pool })),
+            Err(crate::SceneError::ParticleCapacity)
+        ));
+    }
+    assert_eq!(level.held(), before);
+    level.scene.set_particle_pool(Some(pool)).unwrap();
+    assert!(plain == level.render(&input));
+    let idle = level.held();
+    assert_eq!(idle.compute_pipelines, before.compute_pipelines);
+    assert_eq!(idle.render_pipelines, before.render_pipelines);
+    level.scene.step_particles(0.25, Some(burst)).unwrap();
+    level.compile_all(&input);
+    assert!(plain != level.render(&input));
+    level
+        .scene
+        .move_origin(&level.device, &level.queue, Vec3::X)
+        .unwrap();
+    level
+        .scene
+        .step_particles(
+            0.25,
+            Some(crate::ParticleBurst {
+                position: Vec3::X * 12.,
+                ..burst
+            }),
+        )
+        .unwrap();
+    level.render(&input);
+    let active = level.held();
+    let data = level.scene.particles.as_ref().unwrap();
+    let read = |b| test_support::read_words(&level.device, &level.queue, b);
+    let live = read(&data.current().live);
+    assert_eq!(live[0], 128);
+    assert_eq!(read(&data.draw_args)[1], 65);
+    // Measured in box coordinates. The origin shift moves the box
+    // and both centres together and cannot enter the velocity.
+    let old: Vec<_> = live[4..]
+        .chunks_exact(12)
+        .filter(|p| f32::from_bits(p[3]) == 0.5)
+        .collect();
+    assert_eq!(old.len(), 65);
+    for p in old {
+        assert_eq!([p[0], p[4], p[8]].map(f32::from_bits), [16.5, 1., 16.25]);
+    }
+    level.scene.set_particle_pool(None).unwrap();
+    for _ in 0..3 {
+        level.render(&input);
+    }
+    let off = level.held();
+    eprintln!(
+        "particle resources: before={before:?}, empty={idle:?}, active={active:?}, disabled={off:?}"
+    );
+    assert_eq!(off.buffers, before.buffers);
+    assert_eq!(off.textures, before.textures);
+    assert_eq!(off.bind_groups, before.bind_groups);
+    level.scene.set_particle_pool(Some(pool)).unwrap();
+    level
+        .scene
+        .step_particles(0., Some(crate::ParticleBurst { count: 1, ..burst }))
+        .unwrap();
+    level.render(&input);
+    assert_eq!(level.held().compute_pipelines, active.compute_pipelines);
+    assert_eq!(level.held().render_pipelines, active.render_pipelines);
+}
+
+#[test]
+fn particle_glow_marks_only_reactivity() {
+    let Some(mut level) = Level::without_mask_writers() else {
+        return;
+    };
+    let input = Level::input(0.);
+    level.render(&input);
+    let mut pool = crate::ParticlePool::new(1, [Vec3::splat(-4.), Vec3::splat(4.)]);
+    pool.color = [0.25, 0., 0., 1.];
+    pool.size = 0.8;
+    level.scene.set_particle_pool(Some(pool)).unwrap();
+    level
+        .scene
+        .step_particles(
+            0.,
+            Some(crate::ParticleBurst {
+                count: 1,
+                position: Vec3::new(0.75, 1., 1.5),
+                velocity: Vec3::ZERO,
+                spread: 0.,
+            }),
+        )
+        .unwrap();
+    level.render(&input);
+    let masks = level.view.targets.temporal_masks().unwrap();
+    let peak = masks.each_ref().map(|view| {
+        *test_support::read(&level.device, &level.queue, view.texture(), 1)
+            .iter()
+            .max()
+            .unwrap()
+    });
+    assert!(peak[0].abs_diff(64) <= 1, "{peak:?}");
+    assert_eq!(peak[1], 0);
 }

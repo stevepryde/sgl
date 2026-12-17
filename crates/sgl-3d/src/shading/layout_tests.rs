@@ -53,6 +53,9 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::sky::SKY_VIEW,
         &crate::stages::sky::aerial::AERIAL_VIEW,
         &crate::stages::sky::environment::SKY_ENVIRONMENT,
+        &crate::stages::prepare::particles::SIMULATION,
+        &crate::stages::transparent::particles::CULL,
+        &crate::stages::transparent::particles::DRAW,
         &crate::stages::transparent::effects::GLOW,
         &crate::stages::transparent::mist::MIST,
         &crate::stages::transparent::sprites::SPRITES,
@@ -343,6 +346,23 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 sky::environment::CAPTURE_ENTRY,
                 sky::environment::FILTER_ENTRY,
+            ],
+        ),
+        (
+            crate::stages::prepare::particles::SIMULATION.name,
+            vec!["simulate", "emit", "simulate_field", "emit_field"],
+        ),
+        (
+            crate::stages::transparent::particles::CULL.name,
+            vec!["particle_cull"],
+        ),
+        (
+            crate::stages::transparent::particles::DRAW.name,
+            vec![
+                effects::GLOW_VS_ENTRY,
+                effects::GLOW_SOFT_FS_ENTRY,
+                effects::GLOW_SOFT_MASKED_FS_ENTRY,
+                "particle_vs",
             ],
         ),
         (
@@ -1020,6 +1040,27 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(super::culling::mirrors())
     .chain(super::decals::mirrors())
     .chain(super::sprite::mirrors())
+    .chain([mirror!(
+        "particle simulation",
+        "ParticleParams",
+        super::particles::Params,
+        [
+            origin,
+            size,
+            extent,
+            lifetime,
+            gravity,
+            drag,
+            color,
+            position,
+            spread,
+            velocity,
+            dt,
+            count,
+            seed,
+            soft_distance
+        ]
+    )])
     .chain(crate::shading::deformation::mirrors())
     .chain(crate::scene::probes::mirrors())
     .chain(crate::stages::reflections::source::mirrors())

@@ -1205,7 +1205,13 @@ since the late phase tests again ([GPU draw lists](../sgl3d-architecture.md#desi
 shader parameter block and an instance's shader data of the last submitted frame are scene
 history, committed at `finish_frame` and uploaded before the next frame; the last submitted
 frame's time is view history, beside its camera (`HistoryFrame::previous_elapsed_seconds`),
-this frame's after a reset. **What a frame commits.** `render` commits nothing: the scene
+this frame's after a reset. Particle state is scene history. Prepare
+reads the committed dense list and writes the other list and indirect dispatch.
+Only the matching finish swaps them and consumes the burst. A retry, including
+a planning pass, always starts from committed state. Transparent owns visibility
+for one view at a time. The pool lends the same scratch indices and indirect
+draw arguments to successive views in encoder order, retaining no camera data.
+**What a frame commits.** `render` commits nothing: the scene
 records what the frame draws, and each view and stage what the frame would leave.
 `finish_frame` commits those records, and nothing the game edited since. A frame rendered
 and not finished, whether or not its commands were submitted, commits nothing. When it is

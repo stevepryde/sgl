@@ -1057,6 +1057,24 @@ impl CompileLevel {
         scene
             .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
             .map_err(|e| format!("add_instance: {e}"))?;
+        // Exercise indirect particle dispatch and glow on WebGPU both
+        // with and without ahead-of-time pipeline jobs.
+        let mut sparks = sgl_3d::ParticlePool::new(8, [Vec3::splat(-5.), Vec3::splat(5.)]);
+        sparks.size = 0.3;
+        scene
+            .set_particle_pool(Some(sparks))
+            .map_err(|e| e.to_string())?;
+        scene
+            .step_particles(
+                0.1,
+                Some(sgl_3d::ParticleBurst {
+                    count: 1,
+                    position: Vec3::Y * 1.5,
+                    velocity: Vec3::Y,
+                    spread: 0.,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
         let settings = Settings::default();
         let renderer = Renderer::new(device);
         let output = device.create_texture(&wgpu::TextureDescriptor {

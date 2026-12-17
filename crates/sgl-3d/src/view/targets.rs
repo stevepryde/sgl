@@ -393,6 +393,11 @@ impl SharedTargets {
         }
     }
 
+    /// Whether `view` is still one of this view's live opaque depth targets.
+    pub fn holds_depth(&self, view: &wgpu::TextureView) -> bool {
+        view == &self.depth || self.previous_depth.as_ref() == Some(view)
+    }
+
     /// The last finished frame's depth: its surface's where its receivers
     /// `drew` one (`surface`), else the opaque one's.
     ///

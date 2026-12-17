@@ -34,6 +34,14 @@ pub enum SceneError {
     SpriteImageInUse,
     /// A sprite or a sprite batch has a value outside its documented range.
     InvalidSprite,
+    /// Particle storage or indirect dispatch would exceed the device limit.
+    ParticleCapacity,
+    /// Invalid particle box, appearance, step or burst.
+    InvalidParticle,
+    /// No particle pool is installed.
+    MissingParticlePool,
+    /// Finish the requested step before requesting another.
+    ParticleStepPending,
     /// A material names an image index beyond the images added with it.
     MissingImage,
     /// An asset's mesh names a material index beyond the asset's materials.
@@ -235,6 +243,10 @@ impl std::fmt::Display for SceneError {
             Self::UnknownSpriteImage => "the sprite image is not in this scene",
             Self::UnknownSpriteBatch => "the sprite batch is not in this scene",
             Self::SpriteImageInUse => "a sprite batch shows the sprite image",
+            Self::ParticleCapacity => "particle capacity must be positive and fit the device storage and dispatch limits",
+            Self::InvalidParticle => "invalid particle pool, time step or burst",
+            Self::MissingParticlePool => "no particle pool installed",
+            Self::ParticleStepPending => "the previous particle step has not finished",
             Self::InvalidSprite => {
                 "a sprite's position, size, pivot, rotation and region must be finite, its size and tint nonnegative and its alpha in 0..1; a batch's axis finite and nonzero and its cutoff in 0..1"
             }
@@ -327,7 +339,7 @@ impl std::fmt::Display for SceneError {
                 "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
             }
             Self::UnknownShaderResource => "the shader resource is not in this scene",
-            Self::ShaderResourceInUse => "a shader, effect or submitted vertex field still needs the resource",
+            Self::ShaderResourceInUse => "a shader, effect, particle pool or submitted vertex field still needs the resource",
             Self::ShaderResourceAlias => "reuse the existing handle for this GPU allocation",
             Self::InvalidShaderResource(reason) => reason,
             Self::ShaderInputCount { expected, given } => {
