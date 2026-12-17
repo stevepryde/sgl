@@ -303,13 +303,15 @@ pub struct SurfaceMaterial {
     /// that picture in place of its environment and probe specular, at the
     /// level `Settings::planar_reflections` chooses. A mirror: `metallic` 1,
     /// `roughness` 0 and a white `base`; water: a dielectric with a low
-    /// `roughness` and moving `normal_layers`, which bend the picture. The
-    /// picture is not filtered for roughness: a lobe rougher than the
-    /// selected reflection method's cutoff keeps its environment specular.
-    /// Opaque and masked materials only (`SceneError::BlendedPlanarReflector`).
+    /// `roughness` and moving `normal_layers`, which bend the picture. An
+    /// opaque or masked mirror stays sharp up to the reflection cutoff.
+    /// A blended material must be a lit `Blend` receiver with positive
+    /// transmission. Its nearest surface filters the picture by roughness
+    /// and may move around the plane within its shader displacement bound.
     /// Rays, dynamic GI and probe captures see the material without the
-    /// picture. In the views and frames that show the picture, the surface
-    /// counts as moving for the temporal composition mask. None by default.
+    /// picture. Opaque and masked surfaces mark temporal composition while
+    /// showing the picture. A blended receiver that owns the surface writes
+    /// depth and motion and leaves both temporal masks clear. None by default.
     pub planar_reflector: Option<PlanarReflectorId>,
 }
 

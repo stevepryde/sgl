@@ -891,6 +891,10 @@ deformation and skips exchanging position slots.
   blended list holds receivers, the receiver pass draws them strictly nearer than the opaque
   depth and replaces the G-buffer's motion (RG, B and A) at their pixels with the receiver's
   unjittered motion; what is seen through a receiver then reprojects by the receiver.
+  A transmitting planar receiver also runs this pass with screen-space tracing
+  off. Its displaced vertices use the same last submitted shader inputs. The
+  planar picture is rebuilt each frame and owns no history. Receding coverage
+  restores the exposed surface's depth and motion on that frame.
 - **Raised by.** Glass, water and other blended receivers.
 - **Stays triggered while.** Nothing.
 -  **Source.** HDRP's transparent depth prepass and motion vectors. Code:
@@ -942,7 +946,9 @@ deformation and skips exchanging position slots.
   or that shows a planar reflector's picture, which so has the temporal masks (F-15), the
   transparent stage first clears the masks and then marks transparency and composition 1,
   leaving reactivity, over the camera's sets of the materials whose shading changes in this
-  frame (`Scene::shading_changes`). A material's shading changes in a frame when: its normal
+  frame (`Scene::shading_changes`). This mark applies to opaque and masked
+  surfaces. A blended planar receiver that owns the surface writes depth and
+  motion and leaves both masks clear (U-12). A material's shading changes in a frame when: its normal
   layers move (`Material::record_moves`), every frame; its shader's module reads the frame's
   time or phase anywhere (`Shader::reads_time`, which covers the surface function and,
   through `custom` , what the vertex function passes it), every frame; or its shader

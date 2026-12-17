@@ -479,22 +479,46 @@ BRDF by. The resolve's first tap is the texel's own ray, its others are
 scattered about the texel's centre over a footprint that starts at
 nothing at roughness 0, and its tone map weighs a ray's coverage with
 its radiance ([D-119](../decisions.md)).
+
 A planar reflector's picture is a third method
 (`stages/reflections/planar`), in the frames the view shows a reflector
 ([Frame](frame-stages.md), "Planar reflections"), in two steps about the
 screen-space method and before world-space rays ([D-128](../decisions.md)).
-Before the screen-space method's inputs are made, one pass draws the
-camera's opaque sets of the materials that name each reflector the view
-shows again, at the surface depth, tested equal, into the view's planar
-coverage mask (`GeometryPass::PlanarCoverage`, one more fragment entry of
-the plain geometry program): one R8 target at the render size that holds,
-at each pixel, the place among the reflectors the view shows (1 to 255)
-of the one whose surface is the surface there, and 0 everywhere else, a
-blended receiver over a reflector included; a draw's fragments write 1
-and its blend constant scales that to the place, so every reflector
-shares one pipeline. `shading::planar_coverage` owns the mask's format,
+
+**Transmitting planar receivers.** A lit Blend receiver with positive transmission
+may name a planar reflector. Its nearest fragments mark the reflector by equal
+surface depth. Reflections resolves the picture at the receiver's world position
+with its traced normal. A normal within the packed vertex's 0.01° tolerance
+of the plane uses the plane normal to avoid a false border fade. Only a
+rough receiver expands the footprint, dropping
+taps outside the picture or below the local water height. Normalize bilinear
+weights over the in-bounds footprint before shoreline rejection and guard-band
+fading. With a screen-space method, exclude full coverage from tracing. At
+incomplete coverage apply the method's roughness fade to its radiance and
+confidence before blending premultiplied planar radiance over it. Probes and the environment
+supply missing confidence. Transparent uses the existing receiver lookup and
+split-sum response once, with the Extended transmission copy or Basic blend.
+There is no second refraction view, simulator, ray requirement or new setting.
+Opaque-only views use the original mask, pipeline and bindings. The conditional
+work and private targets cease when the last transmitting picture leaves.
+
+**Opaque pictures and shared coverage.** Before the screen-space method's inputs are made, an opaque-only view draws the
+opaque sets of the materials that name each shown reflector again, in one pass at
+the surface depth, tested equal, into the view's planar coverage mask
+(`GeometryPass::PlanarCoverage`, one more fragment entry of the plain geometry
+program). When a view shows transmitting planar receivers, it marks those
+participating blended batches first, clears marks on coplanar opaque pixels
+where surface depth equals opaque depth (so coplanar opaque blockers that lost
+the strictly nearer receiver pass never acquire planar coverage), and then marks
+any opaque mirrors in a second pass over the same mask: one R8 target at the
+render size that holds, at each pixel, the place among the reflectors the view
+shows (1 to 255) of the one whose surface is the surface there, and 0 everywhere
+else, a nonparticipating blended receiver over a reflector included; a draw's
+fragments write 1 and its blend constant scales that to the place, so every
+reflector shares one pipeline. `shading::planar_coverage` owns the mask's format,
 its encoding and its one WGSL reader. Each screen-space method's adapter
-reads the mask and hands its method a covered pixel at a roughness it does
+reads the mask (with partial receiver coverage removed when transmitting
+pictures are present) and hands its method a covered pixel at a roughness it does
 not trace, negative for Crystal and 1 for Velvet
 (`post_fx/traced_inputs.wgsl`, `godot_reflections_inputs.wgsl`):
 the picture is that pixel's reflection. A view that shows no reflector
@@ -522,14 +546,13 @@ share of the same measure at the surface point's own texel. So a lookup
 that leaves the picture takes the surface's fallback, never the
 picture's clamped edge, and a reflector the mirrored image's own edge
 cuts, where the picture has no guard band, is not dimmed along it.
-Composition and its formula are
-unchanged: the traced lobe takes the result under the selected reflection
+For opaque pictures, the traced lobe takes the result under the selected reflection
 method's cutoff and fade (`Effective::trace`) whether or not that method
 runs, completion leaving it that lobe's environment specular as it does
 for a screen-space method, and world-space rays find the pixel confident
 and trace nothing there, and fill what the border's fade leaves. In those frames the surface is marked in the
 view's temporal composition mask (`FrameViews::mirrors`, the register's
-M-16), its picture moving while its own motion stands still. The picture is not filtered for roughness. Its
+M-16), its picture moving while its own motion stands still. The opaque picture is not filtered for roughness. Its
 group is its own (the mask, the picture, its depth, the G-buffer's
 depth, normal and material), the same on both binding
 tiers; lit group 0 and group 2 are unchanged. Ray hits, dynamic GI and

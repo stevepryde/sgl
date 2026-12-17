@@ -1,3 +1,4 @@
+//! Run `--run planar` to reflect the banks and jetty in moving, refracting water.
 //! A lake of programmable water (`Scene::add_shader`): the example's own
 //! Gerstner waves (`support/gerstner.wgsl`, which SGL3D does not ship) move
 //! the vertices of `--chunks` static 16 m chunk instances (64 by default),
@@ -119,6 +120,7 @@ enum Waves {
 struct Run {
     name: &'static str,
     settings: Settings,
+    planar: bool,
     /// The camera orbits; otherwise it stands still.
     orbit: bool,
     waves: Waves,
@@ -140,6 +142,7 @@ fn runs(morph: bool) -> Vec<Run> {
     let waves = if morph { Waves::Morph } else { Waves::Shader };
     let run = |name, settings: Settings| Run {
         name,
+        planar: false,
         settings,
         orbit: true,
         waves,
@@ -160,6 +163,11 @@ fn runs(morph: bool) -> Vec<Run> {
         Run {
             waves: Waves::Rain,
             ..run("rain", base)
+        },
+        Run {
+            planar: true,
+            waves: Waves::Shader,
+            ..run("planar", base)
         },
         run(
             "ssr-off",
@@ -928,6 +936,8 @@ impl Times {
             "geometry",
             "opaque lighting",
             "receivers",
+            "planar reflection",
+            "planar receiver filter",
             "DiligentFX",
             "SSR",
             "Godot SSR",
@@ -1016,13 +1026,22 @@ fn render(
             };
             let water = scene.add_materials(device, queue, &[water], &[wave_map()])?[0];
             // A material names its shader once added.
-            let values = SurfaceMaterial {
-                shader: Some(MaterialShader {
-                    shader,
-                    displacement_bound: displacement_bound(),
-                }),
-                ..scene.material(water)?
-            };
+            let values =
+                SurfaceMaterial {
+                    planar_reflector: if run.planar {
+                        Some(scene.add_planar_reflector(sgl_3d::PlanarReflector::new(
+                            Vec3::ZERO,
+                            Vec3::Y,
+                        ))?)
+                    } else {
+                        None
+                    },
+                    shader: Some(MaterialShader {
+                        shader,
+                        displacement_bound: displacement_bound(),
+                    }),
+                    ..scene.material(water)?
+                };
             scene.set_material(queue, water, values)?;
             scene.set_shader_parameters(queue, water, bytemuck::bytes_of(&water_params()))?;
             let placed = place_chunks((device, queue), &mut scene, water, options.chunks, false)?;

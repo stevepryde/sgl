@@ -21,6 +21,7 @@ pub(crate) static GLOW: crate::shading::Module = crate::shading::Module {
 pub(crate) const GLOW_VS_ENTRY: &str = "glow_vs";
 pub(crate) const GLOW_SOFT_FS_ENTRY: &str = "glow_soft_fs";
 pub(crate) const GLOW_SOFT_MASKED_FS_ENTRY: &str = "glow_soft_masked_fs";
+pub(crate) const GLOW_DEPTH_FS_ENTRY: &str = "glow_depth_fs";
 /// The glow's vertex buffer, read by `glow_vs`.
 pub(crate) const GLOW_LAYOUT: VertexLayout = vertex_layout!(
     GlowVertex,
@@ -42,6 +43,8 @@ pub(crate) struct Effects {
     soft_glow: wgpu::RenderPipeline,
     /// `soft_glow` also writing the temporal masks (`mask_targets`).
     soft_glow_masked: wgpu::RenderPipeline,
+    /// Depth-only pass for displaced planar reflectors' pictures.
+    depth: wgpu::RenderPipeline,
     depth_layout: wgpu::BindGroupLayout,
 }
 
@@ -155,15 +158,57 @@ impl Effects {
                 cache: None,
             })
         };
+        let depth_layouts = [Some(unlit), None, particles];
+        let depth_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("additive geometry depth"),
+                bind_group_layouts: &depth_layouts[..if particles.is_some() { 3 } else { 1 }],
+                immediate_size: 0,
+            });
+        let depth = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("additive transient geometry depth"),
+            layout: Some(&depth_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(if particles.is_some() {
+                    "particle_vs"
+                } else {
+                    GLOW_VS_ENTRY
+                }),
+                compilation_options: Default::default(),
+                buffers: if particles.is_some() { &[] } else { &buffers },
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(GLOW_DEPTH_FS_ENTRY),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: gbuffer::DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let soft_glow = make(false);
         let soft_glow_masked = make(true);
-        soft_glow
-            .zip(soft_glow_masked)
-            .map(move |(soft_glow, soft_glow_masked)| Self {
+        soft_glow.zip(soft_glow_masked).zip(depth).map(
+            move |((soft_glow, soft_glow_masked), depth)| Self {
                 soft_glow,
                 soft_glow_masked,
+                depth,
                 depth_layout,
-            })
+            },
+        )
     }
 
     /// The opaque depth soft intersections read and the frame's
@@ -209,6 +254,25 @@ impl Effects {
         self.bind(pass, unlit, depth, masked);
         pass.set_vertex_buffer(0, transient.glow.slice(..));
         pass.draw(0..transient.glow_count, 0..1);
+    }
+
+    pub fn draw_depth(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        unlit: &wgpu::BindGroup,
+        transient: &Transient,
+    ) {
+        if transient.glow_count == 0 {
+            return;
+        }
+        self.bind_depth(pass, unlit);
+        pass.set_vertex_buffer(0, transient.glow.slice(..));
+        pass.draw(0..transient.glow_count, 0..1);
+    }
+
+    pub(super) fn bind_depth(&self, pass: &mut wgpu::RenderPass<'_>, unlit: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.depth);
+        pass.set_bind_group(0, unlit, &[]);
     }
 
     pub(super) fn bind(

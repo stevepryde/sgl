@@ -88,6 +88,9 @@ fn sprite_additive(i:SpriteFragment)->vec4<f32> {
 @fragment fn sprite_additive_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  return sprite_additive(i);
 }
+@fragment fn sprite_present_fs(i:SpriteFragment) {
+ if sprite_texel(i).a<=0. {discard;}
+}
 // The temporal masks (view/targets.rs). A blended sprite marks as a blended
 // surface does (geometry.wgsl's blended_masked_fs, after AMD's FSR
 // documentation and sample; FidelityFX SDK 1.1.4, MIT, see

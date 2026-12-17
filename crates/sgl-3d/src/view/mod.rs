@@ -682,8 +682,11 @@ pub(crate) struct Reflected {
     /// The reflector, whose materials' surfaces the camera does not draw:
     /// they are the mirror its picture is seen in.
     pub reflector: crate::PlanarReflectorId,
-    /// Its plane in world space (unit normal, d), which is the camera's
-    /// near plane (`reflected_camera::oblique`).
+    /// The oblique near plane, relaxed for displaced receivers.
+    pub clip: glam::Vec4,
+    /// Highest possible receiver above the mean plane, in metres.
+    pub crest: f32,
+    /// Its mean plane in world space (unit normal, d), where fog starts.
     pub plane: glam::Vec4,
 }
 

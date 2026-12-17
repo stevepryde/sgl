@@ -68,6 +68,7 @@ pub(crate) enum GeometryPass {
     /// and transparency-and-composition masks (`mask_targets`).
     Blended {
         temporal_masks: bool,
+        planar: bool,
     },
     /// Blended receivers of screen-space reflections as the surface: their
     /// traced lobe into the receiver layer and their motion into the

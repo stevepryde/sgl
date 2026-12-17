@@ -199,11 +199,11 @@ them through unrefracted. A probe captured on an
   and dynamic GI see the screen's authored emission map.
   [A view on an in-world screen](README.md#a-view-on-an-in-world-screen),
   `examples/monitor.rs`.
-- **Planar reflections**: a mirror, a polished floor or still water that
+- **Planar reflections**: a mirror, a polished floor or moving water that
   shows the scene mirrored in it, what is behind the camera and what moves
   included, with no rays and no bake: add the plane
-  (`Scene::add_planar_reflector`) and name it in the surface's opaque or
-  masked material (`SurfaceMaterial::planar_reflector`). Each view that
+  (`Scene::add_planar_reflector`) and name it in `SurfaceMaterial::planar_reflector`
+  on an opaque or masked surface or a [lit transmitting receiver](README.md#a-mirror-or-a-water-plane). Each view that
   shows the surface renders the scene again from the mirrored eye, over
   the surface's bounds on screen and a guard band about them, at
   `Settings::planar_reflections`
@@ -213,10 +213,16 @@ them through unrefracted. A probe captured on an
   view a render, occluded or not, up to 255 a view. Normal maps bend the
   picture, which fades to the surface's environment and probe specular
   where they bend it past its guard band or the screen's edge.
-  Screen-space reflections trace nothing on a surface that shows its
-  picture. Limits: perspective cameras only, one level deep (a mirror in a
-  mirror shows its environment specular), no blur for roughness, no
-  blended materials, the picture is not antialiased. Fog and aerial
+  A transmitting receiver filters its picture by roughness. Full coverage
+  skips screen-space tracing. Transparent objects below the maximum wave
+  height are clipped from the picture. An opaque mirror sharing the picture
+  keeps the clip at the mean plane even in troughs. At missing or partial
+  coverage the usual reflection chain fills the gap. With SSR, the
+  `planar receiver filter`
+  pass uses nine extra bytes per render pixel while a receiver is shown.
+  Without SSR the filter runs inside `planar reflection`. Opaque pictures
+  stay sharp. Only perspective cameras are supported. A mirror in a mirror
+  shows its environment specular. The picture has no antialiasing. Fog and aerial
   perspective are taken once along the reflected path, from the eye to the
   mirror and on to what it shows.
   Planar reflections,

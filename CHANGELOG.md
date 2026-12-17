@@ -22,6 +22,9 @@ docs and specs the entry links.
 - `sgl-3d` adds `Scene::set_particle_pool` and `step_particles` for GPU sparks
   with `particle simulation` and `particle culling` timings. Extend exhaustive
   `SceneError` matches for particle errors.
+- `sgl-3d` `SurfaceMaterial::planar_reflector` — opaque and masked only → also
+  lit transmitting Blend receivers, with a `planar receiver filter` timing
+  group alongside SSR. No game-code changes are needed.
 - `sgl-3d` `WorldSpaceReflections` — flickering → stable half-resolution
   reflections on glossy pixels beside rough ones. No game-code changes are needed.
 - `sgl-3d` `WorldSpaceReflections`: grazing reflections through opaque

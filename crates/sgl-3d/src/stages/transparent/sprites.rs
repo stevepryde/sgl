@@ -39,6 +39,7 @@ pub(crate) const BLENDED_FS_ENTRY: &str = "sprite_blended_fs";
 pub(crate) const BLENDED_MASKED_FS_ENTRY: &str = "sprite_blended_masked_fs";
 pub(crate) const ADDITIVE_FS_ENTRY: &str = "sprite_additive_fs";
 pub(crate) const ADDITIVE_MASKED_FS_ENTRY: &str = "sprite_additive_masked_fs";
+pub(crate) const PRESENT_FS_ENTRY: &str = "sprite_present_fs";
 pub(crate) const FOOTPRINT_FS_ENTRY: &str = "sprite_footprint_fs";
 
 /// What a masked batch's colour writes to the temporal masks.
@@ -62,6 +63,8 @@ struct Programs {
     blended: [wgpu::RenderPipeline; 2],
     /// An additive batch's colour, without and with the temporal masks.
     additive: [wgpu::RenderPipeline; 2],
+    /// A blended or additive batch's depth in a displaced planar reflector's picture.
+    blended_depth: wgpu::RenderPipeline,
     /// A changed masked batch's last submitted sprites' quads, marking
     /// transparency and composition 1 and nothing else.
     footprint: wgpu::RenderPipeline,
@@ -218,6 +221,14 @@ impl Programs {
                 false,
             ),
         ]);
+        let blended_depth = pipeline(
+            "blended sprite depth",
+            &masked_layout,
+            (VS_ENTRY, PRESENT_FS_ENTRY),
+            &[],
+            &[],
+            true,
+        );
         let footprint = pipeline(
             "masked sprites' last footprint",
             &masked_layout,
@@ -238,13 +249,15 @@ impl Programs {
             .zip(masked)
             .zip(blended)
             .zip(additive)
+            .zip(blended_depth)
             .zip(footprint)
             .map(
-                move |((((depth, masked), blended), additive), footprint)| Self {
+                move |(((((depth, masked), blended), additive), blended_depth), footprint)| Self {
                     depth,
                     masked,
                     blended,
                     additive,
+                    blended_depth,
                     footprint,
                 },
             )
@@ -532,6 +545,21 @@ impl Sprites {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera_unlit, &[]);
         draw(pass, scene, listed, Some(&order.group));
+    }
+
+    pub fn draw_blended_depth(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &crate::Scene,
+        camera_unlit: &wgpu::BindGroup,
+        listed: &ListedBatch,
+    ) {
+        let Some(programs) = self.programs.ready() else {
+            return;
+        };
+        pass.set_pipeline(&programs.blended_depth);
+        pass.set_bind_group(0, camera_unlit, &[]);
+        draw(pass, scene, listed, None);
     }
 }
 

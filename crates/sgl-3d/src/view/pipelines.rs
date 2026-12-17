@@ -277,6 +277,21 @@ impl GeometryPipelines {
             transmission,
             soft_shadows,
         );
+        // When a picture leaves, the same surface can still be visible.
+        // Queue its ordinary forward variant while planning the picture.
+        if self.compiler.planning()
+            && let GeometryPass::Blended {
+                temporal_masks,
+                planar: true,
+            } = pass
+        {
+            let mut fallback = key;
+            fallback.pass = GeometryPass::Blended {
+                temporal_masks,
+                planar: false,
+            };
+            self.pipeline(scene, fallback);
+        }
         if let Some(pipeline) = self.cache.get(&key).and_then(Compiled::ready) {
             return Some(use_pipeline(pipeline));
         }
@@ -458,8 +473,12 @@ impl GeometryPipelines {
             }
             Forward => (SOURCE_VS_ENTRY, Some(FS_ENTRY)),
             // A masked material's prepass evaluates its coverage, which
-            // takes the whole fragment.
+            // takes the whole fragment; a blended material writes depth
+            // only in a displaced planar reflector's picture.
             Depth if masked => (SOURCE_VS_ENTRY, Some(DEPTH_MASKED_FS_ENTRY)),
+            Depth if key.variant.alpha == Alpha::Blend => {
+                (SOURCE_VS_ENTRY, Some(BLENDED_DEPTH_FS_ENTRY))
+            }
             Depth => (DEPTH_VS_ENTRY, None),
             GBuffer {
                 anisotropy: true, ..
@@ -476,9 +495,11 @@ impl GeometryPipelines {
             CaptureShadow | LocalShadow => (SHADOW_VS_ENTRY, None),
             Blended {
                 temporal_masks: false,
+                ..
             } => (SOURCE_VS_ENTRY, Some(BLENDED_FS_ENTRY)),
             Blended {
                 temporal_masks: true,
+                ..
             } => (SOURCE_VS_ENTRY, Some(BLENDED_MASKED_FS_ENTRY)),
             Receivers => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
             TemporalComposition { .. } => (SOURCE_VS_ENTRY, Some(TEMPORAL_COMPOSITION_FS_ENTRY)),
@@ -513,11 +534,13 @@ impl GeometryPipelines {
                 })
             })
             .collect();
-        if key.pass
-            == (Blended {
+        if matches!(
+            key.pass,
+            Blended {
                 temporal_masks: true,
-            })
-        {
+                ..
+            }
+        ) {
             targets.extend(mask_targets());
         }
         if matches!(key.pass, TemporalComposition { .. }) {
@@ -530,7 +553,7 @@ impl GeometryPipelines {
         if key.pass.caster() {
             constants.push(("caster_has_shader", f64::from(u8::from(shaded))));
         }
-        if key.pass == Depth && !masked {
+        if key.pass == Depth && key.variant.alpha == Alpha::Opaque {
             constants.push(("depth_has_shader", f64::from(u8::from(shaded))));
         }
         let (depth_write, depth_compare) = depth(key.pass);

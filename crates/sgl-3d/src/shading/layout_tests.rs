@@ -47,6 +47,7 @@ fn programs() -> Vec<(&'static str, String)> {
     let roots = [
         &crate::shading::PACKED_VERTEX,
         &crate::stages::reflections::planar::PLANAR,
+        &crate::stages::reflections::planar::RECEIVER,
         &crate::stages::opaque::backdrop::BACKDROP,
         &crate::stages::sky::TRANSMITTANCE,
         &crate::stages::sky::MULTISCATTERING,
@@ -276,6 +277,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         view::FUSED_OPAQUE_FS_ENTRY,
         view::DEPTH_VS_ENTRY,
         view::DEPTH_MASKED_FS_ENTRY,
+        view::BLENDED_DEPTH_FS_ENTRY,
         view::BLENDED_FS_ENTRY,
         view::BLENDED_MASKED_FS_ENTRY,
         view::RECEIVER_FS_ENTRY,
@@ -363,6 +365,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 effects::GLOW_VS_ENTRY,
                 effects::GLOW_SOFT_FS_ENTRY,
                 effects::GLOW_SOFT_MASKED_FS_ENTRY,
+                effects::GLOW_DEPTH_FS_ENTRY,
                 "particle_vs",
             ],
         ),
@@ -372,6 +375,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 effects::GLOW_VS_ENTRY,
                 effects::GLOW_SOFT_FS_ENTRY,
                 effects::GLOW_SOFT_MASKED_FS_ENTRY,
+                effects::GLOW_DEPTH_FS_ENTRY,
             ],
         ),
         (
@@ -380,6 +384,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 mist::MIST_VS_ENTRY,
                 mist::MIST_FS_ENTRY,
                 mist::MIST_MASKED_FS_ENTRY,
+                mist::MIST_DEPTH_FS_ENTRY,
             ],
         ),
         (
@@ -398,6 +403,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 sprites::BLENDED_MASKED_FS_ENTRY,
                 sprites::ADDITIVE_FS_ENTRY,
                 sprites::ADDITIVE_MASKED_FS_ENTRY,
+                sprites::PRESENT_FS_ENTRY,
                 sprites::FOOTPRINT_FS_ENTRY,
             ],
         ),
@@ -437,6 +443,18 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         (post_fx::TRACED_INPUTS.name, vec![post_fx::PACK_ENTRY]),
+        (
+            crate::stages::reflections::planar::RECEIVER.name,
+            vec![
+                FULLSCREEN_VS_ENTRY,
+                crate::stages::reflections::planar::PICTURE_ENTRY,
+                crate::stages::reflections::planar::DIRECT,
+                crate::stages::reflections::planar::SCREEN,
+                crate::stages::reflections::planar::FADE,
+                crate::stages::reflections::planar::OVER,
+                crate::stages::reflections::planar::CLEAR,
+            ],
+        ),
         (
             crate::stages::reflections::planar::PLANAR.name,
             vec![

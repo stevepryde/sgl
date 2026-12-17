@@ -289,19 +289,34 @@ impl Reflections {
         // The planar method lives while the view holds a reflected view,
         // shown or kept, so a reflector that returns makes no pipeline; its
         // targets only while it shows a picture.
-        if !keep {
-            self.planar = None;
-        }
         if pictures.is_empty() {
-            if let Some(planar) = &mut self.planar {
-                planar.release_targets();
-            }
+            self.idle_planar(keep);
             return self.uncovered.clone();
         }
         self.planar
             .get_or_insert_with(|| planar::Planar::new(ctx.device))
             .mark(ctx, pictures)
             .clone()
+    }
+
+    /// A view with no pictures may keep programs, never picture targets.
+    /// A skipped producer will not rebind its method inputs this frame.
+    pub fn idle_planar(&mut self, keep: bool) {
+        if !keep {
+            self.planar = None;
+        } else if let Some(planar) = &mut self.planar {
+            planar.release_targets();
+        }
+    }
+
+    pub fn forget_picture_bindings(&mut self) {
+        self.source.forget_composition();
+        if let Some(velvet) = self.velvet.ready_mut() {
+            velvet.forget_coverage();
+        }
+        if let Some(world) = &mut self.world {
+            world.forget_inputs();
+        }
     }
 
     /// Settles the last render's histories: see `Kept::settle`.
@@ -431,8 +446,9 @@ impl Reflections {
                     .encode(ctx, pictures, traced_screen.as_ref()),
             )
         };
-        if reflected.is_none() && reach == WorldSpaceReflections::Off {
-            return None;
+        // Water alone needs no opaque fallback target or composition.
+        if ctx.effective.trace.is_none() && reach == WorldSpaceReflections::Off {
+            return reflected;
         }
         // Direct rays have no screen contribution outside planar pictures.
         let screen = reflected.as_ref().unwrap_or(&self.source.empty).clone();

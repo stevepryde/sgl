@@ -169,4 +169,19 @@ impl Particles {
         pass.set_bind_group(2, &pool.rendered().draw, &[]);
         pass.draw_indirect(&pool.draw_args, 0);
     }
+
+    pub fn draw_depth(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &Scene,
+        unlit: &wgpu::BindGroup,
+    ) {
+        let Some(program) = self.programs.ready() else {
+            return;
+        };
+        let pool = scene.particles.as_ref().unwrap();
+        program.glow.bind_depth(pass, unlit);
+        pass.set_bind_group(2, &pool.rendered().draw, &[]);
+        pass.draw_indirect(&pool.draw_args, 0);
+    }
 }

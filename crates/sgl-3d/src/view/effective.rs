@@ -215,6 +215,8 @@ pub(crate) struct Effective {
     /// screen-space reflections, and a screen-space method, TAA, FSR, the
     /// HDR effect, depth of field or motion blur reads the surface it draws.
     pub receivers: bool,
+    /// At least one shown picture belongs to a transmitting surface.
+    pub planar_receivers: bool,
     /// The opaque stage takes its fused form, a depth prepass and the
     /// G-buffer and lighting in one pass at its depth: the device has the
     /// attachments, unless the ray-traced shadow stage, which reads the

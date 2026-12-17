@@ -107,7 +107,6 @@ impl<K, V> Alternating<K, V> {
     }
 
     /// The values it keeps, the one used last first.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn kept(&self) -> impl Iterator<Item = &V> {
         self.kept.iter().flatten().map(|(_, value)| value)
     }
@@ -143,9 +142,8 @@ impl CachedGroup {
         Self::new(self.layout.clone())
     }
 
-    /// The group used last, for tests observing actual allocation and
-    /// invalidation.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    /// The group used last, including
+    /// when the pass is encoded after preparation.
     pub(crate) fn cached(&self) -> Option<&wgpu::BindGroup> {
         self.groups.kept().next()
     }

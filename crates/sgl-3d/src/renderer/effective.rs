@@ -341,6 +341,7 @@ pub(super) struct SceneContent {
     /// A planar reflector's surface the view shows in this frame, which
     /// the frame adds (`renderer::reflected`).
     pub planar: bool,
+    pub planar_receivers: bool,
     /// The frame's input names an HDR effect the scene holds.
     pub hdr_effect: bool,
 }
@@ -358,6 +359,7 @@ impl SceneContent {
             mist: !scene.transient.mist_positions.is_empty(),
             heat: scene.transient.heat_count > 0,
             planar: false,
+            planar_receivers: false,
             hdr_effect: scene.applied_hdr_effect(input.hdr_effect).is_some(),
         }
     }
@@ -502,8 +504,10 @@ pub(super) fn resolve(
         ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(low),
         contact_shadows,
         shadow_maps: ShadowMapDraws::ALL,
+        planar_receivers: content.planar_receivers,
         receivers: content.receivers
             && (screen_space.is_some()
+                || content.planar_receivers
                 || taa
                 || fsr
                 || content.hdr_effect

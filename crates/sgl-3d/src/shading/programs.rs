@@ -126,6 +126,7 @@ pub(crate) const FUSED_OPAQUE_FS_ENTRY: &str = "fused_opaque_fs";
 /// position alone, a masked one's coverage.
 pub(crate) const DEPTH_VS_ENTRY: &str = "depth_vs";
 pub(crate) const DEPTH_MASKED_FS_ENTRY: &str = "depth_masked_fs";
+pub(crate) const BLENDED_DEPTH_FS_ENTRY: &str = "blended_depth_fs";
 pub(crate) const BLENDED_FS_ENTRY: &str = "blended_fs";
 pub(crate) const BLENDED_MASKED_FS_ENTRY: &str = "blended_masked_fs";
 pub(crate) const RECEIVER_FS_ENTRY: &str = "receiver_fs";

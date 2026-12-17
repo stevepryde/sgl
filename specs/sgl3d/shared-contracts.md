@@ -303,10 +303,14 @@ lends the opaque depth as the surface depth in a frame that draws no receiver, s
 without receivers pays nothing. Each screen-space method's adapter converts the surface: the
 receiver layer where a receiver is nearer, else the G-buffer, through one accessor the
 G-buffer module owns, at a roughness the method does not trace where a shown planar
-reflector's surface is the surface (the planar coverage mask, Reflections), and the surface
+reflector covers the surface fully (the planar trace exclusion mask, Reflections), and the surface
 depth; where TAA or Crystal SSR runs the view keeps the last finished frame's two depths
 beside this frame's, which change places each frame (the register's M-18); TAA's context, FSR and
 motion blur read the surface depth and motion; depth of field reads the surface depth.
+The nearest participating transmitting surface may use its planar picture for the
+reflected lobe. Its own normal, depth and motion determine lookup and reprojection.
+Fresnel divides reflected and transmitted energy once. Missing coverage falls back
+to the existing reflection chain. Opaque mirror behaviour is unchanged.
 World-space rays and composition read both depths; completion, probe culling, the
 transparent stage's depth tests and the diagnostics read the opaque depth.
 
@@ -727,7 +731,7 @@ tint and the alpha; the emission is the material's, its map applied, plus the ov
 fade is the instance's, never a material's: its opaque meshes are drawn by the blended pass,
 their alpha their coverage (`material_blends` in the shaders, `Instance::draws_blended` on
 the CPU), have no draw candidate, cast no shadow, stop no ray and show no planar reflector's
-picture (a blended material names none), while its masked meshes stay masked, cut out where
+picture, while its masked meshes stay masked, cut out where
 their alpha times the override's is under their cutoff. No material, parameter block, set or
 pipeline is made for an override: overridden instances share their draws, and whatever edits
 or names a material (`set_material`, `set_shader_parameters`,

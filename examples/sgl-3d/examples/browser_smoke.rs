@@ -2524,6 +2524,7 @@ async fn mirror(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, St
         (PlanarReflections::Full, false),
         (PlanarReflections::Half, true),
         (PlanarReflections::Off, false),
+        (PlanarReflections::Half, false),
     ];
     let mut times: [Vec<f64>; 4] = Default::default();
     let mut pictures = [String::new(), String::new()];
@@ -2537,7 +2538,35 @@ async fn mirror(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, St
             albedo: [0.; 3],
             ..sgl_3d::Fog::default()
         };
-        for index in 0..WARM_UP + MEASURED + if kind == 3 { 12 } else { 0 } {
+        // After the timed mirror runs, exercise the transmitting
+        // receiver pipelines on WebGPU with the same off-camera source.
+        let water = kind == 4;
+        if water {
+            settings.screen_space_reflections = sgl_3d::settings::ScreenSpaceReflections::Full;
+            scene
+                .set_material(
+                    queue,
+                    glass,
+                    SurfaceMaterial {
+                        planar_reflector: Some(reflector),
+                        alpha: sgl_3d::AlphaMode::Blend {
+                            receives_screen_space_reflections: true,
+                            keeps_specular: true,
+                        },
+                        metallic: 0.,
+                        roughness: 0.14,
+                        transmission: 1.,
+                        ior: 1.5,
+                        ..values
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        for index in 0..if water {
+            3
+        } else {
+            WARM_UP + MEASURED + if kind == 3 { 12 } else { 0 }
+        } {
             if let Some(timing) = timing.as_mut() {
                 for timed in timing.begin_frame(device, queue) {
                     // `GpuTiming` counts frames from 1.
@@ -2558,7 +2587,8 @@ async fn mirror(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, St
                     queue,
                     source,
                     SurfaceMaterial {
-                        emission: colours[colour],
+                        // Compensate for the dielectric's 4% normal reflectance.
+                        emission: colours[colour].map(|v| if water { v * 25. } else { v }),
                         ..values
                     },
                 )
@@ -2594,7 +2624,7 @@ async fn mirror(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, St
             }
             // The first frames of each level with a picture: the mirror
             // holds this frame's colour.
-            if kind < 3 && index < 3 {
+            if level != PlanarReflections::Off && index < 3 {
                 let pixels = sgl_3d::diagnostics::read_async(device, queue, &output, 4).await;
                 let at = ((MAIN[1] / 2 * MAIN[0] + MAIN[0] / 2) * 4) as usize;
                 let texel = &pixels[at..at + 3];
@@ -2631,11 +2661,11 @@ async fn mirror(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, St
     let [half_picture, full_picture] = pictures;
     Ok(match (half, full, fogged, off) {
         (Some(half), Some(full), Some(fogged), Some(off)) => format!(
-            "this frame's colour in 3 frames at each level and in fog; GPU median {half:.3} ms at Half ({half_picture}), {full:.3} ms at Full ({full_picture}), {fogged:.3} ms at Half in fog, {off:.3} ms at Off ({MEASURED} frames each, view {}x{})",
+            "this frame's colour in 3 frames on mirror, fogged mirror and water; GPU median {half:.3} ms at Half ({half_picture}), {full:.3} ms at Full ({full_picture}), {fogged:.3} ms at Half in fog, {off:.3} ms at Off ({MEASURED} frames each, view {}x{})",
             MAIN[0], MAIN[1]
         ),
         _ => format!(
-            "this frame's colour in 3 frames at each level; Half {half_picture}, Full {full_picture}; no GPU timestamps"
+            "this frame's colour in 3 frames on mirror and water; Half {half_picture}, Full {full_picture}; no GPU timestamps"
         ),
     })
 }

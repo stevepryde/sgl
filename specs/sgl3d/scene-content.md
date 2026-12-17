@@ -151,9 +151,9 @@ An environment map. The frame input names a map, a procedural sky or nothing
 ### Planar reflector
 
 A plane that mirrors the scene: a point on it and its normal, toward the reflecting side
-(`PlanarReflector`). An opaque or masked material names it
+(`PlanarReflector`). An opaque or masked material, or a lit transmitting Blend receiver, names it
 (`SurfaceMaterial::planar_reflector`), set through `Scene::set_material` as a shader is, and
-its surfaces, which lie in the plane, then show the scene mirrored in it ([Frame](frame-stages.md),
+its surfaces, which lie in the plane before bounded shader displacement, then show the scene mirrored in it ([Frame](frame-stages.md),
 "Planar reflections"). The scene holds no texture for it: each view that shows it renders
 its own picture. It cannot be removed while a material names it.
 

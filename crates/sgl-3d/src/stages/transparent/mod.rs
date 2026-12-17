@@ -1,6 +1,7 @@
 //! Transparent: blended receivers as the surface, the volume layers, the
 //! transmission copy, blended, transmissive and additive surfaces, mist and
 //! distortion.
+mod blended;
 pub(crate) mod effects;
 pub(crate) mod footprints;
 pub(crate) mod heat;
@@ -14,12 +15,11 @@ use crate::content::material::AlphaMode;
 use crate::scene::shaders::{ShadingChange, ShadingChanges};
 use crate::shading::bind::{self, BindingTier, BlendedTrace};
 use crate::view::FrameViews;
-use crate::view::bindings::FrameBindings;
 use crate::view::cached_group::{Alternating, CachedGroup};
 use crate::view::compile::{Compiled, Creator};
 use crate::view::effective::CompositeDraws;
 use crate::view::frame::FrameContext;
-use crate::view::pipelines::{GeometryPass, GeometryPipelines};
+use crate::view::pipelines::GeometryPass;
 use crate::view::targets::{SharedTargets, attachment};
 
 /// The beauty a transparent draw composes onto.
@@ -141,6 +141,7 @@ struct BlendedGroup {
     group: CachedGroup,
     trace: wgpu::Buffer,
     written: Option<BlendedTrace>,
+    planar: bool,
 }
 
 impl Transparent {
@@ -166,6 +167,7 @@ impl Transparent {
                 },
             ),
             written: None,
+            planar: false,
         };
         Self {
             exposure: exposure.clone(),
@@ -297,6 +299,14 @@ impl Transparent {
         }
     }
 
+    pub fn forget_picture(&mut self) {
+        let composite = &mut self.blended[1];
+        if composite.planar {
+            composite.group.forget();
+            composite.planar = false;
+        }
+    }
+
     /// Lets go of the glow's groups, the heat's snapshot, the transmission
     /// copy and the targets their groups bind.
     pub fn resize(&mut self) {
@@ -392,6 +402,15 @@ impl Transparent {
                     .clone(),
             );
         }
+        let planar = surfaces && trace == 1 && ctx.effective.planar_receivers;
+        if trace == 1 {
+            if planar {
+                self.blended[trace].planar = true;
+            } else {
+                // Even an empty list must let go of a disabled picture.
+                self.forget_picture();
+            }
+        }
         let group = surfaces.then(|| {
             Self::blended_group(
                 ctx,
@@ -456,11 +475,11 @@ impl Transparent {
             );
         }
         if surfaces || sprites {
-            Self::draw_blended(
+            blended::draw(
                 (ctx.scene, ctx.views, &*ctx.bindings),
                 ctx.pipelines,
                 &mut pass,
-                masks,
+                (masks, planar),
                 group.as_ref(),
                 &self.sprites,
             );
@@ -485,6 +504,60 @@ impl Transparent {
         }
         if let Some(mist) = mist {
             mist.draw(&mut pass, ctx.bindings.camera_unlit(), masks);
+        }
+        drop(pass);
+        if trace == 1
+            && ctx.views.reflected.is_some_and(|r| r.crest > 0.)
+            && (surfaces || sprites || glow.is_some() || composite.particles || mist.is_some())
+        {
+            let mut depth_pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reflected blended depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("transparent")),
+                ..Default::default()
+            });
+            if surfaces {
+                depth_pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
+                ctx.views.blended.draw(
+                    ctx.scene,
+                    ctx.pipelines,
+                    &ctx.views.instances,
+                    &mut depth_pass,
+                    GeometryPass::Depth,
+                );
+            }
+            if sprites {
+                for listed in ctx.views.sprites.blended() {
+                    self.sprites.draw_blended_depth(
+                        &mut depth_pass,
+                        ctx.scene,
+                        ctx.bindings.camera_unlit(),
+                        listed,
+                    );
+                }
+            }
+            if let Some((effects, _)) = glow {
+                effects.draw_depth(
+                    &mut depth_pass,
+                    ctx.bindings.camera_unlit(),
+                    &ctx.scene.transient,
+                );
+            }
+            if composite.particles {
+                self.particles
+                    .draw_depth(&mut depth_pass, ctx.scene, ctx.bindings.camera_unlit());
+            }
+            if let Some(mist) = mist {
+                mist.draw_depth(&mut depth_pass, ctx.bindings.camera_unlit());
+            }
         }
     }
 
@@ -529,7 +602,11 @@ impl Transparent {
             );
             blended.written = Some(values);
         }
-        let reflections = traced.map_or(no_reflections, |(_, view)| view);
+        let reflections = if blended.planar {
+            reflections.unwrap_or(no_reflections)
+        } else {
+            traced.map_or(no_reflections, |(_, view)| view)
+        };
         let texture = wgpu::BindingResource::TextureView;
         // The group's entries on the stack, as many as the tier binds
         // (AR-14).
@@ -645,43 +722,6 @@ impl Transparent {
         );
         drop(pass);
         ctx.views.camera.recorded_since(started);
-    }
-
-    /// The camera's blended surfaces and blended sprite batches, in the
-    /// stage's pass `pass` onto its beauty, back to front, tested against
-    /// the opaque depth without writing it, the surfaces with their group 3
-    /// `group` (none while the list is empty), each sprite batch between
-    /// the surfaces farther and nearer than it (`DrawList::batches_before`),
-    /// and onto the temporal masks where the pass writes them (`masked`).
-    fn draw_blended(
-        (scene, views, bindings): (&crate::Scene, &FrameViews, &FrameBindings),
-        pipelines: &mut GeometryPipelines,
-        pass: &mut wgpu::RenderPass<'_>,
-        masked: bool,
-        group: Option<&wgpu::BindGroup>,
-        sprites: &sprites::Sprites,
-    ) {
-        let kind = GeometryPass::Blended {
-            temporal_masks: masked,
-        };
-        let list = &views.blended;
-        // The surfaces' batches `range`, their groups bound again after a
-        // sprite batch's.
-        let mut surfaces = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<usize>| {
-            if let Some(group) = group.filter(|_| !range.is_empty()) {
-                pass.set_bind_group(0, bindings.camera_lit(), &[]);
-                pass.set_bind_group(3, group, &[]);
-                list.draw_batches(scene, pipelines, &views.instances, pass, kind, range);
-            }
-        };
-        let mut drawn = 0;
-        for listed in views.sprites.blended() {
-            let farther = list.batches_before(listed.depth);
-            surfaces(pass, drawn..farther);
-            drawn = drawn.max(farther);
-            sprites.draw_blended(pass, scene, bindings.camera_unlit(), listed, masked);
-        }
-        surfaces(pass, drawn..list.batch_count());
     }
 
     /// Heat distortion of the completed scene `color` in place, marking

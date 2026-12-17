@@ -31,6 +31,7 @@ pub(crate) enum Population<'a> {
     Blended {
         lod: Option<LodSelector>,
         cull: bool,
+        exclude: Option<crate::PlanarReflectorId>,
         barriers: &'a [f32],
     },
     /// A specular probe face: the `capture_visible` instances a capture
@@ -265,6 +266,9 @@ impl Population<'_> {
     ) -> bool {
         let blended = instance.draws_blended(&material.values);
         match self {
+            Self::Blended {
+                exclude: Some(id), ..
+            } if material.values.planar_reflector == Some(*id) => return false,
             Self::LocalShadow { .. } => return !blended && material.enabled(mask),
             Self::Selection { .. } => return material.enabled(mask),
             _ => {}

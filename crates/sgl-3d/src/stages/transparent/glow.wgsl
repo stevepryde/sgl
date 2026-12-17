@@ -69,7 +69,7 @@ struct Glow {
  }
  return o;
 }
-fn glow_color(i:Glow)->vec4<f32> {
+fn glow_alpha(i:Glow)->f32 {
  var alpha=i.color.a;
  if i.kind==GLOW_TAPERED {
   let ripple=sin(dot(i.uv,i.ripple_frequency))*i.ripple_amplitude+1.-i.ripple_amplitude;
@@ -80,9 +80,16 @@ fn glow_color(i:Glow)->vec4<f32> {
    alpha*=pow(max(1.-i.uv.y,0.),i.taper);
   }
  }
+ return alpha;
+}
+fn glow_color(i:Glow)->vec4<f32> {
+ let alpha=glow_alpha(i);
  // Additive light takes the fog's transmittance alone: the background it adds
  // to already holds the in-scattered light at this depth (D-44).
  return vec4(frame_fog_premultiplied(i.color.rgb,vec3(0.),i.clip.xy,i.view_depth),alpha);
+}
+@fragment fn glow_depth_fs(i:Glow) {
+ if glow_alpha(i)<=0. {discard;}
 }
 
 @group(1) @binding(1) var effect_depth:texture_depth_2d;

@@ -25,18 +25,25 @@ const MIST_SEED_CELLS:u32=256u;
  o.seed=vec2(f32(h%MIST_SEED_CELLS),f32((h/MIST_SEED_CELLS)%MIST_SEED_CELLS));
  return o;
 }
-fn mist_color(i:Mist)->vec4<f32> {
+fn mist_alpha(i:Mist)->vec2<f32> {
  // The noise, 7 by 3 cells across the billboard, moves with the mist's drift.
  let drift=(i.uv-frame.mist_drift*frame.elapsed_seconds)*vec2(7.,3.)+i.seed;
  let noise=noise2(drift)*.325+.325+noise2(drift*2.1)*.125+.125+noise2(drift*4.3)*.05+.05;
  // Nothing from the inscribed circle's edge out: the quad's edges touch it.
  let alpha=(1.-smoothstep(.15,.5,length(i.uv-vec2(.5))))*smoothstep(.15,.7,noise)*frame.mist_opacity;
- let color=mix(frame.mist_thin_color,frame.mist_dense_color,noise);
+ return vec2(noise,alpha);
+}
+fn mist_color(i:Mist)->vec4<f32> {
+ let sample=mist_alpha(i);
+ let color=mix(frame.mist_thin_color,frame.mist_dense_color,sample.x);
  // A fragment's position w is one over its view depth.
- return vec4(frame_fog(color,i.clip.xy,1./i.clip.w),alpha);
+ return vec4(frame_fog(color,i.clip.xy,1./i.clip.w),sample.y);
 }
 @fragment fn mist_fs(i:Mist)->@location(0) vec4<f32> {
  return mist_color(i);
+}
+@fragment fn mist_depth_fs(i:Mist) {
+ if mist_alpha(i).y<=0. {discard;}
 }
 // The temporal masks (view/targets.rs): mist is a translucent material in AMD's FSR sample
 // (FidelityFX SDK 1.1.4, MIT, see LICENSE-amd-fidelityfx.txt,

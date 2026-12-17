@@ -443,6 +443,15 @@ impl DrawList {
         self.batches.is_empty()
     }
 
+    pub fn planar_receiver(&self, scene: &Scene, index: usize) -> Option<crate::PlanarReflectorId> {
+        let material = &scene
+            .drawn_material(self.batches[index].key.material)
+            .values;
+        material
+            .planar_reflector
+            .filter(|_| material.transmissive())
+    }
+
     /// Whether it draws a blended receiver of screen-space reflections,
     /// which the `Receivers` pass draws.
     pub fn holds_receivers(&self, scene: &Scene) -> bool {

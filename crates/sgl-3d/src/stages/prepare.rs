@@ -291,7 +291,7 @@ impl Prepare {
             views
                 .reflected
                 .and_then(|reflected| {
-                    reflected_camera::oblique(projection, camera.view, reflected.plane)
+                    reflected_camera::oblique(projection, camera.view, reflected.clip)
                 })
                 .unwrap_or(projection)
         };
@@ -465,6 +465,7 @@ impl Prepare {
             &camera_view,
             Some(mask),
             Population::Blended {
+                exclude: views.reflected.map(|v| v.reflector),
                 lod,
                 cull,
                 barriers: views.sprites.blended_depths(),

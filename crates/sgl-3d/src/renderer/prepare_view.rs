@@ -31,15 +31,14 @@ pub(super) enum Role {
 /// camera cut, a resize, an unfinished reset, and a frame that does not
 /// follow its own last finished frame), and resolves its effective
 /// configuration, holding the surface's targets from a scene's first
-/// receiver on. `planar`: the frame shows a planar reflector's picture
-/// in it.
+/// receiver on. `shown` holds this frame's pictures.
 pub(super) fn begin(
     view: &mut View,
     device: &wgpu::Device,
     shared: &Shared,
     scene: &Scene,
     (input, settings): (&FrameInput, &Settings),
-    planar: bool,
+    shown: &[super::reflected::Shown],
     capture: Option<crate::view::capture::Phase>,
 ) -> (HistoryFrame, Effective) {
     view.settle(true);
@@ -52,7 +51,8 @@ pub(super) fn begin(
         settings,
         input,
         effective::SceneContent {
-            planar,
+            planar: shown.iter().any(|s| s.opaque),
+            planar_receivers: shown.iter().any(|s| s.transmitting),
             capture: capture.is_some(),
             ..effective::SceneContent::of(scene, input)
         },

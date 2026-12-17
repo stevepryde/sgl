@@ -261,6 +261,12 @@ impl Velvet {
         }
     }
 
+    pub fn forget_coverage(&mut self) {
+        if let Some(groups) = &mut self.groups {
+            groups.inputs.forget();
+        }
+    }
+
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
         let device = creator.device();
         let pipeline = |label, program: &'static Module, entry_point| {

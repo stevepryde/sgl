@@ -1328,3 +1328,564 @@ fn a_reflection_takes_the_air_once_along_its_path() {
          the 2 km to the mirror twice would add {to_mirror}"
     );
 }
+
+// Rotate the world so that +Z is up. Water is four metres below the
+// eye. The mirrored eye is eight metres down and sees the red beacon
+// above and behind the camera. The floor has a blue stripe on green.
+impl Hall {
+    fn water(gpu: &Gpu, aa: Antialiasing) -> Self {
+        let mut hall = Self::with(gpu, PlanarReflections::Full, aa);
+        let values = hall.rig.scene.material(hall.material).unwrap();
+        hall.rig
+            .scene
+            .set_material(
+                &hall.rig.gpu.queue,
+                hall.material,
+                SurfaceMaterial {
+                    metallic: 0.,
+                    transmission: 1.,
+                    ior: 1.5,
+                    thickness: 4.,
+                    alpha: sgl_3d::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    ..values
+                },
+            )
+            .unwrap();
+        hall
+    }
+}
+
+fn beacon_and_floor(basic: bool, ssr: Option<ReflectionMethod>) {
+    let Some(gpu) = (if basic { floor_gpu() } else { gpu() }) else {
+        return;
+    };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    let idle = hall.rig.add_view(VIEW, Antialiasing::Off);
+    level(&mut hall.rig, idle, PlanarReflections::Off);
+    if let Some(method) = ssr {
+        let s = &mut hall.rig.views[0].settings;
+        s.reflection_method = method;
+        s.screen_space_reflections = ScreenSpaceReflections::Full;
+    }
+    let at = Vec3::new(1.25, 0., -DEPTH);
+    let beacon = Vec3::new(at.x * (2. * DEPTH + 2.) / DEPTH, 0., 2.);
+    let (object, _) = hall
+        .rig
+        .add_emissive(Vec2::splat(0.8), [4., 0., 0.], Pose::at(beacon));
+    // Snell's law at the entrance, then four metres of travel.
+    let sin_t = at.x / at.length() / 1.5;
+    let exit = at + 4. * Vec3::new(sin_t, 0., -(1. - sin_t * sin_t).sqrt());
+    hall.rig
+        .add_emissive(Vec2::new(0.38, 3.), [0., 0., 0.6], Pose::at(exit));
+    hall.rig
+        .add_emissive(Vec2::splat(10.), [0., 0.6, 0.], Pose::at(-Vec3::Z * 9.));
+    let sample = hall.image_pixel(0, beacon);
+    let extended = hall.rig.renderer.binding_tier() == BindingTier::Extended;
+    for frame in 0..2 {
+        let point = beacon * Vec3::new(if frame == 0 { 1. } else { -1. }, 1., 1.);
+        place(&mut hall.rig, object, Pose::at(point));
+        hall.rig.render(frame);
+        let shown = radiance(&hall.rig, 0, hall.image_pixel(0, point));
+        assert!(hall.pictures(idle).is_empty());
+        let without = radiance(&hall.rig, idle, hall.image_pixel(idle, point));
+        // Only the reflected beacon emits red. Measure its fraction over
+        // the disabled control. A dielectric at near-normal incidence
+        // reflects 4% and transmits the complement exactly once.
+        let reflected = (shown[0] - without[0]) / 4.;
+        assert!((reflected - 0.04).abs() < 0.002, "{shown:?} vs {without:?}");
+        let floor = radiance(&hall.rig, 0, sample);
+        let stripe = if extended { 2 } else { 1 };
+        // Filtering can mix the stripe with its green surroundings.
+        // Their sum is constant. The disabled view isolates transmission
+        // from any reflected backdrop when the beacon has moved.
+        let floor_only = radiance(&hall.rig, idle, sample);
+        let transmitted = (floor_only[1] + floor_only[2]) / 0.6;
+        assert!(
+            (transmitted + reflected - 1.).abs() < 0.008
+                && (floor[1] + floor[2] - floor_only[1] - floor_only[2]).abs() < 0.008
+                && floor[3 - stripe] < 0.03,
+            "transmitted {transmitted}, reflected {reflected}, floor {floor:?}"
+        );
+        if frame == 1 {
+            assert!(floor[0] < 0.01, "old beacon {floor:?}");
+        }
+    }
+    place(&mut hall.rig, object, Pose::at(beacon));
+    level(&mut hall.rig, 0, PlanarReflections::Off);
+    hall.rig.render(2);
+    assert!(hall.pictures(0).is_empty());
+    assert!(radiance(&hall.rig, 0, sample)[0] < 0.01);
+    level(&mut hall.rig, 0, PlanarReflections::Full);
+    hall.rig.render(3);
+    assert!(radiance(&hall.rig, 0, sample)[0] > 0.14);
+    hall.rig
+        .add_emissive(Vec2::splat(0.3), [0., 0.3, 0.], Pose::at(at * 0.5));
+    hall.rig.render(4);
+    let front = radiance(&hall.rig, 0, sample);
+    assert!(
+        front[0] < 0.001 && (front[1] - 0.3).abs() < 0.001 && front[2] < 0.001,
+        "{front:?}"
+    );
+}
+mod water {
+    crate::scenario::temporal::case_tests!(
+        beacon_and_floor;
+        basic: (true,None),
+        extended: (false,None),
+        velvet: (false,Some(crate::ReflectionMethod::Velvet)),
+        crystal: (false,Some(crate::ReflectionMethod::Crystal)),
+    );
+}
+
+// Two GPU-produced tide levels. The producer writes storage on the
+// rendering device. Only SGL sees the values between dispatch and draw.
+fn tide(rig: &mut Rig, height: f32) -> sgl_3d::ShaderResourceId {
+    let Gpu { device, queue } = &rig.gpu;
+    let field = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let module=device.create_shader_module(wgpu::ShaderModuleDescriptor{
+        label:None,
+        source:wgpu::ShaderSource::Wgsl(format!("@group(0) @binding(0) var<storage,read_write> field:vec4f; @compute @workgroup_size(1) fn main(){{field.x={height:?};}}").into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: None,
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: field.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    rig.scene
+        .add_shader_resource(sgl_3d::ShaderResource::Buffer(field))
+        .unwrap()
+}
+
+fn crest(hall: &mut Hall) -> (sgl_3d::ShaderId, sgl_3d::ShaderResourceId) {
+    let rig = &mut hall.rig;
+    let high = tide(rig, 0.25);
+    let shader = rig
+        .scene
+        .add_shader(
+            sgl_3d::ShaderSource {
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.z+=shader_vertex_0(ctx,0u).x;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ return s;
+}"#
+                .into(),
+                label: "shoreline".into(),
+            }
+            .with_resources([high]),
+        )
+        .unwrap();
+    let values = rig.scene.material(hall.material).unwrap();
+    rig.scene
+        .set_material(
+            &rig.gpu.queue,
+            hall.material,
+            SurfaceMaterial {
+                shader: Some(sgl_3d::MaterialShader {
+                    shader,
+                    displacement_bound: 0.25,
+                }),
+                base: [0., 0., 0., 1.],
+                ..values
+            },
+        )
+        .unwrap();
+    rig.scene
+        .set_shader_parameters(&rig.gpu.queue, hall.material, &[0; 16])
+        .unwrap();
+    (shader, high)
+}
+
+fn moving_shore(aa: Antialiasing) {
+    let Some(gpu) = scenario::temporal::device(aa) else {
+        return;
+    };
+    let mut hall = Hall::water(&gpu, aa);
+    let (shader, high) = crest(&mut hall);
+    let rig = &mut hall.rig;
+    let low = tide(rig, -0.25);
+    // The underside of a jetty is visible only to the mirrored eye.
+    // Between the crest and trough it must change from submerged to
+    // reflected. On the right a blue rock also faces the main eye.
+    let wall = MIRROR_CENTRE + Vec3::new(-0.55, 0., -0.12);
+    let (_, material) = rig.add_emissive(
+        Vec2::splat(0.64),
+        [6., 0., 0.],
+        Pose {
+            position: wall,
+            yaw: PI,
+        },
+    );
+    one_sided(rig, material);
+    let rock = MIRROR_CENTRE + Vec3::new(0.55, 0., -0.12);
+    rig.add_emissive(Vec2::splat(0.6), [0., 0., 0.8], Pose::at(rock));
+    let left = pixel(rig, 0, wall).as_uvec2().to_array();
+    let right = pixel(rig, 0, rock).as_uvec2().to_array();
+    for frame in 0..4 {
+        rig.render(frame);
+    }
+    let crest = rig.read(DiagnosticTarget::Composite);
+    assert!(
+        crest.at(left)[0] < 0.01 && crest.at(right)[2] < 0.01,
+        "submerged {:?} {:?}",
+        crest.at(left),
+        crest.at(right)
+    );
+    rig.scene.set_shader_resources(shader, &[low]).unwrap();
+    rig.render(4);
+    let trough = rig.read(DiagnosticTarget::Composite);
+    let motion = rig.read(DiagnosticTarget::Motion);
+    assert!(
+        (motion.at(left)[2] + 0.5).abs() < 0.002,
+        "receiver {:?}",
+        motion.at(left)
+    );
+    assert!(
+        motion.at(right)[2].abs() < 0.001,
+        "rock {:?}",
+        motion.at(right)
+    );
+    assert!(trough.at(left)[0] > 0.2, "jetty {:?}", trough.at(left));
+    let exposed = rig.read(DiagnosticTarget::Antialiased).at(right);
+    assert!(exposed[2] > 0.7, "stale rock {exposed:?}");
+    rig.scene.set_shader_resources(shader, &[high]).unwrap();
+    rig.render(5);
+    let covered = rig.read(DiagnosticTarget::Antialiased);
+    assert!(
+        covered.at(left)[0] < 0.04 && covered.at(right)[2] < 0.08,
+        "stale water {:?} {:?}",
+        covered.at(left),
+        covered.at(right)
+    );
+}
+mod shoreline {
+    crate::scenario::temporal::case_tests!(
+        moving_shore;
+        taa:(crate::Antialiasing::Taa),
+        fsr3:(crate::Antialiasing::Fsr3),
+    );
+}
+
+#[test]
+fn rough_water_spreads_a_beacon_beyond_its_sharp_image() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    hall.rig
+        .add_emissive(Vec2::splat(0.6), [8., 0., 0.], Pose::at(Vec3::Z * 2.));
+    let mut peaks = Vec::new();
+    let mut wings = Vec::new();
+    for (frame, roughness) in [0., 0.1, 0.2].into_iter().enumerate() {
+        let values = hall.rig.scene.material(hall.material).unwrap();
+        hall.rig
+            .scene
+            .set_material(
+                &hall.rig.gpu.queue,
+                hall.material,
+                SurfaceMaterial {
+                    roughness,
+                    ..values
+                },
+            )
+            .unwrap();
+        hall.rig.render(frame as u32);
+        let image = hall.rig.read(DiagnosticTarget::Composite);
+        peaks.push(image.at([96, 54])[0]);
+        wings.push(image.at([103, 54])[0]);
+    }
+    assert!(
+        peaks[0] > peaks[2] && peaks[1] >= peaks[2] && wings[2] > wings[0] + 0.01,
+        "peaks {peaks:?} wings {wings:?}"
+    );
+}
+
+// The ray from the reflected eye through the centre hits the beacon.
+// At 80 degrees a dielectric reflects much more than its normal 4%.
+#[test]
+fn water_reflects_more_at_grazing_incidence() {
+    let Some(gpu) = gpu() else { return };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    let yaw = 80f32.to_radians();
+    hall.rig.look_view(
+        0,
+        Pose {
+            position: MIRROR_CENTRE + Vec3::new(yaw.sin(), 0., yaw.cos()) * DEPTH,
+            yaw,
+        },
+    );
+    let beacon = MIRROR_CENTRE + Vec3::new(-yaw.sin(), 0., yaw.cos()) * 2.;
+    hall.rig.add_emissive(
+        Vec2::splat(1.),
+        [1., 0., 0.],
+        Pose {
+            position: beacon,
+            yaw: -yaw,
+        },
+    );
+    hall.rig.render(0);
+    let sample = hall.image_pixel(0, beacon);
+    let reflected = radiance(&hall.rig, 0, sample);
+    assert!((0.2..0.7).contains(&reflected[0]), "{reflected:?}");
+    level(&mut hall.rig, 0, PlanarReflections::Off);
+    hall.rig.render(1);
+    assert!(radiance(&hall.rig, 0, sample)[0] < 0.06);
+}
+
+// A red wall fills even the guard band. A normal turned 36 degrees
+// reflects the centre ray 72 degrees away, outside the camera. Only
+// environment reflection supplies blue. Transmission sees a black floor.
+#[test]
+fn a_wave_turns_the_reflection_out_of_the_guard_band() {
+    let Some(gpu) = gpu() else { return };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    let rig = &mut hall.rig;
+    rig.add_emissive(Vec2::splat(40.), [4., 0., 0.], Pose::at(Vec3::Z * 2.));
+    rig.add_emissive(Vec2::splat(40.), [0.; 3], Pose::at(-Vec3::Z * 9.));
+    let sky = sgl_3d::environment::EnvironmentMap {
+        panorama: image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255])),
+        filtered: sgl_3d::environment::PmremAtlas {
+            width: 336,
+            height: 64,
+            rgba16: [0u16, 0, 0x3c00, 0x3c00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .cycle()
+                .take(336 * 64 * 8)
+                .collect(),
+        },
+    };
+    let env = rig
+        .scene
+        .add_environment(&gpu.device, &gpu.queue, &sky)
+        .unwrap();
+    rig.views[0].input.environment = sgl_3d::FrameEnvironment::Map(env);
+    rig.views[0].input.reflection_environment.intensity = 1.;
+    rig.views[0].input.diffuse_environment.intensity = 0.;
+    let shader = rig
+        .scene
+        .add_shader(sgl_3d::ShaderSource {
+            label: "wave slope".into(),
+            wgsl: r#"
+struct ShaderParams { angle:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex { return v; }
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.normal=vec3f(sin(p.angle.x),0.,cos(p.angle.x));
+ return out;
+}"#
+            .into(),
+        })
+        .unwrap();
+    let values = rig.scene.material(hall.material).unwrap();
+    rig.scene
+        .set_material(
+            &rig.gpu.queue,
+            hall.material,
+            SurfaceMaterial {
+                shader: Some(sgl_3d::MaterialShader {
+                    shader,
+                    displacement_bound: 0.,
+                }),
+                ..values
+            },
+        )
+        .unwrap();
+    let mut fallback = 0.;
+    for (frame, angle) in [36f32, 0., 36., 0.].into_iter().enumerate() {
+        level(
+            rig,
+            0,
+            if frame == 0 {
+                PlanarReflections::Off
+            } else {
+                PlanarReflections::Full
+            },
+        );
+        rig.scene
+            .set_shader_parameters(
+                &rig.gpu.queue,
+                hall.material,
+                bytemuck::cast_slice(&[angle.to_radians(), 0., 0., 0.]),
+            )
+            .unwrap();
+        rig.render(frame as u32);
+        let [red, green, blue, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+        if frame == 0 {
+            fallback = blue;
+            assert!(
+                fallback > 0.03 && green < 0.001,
+                "environment {blue} {green}"
+            );
+        } else if angle == 0. {
+            assert!(red > 0.14 && blue < 0.001, "{red} {blue}");
+        } else {
+            assert!(
+                red < 0.001 && (blue - fallback).abs() < 0.001,
+                "{red} {blue} vs {fallback}"
+            );
+        }
+    }
+}
+
+// The back of the marker is invisible to the main eye. Over clear sky
+// it contributes no depth, so sampling the opaque depth cannot hide it.
+#[test]
+fn a_wave_crest_clips_a_blended_marker_over_sky() {
+    let Some(gpu) = gpu() else { return };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    crest(&mut hall);
+    let rig = &mut hall.rig;
+    let pose = |height| Pose {
+        position: MIRROR_CENTRE + Vec3::Z * height,
+        yaw: PI,
+    };
+    let (marker, material) = rig.add_emissive(Vec2::splat(0.7), [8., 0., 0.], pose(0.5));
+    let values = rig.scene.material(material).unwrap();
+    rig.scene
+        .set_material(
+            &gpu.queue,
+            material,
+            SurfaceMaterial {
+                base: [0., 0., 0., 0.5],
+                double_sided: false,
+                alpha: sgl_3d::AlphaMode::Blend {
+                    receives_screen_space_reflections: false,
+                    keeps_specular: false,
+                },
+                ..values
+            },
+        )
+        .unwrap();
+    for (frame, height) in [0.5, 0.12, -0.12].into_iter().enumerate() {
+        place(rig, marker, pose(height));
+        rig.render(frame as u32);
+        let [red, green, _, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+        if height > 0.25 {
+            assert!(red - green > 0.12, "exposed marker {red} {green}");
+        } else {
+            assert!(
+                (red - green).abs() < 0.001,
+                "submerged at {height}: {red} {green}"
+            );
+        }
+    }
+}
+
+// An opaque mirror must still show a distant green wall behind a red
+// submerged card, even with a displaced receiver using the same picture.
+#[test]
+fn a_shared_mirror_keeps_its_clip_plane() {
+    let Some(gpu) = gpu() else { return };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    crest(&mut hall);
+    let rig = &mut hall.rig;
+    let (_, mirror) = rig.add_emissive(Vec2::splat(1.), [0.; 3], Pose::at(MIRROR_CENTRE));
+    mirror_material(rig, mirror, hall.reflector);
+    rig.add_emissive(Vec2::splat(2.), [0., 1., 0.], Pose::at(Vec3::Z * 2.));
+    rig.add_emissive(
+        Vec2::splat(0.6),
+        [1., 0., 0.],
+        Pose::at(MIRROR_CENTRE - Vec3::Z * 0.12),
+    );
+    for (frame, x) in [12., 2.4].into_iter().enumerate() {
+        place(rig, hall.mirror, Pose::at(MIRROR_CENTRE + Vec3::X * x));
+        rig.render(frame as u32);
+        let [red, green, _, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+        assert!(green > 0.98 && red < 0.001, "water at {x}: {red} {green}");
+    }
+}
+
+// A blended emitter between mean plane and maximum crest height must stay
+// visible in an opaque mirror sharing the reflector ID and above a wave
+// trough, while still being rejected where a wave crest rises above it.
+#[test]
+fn blended_light_survives_in_shared_mirrors_and_above_troughs() {
+    let Some(gpu) = gpu() else { return };
+    let mut hall = Hall::water(&gpu, Antialiasing::Off);
+    let (shader, high) = crest(&mut hall);
+    let rig = &mut hall.rig;
+    let low = tide(rig, -0.25);
+    let (marker, material) = rig.add_emissive(
+        Vec2::splat(0.7),
+        [8., 0., 0.],
+        Pose {
+            position: MIRROR_CENTRE + Vec3::Z * 0.12,
+            yaw: PI,
+        },
+    );
+    let values = rig.scene.material(material).unwrap();
+    rig.scene
+        .set_material(
+            &gpu.queue,
+            material,
+            SurfaceMaterial {
+                base: [0., 0., 0., 0.5],
+                double_sided: false,
+                alpha: sgl_3d::AlphaMode::Blend {
+                    receives_screen_space_reflections: false,
+                    keeps_specular: false,
+                },
+                ..values
+            },
+        )
+        .unwrap();
+    let _ = marker;
+    // Frame 0: wave crest at +0.25 m submerges the +0.12 m emitter.
+    rig.render(0);
+    let [red, green, _, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+    assert!(
+        (red - green).abs() < 0.001,
+        "crest leaked submerged +0.12 m emitter: {red} {green}"
+    );
+    // Frame 1: wave trough at -0.25 m exposes the +0.12 m emitter.
+    rig.scene.set_shader_resources(shader, &[low]).unwrap();
+    rig.render(1);
+    let [red, green, _, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+    assert!(
+        red - green > 0.12,
+        "trough lost valid +0.12 m emitter: {red} {green}"
+    );
+    // Frame 2: opaque mirror sharing the same reflector ID beside displaced water.
+    rig.scene.set_shader_resources(shader, &[high]).unwrap();
+    let (_, opaque_mirror) = rig.add_emissive(Vec2::splat(1.), [0.; 3], Pose::at(MIRROR_CENTRE));
+    mirror_material(rig, opaque_mirror, hall.reflector);
+    place(rig, hall.mirror, Pose::at(MIRROR_CENTRE + Vec3::X * 2.4));
+    rig.render(2);
+    let [red, green, _, _] = rig.read(DiagnosticTarget::Composite).at([96, 54]);
+    assert!(
+        red - green > 1.0,
+        "shared opaque mirror lost valid +0.12 m blended emitter: {red} {green}"
+    );
+}

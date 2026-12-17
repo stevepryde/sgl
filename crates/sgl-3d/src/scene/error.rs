@@ -196,8 +196,7 @@ pub enum SceneError {
     /// A planar reflector's origin is not finite or its normal has no
     /// direction.
     InvalidPlanarReflector,
-    /// A blended or transmissive material names a planar reflector, which
-    /// opaque and masked materials alone show.
+    /// A blended material naming a reflector must be a lit transmitting receiver.
     BlendedPlanarReflector,
     /// The live specular probe was removed, or another scene issued its
     /// identity.
@@ -355,7 +354,7 @@ impl std::fmt::Display for SceneError {
                 "a planar reflector needs a finite origin and a normal with a direction"
             }
             Self::BlendedPlanarReflector => {
-                "only opaque and masked materials name a planar reflector"
+                "a blended planar reflector requires a lit Blend receiver with positive transmission"
             }
             Self::UnknownLiveSpecularProbe => "the live specular probe is not in this scene",
             Self::ShaderParameters { expected, given } => {

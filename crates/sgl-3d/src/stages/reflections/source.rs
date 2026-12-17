@@ -515,7 +515,7 @@ impl ReflectionSource {
         self.forget_composition();
     }
 
-    fn forget_composition(&mut self) {
+    pub(super) fn forget_composition(&mut self) {
         if let Some(composition) = self.composition.ready_mut() {
             composition.group.forget();
         }

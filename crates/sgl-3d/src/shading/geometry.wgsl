@@ -343,16 +343,25 @@ struct ReceiverOutput {
 // surface depth there, as the receiver pass drew it through the same vertex
 // entry (its position @invariant), primitive and depth state; for every
 // other fragment, a receiver behind it included, none.
+// Only the composite draw of a shown transmitting reflector takes a
+// filtered picture above the screen-space method's roughness cutoff.
+override planar_receiver:bool=false;
 fn blended_traced_reflection(i:Fragment)->TracedReflection {
  let receives=(material.flags&MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS)!=0u;
- if !receives || blended_trace.cutoff<=0. {
+ if !receives || (!planar_receiver && blended_trace.cutoff<=0.) {
   return untraced_reflection();
  }
  let pixel=vec2<i32>(i.clip.xy);
  if textureLoad(blended_surface_depth,pixel,0)!=i.clip.z {
   return untraced_reflection();
  }
- return TracedReflection(textureLoad(blended_reflections,pixel,0),blended_trace.cutoff,blended_trace.fade);
+ let result=textureLoad(blended_reflections,pixel,0);
+ if planar_receiver {
+  // The picture pass already faded the screen-space share. Take
+  // the combined incident light once across the full material range.
+  return TracedReflection(result,2.,1.);
+ }
+ return TracedReflection(result,blended_trace.cutoff,blended_trace.fade);
 }
 // Blended surfaces, which the transparent stage draws back to front over the
 // beauty: lit as opaque surfaces are, with the probe and sky specular that
@@ -468,6 +477,19 @@ fn blended_reflectance(s:Surface)->f32 {
 }
 @fragment fn blended_fs(i:Fragment,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
  return blended_color(i,front).color;
+}
+// Records the nearest contributing depth of blended surfaces into a
+// displaced planar reflector's picture depth without changing colour
+// blending order or adding work to ordinary views.
+@fragment fn blended_depth_fs(i:Fragment,@builtin(front_facing) front:bool) {
+ let m=raster_material(i,object_front_face(i,front));
+ if (material.flags&MATERIAL_TRANSMISSIVE)!=0u && material_cut_out(material,m.base_color.a) {
+  discard;
+ }
+ let coverage=select(1.,m.base_color.a,material_blends(material.flags,object_override_blends(fragment_object(i))));
+ if (material.flags&MATERIAL_KEEPS_SPECULAR)==0u && coverage<=0. {
+  discard;
+ }
 }
 // The temporal masks (view::targets::mask_targets): AMD's FSR documentation
 // (FidelityFX SDK 1.1.4, MIT, see LICENSE-amd-fidelityfx.txt,

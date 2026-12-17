@@ -35,6 +35,7 @@ pub(crate) static MIST: crate::shading::Module = crate::shading::Module {
 pub(crate) const MIST_VS_ENTRY: &str = "mist_vs";
 pub(crate) const MIST_FS_ENTRY: &str = "mist_fs";
 pub(crate) const MIST_MASKED_FS_ENTRY: &str = "mist_masked_fs";
+pub(crate) const MIST_DEPTH_FS_ENTRY: &str = "mist_depth_fs";
 /// The mist's instance buffer, one billboard per quad, back to front from
 /// the view's eye, read by `mist_vs`.
 pub(crate) const MIST_LAYOUT: VertexLayout =
@@ -55,6 +56,8 @@ pub(crate) struct Mist {
     mist: wgpu::RenderPipeline,
     /// `mist` also writing the temporal masks (`mask_targets`).
     mist_masked: wgpu::RenderPipeline,
+    /// Depth-only pass for displaced planar reflectors' pictures.
+    depth: wgpu::RenderPipeline,
     /// The noise table and its sampler, the pipelines' group 1.
     noise: wgpu::BindGroup,
     /// What the view's last `order` ordered, which the next keeps where it
@@ -172,6 +175,33 @@ impl Mist {
         };
         let mist = pipeline(false);
         let mist_masked = pipeline(true);
+        let depth = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ground mist depth"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(MIST_VS_ENTRY),
+                compilation_options: Default::default(),
+                buffers: &[Some(MIST_LAYOUT.buffer)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(MIST_DEPTH_FS_ENTRY),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::shading::gbuffer::DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let table = crate::counters::texture_init(
             device,
             queue,
@@ -219,15 +249,18 @@ impl Mist {
             ],
         });
         let buffer = buffer(device, 1);
-        mist.zip(mist_masked).map(move |(mist, mist_masked)| Self {
-            mist,
-            mist_masked,
-            noise,
-            ordered: None,
-            seen: Vec::new(),
-            positions: Vec::new(),
-            buffer,
-        })
+        mist.zip(mist_masked)
+            .zip(depth)
+            .map(move |((mist, mist_masked), depth)| Self {
+                mist,
+                mist_masked,
+                depth,
+                noise,
+                ordered: None,
+                seen: Vec::new(),
+                positions: Vec::new(),
+                buffer,
+            })
     }
 
     /// Orders the scene's mist that may show in the frame's view back to
@@ -316,6 +349,17 @@ impl Mist {
         } else {
             &self.mist
         });
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &self.noise, &[]);
+        pass.set_vertex_buffer(0, self.buffer.slice(..));
+        pass.draw(0..6, 0..self.positions.len() as u32);
+    }
+
+    pub fn draw_depth(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
+        if self.positions.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.depth);
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, &self.noise, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));

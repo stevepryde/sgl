@@ -137,12 +137,15 @@ fn gbuffer_encode_receiver(lobe:GBufferTracedLobe)->vec4<f32> {
 fn gbuffer_under_receiver(surface_depth:f32,opaque_depth:f32)->bool {
  return surface_depth>opaque_depth;
 }
+fn gbuffer_receiver_lobe(receiver:vec4<f32>)->GBufferTracedLobe {
+ return GBufferTracedLobe(octahedral_decode(receiver.xy),receiver.z);
+}
 // The traced lobe of the surface at a pixel: the receiver layer's
 // `receiver` under a receiver, else that of the opaque surface the G-buffer
 // records.
 fn gbuffer_surface_lobe(surface_depth:f32,opaque_depth:f32,receiver:vec4<f32>,normals:vec4<f32>,material:vec4<f32>,f0:vec4<f32>)->GBufferTracedLobe {
  if gbuffer_under_receiver(surface_depth,opaque_depth) {
-  return GBufferTracedLobe(octahedral_decode(receiver.xy),receiver.z);
+  return gbuffer_receiver_lobe(receiver);
  }
  return gbuffer_traced_lobe(normals,material,f0);
 }

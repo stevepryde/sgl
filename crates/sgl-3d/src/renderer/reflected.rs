@@ -74,6 +74,10 @@ pub(super) struct Shown {
     pub reflector: PlanarReflectorId,
     /// The reflector's plane (unit normal, d).
     pub plane: Vec4,
+    pub clip: Vec4,
+    pub crest: f32,
+    pub transmitting: bool,
+    pub opaque: bool,
     /// The bounds of the reflector's surfaces in the viewer's image.
     pub bounds: Rect,
     /// The picture's size and the rectangle of the mirrored image it holds.
@@ -87,7 +91,7 @@ impl Shown {
     /// the reflector's plane.
     pub fn raster_projection(&self) -> Mat4 {
         let camera = self.input.camera;
-        reflected_camera::oblique(camera.projection, camera.view, self.plane)
+        reflected_camera::oblique(camera.projection, camera.view, self.clip)
             .unwrap_or(camera.projection)
     }
 
@@ -103,6 +107,8 @@ impl Shown {
             picture_from_world: camera.projection * camera.view,
             world_from_picture: (raster * camera.view).inverse(),
             plane: self.plane,
+            transmitting: self.transmitting,
+            opaque: self.opaque,
             bounds: self.bounds,
             fade: self.crop.fade,
         }
@@ -146,11 +152,11 @@ pub(super) fn settings(settings: &Settings) -> Settings {
     }
 }
 
-/// How far in front of a reflector's plane an eye at `eye` must be for its
-/// reflection to be defined: beyond what `f32` resolves there.
-fn in_front(plane: Vec4, eye: Vec3) -> bool {
+/// How far the clip may retreat before reaching the reflected eye,
+/// allowing for the precision of the plane test at this world position.
+fn clip_allowance(plane: Vec4, eye: Vec3) -> f32 {
     let tolerance = 64. * f32::EPSILON * eye.abs().max_element().max(plane.w.abs()).max(1.);
-    plane.dot(eye.extend(1.)) > tolerance
+    plane.dot(eye.extend(1.)) - tolerance
 }
 
 /// The reflectors a view of `render` pixels seeing `input` with `settings`
@@ -191,21 +197,46 @@ pub(super) fn shown(
         if shown.len() == crate::shading::planar_coverage::PLACES {
             break;
         }
-        if tested.contains(&mirror.name) {
+        if tested.contains(&mirror.name.reflector) {
             continue;
         }
-        tested.push(mirror.name);
-        let Ok(reflector) = scene.planar_reflectors.get(mirror.name) else {
+        tested.push(mirror.name.reflector);
+        let Ok(reflector) = scene.planar_reflectors.get(mirror.name.reflector) else {
             continue;
         };
-        if !in_front(reflector.plane, camera.eye) {
+        let allowance = clip_allowance(reflector.plane, camera.eye);
+        if allowance <= 0. {
             continue;
         }
+        let mut transmitting = false;
+        let mut opaque = false;
+        let mut retreat = 0_f32;
         let surfaces = mirrors
             .iter()
-            .filter(|other| other.name == mirror.name && other.enabled(input.visibility_mask))
-            .map(|surface| (surface.pose, surface.bounds));
-        let Some(bounds) = reflected_camera::image_bounds(widened, surfaces) else {
+            .filter(|other| {
+                other.name.reflector == mirror.name.reflector
+                    && other.enabled(input.visibility_mask)
+            })
+            .filter_map(|surface| {
+                let bounds = reflected_camera::image_bounds(
+                    widened,
+                    std::iter::once((surface.pose, surface.bounds)),
+                )?;
+                if let Some(bound) = surface.name.displacement {
+                    transmitting = true;
+                    // Support of a model-space displacement ball along the
+                    // world normal, including nonuniform scale and shear.
+                    let n = surface.pose.transpose() * reflector.plane.truncate().extend(0.);
+                    retreat = retreat.max(bound * n.truncate().length());
+                } else {
+                    opaque = true;
+                }
+                Some(bounds)
+            });
+        let Some(bounds) = surfaces.reduce(|a, b| Rect {
+            min: a.min.min(b.min),
+            max: a.max.max(b.max),
+        }) else {
             continue;
         };
         // In the camera's own image, which the widened one holds a pixel
@@ -219,16 +250,25 @@ pub(super) fn shown(
             min: reflected_camera::mirrored(Vec2::new(bounds.max.x, bounds.min.y)),
             max: reflected_camera::mirrored(Vec2::new(bounds.min.x, bounds.max.y)),
         };
-        let crop = reflected_camera::crop(needed, full, held(mirror.name));
+        let crop = reflected_camera::crop(needed, full, held(mirror.name.reflector));
         let reflected = reflected_camera::camera(camera, reflector.plane, crop.rect);
-        if reflected_camera::oblique(reflected.projection, reflected.view, reflector.plane)
-            .is_none()
-        {
+        // The deepest trough, never through the reflected eye (singular).
+        let mut clip = reflector.plane;
+        // An opaque mirror must still see what lies beyond a submerged
+        // occluder. Rejecting that occluder's colour later cannot recover it.
+        if !opaque {
+            clip.w += retreat.min(allowance);
+        }
+        if reflected_camera::oblique(reflected.projection, reflected.view, clip).is_none() {
             continue;
         }
         shown.push(Shown {
-            reflector: mirror.name,
+            reflector: mirror.name.reflector,
             plane: reflector.plane,
+            clip,
+            crest: retreat,
+            transmitting,
+            opaque,
             bounds,
             crop,
             // The viewer's frame input with the reflected camera, and no

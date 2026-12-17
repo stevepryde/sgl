@@ -18,16 +18,18 @@ struct PlanarParameters {
  plane:vec4<f32>,
  // The viewer's eye.
  eye:vec3<f32>,
+ opaque:u32,
  // The width, as a share of each of the picture's sides, of the border a
  // lookup fades across (view::reflected_camera::Crop).
  fade:vec2<f32>,
  // The reflector's place in the coverage mask.
  place:u32,
+ first:u32,
+ trace:vec2f,
 }
 @group(0) @binding(0) var<uniform> planar:PlanarParameters;
 // The planar coverage mask (planar_coverage.wgsl): the reflector's place
-// where its surface is the surface, which under a blended receiver, whose
-// result the method's is, it is not.
+// where its surface is nearest, including a transmitting receiver.
 @group(0) @binding(1) var planar_coverage:texture_2d<f32>;
 @group(0) @binding(2) var planar_depth:texture_depth_2d;
 @group(0) @binding(3) var planar_normal:texture_2d<f32>;
@@ -60,7 +62,12 @@ fn planar_inside(uv:vec2<f32>)->f32 {
 // `margin_blend`, a smoothstep over its margin; velvet's trace), over the
 // picture's own border.
 fn planar_confidence(own:vec2<f32>,uv:vec2<f32>)->f32 {
- return saturate(planar_inside(uv)/max(planar_inside(own),1e-6));
+ // Both axes fade at a corner. Even a tiny positive product is the
+ // full reference weight for a lookup that stays at its own texel.
+ let reference=planar_inside(own);
+ let inside=planar_inside(uv);
+ if reference==0. {return sign(inside);}
+ return saturate(inside/reference);
 }
 // The picture's radiance, premultiplied by the confidence in it, and that
 // confidence, for a surface point `world` of the reflector whose traced
@@ -72,7 +79,7 @@ fn planar_confidence(own:vec2<f32>,uv:vec2<f32>)->f32 {
 // picture by the angle it turns the ray, less for what is near (D-77). A
 // ray the normal turns into the plane is mirrored back out of it; one that
 // leaves behind the reflected camera reaches nothing the picture holds.
-fn planar_radiance(world:vec3<f32>,normal:vec3<f32>)->vec4<f32> {
+fn planar_lookup(world:vec3<f32>,normal:vec3<f32>)->vec3<f32> {
  let own=planar_uv(planar.picture_from_world*vec4(world,1.));
  var direction=reflect(normalize(world-planar.eye),normal);
  let away=dot(direction,planar.plane.xyz);
@@ -89,10 +96,15 @@ fn planar_radiance(world:vec3<f32>,normal:vec3<f32>)->vec4<f32> {
   aim=planar.picture_from_world*vec4(world+direction*distance(hit.xyz/hit.w,world),1.);
  }
  if aim.w<=0. {
-  return vec4(0.);
+  return vec3(0.);
  }
  let uv=planar_uv(aim).xy;
- let confidence=planar_confidence(own.xy,uv);
+ return vec3(uv,planar_confidence(own.xy,uv));
+}
+fn planar_radiance(world:vec3<f32>,normal:vec3<f32>)->vec4<f32> {
+ let lookup=planar_lookup(world,normal);
+ let uv=lookup.xy;
+ let confidence=lookup.z;
  return vec4(max(textureSampleLevel(planar_picture,planar_sampler,uv,0.).rgb,vec3(0.))*confidence,confidence);
 }
 @fragment fn planar_fs(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {

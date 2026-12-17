@@ -40,7 +40,7 @@ impl Scene {
     /// Textures stay as added; `emission_render_texture` names a render
     /// texture of this scene or none (`SceneError::UnknownRenderTexture`),
     /// and `planar_reflector` a planar reflector of this scene or none
-    /// (`UnknownPlanarReflector`), on an opaque or masked material
+    /// (`UnknownPlanarReflector`), on an opaque or masked material or a lit transmitting Blend receiver
     /// (`BlendedPlanarReflector`).
     /// Non-finite `normal_scale`, `coat_normal_scale` or `bump_scale`
     /// returns `SceneError::InvalidMaterialFactors` without changing the material.

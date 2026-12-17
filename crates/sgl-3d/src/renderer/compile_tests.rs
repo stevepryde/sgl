@@ -774,6 +774,64 @@ fn a_compiled_level_creates_nothing_when_its_mirror_leaves_the_view() {
     assert_eq!(level.programs(), before);
 }
 
+// A planning pass that misses the conditional filter, blend, receiver
+// coverage or forward variant leaves first-use pipelines for render.
+// Exercise both variants on the same device and inspect wgpu directly.
+#[test]
+fn transmitting_pictures_compile_with_and_without_screen_rays() {
+    use crate::settings::{PlanarReflections, ScreenSpaceReflections};
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let id = level
+        .scene
+        .add_planar_reflector(crate::PlanarReflector::new(Vec3::Z * 0.5, Vec3::Z))
+        .unwrap();
+    let values = level.scene.material(level.opaque).unwrap();
+    level
+        .scene
+        .set_material(
+            &level.queue,
+            level.opaque,
+            crate::SurfaceMaterial {
+                alpha: crate::AlphaMode::Blend {
+                    receives_screen_space_reflections: true,
+                    keeps_specular: true,
+                },
+                transmission: 1.,
+                roughness: 0.15,
+                // Distinguish the fallback from the level's other blended cube.
+                double_sided: false,
+                planar_reflector: Some(id),
+                unlit: false,
+                ..values
+            },
+        )
+        .unwrap();
+    let input = Level::input(0.);
+    for ssr in [ScreenSpaceReflections::Off, ScreenSpaceReflections::Full] {
+        level.settings.screen_space_reflections = ssr;
+        level.settings.planar_reflections = PlanarReflections::Half;
+        level.compile_all(&input);
+        let programs = level.programs();
+        level.render(&input);
+        assert_eq!(level.programs(), programs);
+        assert_eq!(level.view.planar_reflections(&level.device).len(), 1);
+        // Keep the view and its programs alive while the plane faces
+        // away, but leave the transmitting geometry in the frustum.
+        let turn = |scene: &mut crate::Scene, normal| {
+            scene
+                .set_planar_reflector(id, crate::PlanarReflector::new(Vec3::Z * 0.5, normal))
+                .unwrap();
+        };
+        turn(&mut level.scene, -Vec3::Z);
+        level.render(&input);
+        assert!(level.view.planar_reflections(&level.device).is_empty());
+        assert_eq!(level.programs(), programs);
+        turn(&mut level.scene, Vec3::Z);
+    }
+}
+
 // Plausible defect: a stage's slot keeps a job of programs built for a
 // setting the game has since changed (SMAA's preset), so `compile` settles
 // that job and reports ready, and the first frame drops it and creates the

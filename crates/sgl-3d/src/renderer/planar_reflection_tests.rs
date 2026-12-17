@@ -1145,3 +1145,457 @@ fn a_screen_space_method_leaves_a_reflectors_surface_untraced() {
         );
     }
 }
+
+// Final colour cannot distinguish an overwritten trace from a skipped
+// one. Read the method adapters' own roughness and confidence instead.
+#[test]
+fn a_covered_transmitting_lobe_is_not_traced_again() {
+    for (method, untraced) in [
+        (ReflectionMethod::Crystal, -1.),
+        (ReflectionMethod::Velvet, 1.),
+    ] {
+        let Some(mut stage) = Stage::counted() else {
+            return;
+        };
+        let values = stage.scene.material(stage.material).unwrap();
+        stage
+            .scene
+            .set_material(
+                &stage.queue,
+                stage.material,
+                SurfaceMaterial {
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    transmission: 1.,
+                    metallic: 0.,
+                    roughness: 0.05,
+                    ..values
+                },
+            )
+            .unwrap();
+        stage.settings.screen_space_reflections = ScreenSpaceReflections::Full;
+        stage.settings.reflection_method = method;
+        let centre = 32 * 64 + 32;
+        stage.frame(false, PlanarReflections::Off);
+        let (plain, _) = stage.method();
+        assert!(
+            (0. ..0.2).contains(&plain[centre]),
+            "{method:?} {:?}",
+            plain[centre]
+        );
+        stage.frame(false, PlanarReflections::Half);
+        let (shown, result) = stage.method();
+        assert_eq!(shown[centre], untraced, "{method:?}");
+        assert_eq!(result[centre][3], 1.);
+        stage.frame(false, PlanarReflections::Off);
+        assert_eq!(stage.method().0[centre], plain[centre]);
+    }
+}
+
+// A producer skipped by the frame order never reaches mark or composition.
+// Compare wgpu's live textures and views with the same warmed producer
+// rendering normally without a picture, both while kept and at Off.
+#[test]
+fn a_hidden_feed_releases_its_water_picture_and_bindings() {
+    use PlanarReflections::{Half, Off};
+    for method in [
+        None,
+        Some(ReflectionMethod::Crystal),
+        Some(ReflectionMethod::Velvet),
+    ] {
+        let Some(mut stage) = Stage::counted() else {
+            return;
+        };
+        let description = crate::RenderTexture::new(SIZE);
+        let texture = stage
+            .scene
+            .add_render_texture(&stage.device, description)
+            .unwrap();
+        let (screen, _) =
+            test_support::add_static(&stage.device, &stage.queue, &mut stage.scene, mirror());
+        let screen = screen.materials[0];
+        let values = stage.scene.material(screen).unwrap();
+        stage
+            .scene
+            .set_material(
+                &stage.queue,
+                screen,
+                SurfaceMaterial {
+                    emission_render_texture: Some(texture),
+                    ..values
+                },
+            )
+            .unwrap();
+        let values = stage.scene.material(stage.material).unwrap();
+        stage
+            .scene
+            .set_material(
+                &stage.queue,
+                stage.material,
+                SurfaceMaterial {
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    transmission: 1.,
+                    metallic: 0.,
+                    ..values
+                },
+            )
+            .unwrap();
+        let settings = Settings {
+            planar_reflections: Off,
+            screen_space_reflections: ScreenSpaceReflections::Off,
+            ..stage.settings
+        };
+        let mut feed = View::new(
+            &stage.renderer,
+            &stage.device,
+            &stage.queue,
+            description.format(),
+            SIZE,
+            1.,
+            &settings,
+        )
+        .unwrap();
+        let mut frame = |hidden, faces, level| {
+            let normal = if faces { Vec3::Z } else { -Vec3::Z };
+            stage
+                .scene
+                .set_planar_reflector(
+                    stage.reflector.unwrap(),
+                    PlanarReflector::new(-Vec3::Z * 3., normal),
+                )
+                .unwrap();
+            let feed_settings = Settings {
+                planar_reflections: level,
+                screen_space_reflections: if method.is_some() {
+                    ScreenSpaceReflections::Full
+                } else {
+                    ScreenSpaceReflections::Off
+                },
+                reflection_method: method.unwrap_or(ReflectionMethod::Crystal),
+                ..settings
+            };
+            let mut encoder = stage.device.create_command_encoder(&Default::default());
+            let mut views = [
+                ViewFrame {
+                    view: &mut stage.main,
+                    input: &input(hidden),
+                    settings: &settings,
+                    output: ViewOutput::Texture(&stage.output),
+                    timing: None,
+                },
+                ViewFrame {
+                    view: &mut feed,
+                    input: &input(false),
+                    settings: &feed_settings,
+                    output: ViewOutput::RenderTexture(texture),
+                    timing: None,
+                },
+            ];
+            stage.renderer.render(
+                &stage.device,
+                &stage.queue,
+                &mut encoder,
+                &mut stage.scene,
+                &mut views,
+            );
+            stage.queue.submit([encoder.finish()]);
+            stage.renderer.finish_frame(&mut stage.scene);
+            stage
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            assert_eq!(
+                feed.planar_reflections(&stage.device).len(),
+                usize::from(!hidden && faces && level != Off)
+            );
+            stage.held().1
+        };
+        for _ in 0..4 {
+            frame(false, true, Off);
+        }
+        let disabled = frame(false, true, Off);
+        frame(false, true, Half);
+        let idle = frame(false, false, Half);
+        frame(false, true, Half);
+        assert_eq!(frame(true, true, Half), idle, "{method:?} hidden");
+        assert_eq!(frame(true, true, Off), disabled, "{method:?} disabled");
+    }
+}
+
+// The mirror image of the wall crosses the water at row 46. A submerged
+// shelf hides the left half of the reflected camera's picture, leaving SSR
+// alone there and a partial footprint at its edge. At each method's fade
+// midpoint, compare against the same wall traced with the picture disabled.
+#[test]
+fn water_misses_keep_the_screen_methods_roughness_fade() {
+    use PlanarReflections::{Full, Off};
+    for (method, roughness) in [
+        (ReflectionMethod::Crystal, 0.175),
+        (ReflectionMethod::Velvet, 0.35),
+    ] {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let horizontal = |y, x| {
+            quad(
+                [(-20., -0.5), (x, -0.5), (x, -30.), (-20., -30.)]
+                    .map(|(x, z)| (Vec3::new(x, y, z), Vec3::Y)),
+                metal(),
+            )
+        };
+        let wall = quad(
+            [(-6., -2.), (6., -2.), (6., 3.), (-6., 3.)]
+                .map(|(x, y)| (Vec3::new(x, y, -10.), Vec3::Z)),
+            crate::asset::Material {
+                base: [0., 0., 20., 1.],
+                unlit: true,
+                ..Default::default()
+            },
+        );
+        let Some(mut stage) = Stage::of(
+            (device, queue, None),
+            vec![
+                (horizontal(-1., 20.), true),
+                (wall, false),
+                (horizontal(-1.1, 0.), false),
+            ],
+            SIZE,
+            Settings {
+                reflection_method: method,
+                antialiasing: Antialiasing::Off,
+                screen_space_reflections: ScreenSpaceReflections::Off,
+                ..settings()
+            },
+        ) else {
+            return;
+        };
+        stage
+            .scene
+            .set_planar_reflector(
+                stage.reflector.unwrap(),
+                PlanarReflector::new(-Vec3::Y, Vec3::Y),
+            )
+            .unwrap();
+        let values = stage.scene.material(stage.material).unwrap();
+        let shader = test_support::add_test_shader(&mut stage.scene);
+        stage
+            .scene
+            .set_material(
+                &stage.queue,
+                stage.material,
+                SurfaceMaterial {
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    shader: Some(crate::MaterialShader {
+                        shader,
+                        displacement_bound: 0.25,
+                    }),
+                    roughness,
+                    metallic: 0.,
+                    transmission: 1.,
+                    base: [0., 0., 0., 1.],
+                    ..values
+                },
+            )
+            .unwrap();
+        test_support::set_test_params(
+            &mut stage.scene,
+            &stage.queue,
+            stage.material,
+            Default::default(),
+        );
+        stage.frame(false, Full);
+        let picture = stage.planar_result();
+        let direct = stage.composite();
+        stage.settings.screen_space_reflections = ScreenSpaceReflections::Full;
+        let mut sample = |level| {
+            for _ in 0..4 {
+                stage.frame(false, level);
+            }
+            (stage.method().1, stage.composite())
+        };
+        let (ssr, control) = sample(Off);
+        let (combined, shown) = sample(Full);
+        for (row, col, partial) in [(53, 12, false), (46, 31, true)] {
+            let i = row * 64 + col;
+            let coverage = picture[i][3];
+            assert!(
+                if partial {
+                    (0.05..0.95).contains(&coverage)
+                } else {
+                    coverage == 0.
+                },
+                "{method:?} {row}: {coverage}"
+            );
+            assert!(
+                ssr[i][3] > 0.1 && control[i][2] > 0.1,
+                "{method:?} {row} no wall: {:?}",
+                ssr[i]
+            );
+            // The two independent controls isolate the reflected wall.
+            // Its residual share must keep the same fade in the composite
+            // and the same confidence in the method result. Allow 1% for
+            // binary16 roughness and multiple half-float stores.
+            let expected = direct[i][2] + (1. - coverage) * control[i][2];
+            let confidence = coverage + (1. - coverage) * 0.5 * ssr[i][3];
+            assert!(
+                (shown[i][2] - expected).abs() < expected * 0.01,
+                "{method:?} {row} got {} expected {expected}",
+                shown[i][2]
+            );
+            assert!(
+                (combined[i][3] - confidence).abs() < 0.01,
+                "{method:?} {row} got {} expected {confidence}",
+                combined[i][3]
+            );
+        }
+    }
+}
+
+// A flat sheet filling the entire screen sees a uniform white wall. The
+// half-texel footprint at the very last pixel cannot lose any light.
+#[test]
+fn reduced_water_pictures_keep_the_outermost_rows_and_columns() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut sheet = mirror();
+    for vertex in &mut sheet.meshes[0].vertices {
+        vertex.position[0] *= 6.;
+        vertex.position[1] *= 6.;
+    }
+    let Some(mut stage) = Stage::of(
+        (device, queue, None),
+        vec![(sheet, true), (card(Vec3::Z, 20., [1.; 3]), false)],
+        SIZE,
+        Settings {
+            antialiasing: Antialiasing::Off,
+            screen_space_reflections: ScreenSpaceReflections::Off,
+            ..settings()
+        },
+    ) else {
+        return;
+    };
+    let values = stage.scene.material(stage.material).unwrap();
+    for roughness in [0.0, 0.4] {
+        stage
+            .scene
+            .set_material(
+                &stage.queue,
+                stage.material,
+                SurfaceMaterial {
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    metallic: 0.,
+                    roughness,
+                    transmission: 1.,
+                    ..values
+                },
+            )
+            .unwrap();
+        for level in [PlanarReflections::Half, PlanarReflections::Quarter] {
+            stage.frame(false, level);
+            let result = stage.planar_result();
+            let side = SIZE[0] as usize;
+            for p in 0..side {
+                for i in [p, side * (side - 1) + p, p * side, p * side + side - 1] {
+                    assert!(
+                        result[i].iter().all(|v| (*v - 1.).abs() < 0.002),
+                        "roughness {roughness} {level:?} pixel {i}: {:?}",
+                        result[i]
+                    );
+                }
+            }
+        }
+    }
+}
+
+// A non-mirror opaque blocker coplanar with transmitting water wins the
+// surface (strictly nearer receiver depth test) and must not acquire planar
+// coverage, lose SSR, or inherit a mirror sharing the reflector ID.
+#[test]
+fn coplanar_opaque_blocker_keeps_ssr_and_gets_no_mirror_picture() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut blocker = mirror();
+    for vertex in &mut blocker.meshes[0].vertices {
+        vertex.position[0] *= 0.35;
+        vertex.position[1] *= 0.35;
+    }
+    blocker.materials[0].base = [0., 0., 0., 1.];
+    blocker.materials[0].roughness = 0.05;
+    blocker.materials[0].metallic = 1.;
+    let mut shared_mirror = mirror();
+    for vertex in &mut shared_mirror.meshes[0].vertices {
+        vertex.position[0] = vertex.position[0] * 0.25 + 0.7;
+        vertex.position[1] *= 0.25;
+    }
+    let Some(mut stage) = Stage::of(
+        (device, queue, None),
+        vec![
+            (mirror(), true),
+            (blocker, false),
+            (shared_mirror, true),
+            (card(Vec3::Z, 20., [1., 0., 0.]), false),
+        ],
+        SIZE,
+        Settings {
+            antialiasing: Antialiasing::Off,
+            screen_space_reflections: ScreenSpaceReflections::Full,
+            reflection_method: ReflectionMethod::Crystal,
+            ..settings()
+        },
+    ) else {
+        return;
+    };
+    let values = stage.scene.material(stage.material).unwrap();
+    stage
+        .scene
+        .set_material(
+            &stage.queue,
+            stage.material,
+            SurfaceMaterial {
+                alpha: crate::AlphaMode::Blend {
+                    receives_screen_space_reflections: true,
+                    keeps_specular: true,
+                },
+                metallic: 0.,
+                transmission: 1.,
+                ..values
+            },
+        )
+        .unwrap();
+    stage.settings.screen_space_reflections = ScreenSpaceReflections::Off;
+    stage.frame(false, PlanarReflections::Full);
+    let side = SIZE[0] as usize;
+    let center = (side / 2) * side + side / 2;
+    let planar = stage.planar_result();
+    assert!(
+        planar[center].iter().all(|v| v.abs() < 0.001),
+        "coplanar opaque blocker received planar picture: {:?}",
+        planar[center]
+    );
+    stage.settings.screen_space_reflections = ScreenSpaceReflections::Full;
+    stage.frame(false, PlanarReflections::Full);
+    let (traced_roughness, ssr_result) = stage.method();
+    assert!(
+        (0.0..0.2).contains(&traced_roughness[center]),
+        "coplanar opaque blocker was excluded from SSR: roughness {}",
+        traced_roughness[center]
+    );
+    assert!(
+        ssr_result[center][0] < 0.01,
+        "coplanar opaque blocker received shared mirror picture under SSR: {:?}",
+        ssr_result[center]
+    );
+}

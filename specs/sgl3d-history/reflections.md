@@ -109,10 +109,12 @@ rejection repeats (R-16, R-29).
   works on, and every other tile holds them already (R-7), so such a pixel holds no history. A pixel that re-enters reprojects bilinearly into those
   zero texels; if its depth test passes, the zero history is accepted, clamped up to
   mean − 2σ (R-15), and variance 1 starts the cleanup blur (R-16). Per pixel (2×2 footprint).
-  Radiance recovers with time constant 20 frames, variance in about 65. A pixel where a planar
-  reflector the view shows is the surface is outside the mask whatever its roughness: SGL3D's
+  Radiance recovers with time constant 20 frames, variance in about 65. An opaque planar pixel or
+  fully covered transmitting planar pixel is outside the mask whatever its roughness: SGL3D's
   inputs give it a negative roughness (the planar coverage mask, D-128), its reflection being
-  the reflector's picture, which keeps no history (F-17).
+  the reflector's picture, which keeps no history (F-17). Incomplete transmitting
+  coverage leaves the pixel eligible for Crystal. The roughness fade and
+  filtered picture affect only its resolved output, never its history.
 - **Raised by.** Roughness textures or animation near 0.2, receivers appearing or leaving,
   sky silhouettes of moving objects; a planar reflector's surface under the threshold in the
   frame its view stops showing the picture (the eye crosses its plane, the level turns `Off`,
@@ -536,10 +538,12 @@ rejection repeats (R-16, R-29).
   `ROUGHNESS_CUTOFF` (0.4), Velvet's temporal pass writes this frame's value (0) to its
   history. A pixel that becomes traceable reprojects into that zero; depth is stored for every
   pixel, so the depth test can pass and the zero is accepted, clamped up to mean − 2σ. Per pixel;
-  time constant 20 frames. A pixel where a planar reflector the view shows is the surface is
-  untraced whatever its roughness: Velvet's input conversion gives it roughness 1 (the planar
+  time constant 20 frames. An opaque planar pixel or fully covered transmitting planar pixel
+  is untraced whatever its roughness: Velvet's input conversion gives it roughness 1 (the planar
   coverage mask, D-128), and the planar method writes its picture over Velvet's resolved
-  result, which is not the history.
+  result, which is not the history. At incomplete transmitting coverage Velvet
+  remains eligible and the picture blends by confidence over its result
+  after the usual roughness fade.
 - **Raised by.** Roughness textures or animation near 0.4; sky silhouettes; a planar
   reflector's surface under the cutoff in the frame its view stops showing the picture, which
   becomes traceable, and in the frame it shows it again (R-6 lists the causes).

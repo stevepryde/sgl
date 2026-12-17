@@ -183,12 +183,40 @@ impl Fixture {
             )
             .unwrap();
         let at = Mat4::from_translation;
-        place(
-            &mut scene,
-            glass(),
-            at(Vec3::new(-0.5, 0.6, 1.)),
-            Mobility::Moving,
-        );
+        // Exercise the receiver's reflected view, its two depth
+        // parities, filtered picture, and the transmission copy together.
+        let pane_at = Vec3::new(-0.5, 0.6, 1.);
+        let reflector = scene
+            .add_planar_reflector(crate::PlanarReflector::new(pane_at, Vec3::Z))
+            .unwrap();
+        let glass = scene.add_asset(&device, &queue, glass()).unwrap();
+        let values = scene.material(glass.materials[0]).unwrap();
+        scene
+            .set_material(
+                &queue,
+                glass.materials[0],
+                crate::SurfaceMaterial {
+                    planar_reflector: Some(reflector),
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    roughness: 0.15,
+                    ..values
+                },
+            )
+            .unwrap();
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: at(pane_at),
+                    ..InstanceState::new(glass.model)
+                },
+                Mobility::Moving,
+            )
+            .unwrap();
         place(
             &mut scene,
             pane(),
@@ -516,6 +544,30 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     for _ in 0..12 {
         fixture.frame(true);
     }
+    assert_eq!(
+        fixture
+            .renderer
+            .view
+            .planar_reflections(&fixture.device)
+            .len(),
+        1
+    );
+    // wgpu's trace cannot see heap churn while grouping displaced
+    // instances and computing crops. Measure that CPU work in isolation.
+    let mut gathered = crate::scene::named_surfaces::Gathered::default();
+    let (mut shown, mut tested) = (Vec::new(), Vec::new());
+    let mut gather = || {
+        fixture.scene.mirrors(&mut gathered);
+        super::reflected::shown(
+            &fixture.scene,
+            &gathered.surfaces,
+            (&fixture.input, &fixture.settings, SIZE),
+            |_| None,
+            (&mut shown, &mut tested),
+        );
+    };
+    gather();
+    assert_eq!(test_support::allocations(gather), 0);
     let held = fixture.held();
     let warm = trace().len();
     let steady = 6;

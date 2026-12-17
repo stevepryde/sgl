@@ -1268,3 +1268,16 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   reachable from past inputs. Sparse wakes cost less than
   basin-wide disturbances at both measured resolutions without a GPU scan
   or feedback delay. See [Prepare](sgl3d/frame-stages.md) and M-8b.
+
+- **D-231 — Share the planar picture with transmitting receivers (#1109).**
+  As in three.js r187 (456a78f, MIT) `Water2.js`, hide the surface from
+  its reflection and divide light once at the interface. SGL already refracts
+  opaque colour and evaluates Fresnel, so it needs only the reflected camera.
+  Resolve at the displaced surface, rejecting submerged samples and filtering
+  rough receivers there. With SSR, nine bytes per pixel let both adapters
+  skip complete coverage and trace misses. Fade SSR before compositing the
+  picture in the same pass. Without SSR the existing picture pass suffices.
+  In the initial `reflections-transparent-fog` run at 960×540 on M5 Metal,
+  adding Half water beside the mirror took the median GPU frame from
+  4.1 to 4.7 ms. The mirror alone kept its 65 timed passes and identical
+  output. See [Reflections](sgl3d/surfaces-and-reflections.md).

@@ -109,6 +109,20 @@ surfaces are reflectors, and in which views (the visibility mask), is the game's
 reflector it shows, the view owns a reflected view: an ordinary `View` at the mirrored eye,
 which the frame renders, head and stages, between its consumer's head and its consumer's
 remaining stages, so its picture is this frame's and each viewer of a mirror has its own.
+A transmitting receiver uses that same camera about its undisplaced plane. Both the
+opaque and blended lists omit the reflector's surfaces. Its displaced bounds include
+the shader's model-space displacement transformed by the instance pose. For a moving
+receiver alone, the oblique near plane retreats by that bound along the plane normal,
+at most to just in front of the reflected eye. A visible opaque mirror sharing the
+picture keeps the original near plane so submerged geometry cannot hide what
+it reflects. Only in-view surfaces contribute to these bounds. The receiver
+lookup rejects samples below its own height against the reflected view's depth.
+In a displaced reflected view (nonzero bound), contributing blended draws write
+their nearest depth into the reflected view's depth after colour blending so
+submerged blended light is rejected per pixel under wave crests while remaining
+visible in shared opaque mirrors and above troughs, with zero extra work in
+ordinary views. Fog and reflection still refer to the mean plane.
+
 Its camera is the consumer's mirrored in the plane and flipped left to right, a rigid
 transform, so winding, culling and every geometry pipeline are the consumer's; its
 projection is the consumer's unjittered one with the flip on both sides, which mirrors its
@@ -389,8 +403,8 @@ targets or commands. Time active compute under `water field`.
    opaque depth, and their motion into the G-buffer's, so the surface that
    reflections and the temporal consumers see is the nearest reflective
    one, opaque or receiver ([Surface](shared-contracts.md)). It runs only
-   while the scene holds a receiver and a screen-space method, TAA, FSR,
-   depth of field or motion blur runs: with the method off and TAA on, receivers still draw
+   while the view shows a transmitting reflector or the scene holds a receiver
+   and a screen-space method, TAA, FSR, depth of field or motion blur runs: with the method off and TAA on, receivers still draw
    depth and motion, so TAA reprojects a marked material by the receiver,
    not by what lies behind it. Then, while volume paths are in effect and
    the camera's blended list holds a material whose shader reads its volume
@@ -404,7 +418,8 @@ targets or commands. Time active compute under `water field`.
    deferred it ([Dynamic GI](../sgl3d-architecture.md#designs-that-span-stages)), environment and
    probe specular, the coverage mask of the planar
    reflectors the view shows, the screen-space method over the surface,
-   which traces nothing the mask covers, the reflectors' pictures over its
+   which skips opaque pictures and fully covered transmitting receivers,
+   the reflectors' pictures over its
    result, world-space rays from the opaque surfaces (to moving instances, or to
    everything the setting reaches), and their one composition of
    the opaque lobes over the traced lobe's environment and probe specular,
@@ -418,7 +433,9 @@ targets or commands. Time active compute under `water field`.
    in both beauty draws, including its depth fade, fog and masks. Draw
    blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It
-   is drawn onto the composed frame and, while a screen-space method traces,
+   combines the nearest transmitting receiver’s reflected light with transmission
+   in the existing blended BRDF. It is drawn onto the composed frame and,
+   while a screen-space method traces,
    into the reflection input before tracing, so reflections show it. Onto
    the composed frame, first, on a device of the Extended binding tier in a
    frame whose blended list holds a transmissive material, the stage copies

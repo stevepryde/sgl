@@ -251,6 +251,16 @@ scene once more for it, so use it for the few surfaces that need it, pick
 the level with `Settings::planar_reflections`, and read
 `View::planar_reflections` for what each costs. Screen-space reflections,
 probes and world-space rays keep serving every other surface.
+
+For refracting water, use the mean water plane, a lit material with positive
+`transmission`, and `AlphaMode::Blend { receives_screen_space_reflections: true,
+keeps_specular: true }`. The nearest receiver reflects even with screen-space
+reflections off. Extended refracts the opaque colour. Basic keeps its straight
+blend. Use flat geometry, animate normals or displace vertices with a material
+shader, including one reading GPU fields. Set `MaterialShader::displacement_bound`
+to cover the largest model-space excursion in either direction. To run the
+Gerstner wave example, use
+`cargo run --release -p sgl-3d-examples --example water -- --run planar`.
 [Features](features.md#content),
 [`examples/planar_reflections.rs`](../../../examples/sgl-3d/examples/planar_reflections.rs).
 

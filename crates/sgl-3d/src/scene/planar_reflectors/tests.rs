@@ -65,18 +65,27 @@ fn a_material_names_a_live_reflector_and_holds_it() {
         planar_reflector: Some(id),
         ..values
     };
-    // A blended material cannot name one.
-    let blended = SurfaceMaterial {
-        alpha: AlphaMode::Blend {
-            receives_screen_space_reflections: false,
-            keeps_specular: false,
-        },
-        ..named
-    };
-    assert!(matches!(
-        scene.set_material(&queue, material, blended),
-        Err(SceneError::BlendedPlanarReflector)
-    ));
+    // Transmission and receiver participation are both necessary.
+    for (receives, transmission, unlit) in [
+        (false, 0., false),
+        (true, 0., false),
+        (false, 1., false),
+        (true, 1., true),
+    ] {
+        let candidate = SurfaceMaterial {
+            alpha: AlphaMode::Blend {
+                receives_screen_space_reflections: receives,
+                keeps_specular: true,
+            },
+            transmission,
+            unlit,
+            ..named
+        };
+        assert!(matches!(
+            scene.set_material(&queue, material, candidate),
+            Err(SceneError::BlendedPlanarReflector)
+        ));
+    }
     assert_eq!(scene.material(material).unwrap(), values);
     let mut mirrors = crate::scene::named_surfaces::Gathered::default();
     scene.mirrors(&mut mirrors);

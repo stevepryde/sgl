@@ -252,6 +252,10 @@ fn pass_group(pass: &str) -> &'static str {
 }
 
 impl PostFx {
+    pub fn forget_coverage(&mut self) {
+        self.traced_inputs.forget_inputs();
+    }
+
     /// Lets go of the groups that bind the view's targets, which its
     /// resize replaced (#1007), the effects' included (sgl-post-fx's
     /// DFX-67); the next frame that runs it makes them again.

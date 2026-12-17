@@ -3,6 +3,7 @@
 //! the reflector's surfaces, which composition then takes as it takes a
 //! screen-space method's. The pictures are the view's reflected views'
 //! composites, rendered earlier in the frame (`renderer::reflected`).
+mod receiver;
 use crate::content::identity::PlanarReflectorId;
 use crate::shading;
 use crate::shading::gbuffer;
@@ -14,6 +15,7 @@ use crate::view::pipelines::GeometryPass;
 use crate::view::reflected_camera::{self, Rect};
 use crate::view::targets::target;
 use glam::{Mat4, Vec2, Vec4};
+use receiver::ReceiverPictures;
 
 pub(crate) static PLANAR: shading::Module = shading::Module {
     name: "planar_reflections",
@@ -24,6 +26,16 @@ pub(crate) static PLANAR: shading::Module = shading::Module {
         &shading::FULLSCREEN_VS,
     ],
 };
+pub(crate) static RECEIVER: shading::Module = shading::Module {
+    name: "planar_receiver",
+    source: sgl_post_fx::embed_wgsl!("planar_receiver.wgsl"),
+    deps: &[&PLANAR],
+};
+pub(crate) const DIRECT: &str = "receiver_planar_fs";
+pub(crate) const SCREEN: &str = "receiver_screen_fs";
+pub(crate) const FADE: &str = "receiver_fade_fs";
+pub(crate) const OVER: &str = "receiver_over_fs";
+pub(crate) const CLEAR: &str = "receiver_mask_clear_fs";
 /// The entry point the picture pass's pipeline is created with, beside
 /// `shading::FULLSCREEN_VS_ENTRY`.
 pub(crate) const PICTURE_ENTRY: &str = "planar_fs";
@@ -33,6 +45,8 @@ pub(crate) const PICTURE_ENTRY: &str = "planar_fs";
 /// depth, with where a world point lies in them.
 pub(crate) struct Picture {
     pub reflector: PlanarReflectorId,
+    pub transmitting: bool,
+    pub opaque: bool,
     pub color: wgpu::TextureView,
     pub depth: wgpu::TextureView,
     /// The reflected view's unclipped projection times its view.
@@ -58,17 +72,44 @@ pub(crate) struct PlanarParameters {
     world_from_picture: [[f32; 4]; 4],
     plane: [f32; 4],
     eye: [f32; 3],
-    padding: f32,
+    opaque: u32,
     fade: [f32; 2],
     place: u32,
-    tail: u32,
+    first: u32,
+    trace: [f32; 2],
+    padding: [u32; 2],
 }
 
-/// The picture pass's pipeline: over its target unblended, so a
-/// reflector's surface holds its picture and nothing of what the target
-/// held there.
-fn pipeline(creator: &Creator<'_>, shader: &SharedModule) -> Creation<wgpu::RenderPipeline> {
+/// Direct pictures replace the result. Only a transmitting receiver
+/// above a screen-space method blends by picture confidence.
+fn pipeline(
+    creator: &Creator<'_>,
+    shader: &SharedModule,
+    entry: &'static str,
+) -> Creation<wgpu::RenderPipeline> {
     let shader = shader.get(creator.device());
+    let mut color = wgpu::ColorTargetState::from(gbuffer::COLOR);
+    if entry == FADE {
+        let multiply = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::SrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        color.blend = Some(wgpu::BlendState {
+            color: multiply,
+            alpha: multiply,
+        });
+    } else if entry == OVER {
+        color.blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    }
+    let targets = [Some(color), Some(planar_coverage::FORMAT.into())];
+    let targets = if entry == CLEAR {
+        &targets[1..2]
+    } else if entry == SCREEN {
+        &targets[..2]
+    } else {
+        &targets[..1]
+    };
     creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("planar reflection"),
         layout: None,
@@ -80,9 +121,9 @@ fn pipeline(creator: &Creator<'_>, shader: &SharedModule) -> Creation<wgpu::Rend
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(PICTURE_ENTRY),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
-            targets: &[Some(gbuffer::COLOR.into())],
+            targets,
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -111,7 +152,8 @@ struct Slot {
 /// picture and its depth.
 /// Writes: its coverage mask; each picture into the screen-space method's
 /// result, or, in a frame without one, into a result of its own.
-/// Timing group: `planar reflection`.
+/// Timing groups: `planar reflection` and, with transmitting receivers
+/// and a screen-space method, `planar receiver filter`.
 /// History: none.
 pub(crate) struct Planar {
     picture: Compiled<wgpu::RenderPipeline>,
@@ -122,6 +164,7 @@ pub(crate) struct Planar {
     /// millisecond to make again where the pipeline takes milliseconds.
     targets: Option<Targets>,
     slots: Vec<Slot>,
+    receivers: Option<Box<ReceiverPictures>>,
 }
 
 /// The planar method's targets, at the view's render size.
@@ -140,6 +183,9 @@ impl Planar {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
+        if let Some(water) = &mut self.receivers {
+            water.forget_inputs();
+        }
         for slot in &mut self.slots {
             slot.group.forget();
         }
@@ -157,6 +203,7 @@ impl Planar {
             }),
             targets: None,
             slots: Vec::new(),
+            receivers: None,
         }
     }
 
@@ -164,9 +211,7 @@ impl Planar {
     /// pipeline: the view shows no picture in this frame.
     pub fn release_targets(&mut self) {
         self.targets = None;
-        for slot in &mut self.slots {
-            slot.group.forget();
-        }
+        self.forget_inputs();
     }
 
     /// Its own result, which it holds only in a frame without a
@@ -181,8 +226,8 @@ impl Planar {
     /// method's inputs: in one pass over the surface depth, tested equal,
     /// the camera's opaque sets of the materials that name each picture's
     /// reflector, each marked with its picture's place
-    /// (`GeometryPass::PlanarCoverage`). Under a blended receiver the
-    /// surface is the receiver's, and nothing is marked. A planning pass
+    /// (`GeometryPass::PlanarCoverage`). A transmitting planar receiver
+    /// marks its own place over its nearest fragments. A planning pass
     /// (`Renderer::compile`) draws it too, which asks for its geometry
     /// pipelines.
     pub fn mark(&mut self, ctx: &mut FrameContext<'_>, pictures: &[Picture]) -> &wgpu::TextureView {
@@ -208,38 +253,125 @@ impl Planar {
         }
         let targets = self.targets.as_ref().expect("the targets were made");
         let scene = ctx.scene;
-        let mut coverage = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("planar reflector coverage"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.coverage,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: ctx.surface.depth,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
-            ..Default::default()
-        });
-        coverage.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-        for (index, picture) in pictures.iter().enumerate() {
-            coverage.set_blend_constant(planar_coverage::place(index));
-            ctx.views.camera.list.draw_materials(
-                scene,
-                ctx.pipelines,
-                &mut coverage,
-                GeometryPass::PlanarCoverage,
-                &|material| {
-                    scene.drawn_material(material).values.planar_reflector
-                        == Some(picture.reflector)
-                },
-            );
+        let draw_opaque =
+            |pass: &mut wgpu::RenderPass<'_>,
+             views: &crate::view::FrameViews,
+             bindings: &crate::view::bindings::FrameBindings,
+             pipelines: &mut crate::view::pipelines::GeometryPipelines| {
+                pass.set_bind_group(0, bindings.camera_lit(), &[]);
+                for (index, picture) in pictures.iter().enumerate() {
+                    if !picture.opaque {
+                        continue;
+                    }
+                    pass.set_blend_constant(planar_coverage::place(index));
+                    views.camera.list.draw_materials(
+                        scene,
+                        pipelines,
+                        pass,
+                        GeometryPass::PlanarCoverage,
+                        &|material| {
+                            scene.drawn_material(material).values.planar_reflector
+                                == Some(picture.reflector)
+                        },
+                    );
+                }
+            };
+        if !ctx.effective.planar_receivers {
+            let mut coverage = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("planar reflector coverage"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.coverage,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: ctx.surface.depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
+                ..Default::default()
+            });
+            draw_opaque(&mut coverage, ctx.views, ctx.bindings, ctx.pipelines);
+            drop(coverage);
+            if let Some(water) = &mut self.receivers {
+                water.forget_inputs();
+            }
+        } else {
+            let mut coverage = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("planar reflector coverage"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.coverage,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: ctx.surface.depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
+                ..Default::default()
+            });
+            coverage.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
+            for (index, picture) in pictures.iter().enumerate() {
+                if !picture.transmitting {
+                    continue;
+                }
+                coverage.set_blend_constant(planar_coverage::place(index));
+                let list = &ctx.views.blended;
+                for i in 0..list.batch_count() {
+                    if list.planar_receiver(scene, i) == Some(picture.reflector) {
+                        list.draw_batches(
+                            scene,
+                            ctx.pipelines,
+                            &ctx.views.instances,
+                            &mut coverage,
+                            GeometryPass::PlanarCoverage,
+                            i..i + 1,
+                        );
+                    }
+                }
+            }
+            drop(coverage);
+            let water = self
+                .receivers
+                .get_or_insert_with(|| Box::new(ReceiverPictures::new()));
+            water.clear_coplanar_opaque(ctx, &targets.coverage);
+            if pictures.iter().any(|picture| picture.opaque) {
+                let mut coverage = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("planar opaque coverage"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.coverage,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: ctx.surface.depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
+                    ..Default::default()
+                });
+                draw_opaque(&mut coverage, ctx.views, ctx.bindings, ctx.pipelines);
+            }
+            water.prepare(ctx, pictures, &targets.coverage, &self.sampler);
+            if let Some(mask) = water.exclusion() {
+                return mask;
+            }
         }
         &targets.coverage
     }
@@ -258,36 +390,23 @@ impl Planar {
         method: Option<&wgpu::TextureView>,
     ) -> wgpu::TextureView {
         let device = ctx.device;
+        let opaque = pictures.iter().filter(|p| !p.transmitting);
         let shader = &self.shader;
-        let picture_pipeline = self
-            .picture
-            .get(ctx.compiler, "planar reflection", || {
-                let shader = shader.clone();
-                move |creator: &Creator<'_>| pipeline(creator, &shader)
-            })
-            .cloned();
-        while let Some(picture) = picture_pipeline
-            .as_ref()
-            .filter(|_| self.slots.len() < pictures.len())
-        {
-            self.slots.push(Slot {
-                parameters: crate::counters::buffer(
-                    device,
-                    &wgpu::BufferDescriptor {
-                        label: Some("planar reflection parameters"),
-                        size: size_of::<PlanarParameters>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    },
-                ),
-                group: CachedGroup::new(picture.get_bind_group_layout(0)),
-            });
+        let picture_pipeline = opaque.clone().next().and_then(|_| {
+            self.picture
+                .get(ctx.compiler, "planar reflection", || {
+                    let shader = shader.clone();
+                    move |creator: &Creator<'_>| pipeline(creator, &shader, PICTURE_ENTRY)
+                })
+                .cloned()
+        });
+        if let Some(pipe) = &picture_pipeline {
+            prepare_slots(ctx, pictures, false, pipe, &mut self.slots);
+        } else {
+            for slot in &mut self.slots {
+                slot.group.forget();
+            }
         }
-        // A picture the frame no longer shows lets go of its views.
-        for slot in self.slots.iter_mut().skip(pictures.len()) {
-            slot.group.forget();
-        }
-        let camera = ctx.views.reflection_camera;
         let targets = self.targets.as_mut().expect("`mark` made the targets");
         let size = targets.size;
         // A result of its own only in a frame without a method.
@@ -303,30 +422,6 @@ impl Planar {
                 })
                 .clone(),
         };
-        if picture_pipeline.is_some() {
-            for (index, picture) in pictures.iter().enumerate() {
-                crate::counters::write_buffer(
-                    ctx.queue,
-                    &self.slots[index].parameters,
-                    0,
-                    bytemuck::bytes_of(&PlanarParameters {
-                        world_from_clip: camera.inverse_view_proj,
-                        picture_from_world: picture.picture_from_world.to_cols_array_2d(),
-                        world_from_picture: picture.world_from_picture.to_cols_array_2d(),
-                        plane: picture.plane.to_array(),
-                        eye: [
-                            camera.camera_position[0],
-                            camera.camera_position[1],
-                            camera.camera_position[2],
-                        ],
-                        padding: 0.,
-                        fade: picture.fade.to_array(),
-                        place: index as u32 + 1,
-                        tail: 0,
-                    }),
-                );
-            }
-        }
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("planar reflection"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -346,12 +441,17 @@ impl Planar {
             timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
             ..Default::default()
         });
+        if let Some(water) = &mut self.receivers
+            && ctx.effective.planar_receivers
+        {
+            water.draw(ctx.device, &mut pass, pictures, size);
+        }
         let Some(picture_pipeline) = &picture_pipeline else {
             return result.clone();
         };
         let texture = wgpu::BindingResource::TextureView;
         pass.set_pipeline(picture_pipeline);
-        for (picture, Slot { parameters, group }) in pictures.iter().zip(&mut self.slots) {
+        for (picture, Slot { parameters, group }) in opaque.zip(&mut self.slots) {
             let resources = [
                 (0, parameters.as_entire_binding()),
                 (1, texture(&targets.coverage)),
@@ -387,8 +487,67 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
             world_from_picture,
             plane,
             eye,
+            opaque,
             fade,
             place,
+            first,
+            trace,
         ]
     )]
+}
+
+fn prepare_slots(
+    ctx: &FrameContext<'_>,
+    pictures: &[Picture],
+    transmitting: bool,
+    pipe: &wgpu::RenderPipeline,
+    slots: &mut Vec<Slot>,
+) {
+    let camera = ctx.views.reflection_camera;
+    let mut count = 0;
+    for (index, picture) in pictures.iter().enumerate() {
+        if picture.transmitting != transmitting {
+            continue;
+        }
+        if count == slots.len() {
+            slots.push(Slot {
+                parameters: crate::counters::buffer(
+                    ctx.device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("planar reflection parameters"),
+                        size: size_of::<PlanarParameters>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                ),
+                group: CachedGroup::new(pipe.get_bind_group_layout(0)),
+            });
+        }
+        crate::counters::write_buffer(
+            ctx.queue,
+            &slots[count].parameters,
+            0,
+            bytemuck::bytes_of(&PlanarParameters {
+                world_from_clip: camera.inverse_view_proj,
+                picture_from_world: picture.picture_from_world.to_cols_array_2d(),
+                world_from_picture: picture.world_from_picture.to_cols_array_2d(),
+                plane: picture.plane.to_array(),
+                eye: camera.camera_position[..3].try_into().unwrap(),
+                opaque: u32::from(transmitting && picture.opaque),
+                fade: picture.fade.to_array(),
+                place: index as u32 + 1,
+                first: u32::from(transmitting && count == 0),
+                trace: ctx.effective.trace.map_or([0.; 2], |t| [t.cutoff, t.fade]),
+                padding: [0; 2],
+            }),
+        );
+        count += 1;
+    }
+    if transmitting {
+        slots.truncate(count);
+    } else {
+        for slot in slots.iter_mut().skip(count) {
+            slot.group.forget();
+        }
+    }
 }

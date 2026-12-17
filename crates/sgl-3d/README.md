@@ -93,7 +93,7 @@ per camera image (targets, stages, and screen-space histories), and
    targets, or setting `camera_cut` restarts that view's temporal history.
 
 See [SGL3D for game agents](docs/README.md#a-frame) for multi-view, in-world
-render textures, and planar mirrors/water, and [features.md](docs/features.md)
+render textures and [planar mirrors and refracting water](docs/README.md#a-mirror-or-a-water-plane), and [features.md](docs/features.md)
 for soft additive `Glow` intersections (GPU Gems 3 §23.4 metric fade over
 reversed-Z primary depth, supporting perspective, orthographic, and oblique
 planar-reflector projections), world-space sprites, [GPU sparks](docs/features.md#gpu-particles), bounded heat shimmer,

@@ -71,22 +71,37 @@ impl PlanarReflectors {
 
 /// A surface that shows a planar reflector: a mesh of a visible instance
 /// drawn with a material that names it.
-pub(crate) type Mirror = super::named_surfaces::Named<PlanarReflectorId>;
+pub(crate) type Mirror = super::named_surfaces::Named<MirrorSurface>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MirrorSurface {
+    pub reflector: PlanarReflectorId,
+    /// Only transmitting receivers may move away from the plane.
+    pub displacement: Option<f32>,
+}
 
 impl Scene {
     /// The surfaces that show a planar reflector, which a frame tests
     /// against its views (`renderer::reflected`), into `gathered`: none
-    /// without a material that names one. A mesh of an instance its material override fades is
-    /// none: drawn blended, it is no surface of the opaque depth, where a
-    /// reflector's picture is composed, as a blended material names no
-    /// reflector (`SceneError::BlendedPlanarReflector`).
-    pub(crate) fn mirrors(&self, gathered: &mut Gathered<PlanarReflectorId>) {
+    /// without a material that names one. Instance-faded
+    /// opaque meshes leave the opaque list and are not receivers.
+    pub(crate) fn mirrors(&self, gathered: &mut Gathered<MirrorSurface>) {
         if !self.planar_reflectors.named() {
             gathered.clear();
             return;
         }
         self.named_surfaces(
-            |material, blended| material.planar_reflector.filter(|_| !blended),
+            |material, blended| {
+                material
+                    .planar_reflector
+                    .filter(|_| !blended || material.transmissive())
+                    .map(|reflector| MirrorSurface {
+                        reflector,
+                        displacement: material
+                            .transmissive()
+                            .then(|| material.shader.map_or(0., |s| s.displacement_bound)),
+                    })
+            },
             gathered,
         );
     }

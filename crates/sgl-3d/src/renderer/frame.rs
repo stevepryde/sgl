@@ -60,7 +60,7 @@ pub(super) struct FrameScratch {
     /// Each view's settings.
     settings: Vec<Settings>,
     /// The scene's surfaces that name a planar reflector.
-    mirrors: Gathered<PlanarReflectorId>,
+    mirrors: Gathered<crate::scene::planar_reflectors::MirrorSurface>,
     /// Per view, the reflectors it shows.
     shows: Vec<Vec<Shown>>,
     /// The reflectors one view's `reflected::shown` tested.
@@ -240,7 +240,19 @@ fn frame(
             let held = &frame.view.reflected;
             shows.retain(|shown| held.iter().any(|held| held.reflector == shown.reflector));
         }
+        // Invalidate both cached depth parities when the last picture
+        // leaves, including on a producer that skips every stage below.
+        let view = &mut frame.view;
+        if shows.is_empty() && !view.views.mirrors.is_empty() {
+            view.views.mirrors.clear();
+            view.reflections.forget_picture_bindings();
+            view.transparent.forget_picture();
+            if let Some(fx) = &mut view.post_fx {
+                fx.forget_coverage();
+            }
+        }
         if !renders(index) {
+            view.reflections.idle_planar(!view.reflected.is_empty());
             begun.push(None);
             continue;
         }
@@ -254,7 +266,7 @@ fn frame(
             shared,
             scene,
             (frame.input, &settings),
-            !shows.is_empty(),
+            shows,
             sample,
         );
         let effective = match &primary_effective {
@@ -279,7 +291,7 @@ fn frame(
                 shared,
                 scene,
                 (&shown.input, &reflected_settings),
-                false,
+                &[],
                 sample,
             );
             #[allow(unused_mut)]
@@ -399,6 +411,8 @@ fn frame(
             view.views.reflected = Some(crate::view::Reflected {
                 reflector: shown.reflector,
                 plane: shown.plane,
+                clip: shown.clip,
+                crest: shown.crest,
             });
             let began = begin_view(
                 shared,

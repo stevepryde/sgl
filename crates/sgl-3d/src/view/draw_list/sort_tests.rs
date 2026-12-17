@@ -114,6 +114,7 @@ fn blended_draws_are_sorted_back_to_front_by_mesh_bounds_centre() {
     });
     let mut list = DrawList::default();
     let population = Population::Blended {
+        exclude: None,
         lod: None,
         cull: false,
         barriers: &[],
@@ -200,6 +201,7 @@ fn culled_blended_draws_keep_each_instance_whole_and_back_to_front() {
     });
     let mut list = DrawList::default();
     let population = Population::Blended {
+        exclude: None,
         lod: None,
         cull: true,
         barriers: &[],

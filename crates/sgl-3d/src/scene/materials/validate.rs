@@ -35,8 +35,8 @@ pub(super) fn validate_authored(
 
 /// What `values` names, before the material it is for is looked up
 /// (`Scene::set_material`): a shader (`validate_shader`), a render texture
-/// and a planar reflector of the scene's or none, and no planar reflector
-/// on a blended material.
+/// and a planar reflector of the scene's or none, and only eligible
+/// transmitting receivers among blended surfaces.
 pub(super) fn validate_references(
     values: &SurfaceMaterial,
     (shaders, render_textures, planar_reflectors): (&Shaders, &RenderTextures, &PlanarReflectors),
@@ -47,7 +47,11 @@ pub(super) fn validate_references(
     }
     if let Some(reflector) = values.planar_reflector {
         planar_reflectors.get(reflector)?;
-        if values.blended() {
+        if values.blended()
+            && !(values.transmissive()
+                && values.receives_screen_space_reflections()
+                && !values.unlit)
+        {
             return Err(SceneError::BlendedPlanarReflector);
         }
     }

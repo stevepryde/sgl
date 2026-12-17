@@ -385,7 +385,8 @@ impl PipelineKey {
         if self.pass.pulled() {
             constants.push(deformed);
         }
-        if matches!(self.pass, GeometryPass::Blended { .. }) {
+        if let GeometryPass::Blended { planar, .. } = self.pass {
+            constants.push(("planar_receiver", f64::from(u8::from(planar))));
             constants.push((
                 "transmission_enabled",
                 f64::from(u8::from(self.transmission)),
@@ -414,5 +415,6 @@ fn occlusion_specular_slots() -> u32 {
 /// `material_transforms_enabled` constants: every pass but a caster or the
 /// depth prepass of an opaque material, which reads no texel.
 fn samples_maps(pass: GeometryPass, alpha: Alpha) -> bool {
-    !(pass.caster() || pass == GeometryPass::Depth) || alpha == Alpha::Mask
+    !(pass.caster() || (pass == GeometryPass::Depth && alpha == Alpha::Opaque))
+        || alpha == Alpha::Mask
 }
