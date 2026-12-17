@@ -5,7 +5,7 @@
 //! camera's frame: its targets and sizes, group 0's bindings, its views,
 //! its camera history, DiligentFX's post-effect context and every other
 //! stage. A frame (`frame.rs`) runs the scene's frame work once, then
-//! orders each view's stages (`view_stages.rs`) from its effective
+//! orders each view's stages (`prepare_view.rs`, `view_stages.rs`) from its effective
 //! configuration (resolved in `effective.rs`), the views in the order
 //! `order.rs` gives them: those that draw render textures before the views
 //! that show them. `Renderer::compile` runs that same frame as a planning
@@ -14,11 +14,13 @@
 //! probe capture (`probe_capture.rs`), a bake or a live probe's refresh,
 //! orders the prepare, shadow and opaque stages and the probe prefilter over
 //! its own views. It holds no pipelines or shaders of its own.
+pub(crate) mod capture;
 #[cfg(any(test, feature = "diagnostics"))]
 mod diagnostics;
 pub(crate) mod effective;
 pub(crate) mod frame;
 mod order;
+mod prepare_view;
 pub(crate) mod probe_capture;
 pub(crate) mod reflected;
 mod shared;
@@ -178,6 +180,7 @@ impl Renderer {
             scene,
             views,
             &finished,
+            None,
         );
         self.rendered = Some((attempt, finished));
     }
@@ -249,6 +252,20 @@ impl Renderer {
         scene: &mut Scene,
         views: &mut [ViewFrame<'_>],
     ) -> Compilation {
+        self.compile_frame(device, queue, scene, views, None)
+    }
+
+    fn compile_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        views: &mut [ViewFrame<'_>],
+        capture: Option<(
+            crate::view::capture::Phase,
+            &mut crate::stages::accumulate::Accumulation,
+        )>,
+    ) -> Compilation {
         let compiler = self.shared.compiler.clone();
         let outstanding = compiler.outstanding();
         if views.is_empty() || outstanding > 0 {
@@ -270,13 +287,18 @@ impl Renderer {
         });
         let finished = self.unheld_flag();
         let (jobs, pending) = compiler.plan(|| {
+            let refresh = capture.is_none();
             frame::render(
                 &mut self.shared,
                 (device, queue, &mut encoder),
                 scene,
                 views,
                 &finished,
+                capture,
             );
+            if !refresh {
+                return;
+            }
             // The captures the scene may refresh, through the primary view.
             let primary = &mut views[0];
             self.plan_refreshes(

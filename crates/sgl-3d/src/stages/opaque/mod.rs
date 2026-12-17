@@ -186,7 +186,7 @@ impl Opaque {
             &ctx.views.camera.view.uniform,
             settings.quality,
             settings.radius,
-            ctx.history.frames,
+            ctx.history.noise(ctx.history.frames),
         );
         ao.resolve(
             ctx.device,

@@ -341,6 +341,16 @@ impl DynamicGi {
         self.rendered = Some(Rendered::On { fresh });
     }
 
+    /// Intermediate offline submissions can write through the committed
+    /// stack, including cascades shared with a resized stack. Discard both
+    /// sides together on abort. A planning pass alone never comes here.
+    pub fn abandon_capture(&mut self) {
+        if matches!(self.rendered.take(), Some(Rendered::On { .. })) {
+            self.committed = None;
+            self.rendered_inputs = None;
+        }
+    }
+
     /// After the caller submitted the rendered frame: its probes become the
     /// committed ones.
     pub fn finish_frame(&mut self) {

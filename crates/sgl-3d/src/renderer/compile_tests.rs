@@ -2396,3 +2396,75 @@ fn packed_occlusion_takes_no_variant() {
     };
     assert_eq!(packed, level(false).unwrap());
 }
+
+// A planning pass that misses the capture slot would create its pipelines
+// on the first submitted subframe. Count wgpu's objects across both paths,
+// and check that ending a session releases all its targets and programs.
+#[test]
+fn every_stage_compiles_in_jobs_for_offline_capture() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let input = Level::input(0.);
+    let request = crate::CaptureRequest::still(0, 0., 4.try_into().unwrap());
+    let _ = level.render(&input);
+    let held = || {
+        let report = level.instance.generate_report().unwrap();
+        (
+            level.held(),
+            report.hub_report().texture_views.num_allocated,
+        )
+    };
+    let ordinary = held();
+    eprintln!("ordinary objects and views {ordinary:?}");
+    {
+        let mut session = crate::CaptureSession::new(
+            &level.device,
+            &level.queue,
+            Scene::new(&level.device, &level.queue),
+            FORMAT,
+            SIZE,
+            &level.settings,
+        )
+        .unwrap();
+        let output = level.output.create_view(&Default::default());
+        loop {
+            let before = level.programs();
+            let pass = session.compile(request, input, &output);
+            assert_eq!(level.programs(), before);
+            assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            if pass.ready() {
+                break;
+            }
+            for job in pass.jobs {
+                job.run();
+            }
+        }
+        let programs = level.programs();
+        let mut warm = None;
+        for samples in [4, 4, 16] {
+            let request = crate::CaptureRequest {
+                samples: samples.try_into().unwrap(),
+                ..request
+            };
+            pollster::block_on(session.capture(request, &output, None, |_, _| Ok::<_, ()>(input)))
+                .unwrap();
+            level
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            assert_eq!(level.programs(), programs);
+            let current = held();
+            eprintln!("{samples} samples, objects and views {current:?}");
+            if let Some(previous) = warm {
+                assert_eq!(current, previous);
+            }
+            warm = Some(current);
+        }
+    }
+    level
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert_eq!(held(), ordinary);
+}

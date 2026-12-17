@@ -326,6 +326,7 @@ pub(super) fn volume_paths(settings: &Settings, tier: BindingTier) -> bool {
 /// What a frame's scene holds that its effective configuration follows.
 #[derive(Clone, Copy, Default)]
 pub(super) struct SceneContent {
+    pub capture: bool,
     pub ray_data: RayData,
     pub fog_volumes: bool,
     /// A blended receiver of screen-space reflections.
@@ -346,6 +347,7 @@ pub(super) struct SceneContent {
 impl SceneContent {
     pub fn of(scene: &crate::Scene, input: &FrameInput) -> Self {
         Self {
+            capture: false,
             ray_data: scene.ray_data(),
             fog_volumes: !scene.transient.fog_volume_corners.is_empty(),
             receivers: scene.materials.counts.holds_receivers(),
@@ -373,14 +375,6 @@ fn trace_cutoff(method: ReflectionMethod) -> (f32, f32) {
     }
 }
 
-/// Whether `projection` is a perspective one: clip w is view depth
-/// (`perspective`'s, or any other whose w row is (0, 0, -1, 0)), as the
-/// fog's slices, aerial perspective, contact shadows' thickness and a
-/// planar reflector's picture take it.
-pub(super) fn perspective(projection: glam::Mat4) -> bool {
-    projection.w_axis.w == 0. && projection.z_axis.w == -1.
-}
-
 /// The effective configuration of a frame of a scene holding `content` on
 /// a device that runs what `device` says.
 pub(super) fn resolve(
@@ -400,13 +394,12 @@ pub(super) fn resolve(
     let diagnostics = settings.diagnostics_in_effect();
     let disable = diagnostics.disable;
     let p = input.camera.projection.to_cols_array_2d();
-    let perspective = perspective(input.camera.projection);
-    // XeGTAO's depth unpack/reconstruction is for centered reversed-Z
-    // perspective projections, not orthographic cameras.
+    let perspective = crate::frame_input::is_perspective(input.camera.projection);
+    // Capture bakes a subpixel and lens shift into the reversed-Z
+    // perspective projection. XeGTAO removes both in its ray reconstruction.
     let ambient_occlusion = (settings.ambient_occlusion != AmbientOcclusionQuality::Off
         && perspective
-        && p[2][0] == 0.
-        && p[2][1] == 0.
+        && (content.capture || (p[2][0] == 0. && p[2][1] == 0.))
         && p[2][2] >= 0.
         && p[3][2] > 0.)
         .then_some(AmbientOcclusion {

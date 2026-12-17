@@ -23,6 +23,14 @@ pub fn perspective(fov_y_radians: f32, aspect: f32, near: f32) -> Mat4 {
     camera::rh::proj::directx::perspective_infinite_reverse(fov_y_radians, aspect, near)
 }
 
+/// Whether `projection` is a perspective one: clip w is view depth
+/// (`perspective`'s, or any other whose w row is (0, 0, -1, 0)), as the
+/// fog's slices, aerial perspective, contact shadows' thickness and a
+/// planar reflector's picture take it.
+pub(crate) fn is_perspective(projection: Mat4) -> bool {
+    projection.w_axis.w == 0. && projection.z_axis.w == -1.
+}
+
 /// A render camera. Projection uses reversed-Z device depth (1 near, 0 far),
 /// normally from [`perspective`], in Y-up world space.
 #[derive(Clone, Copy, Debug)]

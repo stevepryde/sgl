@@ -791,8 +791,8 @@ fn params(
         // as a full inverse projection does (also post-fx's DFX-15).
         // ViewUniform::jitter stores half the NDC translation.
         ndc_add: [
-            -tan_half[0] * (1.0 + 2.0 * view.jitter[0]),
-            tan_half[1] * (1.0 - 2.0 * view.jitter[1]),
+            -tan_half[0] * (1.0 + 2.0 * view.jitter[0] - projection[2][0]),
+            tan_half[1] * (1.0 - 2.0 * view.jitter[1] + projection[2][1]),
         ],
         radius: effective_radius(radius),
         slices,

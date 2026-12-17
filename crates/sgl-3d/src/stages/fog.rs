@@ -183,7 +183,7 @@ pub(crate) fn mirrors() -> Vec<crate::shading::layout_tests::Mirror> {
 
 /// The constants this stage shares with its shader.
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 3] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 4] {
     use crate::shading::layout_tests::Constant;
     [
         Constant::new(
@@ -200,6 +200,11 @@ pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 3] {
             "volumetric_fog",
             "FOG_ENERGY_CUTOFF",
             naga::Literal::F32(ENERGY_CUTOFF),
+        ),
+        Constant::new(
+            "volumetric_fog",
+            "FOG_TEMPORAL_FRAMES",
+            naga::Literal::U32(TEMPORAL_FRAMES),
         ),
     ]
 }
@@ -542,7 +547,10 @@ impl VolumetricFog {
                 Some(_) => volumes.size,
                 None => [width, height, 0],
             },
-            frame: history.frames % TEMPORAL_FRAMES,
+            // The upper cycle selects unconditional jitter without growing
+            // the interactive uniform or enabling temporal feedback.
+            frame: history.noise(history.frames) % TEMPORAL_FRAMES
+                + u32::from(history.capture.is_some()) * TEMPORAL_FRAMES,
             albedo: fog.albedo,
             density: fog.density.max(0.),
             render_size: ctx.sizes.render.map(|v| v as f32),

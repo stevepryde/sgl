@@ -252,7 +252,10 @@ settings SGL3D has today.
 4. **S3D-4 — Resource and frame lifetime.** Static scene resources persist
    across frames, and library-owned methods keep CPU state and GPU resources in
    sync. A typed camera/frame interface owns GPU-layout packing; the caller owns
-   submission and presentation. Previous camera/instance data describes the last
+   submission and presentation for interactive views. For offline output,
+   `CaptureSession` owns a dedicated scene and submits its samples internally.
+   The game still controls simulation, sample evaluation and output cadence.
+   Previous camera/instance data describes the last
    submitted frame: previous camera data is view history, previous instance
    data is scene history, both committed by `Renderer::finish_frame` from what
    the frame drew. Resize, scene replacement and camera cuts invalidate

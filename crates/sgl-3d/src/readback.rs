@@ -207,6 +207,71 @@ async fn read_output_stored_async(
     stored_is_srgb: bool,
 ) -> Result<OutputFrame, ReadbackError> {
     let size = texture.size();
+    let rgba8 = read_rows(
+        device,
+        queue,
+        texture,
+        encoding.bytes_per_pixel(),
+        |mapped, stride| {
+            unpack_rows(
+                mapped,
+                size.width,
+                size.height,
+                stride,
+                encoding,
+                stored_is_srgb,
+            )
+        },
+    )
+    .await??;
+    Ok(OutputFrame {
+        width: size.width,
+        height: size.height,
+        rgba8,
+    })
+}
+
+/// Scene-linear RGB radiance in top-to-bottom row order, before exposure
+/// and the HDR effect. No transfer function or display clamp.
+#[derive(Clone, Debug)]
+pub struct HdrFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<[f32; 3]>,
+}
+
+pub(crate) async fn read_hdr(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<HdrFrame, ReadbackError> {
+    let size = texture.size();
+    read_rows(device, queue, texture, 8, |mapped, stride| {
+        let mut rgb = Vec::with_capacity(size.width as usize * size.height as usize);
+        for row in mapped.chunks_exact(stride as usize) {
+            for pixel in row.chunks_exact(8).take(size.width as usize) {
+                rgb.push(std::array::from_fn(|i| {
+                    f16_to_f32([pixel[2 * i], pixel[2 * i + 1]])
+                }));
+            }
+        }
+        HdrFrame {
+            width: size.width,
+            height: size.height,
+            rgb,
+        }
+    })
+    .await
+}
+
+async fn read_rows<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bpp: u32,
+    decode: impl FnOnce(&[u8], u32) -> T,
+) -> Result<T, ReadbackError> {
+    let size = texture.size();
     if size.width == 0 || size.height == 0 {
         return Err(ReadbackError::EmptyTexture);
     }
@@ -216,7 +281,7 @@ async fn read_output_stored_async(
     if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
         return Err(ReadbackError::MissingCopySrc);
     }
-    let bpp = encoding.bytes_per_pixel();
+
     let limit = device.limits().max_buffer_size;
 
     let unpadded_bytes_per_row =
@@ -278,22 +343,10 @@ async fn read_output_stored_async(
         .slice(..)
         .get_mapped_range()
         .map_err(|e| ReadbackError::Map(e.to_string()))?;
-    let rgba8 = unpack_rows(
-        &mapped,
-        size.width,
-        size.height,
-        padded_bytes_per_row,
-        encoding,
-        stored_is_srgb,
-    )?;
+    let decoded = decode(&mapped, padded_bytes_per_row);
     drop(mapped);
     buffer.unmap();
-
-    Ok(OutputFrame {
-        width: size.width,
-        height: size.height,
-        rgba8,
-    })
+    Ok(decoded)
 }
 
 /// Blocking native wrapper around [`read_output_texture_async`] for offscreen

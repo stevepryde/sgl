@@ -164,7 +164,7 @@ struct FroxelVolume {
  // reflector's plane in its reflected view, zero in any other.
  medium_plane:vec4<f32>,
  size:vec3<u32>,
- // This frame's offset in FOG_HALTON.
+ // Halton index, plus one cycle for offline sampling.
  frame:u32,
  albedo:vec3<f32>,
  density:f32,
@@ -256,9 +256,9 @@ override filter_axis:u32=0u;
 @group(1) @binding(10) var aerial_volume:texture_3d<f32>;
 @group(1) @binding(11) var aerial_sampler:sampler;
 
-// Godot's halton_map: where in its froxel each frame samples while the
-// froxel reprojects.
-const FOG_HALTON:array<vec3<f32>,16>=array(
+// Godot's halton_map for reprojection and offline sampling.
+const FOG_TEMPORAL_FRAMES=16u;
+const FOG_HALTON:array<vec3<f32>,FOG_TEMPORAL_FRAMES>=array(
  vec3(.5,.33333333,.2),
  vec3(.25,.66666667,.4),
  vec3(.75,.11111111,.6),
@@ -514,10 +514,13 @@ var<workgroup> fog_ambient_light:vec3<f32>;
    if all(previous_unit>vec3(0.)) && all(previous_unit<vec3(1.)) && fog_history_holds(previous_unit) {
     reprojected=textureSampleLevel(previous_scattering,history_sampler,previous_unit,0.);
     reproject_amount=froxels.temporal_blend;
-    // Only a froxel that reprojects jitters.
-    unit=(vec3<f32>(id)+FOG_HALTON[froxels.frame])/size;
    }
   }
+ }
+ // Interactive disocclusions stay centred. Offline samples integrate
+ // the current medium at different sites without a history contribution.
+ if reproject_amount>0. || froxels.frame>=FOG_TEMPORAL_FRAMES {
+  unit=(vec3<f32>(id)+FOG_HALTON[froxels.frame%FOG_TEMPORAL_FRAMES])/size;
  }
  let position=froxel_world(unit);
  let view_ray=normalize(position-view.eye);

@@ -3,7 +3,8 @@
 Caller-driven Rust/wgpu 3D rendering for native (Metal, Vulkan, DX12) and
 browser (`wasm32` + WebGPU) games. Games supply geometry, materials, shaders,
 lights, environments, camera data, settings, and final presentation poses;
-SGL3D retains GPU resources and encodes passes into the game's command encoder.
+SGL3D retains GPU resources and encodes interactive passes into the game's command encoder.
+For offline output, `CaptureSession` submits samples of a dedicated scene on the game's schedule.
 It owns no window, event loop, input, simulation, networking, editor, or ECS.
 
 ## Where to read
@@ -11,7 +12,7 @@ It owns no window, event loop, input, simulation, networking, editor, or ECS.
 | Audience / task | Document |
 | --- | --- |
 | Build or update a 3D game (frame loop, compile-ahead, multi-view, examples) | [SGL3D for game agents](docs/README.md), [3D development](../../docs/3d-development.md) |
-| Offline output readback & video capture | [`src/readback.rs`](src/readback.rs), [`sgl-capture`](../sgl-capture/README.md), [`video_capture.rs`](../../examples/sgl-3d/examples/video_capture.rs) |
+| Offline HDR stills & video | [CaptureSession](docs/README.md#offline-stills-and-video), [`src/readback.rs`](src/readback.rs), [`sgl-capture`](../sgl-capture/README.md), [`video_capture.rs`](../../examples/sgl-3d/examples/video_capture.rs) |
 | Feature catalog, API entry points, and limits | [SGL3D features](docs/features.md) |
 | Every `Settings` and `FrameInput` field, defaults, and presets | [SGL3D settings](docs/settings.md) |
 | Public Rust types and exact signatures | [`src/lib.rs`](src/lib.rs), `cargo doc -p sgl-3d --no-deps` |
@@ -251,7 +252,7 @@ Create the `wgpu::Instance` with `sgl_webgpu::instance`
 ([`sgl-webgpu`](../sgl-webgpu/README.md)), decode glTF images off the main
 thread via `asset::load_slice_in_browser`, pass `FrameInput::frame_time_ms`,
 and `await` async readbacks (`read_output_texture_async`,
-`View::read_output_async`, `capture_specular_probe_async`,
+`View::read_output_async`, `CapturedFrame::read_hdr_async`, `capture_specular_probe_async`,
 `diagnostics::read_async`). FSR 3.1 upscaling runs on WebGPU adapters with
 `float32-filterable` and `>= 6` storage textures per stage (using
 `texture-formats-tier2` when present, else core WebGPU storage formats with
@@ -274,6 +275,7 @@ ray-traced shadows, and world-space reflections. Timing groups by stage:
 - **GI, shadows & probes:** `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI blend`; `directional shadow cascade 0..3`, `local shadow layers`, `local shadows`; `probe refresh shadows`, `probe refresh faces`, `probe refresh filter`
 - **Opaque, RT/contact shadows & fog:** `depth prepass`, `opaque geometry + lighting` (or `geometry` + `opaque lighting`), `depth pyramid`, `cull late`, `depth prepass late` (`geometry late`), `ambient occlusion`; `ray-traced shadow rays`, `ray-traced shadow tile classification`, `ray-traced shadow filter`, `ray-traced shadow upsample`; `contact shadows`; `fog injection`, `fog filter`, `fog integration`
 - **Reflections & transparent:** `probe culling`, `reflection source completion`, Crystal `SSR` groups, Velvet `Godot SSR` groups, `world reflection classify`, `world reflection rays`, `world reflection denoise`, `reflection composition`; `receivers`, `volume layers`, `transmission copy`, `transparent`, `heat distortion`
+- **Offline capture only** — `capture accumulate` for each intermediate sample, `capture resolve` for the last
 - **Post & output:** `exposure`, `TAA` / `FSR3`, `HDR effect`, `depth of field`, `motion blur`, `bloom`, `local exposure`, `tone map`, `SMAA` (`SMAA edges`, `SMAA weights`, `SMAA blend`), `spatial upscaling`, `sharpening`, `outline`
 
 ## Code structure

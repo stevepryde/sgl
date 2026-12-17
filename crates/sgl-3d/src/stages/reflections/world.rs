@@ -123,7 +123,7 @@ impl Params {
         } else {
             [0.; 2]
         };
-        let sequence = FrameSequence::new(count);
+        let sequence = FrameSequence::new(frame.noise(count));
         Self {
             inverse_view_projection: camera.inverse_view_proj,
             reprojection: reprojection.clip,

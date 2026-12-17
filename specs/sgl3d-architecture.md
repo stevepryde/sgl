@@ -227,7 +227,9 @@ Load only the subsystem file your change touches:
 6. **AR-6 — No game in the library.** S3D-2 covers names, constants and special
    cases too. A mechanism only one game could want lives in that game.
 7. **AR-7 — Small public surface.** Games use `Scene`, `Renderer`, `View` and the plain
-   data they take and return. Everything else is private, and an entry point
+   data they take and return. Offline `CaptureSession` takes a dedicated scene
+   and owns its renderer, view and sample submissions. The game controls the
+   clock and requests each output frame. Everything else is private, and an entry point
    becomes public when a consumer needs it. The values S3D-6 makes settable,
    and the defaults or constructors that build them, are part of that plain
    data whether or not a game uses them.

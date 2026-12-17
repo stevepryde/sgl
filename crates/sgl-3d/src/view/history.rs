@@ -49,6 +49,8 @@ impl CameraFrame {
 /// One frame's view of the camera history.
 #[derive(Clone, Copy)]
 pub(crate) struct HistoryFrame {
+    /// Offline sample identity. Independent of temporal validity and age.
+    pub capture: Option<super::capture::Phase>,
     /// This frame's unjittered view-projection.
     pub stable: Mat4,
     /// The previous frame's unjittered view-projection (this frame's after a reset).
@@ -85,6 +87,13 @@ pub(crate) struct HistoryFrame {
     /// where either frame's backdrop is a colour, which has no direction to
     /// turn.
     pub previous_backdrop_yaw: f32,
+}
+
+impl HistoryFrame {
+    /// Stochastic sequences advance per sample without aging the history.
+    pub fn noise(&self, interactive: u32) -> u32 {
+        self.capture.map_or(interactive, |sample| sample.seed)
+    }
 }
 
 /// What a stage keeps to describe its GPU history: as the view's last
@@ -239,6 +248,7 @@ impl CameraHistory {
         };
         let stable = camera.projection * camera.view;
         HistoryFrame {
+            capture: None,
             stable,
             previous: previous.map_or(stable, |previous| previous.projection * previous.view),
             previous_camera: previous,

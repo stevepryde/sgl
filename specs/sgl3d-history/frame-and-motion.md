@@ -33,6 +33,19 @@ for one frame (V-5).
 | Temporal masks: reactive, transparency and composition | the transparent stage's draws (M-11, M-16, M-17a–c, M-21, M-22, M-23) | while `Effective::temporal_masks` | cleared by the first writer each frame | FSR always; TAA's responsive masks |
 | Jitter (`HistoryFrame::camera.jitter`) | the DiligentFX context's `prepare` (TAA) or FSR's `prepare` | TAA: zero on its reset frames; FSR: every frame | committed with the camera at `finish_frame` | raster, the DiligentFX previous camera, the cull stage's pyramid reprojection |
 
+#### F-18 Offline capture isolates a frame
+
+Every capture sample starts with invalid screen history. TAA, FSR and occlusion
+reuse are off. The sample seed varies lighting without accepting any history.
+Only the first sample updates dynamic GI, whose result the remaining samples
+share. No live probe refresh runs. Automatic exposure takes its target once
+from the mean. Only submission of the final sample finishes the private frame.
+A callback error or dropped request leaves the display untouched and discards
+private GI if an intermediate submission updated it in place. The next request
+starts a new mean at sample zero, even after a cut or resize.
+No capture borrows the interactive scene, renderer or view.
+Guard: `video_capture` compares cancellation with uninterrupted rendering.
+
 ### Camera history and resets
 
 #### F-1 A view's one reset
@@ -140,7 +153,7 @@ for one frame (V-5).
   stages' GPU history at render, as a finished frame without them would, and those restart
   on the next frame although the render was not finished: the DiligentFX context (TAA and
   Crystal SSR) when the render ran neither TAA nor Crystal, and Crystal's histories alone
-  when it ran TAA without Crystal (`renderer/view_stages.rs`, `begin_view` ); Velvet and
+  when it ran TAA without Crystal (`renderer/prepare_view.rs`, `begin_view` ); Velvet and
   world-space rays when their method was off (`Reflections::resolve`). Whether or not they
   ran, the whole DiligentFX context, Crystal's histories with it, is rebuilt at any render,
   finished or not, whose TAA flag differs from the context's (F-5): after a finished frame
@@ -179,7 +192,7 @@ for one frame (V-5).
 -  **Stays triggered while.** Nothing: it needs a setting or projection change. Turning TAA
   on or off also restarts Crystal SSR, whose inputs did not change.
 -  **Source.** SGL3D's own (one context shared as in Hydrogent). Code:
-  `renderer/view_stages.rs` (`begin_view`), `view/post_fx.rs` (`PostFx::new`).
+  `renderer/prepare_view.rs` (`begin_view`), `view/post_fx.rs` (`PostFx::new`).
 - **Guard.** None.
 - **Status.** Rule.
 
@@ -191,7 +204,7 @@ for one frame (V-5).
 - **Raised by.** Settings, projection changes.
 - **Stays triggered while.** Nothing: it needs a setting or projection change.
 -  **Source.** SGL3D's own; a new effect resets as DFX-49 describes. Code:
-  `renderer/view_stages.rs` (`begin_view`), `view/post_fx.rs`
+  `renderer/prepare_view.rs` (`begin_view`), `view/post_fx.rs`
   (`PostFx::release_screen_space_reflections`).
 - **Guard.** None.
 - **Status.** Rule.
@@ -205,7 +218,7 @@ for one frame (V-5).
 - **Raised by.** Any TAA reset.
 - **Stays triggered while.** Nothing beyond the resets that cause it.
 -  **Source.** Hydrogent `HnPostProcessTask::Prepare` , faithful. Code: `view/post_fx.rs`
-  (`PostFx::prepare`), `renderer/view_stages.rs` (`begin_view`).
+  (`PostFx::prepare`), `renderer/prepare_view.rs` (`begin_view`).
 - **Guard.** `taa_convergence` checks the first frame against unjittered point samples.
 - **Status.** Rule.
 
@@ -473,7 +486,7 @@ for one frame (V-5).
 -  **Source.** AMD's FSR sample for formats and blends; when they are bound and kept is
   SGL3D's own (#877, and #975 for FSR, which bound them in every frame before). Code:
   `stages/transparent/mod.rs` (`writers`, `Transparent::encode` ), `renderer/effective.rs`
-  (`temporal_masks`), `renderer/view_stages.rs` (`begin_view`), `view/targets.rs`
+  (`temporal_masks`), `renderer/prepare_view.rs` (`begin_view`), `view/targets.rs`
   (`SharedTargets::set_temporal_masks`), `stages/antialiasing/fsr.rs` (`Fsr::dispatch`).
 -  **Guard.** `a_game_shader_binds_the_masks_only_in_frames_its_shading_changes` ,
   `moving_normal_layers_bind_the_masks_and_still_ones_do_not` ,
@@ -513,7 +526,7 @@ for one frame (V-5).
 - **Raised by.** A settings menu.
 - **Stays triggered while.** Nothing: each needs a setting change.
 -  **Source.** SGL3D's own. Code: `renderer/view.rs` (`View::resize`),
-  `renderer/view_stages.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
+  `renderer/prepare_view.rs` (`begin_view`), `stages/prepare.rs` (`Prepare::run_view`).
 - **Guard.** As listed under F-2, F-5, F-6, F-14.
 - **Status.** Rule.
 

@@ -1132,6 +1132,24 @@ from becoming NaN and whose result the readers after it bound, and the frame pro
 classifies non-finite values. The contract bounds infinity only: a NaN texel is a defect of
 the pass that wrote it, which no single value would correct.
 
+## Offline sample and resolve
+
+`CaptureRequest` names an output frame, a nonzero sample count, a game time
+and optionally a shutter duration starting there and a circular aperture.
+`view` owns deterministic subpixel and disk offsets, stratified shutter times,
+and the stochastic lighting seed. A lens shift translates the eye parallel
+to the sensor and shifts the projection back by the projected displacement
+at focus. Visibility follows those rays, with base geometry and no previous
+occlusion. The game keeps the shot's exposure, lighting configuration and GI
+placements coherent across samples. A cut starts a new request.
+
+The session's `Compiled` slot builds both full-screen pipelines on Basic and
+Extended, native and WebGPU. Only the last sample records `GpuTiming` passes
+(including `capture resolve`), keeping reflected views and large sample budgets
+within the 128-pass timestamp window. The resolved texture is scene linear, before exposure, the
+HDR effect and display processing. Optional async readback expands its half
+floats to f32 without a transfer curve. Display export needs only its usual read.
+
 ## History
 
 A stage owns its history, and every condition under which a stage or the renderer discards

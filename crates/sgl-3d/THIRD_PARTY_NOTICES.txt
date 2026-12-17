@@ -904,7 +904,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Three.js (SMAA, mist noise, shading, ACES Filmic, PMREMGenerator and sprite ports)
+--- Three.js (SMAA, mist noise, shading, ACES Filmic, PMREMGenerator, sprite and offline SSAA ports)
 Sources:
 crates/sgl-3d/src/stages/post/smaa/LICENSE-three.txt
 

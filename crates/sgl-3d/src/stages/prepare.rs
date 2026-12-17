@@ -316,7 +316,7 @@ impl Prepare {
             input,
             effective.shadow_quality.cascade_size(),
             effective.shadow_filter,
-            history.frames,
+            history.noise(history.frames),
             scene.origin(),
         );
         let cascades = match effective.dynamic_gi {
@@ -426,7 +426,7 @@ impl Prepare {
         // inside the base one from that level's back faces, so keep base
         // primary geometry on both builders while world-space reflections
         // or ray-traced shadows run (NVIDIA's matching raster/ray LOD).
-        let base_geometry = effective.base_primary_geometry();
+        let base_geometry = effective.base_primary_geometry(&history);
         if base_geometry {
             camera_cull.flags &= !crate::shading::culling::CULL_LOD;
         }

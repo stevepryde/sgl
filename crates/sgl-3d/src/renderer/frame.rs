@@ -1,23 +1,26 @@
 //! One frame: the frame's scene work once (`shared::Shared::run_scene`),
-//! then each of its views in two parts (`view_stages`): its head (prepare,
+//! then each of its views in two parts: its head (`prepare_view`,
 //! the sky's tables and, in the primary view's order, the scene's GPU work)
 //! and its remaining stages. The primary view's head runs first; the views
 //! then render in the frame's order (`order::of`), a view that draws a
 //! render texture before the views that show it, and each view's reflected
 //! views, of the planar reflectors it shows (`reflected`), between its head
 //! and its remaining stages.
+use super::prepare_view::{Role, begin, begin_view};
 use super::reflected::{self, Shown};
 use super::shared::Shared;
 use super::view::{ViewFrame, ViewOutput};
-use super::view_stages::{Drawn, Role, begin_view, finish_view};
+use super::view_stages::{Drawn, finish_view};
 use crate::Scene;
 use crate::content::identity::PlanarReflectorId;
 use crate::scene::named_surfaces::Gathered;
 use crate::settings::Settings;
+use crate::stages::accumulate::Accumulation;
 use crate::stages::post::smaa::Tables as SmaaTables;
 use crate::stages::post::smaa_may_run;
 use crate::stages::prepare::Prepare;
 use crate::stages::reflections::planar::Picture;
+use crate::view::capture::Phase;
 use crate::view::effective::Effective;
 use crate::view::history::HistoryFrame;
 use std::sync::Arc;
@@ -102,6 +105,7 @@ pub(super) fn render(
     scene: &mut Scene,
     views: &mut [ViewFrame<'_>],
     finished: &Arc<AtomicBool>,
+    capture: Option<(Phase, &mut Accumulation)>,
 ) -> u64 {
     #[cfg(feature = "diagnostics")]
     shared.ray_frames.begin();
@@ -116,6 +120,7 @@ pub(super) fn render(
         (attempt, finished),
         planning,
         &mut scratch,
+        capture,
     );
     #[cfg(feature = "diagnostics")]
     shared.ray_frames.copy(device, encoder);
@@ -135,6 +140,7 @@ fn frame(
     (attempt, finished): (u64, &Arc<AtomicBool>),
     planning: bool,
     scratch: &mut FrameScratch,
+    mut capture: Option<(Phase, &mut Accumulation)>,
 ) {
     let FrameScratch {
         settings,
@@ -148,6 +154,7 @@ fn frame(
         shown_pictures,
     } = scratch;
     let count = views.len();
+    let sample = capture.as_ref().map(|(phase, _)| *phase);
     let primary_settings = *views[0].settings;
     // Each view's settings, with what a scene has one of the primary's.
     settings.extend(views.iter().enumerate().map(|(index, frame)| match index {
@@ -220,13 +227,14 @@ fn frame(
         let mirrors = &mut frame.view.views.mirrors;
         mirrors.clear();
         mirrors.extend(shows.iter().map(|shown| shown.reflector));
-        let (history, effective) = frame.view.begin(
+        let (history, effective) = begin(
+            frame.view,
             device,
             shared,
             scene,
-            frame.input,
-            &settings,
+            (frame.input, &settings),
             !shows.is_empty(),
+            sample,
         );
         let effective = match &primary_effective {
             Some(primary) => secondary(effective, primary),
@@ -239,13 +247,14 @@ fn frame(
             let reflected = held
                 .iter_mut()
                 .find(|held| held.reflector == shown.reflector)?;
-            let (history, effective) = reflected.view.begin(
+            let (history, effective) = begin(
+                &mut reflected.view,
                 device,
                 shared,
                 scene,
-                &shown.input,
-                &reflected_settings,
+                (&shown.input, &reflected_settings),
                 false,
+                sample,
             );
             #[allow(unused_mut)]
             let mut effective = secondary(effective, &primary);
@@ -387,6 +396,7 @@ fn frame(
                     timing,
                 },
                 began,
+                None,
             );
             shown_pictures.push(shown.picture(view));
         }
@@ -414,6 +424,7 @@ fn frame(
                 timing: frame.timing.filter(|_| !planning),
             },
             begun,
+            capture.take().map(|(_, stage)| stage),
         );
     }
 }

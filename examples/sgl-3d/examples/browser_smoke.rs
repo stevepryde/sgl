@@ -2546,6 +2546,51 @@ async fn color_outputs(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(),
     };
     let float = output(wgpu::TextureFormat::Rgba16Float);
     let float_view = float.create_view(&Default::default());
+    // Exercise a batch boundary, both running-mean parities and float readback.
+    // The time average of 4t over [0,1] is 2, above the display range.
+    {
+        let mut session = sgl_3d::CaptureSession::new(
+            device,
+            queue,
+            Scene::new(device, queue),
+            float.format(),
+            size,
+            &Settings {
+                preset: RenderPreset::Low,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let request = sgl_3d::CaptureRequest {
+            shutter: Some(std::time::Duration::from_secs(1)),
+            ..sgl_3d::CaptureRequest::still(3, 0., 8.try_into().unwrap())
+        };
+        // Drop a request at the real WebGPU pacing yield. Its outstanding
+        // callback must not resume or contaminate the replacement shot.
+        {
+            let mut abandoned =
+                std::pin::pin!(session.capture(request, &float_view, None, |_, _| {
+                    let mut input = FrameInput::new(camera());
+                    input.backdrop = Backdrop::Color([100.; 3]);
+                    Ok::<_, String>(input)
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            if std::future::Future::poll(abandoned.as_mut(), &mut cx).is_ready() {
+                return Err("capture finished before the WebGPU batch yield".into());
+            }
+        }
+        let frame = session
+            .capture(request, &float_view, None, |_, sample| {
+                let mut input = FrameInput::new(camera());
+                input.backdrop = Backdrop::Color([4. * sample.seconds as f32, 0.5, 0.125]);
+                Ok::<_, String>(input)
+            })
+            .await?;
+        let hdr = frame.read_hdr_async().await.map_err(|e| e.to_string())?;
+        if let Some(pixel) = hdr.rgb.iter().find(|p| **p != [2., 0.5, 0.125]) {
+            return Err(format!("capture shutter mean {pixel:?}"));
+        }
+    }
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: float.format(),

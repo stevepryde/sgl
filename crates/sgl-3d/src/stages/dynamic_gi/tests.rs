@@ -2080,6 +2080,62 @@ fn floor_scene(
     (scene, input, (instance, state))
 }
 
+// An intermediate submission overwrites a warmed stack in place. The
+// aborted flash must leave the retry with the same probe texture and HDR
+// pixels as an uninterrupted capture starting with fresh probes (F-18).
+#[test]
+fn cancelled_capture_restarts_warmed_probes() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let output = crate::view::targets::target(&device, "capture GI", SIZE, gbuffer::COLOR);
+    let request = crate::CaptureRequest::still(0, 0., 2.try_into().unwrap());
+    let take = |interrupt| {
+        let (scene, input, _) = floor_scene(&device, &queue);
+        let mut session = crate::CaptureSession::new(
+            &device,
+            &queue,
+            scene,
+            gbuffer::COLOR,
+            SIZE,
+            &settings(DynamicGiQuality::High),
+        )
+        .unwrap();
+        let probes = |session: &crate::CaptureSession| {
+            test_support::read(&device, &queue, session.test_probes(), 8)
+        };
+        if interrupt {
+            for _ in 0..3 {
+                pollster::block_on(
+                    session.capture(request, &output, None, |_, _| Ok::<_, ()>(input)),
+                )
+                .unwrap();
+            }
+            let before = probes(&session);
+            let mut flash = input;
+            flash.directional_lights[0].as_mut().unwrap().illuminance = 1000.;
+            let result =
+                pollster::block_on(session.capture(request, &output, None, |_, sample| {
+                    if sample.index == 0 {
+                        Ok(flash)
+                    } else {
+                        Err(())
+                    }
+                }));
+            assert!(result.is_err());
+            assert!(before.iter().any(|&v| v != 0));
+        }
+        let frame =
+            pollster::block_on(session.capture(request, &output, None, |_, _| Ok::<_, ()>(input)))
+                .unwrap();
+        (frame.read_hdr().unwrap().rgb, probes(&session))
+    };
+    let (image, probes) = take(false);
+    let (retry, resumed) = take(true);
+    assert!(probes == resumed, "aborted probe work survived the retry");
+    assert!(image == retry, "the aborted flash changed the retry");
+}
+
 // Geometry stays still. Only the sun can illuminate this floor. A channel
 // switch must replace the reflected light, and dimming a diffuse source
 // must scale the bounce even though the surface remains visible.

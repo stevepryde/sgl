@@ -1,6 +1,6 @@
 //! One camera's frame: its targets and sizes, its stages with their state,
 //! group 0's bindings, and every history kept in screen space or fit to its
-//! camera, which `view_stages` renders after the frame's shared
+//! camera, which `prepare_view` and `view_stages` render after the frame's shared
 //! scene work (`shared::Shared`).
 use super::Renderer;
 use super::effective;
@@ -18,7 +18,6 @@ use crate::view::FrameViews;
 use crate::view::bindings::FrameBindings;
 use crate::view::draw_list::GeometryStats;
 use crate::view::draw_list::readback::StatisticsReadback;
-use crate::view::effective::Effective;
 use crate::view::history::{CameraFrame, CameraHistory, HistoryFrame};
 use crate::view::post_fx::PostFx;
 use crate::view::targets::{SharedTargets, Sizes};
@@ -532,42 +531,6 @@ impl View {
             && !settings.diagnostics_in_effect().disable.culling
     }
 
-    /// Begins the view's frame of `scene` seen as `input` with `settings`:
-    /// settles its last render, begins its history (which restarts for a
-    /// camera cut, a resize, an unfinished reset, and a frame that does not
-    /// follow its own last finished frame), and resolves its effective
-    /// configuration, holding the surface's targets from a scene's first
-    /// receiver on. `planar`: the frame shows a planar reflector's picture
-    /// in it.
-    pub(super) fn begin(
-        &mut self,
-        device: &wgpu::Device,
-        shared: &Shared,
-        scene: &Scene,
-        input: &FrameInput,
-        settings: &Settings,
-        planar: bool,
-    ) -> (HistoryFrame, Effective) {
-        self.settle(true);
-        let history = self.begin_history(scene, input);
-        if scene.materials.counts.holds_receivers() {
-            self.targets.hold_surface(device);
-        }
-        let effective = effective::resolve(
-            settings,
-            input,
-            effective::SceneContent {
-                planar,
-                ..effective::SceneContent::of(scene, input)
-            },
-            shared.device(
-                self.antialiasing.fsr_running(),
-                self.cull.occlusion_supported(),
-            ),
-        );
-        (history, effective)
-    }
-
     /// The history of a frame of `scene` seen by `input`'s camera, in the
     /// render frame of the scene's origin. It continues only from the
     /// scene's last finished frame, when that frame rendered this view, and
@@ -628,6 +591,7 @@ impl View {
         if !finished && !history.valid {
             self.pending_reset = true;
         }
+        let advance_temporal = finished && history.capture.is_none();
         if finished {
             self.history.finish(history);
             // A resize after the render still restarts the next frame.
@@ -635,7 +599,9 @@ impl View {
                 self.pending_reset = false;
             }
             self.finished = Some(attempt);
-            self.targets.finish_depth();
+            if advance_temporal {
+                self.targets.finish_depth();
+            }
             self.shadows.local.finish_frame();
             self.cull.finish_frame();
             self.exposure.finish_frame();
@@ -646,12 +612,12 @@ impl View {
             }
         }
         if let Some(post_fx) = &mut self.post_fx {
-            post_fx.settle(finished);
+            post_fx.settle(advance_temporal);
         }
-        self.antialiasing.settle(finished);
+        self.antialiasing.settle(advance_temporal);
         self.sky.settle(finished);
-        self.reflections.settle(finished);
-        self.opaque.settle(finished);
-        self.traced_shadows.settle(finished);
+        self.reflections.settle(advance_temporal);
+        self.opaque.settle(advance_temporal);
+        self.traced_shadows.settle(advance_temporal);
     }
 }

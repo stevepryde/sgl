@@ -83,7 +83,7 @@ rejection repeats (R-16, R-29).
   TAA and SMAA, Off or FSR (including the effective fallback to TAA when FSR does not run).
 - **Stays triggered while.** Nothing: it needs a setting change. A game sees reflections restart
   when the player changes antialiasing, although Crystal's history does not depend on TAA.
-- **Source.** SGL3D's own. Code: `sgl-3d/src/renderer/view_stages.rs` (`begin_view`),
+- **Source.** SGL3D's own. Code: `sgl-3d/src/renderer/prepare_view.rs` (`begin_view`),
   `sgl-3d/src/view/post_fx.rs` (`PostFx::new`, `release_screen_space_reflections`).
 - **Guard.** `switching_off_discards_history` (`tests/sgl-3d/tests/screen_space_reflections.rs`).
   The TAA toggle: None.

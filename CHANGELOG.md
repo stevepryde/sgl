@@ -17,6 +17,9 @@ docs and specs the entry links.
 
 - `sgl-3d` `WorldSpaceReflections`: grazing reflections through opaque
   surfaces → reflections above the surface. No game-code changes are needed.
+- `sgl-3d::CaptureSession` adds offline HDR stills and video from multiple
+  samples per frame, with `capture accumulate` and `capture resolve` GPU timings.
+  No game-code changes are needed.
 
 ## 0.20.0 — 2026-12-17
 

@@ -387,6 +387,14 @@ impl Instances {
         self.activate(id);
     }
 
+    /// Capture never reuses temporal composition masks. Retire their edit
+    /// list even on callback failure, keeping both the live GPU records and
+    /// the active instances that commit the final sample's shader data.
+    pub fn discard_capture_shader_edits(&mut self) {
+        self.shader_edits.clear();
+        self.shader_edits_rendered = 0;
+    }
+
     /// The live instances whose shader data differs from the last
     /// submitted frame's, each once or more; none that was in no submitted
     /// frame, which has no last submitted data.

@@ -53,6 +53,69 @@ fn input(fog: Fog) -> FrameInput {
     input
 }
 
+// In frame zero the first two Halton depths are 1/5 and 2/5 of
+// a slice. Put a plane of dense fog at 3/10. Every column in that
+// slice must switch from empty to full, regardless of raster jitter.
+// Reading extinction before integration distinguishes that switch
+// from a moving image edge, a centred sample or a temporal blend.
+#[test]
+fn capture_jitters_across_a_fog_boundary_without_history() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let depth = QUALITY.volume().1;
+    let slice = depth / 2;
+    // Two metres per slice here place both sites outside the 0.1 m
+    // cull fade at the volume boundary.
+    let length = 128.;
+    let plane = length * ((slice as f32 + 0.3) / depth as f32).powi(2);
+    scene
+        .update_fog_volumes(
+            &device,
+            &queue,
+            &[crate::FogVolume {
+                center: Vec3::new(0., 0., -plane - 4.),
+                size: Vec3::new(128., 128., 8.),
+                density: 0.5,
+                edge_fade: 0.,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    let output = crate::view::targets::target(&device, "capture fog", SIZE, gbuffer::COLOR);
+    let mut session = crate::CaptureSession::new(
+        &device,
+        &queue,
+        scene,
+        gbuffer::COLOR,
+        SIZE,
+        &settings(true),
+    )
+    .unwrap();
+    let request = crate::CaptureRequest::still(0, 0., 2.try_into().unwrap());
+    for (last, expected) in [(0, 0.), (1, 0.5)] {
+        let result = pollster::block_on(session.capture(request, &output, None, |_, sample| {
+            if sample.index > last {
+                return Err(());
+            }
+            Ok(input(Fog {
+                length,
+                ..Default::default()
+            }))
+        }));
+        assert_eq!(result.is_ok(), last == 1);
+        let volume = session.test_froxels();
+        let size = volume.texture().size();
+        let area = (size.width * size.height) as usize;
+        let start = slice as usize * area;
+        let bytes = read(&device, &queue, volume);
+        for froxel in bytes[start * 8..(start + area) * 8].chunks_exact(8) {
+            assert_eq!(test_support::half(&froxel[6..]), expected, "sample {last}");
+        }
+    }
+}
+
 /// `frames` frames of `scene` seen as `input`, the first a camera cut.
 fn render(
     device: &wgpu::Device,

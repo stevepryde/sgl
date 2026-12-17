@@ -15,6 +15,22 @@ not a setting.
 
 Stages run in one order, written in one place in `renderer`:
 
+**Offline capture.** A capture request resolves one output frame from samples at
+explicit times and camera offsets. Sample accumulation is private to that request.
+Abandoned samples do not advance submitted interactive state. Ordinary views
+allocate no capture resources and draw no capture passes.
+
+A game gives `CaptureSession` a dedicated scene. The session owns its renderer,
+one offscreen view and the accumulation stage. For each sample the game evaluates
+the scene at the requested instant. The session submits the normal stages through
+item 9 (including heat) at full output size. In place of temporal reconstruction,
+the accumulation stage updates the equal-weight scene-linear mean in alternating
+RGBA32F targets. The last sample writes the finite mean directly to RGBA16F.
+Item 10 meters that resolve once. Items 12–16 run once using the last sample's
+depth, camera, look and selection. No velocity blur runs, and aperture sampling
+replaces screen-space depth of field. The game adds its HUD after the submission.
+Dropping the session releases the view, programs, targets and private scene.
+
 **Views of one frame.** Every view of a frame draws the same scene and measures motion from
 the same last finished frame, whatever their order. The scene's frame work runs once, in the
 stage order of the frame's primary view, the first listed: the mip chains of the decoded

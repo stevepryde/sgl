@@ -180,7 +180,7 @@ pub(super) fn shown(
     let camera = &input.camera;
     if mirrors.is_empty()
         || render.contains(&0)
-        || !super::effective::perspective(camera.projection)
+        || !crate::frame_input::is_perspective(camera.projection)
     {
         return;
     }

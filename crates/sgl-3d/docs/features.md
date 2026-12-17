@@ -764,6 +764,10 @@ size, and record counts must fit `u32`.
   completed frame or `View::geometry_stats_for_model` for a single model.
 - **CPU rays** against scene triangles: `geometry::triangles` and
   `obstructed_distance`.
+- [**Offline stills and video**](README.md#offline-stills-and-video) —
+  `CaptureSession` integrates subpixel, shutter and lens samples in linear
+  HDR. Use the resolved texture, read floating-point RGB or export the
+  finished display frame.
 - **Output readback**: `read_output_texture_async` (and natively
   `read_output_texture` and `capture_output_texture`) for `View::new` offscreen
   textures, plus transfer-aware `View::read_output_async` (`View::read_output`,

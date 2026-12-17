@@ -8,6 +8,8 @@
 //! - `--size WxH` (default `640x360`, even dimensions >= 2)
 //! - `--frames N` (default `60`)
 //! - `--fps N` (default `60`)
+//! - `--samples N` (default 4) integrates a half-frame shutter per output
+//! - `--aperture R` samples a circular lens of radius R metres focused on the actor
 //! - `--quality low|standard|high|lossless` (default `standard`)
 //! - `--output path.mp4` (default `target/video_capture.mp4`)
 //! - `--direct` renders straight to an `sgl-3d` output texture and reads back
@@ -24,8 +26,9 @@ mod native {
     use sgl_3d::glam::{Mat4, Vec3, camera};
     use sgl_3d::settings::{RenderPreset, Settings};
     use sgl_3d::{
-        Backdrop, Camera, DirectionalLight, DirectionalShadow, FrameInput, HemisphereLight,
-        InstanceState, Mobility, Renderer, Scene, View, ViewFrame, ViewOutput, perspective,
+        Aperture, Backdrop, Camera, CaptureRequest, CaptureSession, DirectionalLight,
+        DirectionalShadow, FrameInput, HemisphereLight, InstanceState, Mobility, Scene,
+        perspective, timing::GpuTiming,
     };
     use sgl_capture::{VideoConfig, VideoQuality, VideoWriter};
     use sgl_core::replay::{Recorder, Recording, Replayer};
@@ -40,6 +43,8 @@ mod native {
         pub height: u32,
         pub frames: u32,
         pub fps: u32,
+        pub samples: std::num::NonZeroU16,
+        pub aperture: Option<f32>,
         pub quality: VideoQuality,
         pub output: PathBuf,
         pub direct: bool,
@@ -52,6 +57,8 @@ mod native {
                 height: 360,
                 frames: 60,
                 fps: 60,
+                samples: 4.try_into().unwrap(),
+                aperture: None,
                 quality: VideoQuality::Standard,
                 output: PathBuf::from("target/video_capture.mp4"),
                 direct: false,
@@ -74,6 +81,18 @@ mod native {
                     "--fps" => {
                         options.fps = args.next().ok_or("--fps requires a rate")?.parse()?;
                     }
+                    "--samples" => {
+                        options.samples =
+                            args.next().ok_or("--samples requires a count")?.parse()?
+                    }
+                    "--aperture" => {
+                        let radius: f32 =
+                            args.next().ok_or("--aperture requires a radius")?.parse()?;
+                        if !(radius.is_finite() && radius > 0.) {
+                            return Err("expected a positive lens radius".into());
+                        }
+                        options.aperture = Some(radius);
+                    }
                     "--quality" => {
                         let raw = args.next().ok_or("--quality requires a tier")?;
                         options.quality = match raw.to_ascii_lowercase().as_str() {
@@ -91,12 +110,15 @@ mod native {
                     "--direct" => options.direct = true,
                     "--help" | "-h" => {
                         println!(
-                            "video_capture [--size WxH] [--frames N] [--fps N] [--quality low|standard|high|lossless] [--output path.mp4] [--direct]"
+                            "video_capture [--size WxH] [--frames N] [--fps N] [--samples N] [--aperture R] [--quality low|standard|high|lossless] [--output path.mp4] [--direct]"
                         );
                         std::process::exit(0);
                     }
                     other => return Err(format!("unknown argument {other}").into()),
                 }
+            }
+            if options.fps == 0 {
+                return Err("--fps must be positive".into());
             }
             if options.frames == 0 {
                 return Err("--frames must be at least 1".into());
@@ -196,13 +218,20 @@ mod native {
         }
     }
 
+    fn p95(values: &[f64]) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[(sorted.len() * 95).div_ceil(100) - 1]
+    }
+
     pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         let replay_bytes = record_demo_session(options.frames, options.fps)?;
         let recording = Recording::<i8>::from_bytes(&replay_bytes)?;
         let mut replayer = Replayer::new(recording, REPLAY_VERSION)?;
 
         let gpu = Gpu::headless_with(|adapter| wgpu::DeviceDescriptor {
-            required_features: sgl_3d::graphics_device::features(adapter),
+            required_features: sgl_3d::graphics_device::features(adapter)
+                | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY),
             required_limits: sgl_3d::graphics_device::limits(adapter),
             ..Default::default()
         })?;
@@ -290,8 +319,19 @@ mod native {
         } else {
             SCENE_FORMAT
         };
-        let mut renderer = Renderer::new(device);
-        let mut view = View::new(&renderer, device, queue, output_format, size, 1., &settings)?;
+        let mut capture =
+            CaptureSession::new(device, queue, scene, output_format, size, &settings)?;
+        let mut timing = GpuTiming::new(device, queue);
+        let mut passes = std::collections::BTreeMap::<_, Vec<f64>>::new();
+        let mut spans = Vec::new();
+        let mut collect = |timing: &mut GpuTiming| {
+            for frame in timing.begin_frame(device, queue) {
+                spans.push(frame.total_ms);
+                for pass in frame.passes {
+                    passes.entry(pass.name).or_default().push(pass.ms);
+                }
+            }
+        };
 
         let eye = Vec3::new(0., 3.5, 7.5);
         let mut frame_input = FrameInput::new(Camera {
@@ -320,21 +360,25 @@ mod native {
             ..Default::default()
         });
 
-        // Compile every pipeline ahead of frame 0 so frame 0 has no compile stall.
+        let shot = |frame: u64| CaptureRequest {
+            shutter: Some(std::time::Duration::from_secs_f64(
+                0.5 / f64::from(options.fps),
+            )),
+            aperture: options.aperture.map(|radius| Aperture {
+                radius,
+                focus_distance: eye.distance(Vec3::new(0., 0.75, 0.)),
+            }),
+            ..CaptureRequest::still(
+                frame,
+                frame as f64 / f64::from(options.fps),
+                options.samples,
+            )
+        };
+        let t_compile = Instant::now();
+        // Plan the same scene passes and the final resolve before frame 0.
         loop {
             let output_ref = direct_view.as_ref().unwrap_or_else(|| canvas.scene_view());
-            let compilation = renderer.compile(
-                device,
-                queue,
-                &mut scene,
-                &mut [ViewFrame {
-                    view: &mut view,
-                    input: &frame_input,
-                    settings: &settings,
-                    output: ViewOutput::Texture(output_ref),
-                    timing: None,
-                }],
-            );
+            let compilation = capture.compile(shot(0), frame_input, output_ref);
             if let Some(error) = compilation.errors.first() {
                 return Err(error.to_string().into());
             }
@@ -346,6 +390,7 @@ mod native {
             }
         }
 
+        let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.;
         let mut assets = Assets::new();
         let white = canvas.white_texture(&gpu, &mut assets);
         let mut draw_list = DrawList::new();
@@ -364,6 +409,7 @@ mod native {
 
         while !replayer.is_finished() {
             // Deterministic fixed-rate capture: exactly one fixed step per video frame.
+            let (start_x, start_yaw) = (sim.x, sim.yaw);
             clock.begin_frame(clock.fixed_step());
             let mut current_step = 0u64;
             while clock.step() {
@@ -376,29 +422,30 @@ mod native {
             clock.finish();
 
             let t_render = Instant::now();
-            actor_state.pose = Mat4::from_translation(Vec3::new(sim.x, 0.75, 0.0))
-                * Mat4::from_rotation_y(sim.yaw);
-            scene.set_instance(queue, actor, actor_state)?;
-            frame_input.elapsed_seconds = current_step as f64 / f64::from(options.fps);
-            frame_input.camera_cut = current_step == 0;
-
-            let mut encoder = device.create_command_encoder(&Default::default());
+            let request = shot(current_step);
             let output_ref = direct_view.as_ref().unwrap_or_else(|| canvas.scene_view());
-            renderer.render(
-                device,
-                queue,
-                &mut encoder,
-                &mut scene,
-                &mut [ViewFrame {
-                    view: &mut view,
-                    input: &frame_input,
-                    settings: &settings,
-                    output: ViewOutput::Texture(output_ref),
-                    timing: None,
-                }],
-            );
-            queue.submit([encoder.finish()]);
-            renderer.finish_frame(&mut scene);
+            if let Some(timing) = &mut timing {
+                collect(timing);
+            }
+            // Interpolate two fixed states. Neither the simulation nor the
+            // video writer advances for a shutter sample.
+            pollster::block_on(capture.capture(
+                request,
+                output_ref,
+                timing.as_ref(),
+                |scene, sample| {
+                    let t = ((sample.seconds - request.seconds) * f64::from(options.fps)) as f32;
+                    let x = start_x + (sim.x - start_x) * t;
+                    let yaw = start_yaw + (sim.yaw - start_yaw) * t;
+                    actor_state.pose =
+                        Mat4::from_translation(Vec3::new(x, 0.75, 0.)) * Mat4::from_rotation_y(yaw);
+                    scene.set_instance(queue, actor, actor_state)?;
+                    Ok::<_, sgl_3d::SceneError>(frame_input)
+                },
+            ))?;
+            if let Some(timing) = &mut timing {
+                timing.submitted(queue);
+            }
 
             if !options.direct {
                 draw_list.clear();
@@ -437,6 +484,46 @@ mod native {
             encode_ms.push(t_encode.elapsed().as_secs_f64() * 1000.0);
         }
 
+        // Drain the last reports even for a single still. One poll completes
+        // submissions for query resolution, the next completes mapping.
+        if let Some(timing) = &mut timing {
+            for _ in 0..2 {
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                collect(timing);
+            }
+        }
+        let finished: Vec<_> = render_ms.iter().zip(&read_ms).map(|(a, b)| a + b).collect();
+        let first = finished[0];
+        println!(
+            "  {} samples, render through readback: first {first:.2} ms, median {:.2} ms, p95 {:.2} ms",
+            options.samples,
+            median(&finished),
+            p95(&finished)
+        );
+        println!(
+            "  compilation {compile_ms:.2} ms, render submission including waits median {:.2} ms, p95 {:.2} ms",
+            median(&render_ms),
+            p95(&render_ms)
+        );
+        if let Some(resolves) = passes.remove("capture resolve") {
+            println!(
+                "  GPU span median {:.3} ms, p95 {:.3} ms, resolve median {:.3} ms, p95 {:.3} ms ({} reports)",
+                median(&spans),
+                p95(&spans),
+                median(&resolves),
+                p95(&resolves),
+                resolves.len()
+            );
+            for (name, times) in passes {
+                println!(
+                    "  GPU {name} (first and last samples) median {:.3} ms, p95 {:.3} ms",
+                    median(&times),
+                    p95(&times)
+                );
+            }
+        } else {
+            println!("  GPU resolve timing unavailable");
+        }
         let t_finish = Instant::now();
         let written = writer.finish()?;
         let finish_ms = t_finish.elapsed().as_secs_f64() * 1000.0;

@@ -1,11 +1,12 @@
 //! The stages, one module each, in the order the renderer runs them
-//! (`renderer/view_stages.rs`). Each is one struct that owns its pipelines, bind
+//! (`renderer/prepare_view.rs`, `renderer/view_stages.rs`). Each owns its pipelines, bind
 //! groups, targets and history, and states what it reads, writes and
 //! honours and its timing groups. Stages meet only through what the
 //! renderer lends them (`view::frame::FrameContext`) and the values it
 //! passes between them; no stage uses another. Two modules are not in the
 //! frame's order: a probe capture's GGX prefilter (`probe_prefilter`) and
 //! the diagnostics observation (`frame_probe`).
+pub(crate) mod accumulate;
 pub(crate) mod antialiasing;
 pub(crate) mod cull;
 pub(crate) mod deform;

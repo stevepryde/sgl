@@ -586,7 +586,7 @@ impl TracedShadows {
         let last = self.history.last();
         let run = StageRun::after(last.map(|last| &last.run), history.valid);
         let mut slots = last.map(|last| last.slots.clone()).unwrap_or_default();
-        let seed = last.map_or(0, |last| last.seed.wrapping_add(1));
+        let seed = history.noise(last.map_or(0, |last| last.seed.wrapping_add(1)));
         let table = slots.assign(lights.directional, &lights.local);
         self.history.leave(TracedKept { run, slots, seed });
         self.table = table;

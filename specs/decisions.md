@@ -1217,3 +1217,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   rebuilds) so deferred rays match their BLAS, and track committed BLAS revision
   in `TlasSource` and DDGI. Trade-off: deferred crowd/distant characters may lag
   in RT shadows/reflections/GI while raster animation stays full-rate.
+
+- **D-227 — Integrate offline samples before the display chain (#1106).**
+  Extend three.js r187’s MIT `SSAARenderPass` camera offsets to a scrambled
+  Sobol raster, thin lens and game-evaluated shutter. Its default additive
+  half-float blend gave 2.03125 for successive intensities 0 and 4. Sobol
+  with equal weights gave 2 and lower fine-geometry error at 16 samples at the cost
+  of a slower resolve and two private RGBA32F targets (RD-2, commit evidence).
+  Keep a running mean so constant HDR survives long shots. The final draw
+  writes finite RGBA16F before metering, the HDR effect and display. Only
+  the dedicated session owns the scene, probes and targets used for capture
+  ([frame stages](sgl3d/frame-stages.md), F-18).

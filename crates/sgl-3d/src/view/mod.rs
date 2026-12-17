@@ -20,6 +20,7 @@
 //! (`compile`).
 pub(crate) mod bindings;
 pub(crate) mod cached_group;
+pub(crate) mod capture;
 pub(crate) mod cascades;
 pub(crate) mod clusters;
 pub(crate) mod compile;

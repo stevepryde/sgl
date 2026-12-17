@@ -313,7 +313,10 @@ impl Effective {
     /// the frame narrows them to whether a light holds a slot
     /// (`renderer::effective::shadow_stages`), so a light that takes or
     /// leaves a slot switches no level (the register's M-13).
-    pub fn base_primary_geometry(&self) -> bool {
-        self.world_space != WorldSpaceReflections::Off || self.ray_traced_shadows
+    /// Offline samples always use the same highest detail across the shutter.
+    pub fn base_primary_geometry(&self, history: &super::history::HistoryFrame) -> bool {
+        history.capture.is_some()
+            || self.world_space != WorldSpaceReflections::Off
+            || self.ray_traced_shadows
     }
 }

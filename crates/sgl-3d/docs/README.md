@@ -280,6 +280,35 @@ probe and material texture with optional block compression, frames under several
 and an asynchronous readback.
 [Browser](../README.md#browser-wasm--webgpu) lists what differs there.
 
+## Offline stills and video
+
+Give `CaptureSession::new` a dedicated `Scene`, an offscreen format, size and
+settings. Use `scene()` for edits between shots and `compile` to plan jobs.
+[The video example](../../../examples/sgl-3d/examples/video_capture.rs)
+integrates a half-frame shutter at `--samples 16` with optional `--aperture 0.06`.
+
+1. Use `CaptureRequest::still(frame, seconds, samples)` for a fixed instant.
+   Set `shutter` to integrate from that time for a duration. An `Aperture`
+   takes a perspective camera, pupil radius and axial focus distance in metres.
+2. Await `capture` once per output. In its callback evaluate the scene and
+   return a `FrameInput` at `sample.seconds`. Advance simulation only on the
+   game's clock. Keep GI placement, exposure and look fixed across the shutter.
+   Each sample uses full resolution and base geometry. Sampling replaces
+   antialiasing and velocity blur. A lens replaces screen-space depth of field.
+3. The first sample updates GI. Automatic exposure meters the mean once,
+   without adaptation. The HDR effect, Post and Outline run once using the
+   last sample's depth, camera and selection. Add HUD once, then read the
+   display texture as usual. For scene-linear light before those stages, use
+   `CapturedFrame::hdr()` on the GPU or `read_hdr_async()` (`read_hdr()` on
+   native) for RGB floats. Display export makes no HDR readback.
+4. Return an error to cancel, then start a fresh request at a cut. The
+   private scene keeps callback edits. Cancelling or dropping a request after
+   it updates probes restarts private GI. Use `resize` between requests and
+   drop the session to release it. Ordinary views need no setup.
+
+GPU timing covers the first and last samples only. The span includes work
+between them. The last sample reports `capture resolve` even on long shots.
+
 ## Where to look
 
 | Need | Go to |

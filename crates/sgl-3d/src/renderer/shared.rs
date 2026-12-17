@@ -3,7 +3,7 @@
 //! deform stage, the dynamic GI stage with its probes, the probe
 //! prefilter's programs and the device's ray-query form. A
 //! frame's scene work runs once, in its primary view's stage order
-//! (`view_stages::begin_view`, `Role`).
+//! (`prepare_view::begin_view`, `Role`).
 use super::effective;
 use crate::FrameInput;
 use crate::Scene;

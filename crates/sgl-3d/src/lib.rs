@@ -56,6 +56,7 @@ pub use glam;
 pub use readback::{OutputFrame, ReadbackError, read_output_texture_async};
 #[cfg(not(target_arch = "wasm32"))]
 pub use readback::{capture_output_texture, read_output_texture};
+pub use renderer::capture::{CaptureSession, CapturedFrame};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use renderer::test_frame::TestRenderer;
 pub use renderer::{
@@ -67,6 +68,7 @@ pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::{PreparedModel, PreparedModelOptions, RayData, Scene, SceneError, SceneOptions};
 pub use settings::ToneMapping;
 pub use stages::shadows::local::LocalShadowStats;
+pub use view::capture::{Aperture, CaptureRequest, CaptureSample};
 pub use view::draw_list::GeometryStats;
 
 /// Caller-authored spatial mesh alternatives, bounded in primary-camera

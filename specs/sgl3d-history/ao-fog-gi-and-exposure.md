@@ -357,14 +357,16 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 - **Guard.** None.
 - **Status.** Rule.
 
-#### V-9 Jitter follows the history count
+#### V-9 Jitter follows the history count or capture seed
 
 - **Rule.** A reprojecting froxel samples at Godot's 16-entry Halton offset indexed by the frames
-  since history restarted (modulo 16); it drops no history.
-- **Raised by.** Every reprojecting frame.
+  since history restarted (modulo 16). A capture sample indexes the same table
+  by its sample seed and jitters every lit froxel without reading history.
+  Other non-reprojecting froxels sample the centre.
+- **Raised by.** Every reprojecting frame and offline sample.
 - **Stays triggered while.** Always.
 - **Source.** Modified: Godot indexes by the global frame number. Code: `src/stages/fog.rs` (`VolumetricFog::encode`).
-- **Guard.** None.
+- **Guard.** `capture_jitters_across_a_fog_boundary_without_history`.
 - **Status.** Rule.
 
 #### V-10 History only from froxels the last frame lit
@@ -859,6 +861,8 @@ See M-11, M-16 and M-17a to M-17c.
   rotation follow the frames since history restarted; the ray-traced shadow seed and the dynamic GI
   ray rotation follow the stages' own counters. None drops history; each is the variation a temporal
   pass must absorb, so every rejection rule in this file shows it.
+  Offline samples (F-18) use the output frame and sample index for screen
+  noise and traced shadows. Dynamic GI updates once at the first sample.
 - **Raised by.** Every frame.
 - **Stays triggered while.** Always.
 - **Source.** See AO-9, V-9, S-35, S-26, G-12. Code: `src/stages/opaque/mod.rs`, `src/stages/fog.rs`,

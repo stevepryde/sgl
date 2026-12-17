@@ -1,4 +1,4 @@
-//! Integration tests for #899:
+//! Integration tests for #899 and #1106:
 //! 1. `sgl_3d::read_output_texture` across `Rgba8Unorm`, `Bgra8Unorm`,
 //!    `Rgba16Float`, and error paths (`MissingCopySrc`, `UnsupportedFormat`),
 //!    plus `capture_output_texture` PNG output.
@@ -8,19 +8,23 @@
 //! 3. `sgl-2d` UI over an `sgl-3d` view (`scene_view` -> `render_screen` ->
 //!    `read_scene`) matching a still PNG of the same frame within H.264
 //!    `High`/`Lossless` tolerance.
+//! 4. Offline HDR integration, shutter and lens geometry, cancellation,
+//!    and playback duration independent of the sample count.
 //!
 //! Runs sequentially:
 //! `cargo test -p sgl-3d-tests --test video_capture -- --test-threads=1`
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use pollster::block_on;
 use sgl_2d::assets::Assets;
 use sgl_2d::canvas::{DrawList, Gpu, LightingSpace, Overlay, Rect, blit::SCENE_FORMAT};
 use sgl_3d::glam::{Mat4, Vec3};
 use sgl_3d::settings::{RenderPreset, Settings};
 use sgl_3d::{
-    Backdrop, Camera, FrameInput, ReadbackError, Scene, View, ViewFrame, ViewOutput,
-    capture_output_texture, perspective, read_output_texture,
+    Aperture, Backdrop, Camera, CaptureRequest, CaptureSession, FrameInput, InstanceState,
+    Mobility, ReadbackError, Scene, View, ViewFrame, ViewOutput, asset, capture_output_texture,
+    perspective, read_output_texture,
 };
 use sgl_capture::{VideoConfig, VideoError, VideoQuality, VideoWriter};
 use std::path::PathBuf;
@@ -592,4 +596,451 @@ fn composited_sgl2d_hud_over_sgl3d_video_matches_still_png() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SIDE: usize = 64;
+
+fn target(gpu: &Gpu, side: u32) -> wgpu::TextureView {
+    gpu.device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("film"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn shot(n: u16) -> CaptureRequest {
+    CaptureRequest::still(0, 0., n.try_into().unwrap())
+}
+
+fn film(gpu: &Gpu) -> (CaptureSession, wgpu::TextureView) {
+    film_with_focus(gpu, sgl_3d::settings::DepthOfField::Off)
+}
+
+fn film_with_focus(
+    gpu: &Gpu,
+    depth_of_field: sgl_3d::settings::DepthOfField,
+) -> (CaptureSession, wgpu::TextureView) {
+    let settings = Settings {
+        preset: RenderPreset::Low,
+        antialiasing: sgl_3d::settings::Antialiasing::Fsr3,
+        motion_blur: sgl_3d::settings::MotionBlur::Full,
+        depth_of_field,
+        occlusion_culling: true,
+        ..Default::default()
+    };
+    let session = CaptureSession::new(
+        &gpu.device,
+        &gpu.queue,
+        Scene::new(&gpu.device, &gpu.queue),
+        FORMAT,
+        [SIDE as u32; 2],
+        &settings,
+    )
+    .unwrap();
+    (session, target(gpu, SIDE as u32))
+}
+
+fn camera(color: [f32; 3]) -> FrameInput {
+    let mut input = FrameInput::new(Camera {
+        eye: Vec3::ZERO,
+        view: Mat4::IDENTITY,
+        projection: perspective(std::f32::consts::FRAC_PI_2, 1., 0.1),
+    });
+    input.backdrop = Backdrop::Color(color);
+    input
+}
+
+fn display(gpu: &Gpu, view: &wgpu::TextureView) -> Vec<u8> {
+    read_output_texture(&gpu.device, &gpu.queue, view.texture())
+        .unwrap()
+        .rgba8
+}
+
+#[test]
+fn hdr_mean_precedes_effect_exposure_and_display_transfer() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (mut session, output) = film(&gpu);
+    // A nonlinear game effect distinguishes resolving before it from
+    // averaging its two outputs. The HDR export must precede it too.
+    let id = session
+        .scene()
+        .add_hdr_effect(sgl_3d::ShaderSource {
+            label: "square".into(),
+            wgsl: r#"
+struct EffectParams { scale:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+    return color*color*params.scale.rgb;
+}
+"#
+            .into(),
+        })
+        .unwrap();
+    let effect = session
+        .scene()
+        .hdr_effect(id, bytemuck::cast_slice(&[0.125f32; 4]))
+        .unwrap();
+    let render = |session: &mut CaptureSession, n, levels: [f32; 2]| {
+        let frame = block_on(session.capture(shot(n), &output, None, |_, sample| {
+            let mut input = camera([levels[sample.index as usize % 2], 0.25, 5.5]);
+            input.exposure.stops = -1.;
+            input.hdr_effect = Some(effect);
+            Ok::<_, ()>(input)
+        }))
+        .unwrap();
+        let hdr = frame.read_hdr().unwrap();
+        assert!(
+            hdr.rgb.iter().all(|&v| v == [2., 0.25, 5.5]),
+            "{:?}",
+            hdr.rgb[0]
+        );
+        display(&gpu, &output)
+    };
+    let mixed = render(&mut session, 2, [0., 4.]);
+    let flat = render(&mut session, 17, [2., 2.]);
+    assert_eq!(mixed, flat);
+    block_on(session.capture(shot(1), &output, None, |_, _| {
+        Ok::<_, ()>(camera([0.25, 0.00390625, 1.890625]))
+    }))
+    .unwrap();
+    assert_eq!(mixed, display(&gpu, &output));
+
+    // Check the actual half-float resolve at the top of its range, in
+    // addition to the maximum-budget shader test.
+    let peak = [65504., 123.375, 2.];
+    let frame =
+        block_on(session.capture(shot(128), &output, None, |_, _| Ok::<_, ()>(camera(peak))))
+            .unwrap();
+    let hdr = frame.read_hdr().unwrap();
+    assert!(hdr.rgb.iter().all(|&v| v == peak), "{:?}", hdr.rgb[0]);
+
+    // Every dim sample would round away in a half-precision running sum.
+    // Only the resolved mean may be rounded to a half (spacing 0.25).
+    let frame = block_on(session.capture(shot(16), &output, None, |_, sample| {
+        let level = if sample.index == 0 { 4096. } else { 1. };
+        Ok::<_, ()>(camera([level; 3]))
+    }))
+    .unwrap();
+    let hdr = frame.read_hdr().unwrap();
+    assert!((hdr.rgb[0][0] - 256.9375).abs() < 0.25, "{:?}", hdr.rgb[0]);
+}
+
+// A white XY panel. With 90° FOV, 64 pixels across, one metre covers
+// 32/depth pixels. Specify panel centres and extents in pinhole pixels.
+fn panel(
+    gpu: &Gpu,
+    session: &mut CaptureSession,
+    center: [f32; 2],
+    size: [f32; 2],
+    depth: f32,
+) -> sgl_3d::InstanceId {
+    let scale = depth / 32.;
+    let mut data = asset::empty();
+    data.materials.push(asset::Material {
+        base: [1.; 4],
+        unlit: true,
+        ..Default::default()
+    });
+    data.meshes.push(asset::CpuMesh {
+        vertices: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]
+            .map(|[x, y]| asset::Vertex {
+                position: [
+                    (center[0] - 32. + size[0] * x) * scale,
+                    (32. - center[1] + size[1] * y) * scale,
+                    -depth,
+                ],
+                normal: [0., 0., 1.],
+                tangent: [1., 0., 0., 1.],
+                color: [1.; 4],
+                uv: [0.; 2],
+                uv1: [0.; 2],
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: 0,
+        deformation: Default::default(),
+    });
+    let scene = session.scene();
+    let model = scene
+        .add_asset(&gpu.device, &gpu.queue, data)
+        .unwrap()
+        .model;
+    scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState::new(model),
+            Mobility::Moving,
+        )
+        .unwrap()
+}
+
+fn image(
+    session: &mut CaptureSession,
+    output: &wgpu::TextureView,
+    request: CaptureRequest,
+) -> Vec<f32> {
+    block_on(session.capture(request, output, None, |_, _| Ok::<_, ()>(camera([0.; 3]))))
+        .unwrap()
+        .read_hdr()
+        .unwrap()
+        .rgb
+        .into_iter()
+        .map(|p| p[0])
+        .collect()
+}
+
+#[test]
+fn moving_edge_integrates_the_shutter_once() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (mut session, output) = film(&gpu);
+    let edge = panel(&gpu, &mut session, [-16., 32.], [64., 64.], 2.);
+    let mut state = *session.scene().instance(edge).unwrap();
+    // The right edge travels from x=16 to x=48 in one second.
+    let request = CaptureRequest {
+        seconds: 3.,
+        shutter: Some(Duration::from_secs(1)),
+        ..shot(64)
+    };
+    let pixels = block_on(session.capture(request, &output, None, |scene, sample| {
+        state.pose = Mat4::from_translation(Vec3::X * (2. * (sample.seconds - 3.) as f32));
+        scene.set_instance(&gpu.queue, edge, state)?;
+        Ok::<_, sgl_3d::SceneError>(camera([0.; 3]))
+    }))
+    .unwrap()
+    .read_hdr()
+    .unwrap();
+    for x in 0..SIDE {
+        let expected = ((48. - (x as f32 + 0.5)) / 32.).clamp(0., 1.);
+        let actual = pixels.rgb[32 * SIDE + x][0];
+        // Subpixel integration and midpoint time quantisation can each
+        // displace the edge by half a pixel and half a time bin respectively.
+        assert!(
+            (expected - actual).abs() <= 0.5 / 32. + 0.5 / 64.,
+            "x={x}, {expected} vs {actual}"
+        );
+    }
+}
+
+#[test]
+fn fine_geometry_converges_to_dense_reference() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (mut session, output) = film(&gpu);
+    for i in 0..12 {
+        panel(
+            &gpu,
+            &mut session,
+            [5. + 4. * i as f32 + 0.07 * i as f32, 32.],
+            [0.43, 52.],
+            2.,
+        );
+    }
+    let reference = image(&mut session, &output, shot(128));
+    let error = |pixels: Vec<f32>| {
+        pixels
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / reference.len() as f32
+    };
+    let [one, four, sixteen] = [1, 4, 16].map(|n| error(image(&mut session, &output, shot(n))));
+    eprintln!(
+        "fine geometry mean absolute error against 128 samples: 1={one}, 4={four}, 16={sixteen}"
+    );
+    assert!(sixteen < four && four < one);
+}
+
+#[test]
+fn lens_keeps_focus_and_sees_beyond_the_pinhole() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (mut session, output) = film_with_focus(&gpu, sgl_3d::settings::DepthOfField::High);
+    panel(&gpu, &mut session, [16.5, 16.5], [1., 1.], 4.);
+    panel(&gpu, &mut session, [32.5, 32.5], [1., 1.], 1.);
+    panel(&gpu, &mut session, [67., 50.], [2., 4.], 1.);
+    let pinhole = image(&mut session, &output, shot(1));
+    assert_eq!(pinhole.iter().sum::<f32>(), 2.);
+    let request = CaptureRequest {
+        aperture: Some(Aperture {
+            radius: 0.25,
+            focus_distance: 4.,
+        }),
+        ..shot(128)
+    };
+    let pixels = image(&mut session, &output, request);
+    assert_eq!(pixels[16 * SIDE + 16], 1.);
+    assert!(
+        pixels[46 * SIDE..]
+            .chunks_exact(SIDE)
+            .any(|r| r[60..].iter().any(|x| *x > 0.))
+    );
+    let support: Vec<_> = pixels[23 * SIDE..42 * SIDE]
+        .chunks_exact(SIDE)
+        .flat_map(|row| {
+            row.iter()
+                .enumerate()
+                .filter(|(_, v)| **v > 0.)
+                .map(|(x, _)| x)
+        })
+        .collect();
+    // D = 2 R f_pixels |1/z - 1/focus|, plus one pixel of source.
+    // Allow one pixel per side for finite sampling of the rim.
+    let width = 1 + support.iter().max().unwrap() - support.iter().min().unwrap();
+    assert!(width.abs_diff(13) <= 2, "disk width {width}");
+
+    // Rack screen-space focus across the two points. The display changes
+    // with a pinhole, but a physically integrated lens replaces this pass.
+    let mut focused = |aperture, focus| {
+        let request = CaptureRequest {
+            aperture,
+            ..shot(8)
+        };
+        block_on(session.capture(request, &output, None, |_, _| {
+            let mut input = camera([0.; 3]);
+            input.depth_of_field = sgl_3d::DepthOfFieldParameters {
+                focus_distance: focus,
+                f_number: 0.1,
+                sensor_height: 0.1,
+            };
+            Ok::<_, ()>(input)
+        }))
+        .unwrap();
+        display(&gpu, &output)
+    };
+    assert_ne!(focused(None, 1.), focused(None, 4.));
+    assert_eq!(focused(request.aperture, 1.), focused(request.aperture, 4.));
+}
+
+// A cancel after real submissions must leave the interactive frame, its
+// adapted exposure and history untouched. Submit between render and finish
+// so accidentally superseding a scene attempt is observable too.
+#[test]
+fn cancelled_capture_does_not_advance_interactive_history() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let settings = Settings {
+        preset: RenderPreset::Low,
+        antialiasing: sgl_3d::settings::Antialiasing::Taa,
+        ..Default::default()
+    };
+    let run = |interrupt: bool| {
+        let mut renderer = sgl_3d::Renderer::new(device);
+        let mut view = View::new(&renderer, device, queue, FORMAT, [64; 2], 1., &settings).unwrap();
+        let mut scene = Scene::new(device, queue);
+        let output = target(&gpu, 64);
+        let mut frames = Vec::new();
+        for i in 0..4 {
+            let mut input = camera([if i == 0 { 1. } else { 0.25 }; 3]);
+            input.frame_time_ms = 250.;
+            input.exposure.automatic = Some(Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                device,
+                queue,
+                &mut encoder,
+                &mut scene,
+                &mut [ViewFrame {
+                    view: &mut view,
+                    input: &input,
+                    settings: &settings,
+                    output: ViewOutput::Texture(&output),
+                    timing: None,
+                }],
+            );
+            queue.submit([encoder.finish()]);
+            if interrupt && i == 1 {
+                let before = display(&gpu, &output);
+                let (mut session, _) = film(&gpu);
+                let result = block_on(session.capture(shot(8), &output, None, |_, sample| {
+                    if sample.index == 3 {
+                        Err("cut")
+                    } else {
+                        Ok(camera([25.; 3]))
+                    }
+                }));
+                assert!(matches!(result, Err("cut")));
+                assert_eq!(before, display(&gpu, &output));
+                assert!(
+                    image(&mut session, &target(&gpu, 64), shot(2))
+                        .iter()
+                        .all(|x| *x == 0.)
+                );
+                session.resize([31; 2]);
+                let next = block_on(session.capture(shot(3), &target(&gpu, 31), None, |_, _| {
+                    Ok::<_, ()>(camera([4.; 3]))
+                }))
+                .unwrap()
+                .read_hdr()
+                .unwrap();
+                assert_eq!(next.rgb, vec![[4.; 3]; 31 * 31]);
+            }
+            renderer.finish_frame(&mut scene);
+            frames.push(display(&gpu, &output));
+        }
+        frames
+    };
+    let control = run(false);
+    assert_ne!(control[0], control[1]);
+    assert_ne!(control[1], control[3]);
+    assert_eq!(control, run(true));
+}
+
+#[test]
+fn shutter_samples_do_not_change_encoded_duration() {
+    let Some(gpu) = shared_gpu() else { return };
+    let (mut session, output) = film(&gpu);
+    let dir = temp_dir("shot-length");
+    for samples in [1, 8] {
+        let path = dir.join(format!("{samples}.mp4"));
+        let mut writer = VideoWriter::open(VideoConfig::new(64, 64, 24, &path)).unwrap();
+        for frame in 0..6 {
+            let request = CaptureRequest {
+                frame,
+                seconds: frame as f64 / 24.,
+                shutter: Some(Duration::from_secs_f64(1. / 48.)),
+                ..shot(samples)
+            };
+            block_on(session.capture(request, &output, None, |_, sample| {
+                Ok::<_, ()>(camera([sample.seconds as f32; 3]))
+            }))
+            .unwrap();
+            writer.write_frame(&display(&gpu, &output)).unwrap();
+        }
+        writer.finish().unwrap();
+        let (metadata, rgba) = probe_and_decode(&path);
+        assert_eq!(metadata, "64,64,24/1,6");
+        assert_eq!(rgba.len(), 6 * 64 * 64 * 4);
+        let duration = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(duration.stdout)
+                .unwrap()
+                .trim()
+                .parse::<f64>()
+                .unwrap(),
+            0.25
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

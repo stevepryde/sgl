@@ -501,6 +501,98 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         "after a resize away and back, the device holds {textures} textures and {views} views, \
          where the steady frames held {steady_textures} and {steady_views}"
     );
+    // Observe wgpu creation and pass events, including cold start. An
+    // ordinary frame compiling the offline slot, retaining the means or
+    // executing a resolve would show the same labels as the positive
+    // control on this device.
+    let ordinary = trace();
+    let (device, queue) = (&fixture.device, &fixture.queue);
+    let mut scene = Scene::new(device, queue);
+    let ids = scene
+        .add_asset(device, queue, test_support::cube())
+        .unwrap();
+    let shader = test_support::add_test_shader(&mut scene);
+    test_support::set_shader(&mut scene, queue, ids.materials[0], (shader, 0.));
+    let instances = std::array::from_fn::<_, 8, _>(|_| {
+        scene
+            .add_instance(
+                device,
+                queue,
+                InstanceState::new(ids.model),
+                Mobility::Moving,
+            )
+            .unwrap()
+    });
+    let mut capture = crate::CaptureSession::new(
+        device,
+        queue,
+        scene,
+        fixture.output.texture().format(),
+        SIZE,
+        &Settings {
+            preset: settings::RenderPreset::High,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut render = |samples: u16, warm: bool| {
+        let request = crate::CaptureRequest::still(1, 0., samples.try_into().unwrap());
+        pollster::block_on(
+            capture.capture(request, &fixture.output, None, |scene, sample| {
+                // Grow the budget after warmup. An edit log that survives each
+                // intermediate sample must reallocate inside this measured call.
+                let allocations = test_support::allocations(|| {
+                    for id in instances {
+                        scene
+                            .set_instance_shader_data(
+                                queue,
+                                id,
+                                [0., sample.index as f32 + 1., 0., 0.],
+                            )
+                            .unwrap();
+                    }
+                });
+                if warm {
+                    assert_eq!(allocations, 0, "shader edits at sample {}", sample.index);
+                }
+                Ok::<_, ()>(fixture.input)
+            }),
+        )
+        .unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    render(4, false);
+    render(4, true);
+    let active = trace();
+    for event in [
+        "capture mean",
+        "capture HDR",
+        "capture accumulation",
+        "capture accumulate",
+        "capture resolve",
+    ] {
+        assert!(
+            !ordinary.contains(event),
+            "ordinary render recorded {event}"
+        );
+        assert!(
+            active[ordinary.len()..].contains(event),
+            "wgpu did not record {event}"
+        );
+    }
+    render(32, true);
+    let final_trace = trace();
+    let warm = &final_trace[active.len()..];
+    for created in [
+        "CreateBindGroup",
+        "CreateTexture",
+        "CreateTextureView",
+        "CreateBuffer",
+        "CreateRenderPipeline",
+    ] {
+        assert_eq!(count(warm, created), 0, "warm capture recorded {created}");
+    }
+    drop(capture);
     drop(fixture);
     let _ = std::fs::remove_dir_all(&directory);
 }
