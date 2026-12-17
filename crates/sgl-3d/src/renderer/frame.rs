@@ -130,6 +130,14 @@ pub(super) fn render(
         }
     }
     let planning = shared.compiler.planning();
+    shared.ocean.encode(
+        &shared.compiler,
+        (device, queue, encoder),
+        scene,
+        views[0].settings.ocean,
+        (&views[0].input.camera, views[0].view.render_size()),
+        views[0].timing,
+    );
     shared.water.encode(
         &shared.compiler,
         (device, queue, encoder),

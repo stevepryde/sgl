@@ -15,6 +15,7 @@
 //!
 //! `cargo run --release -p sgl-3d-examples --example water [-- --frames N] [--run NAME]... [--chunks N] [--morph] [--size WxH] [--every N]`
 //!
+//! `--run ocean` flies over open water at High. Also ocean-low, ocean-medium.
 //! `--run wake` drives a pair of impulses past the jetty posts for 1.5 s.
 //! `--run caustics-low` and `--run caustics-high` focus that wake on the bed.
 //! `--run rain` spreads impacts across the same basin. Choose the grid
@@ -55,8 +56,11 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
+#[path = "support/ocean.rs"]
+mod ocean;
 #[path = "support/wake.rs"]
 mod wake;
+use sgl_3d::settings::OceanQuality;
 
 const SIZE: [u32; 2] = [1920, 1080];
 /// The size the `resize-and-cut` run switches to a third of the way through.
@@ -107,6 +111,7 @@ const ORIGIN_MOVE: Vec3 = Vec3::new(2. * CHUNK, 0., -CHUNK);
 enum Waves {
     /// Its chunks' vertices by the shader, with the frame's time.
     Shader,
+    Ocean,
     Wake,
     Rain,
     /// Its chunks' vertices by the shader, with the time held at zero.
@@ -155,7 +160,21 @@ fn runs(morph: bool) -> Vec<Run> {
         change(&mut settings);
         settings
     };
+    let ocean = |name, quality| Run {
+        waves: Waves::Ocean,
+        ..run(
+            name,
+            Settings {
+                ocean: quality,
+                screen_space_reflections: ScreenSpaceReflections::Off,
+                ..base
+            },
+        )
+    };
     vec![
+        ocean("ocean-low", OceanQuality::Low),
+        ocean("ocean-medium", OceanQuality::Medium),
+        ocean("ocean", OceanQuality::High),
         run("velvet", base),
         Run {
             waves: Waves::Wake,
@@ -942,6 +961,7 @@ impl Times {
             );
         }
         for group in [
+            "ocean",
             "water field",
             "water caustics",
             "deform",
@@ -993,14 +1013,30 @@ fn render(
 ) -> Result<Times, Box<dyn Error>> {
     let directory = options.directory.join(run.name);
     std::fs::create_dir_all(&directory)?;
-    let mut scene = Scene::new(device, queue);
-    let world = scene.add_asset(device, queue, world(run.transmissive_glass))?;
-    scene.add_instance(
-        device,
-        queue,
-        InstanceState::new(world.model),
-        Mobility::Static,
-    )?;
+    let open = run.waves == Waves::Ocean;
+    let mut scene = if open {
+        Scene::with_options(
+            device,
+            queue,
+            sgl_3d::SceneOptions {
+                ray_data: sgl_3d::RayData::Disabled,
+            },
+        )
+    } else {
+        Scene::new(device, queue)
+    };
+    let bed = if !open {
+        let world = scene.add_asset(device, queue, world(run.transmissive_glass))?;
+        scene.add_instance(
+            device,
+            queue,
+            InstanceState::new(world.model),
+            Mobility::Static,
+        )?;
+        Some(world.materials[1])
+    } else {
+        None
+    };
     let mut times = Times::default();
     let water = Material {
         alpha: AlphaMode::Blend {
@@ -1017,7 +1053,19 @@ fn render(
     let mut chunks = None;
     let mut grid = None;
     let mut field = None;
+    let mut sea = None;
+    let mut patches = Vec::new();
+    let mut visible = Vec::new();
     match run.waves {
+        Waves::Ocean => {
+            sea = Some(ocean::add(
+                &mut scene,
+                device,
+                queue,
+                run.settings.ocean,
+                &mut patches,
+            )?)
+        }
         Waves::Wake | Waves::Rain => {
             let (ior, attenuation_color, attenuation_distance) = (
                 water.ior,
@@ -1038,7 +1086,7 @@ fn render(
                     attenuation_distance,
                     ..sgl_3d::WaterCaustics::new(
                         field.unwrap(),
-                        world.materials[1],
+                        bed.unwrap(),
                         Vec3::new(-32., 0., -56.),
                         64.,
                         [0.5, 2.5],
@@ -1165,6 +1213,17 @@ fn render(
             wake::advance(&mut scene, id, index, run.waves == Waves::Rain)?;
         }
         let mut input = FrameInput::new(camera(index, run.orbit, size, origin));
+        if let Some(id) = sea {
+            scene.set_ocean(id, ocean::sea(seconds))?;
+            let t = index as f32 / frames as f32;
+            let eye = Vec3::new(20. * t - 8., 2.5 + 800. * t.powi(6), 4. - 16. * t) - origin;
+            input.camera.eye = eye;
+            input.camera.view = camera::rh::view::look_at_mat4(
+                eye,
+                eye + Vec3::new(0., -0.14 - 0.7 * t * t, -1.),
+                Vec3::Y,
+            );
+        }
         input.camera_cut = index == 0 || (run.resize_and_cut && index == 2 * frames / 3);
         input.elapsed_seconds = seconds;
         // The procedural sky, lit by the sun below; it lights the lake too.
@@ -1188,7 +1247,7 @@ fn render(
             direction: Vec3::new(-0.3, -1., -0.5),
             color: [1., 0.92, 0.8],
             illuminance: 3.,
-            shadow: Some(DirectionalShadow::DEFAULT),
+            shadow: (!open).then_some(DirectionalShadow::DEFAULT),
             ..Default::default()
         });
         if let Some(timing) = &mut timing {
@@ -1222,6 +1281,17 @@ fn render(
             });
         }
         renderer.finish_frame(&mut scene);
+        if open
+            && index >= WARM_UP
+            && let Some(stats) = scene_view.geometry_stats_by_model(device)
+        {
+            visible.push(
+                patches
+                    .iter()
+                    .filter(|&&id| stats.for_model(id).1 > 0)
+                    .count(),
+            );
+        }
         if index % options.every == options.every - 1 || index + 1 == frames {
             save(
                 device,
@@ -1238,6 +1308,22 @@ fn render(
                 times.add(frame);
             }
         }
+    }
+    if open {
+        if !visible.is_empty() {
+            visible.sort_unstable();
+            println!(
+                "  visible patches {}/{}/{} min/median/max of {}",
+                visible[0],
+                visible[visible.len() / 2],
+                visible.last().unwrap(),
+                patches.len()
+            );
+        }
+        println!(
+            "  ocean storage {:.3} MiB",
+            scene.diagnostic_resources().ocean as f64 / 1048576.
+        );
     }
     if let Some(error) = scene_view.fsr_error() {
         println!("{}: FSR does not run here ({error}); TAA ran", run.name);

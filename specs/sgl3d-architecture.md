@@ -16,7 +16,8 @@ Games use three objects.
   and the dynamic GI volumes' placements, with stable identities
   ([Scene content](#scene-content)). It holds the CPU state and the GPU buffers
   that mirror it, and nothing that depends on a camera, an output size or a
-  quality setting, except for ray resource residency. A [ray emission
+  quality setting, except for ocean storage and ray resource residency.
+  Ocean history includes the primary sampling footprint. A [ray emission
   image](sgl3d/scene-content.md#ray-emission) occupies the shared source only
   while a ray consumer needs it. The hardware path's acceleration
   structures, which the renderer asks it to build for a frame, follow

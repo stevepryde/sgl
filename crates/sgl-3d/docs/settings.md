@@ -7,7 +7,7 @@ game's own settings record and pass it to `View::new`, `View::resize` and,
 in the view's `ViewFrame`, `Renderer::render`. Each view takes its own: a
 split screen's halves or an inset may choose differently. A scene has one
 of a few things, which the frame's primary view (the first listed) chooses
-for every view: `hardware_ray_tracing`, `dynamic_gi`,
+for every view: `ocean`, `hardware_ray_tracing`, `dynamic_gi`,
 `anisotropic_filtering` and the diagnostics layers; the `*_in_effect`
 queries for them take the primary view's settings.
 `Settings::default()` is High with every choice at its default. The
@@ -75,6 +75,7 @@ replace every choice with a complete bundle.
 | Heat shimmer | `Settings::heat_distortion` | `false`, `true` | | Needs geometry from `Scene::update_heat_distortion`. |
 | Depth of field | `Settings::depth_of_field` | `Off`, `Low`, `Medium`, `High` | | Opt-in: no preset turns it on. Focuses the frame through `FrameInput::depth_of_field`'s lens. The levels are the rings of samples each blurred pixel gathers at half the scene size: 2, 3 or 4 (24, 48 or 80 samples); a pixel whose blur is smaller gathers fewer. Off runs no pass and holds no target. Needs a `perspective` camera. |
 | Motion blur | `Settings::motion_blur` | `Off`, `Reduced`, `Full` | | A comfort choice: Full blurs over `FrameInput::motion_blur`'s shutter, Reduced over half of it. Needs a `perspective` camera. |
+| [Open water](../README.md#open-water) | `ocean` | `Off`, `Low`, `Medium`, `High` | `Off` | Primary view selects the detail of all ocean fields. Local wakes are independent. |
 | Frame rate | the game's loop, from `settings::FrameRate` | `Display`, `Fps60` to `Fps240` | | Not part of `Settings`: SGL3D does not pace frames. `FrameRate::limit` gives the cap. |
 
 ## When changes apply

@@ -1054,6 +1054,7 @@ fn every_pass() -> Settings {
     use crate::settings::*;
     Settings {
         water_caustics: CausticsQuality::Low,
+        ocean: OceanQuality::High,
         preset: RenderPreset::High,
         scene_resolution: SceneResolution::Full,
         antialiasing: Antialiasing::Taa,
@@ -1119,6 +1120,7 @@ fn taa() -> Stages {
             "water field",
             "water caustics",
             "water receiver",
+            "ocean",
             "depth of field",
             "fused scene geometry and lighting",
             "instance footprints",
@@ -1318,6 +1320,7 @@ impl Level {
         mapped.materials[0].base_texture = Some(crate::asset::MaterialTexture::new(0));
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
+        scene.add_ocean(Default::default()).unwrap();
         let water = scene.add_water_field(Default::default(), &[]).unwrap();
         scene
             .set_water_caustics(Some(crate::WaterCaustics::new(
@@ -3282,4 +3285,329 @@ fn displaced_rays_retry_planned_builds_without_new_programs() {
         1
     );
     assert_eq!(level.programs(), programs);
+}
+
+#[test]
+fn ocean_compile_includes_first_moving_taa_frame() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    level.settings.ocean = crate::settings::OceanQuality::High;
+    level.settings.antialiasing = crate::settings::Antialiasing::Taa;
+    let scene = &mut level.scene;
+    scene.remove_instance(level.cubes[1]).unwrap();
+    scene.remove_instance(level.cubes[2]).unwrap();
+    let sea = crate::Ocean::default();
+    let id = scene.add_ocean(sea).unwrap();
+    const SOURCE: &str = r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ let wave=shader_vertex_0(ctx,v.position,0.);
+ out.position+=wave.displacement;
+ out.normal=wave.normal;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}
+"#;
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "sea".into(),
+                wgsl: SOURCE.into(),
+            }
+            .with_resources([id]),
+        )
+        .unwrap();
+    test_support::set_shader(
+        scene,
+        &level.queue,
+        level.opaque,
+        (shader, sea.displacement_bound()),
+    );
+    let input = Level::input(0.1);
+    level.compile_in_jobs("ocean", &input);
+    for seconds in [0., 0.125, 0.25] {
+        level
+            .scene
+            .set_ocean(id, crate::Ocean { seconds, ..sea })
+            .unwrap();
+        level.creates_nothing("ocean render", |l| l.render(&input));
+    }
+
+    // The GPU still holds the finished instant, even if finish is called
+    // after a plan at a different time.
+    let read = |level: &Level| {
+        let field = &level.scene.oceans[0];
+        test_support::read_words(
+            &level.device,
+            &level.queue,
+            &field.gpu.as_ref().unwrap().surfaces[field.current - 1],
+        )
+    };
+    let before = read(&level);
+    level
+        .scene
+        .set_ocean(id, crate::Ocean { seconds: 9., ..sea })
+        .unwrap();
+    level.compile_in_jobs("different instant", &input);
+    level.renderer.finish_frame(&mut level.scene);
+    assert!(read(&level) == before);
+    level.render(&input);
+    assert!(read(&level) != before);
+}
+
+// An unlit gauge reports the same height as colour in the probe and as
+// depth in the frame. Every band is resolved at both sampling distances.
+#[test]
+fn ocean_probe_before_a_frame_uses_requested_time_without_stealing_motion() {
+    let mut cube = test_support::cube();
+    cube.materials[0].unlit = true;
+    let Some(mut level) = Level::with_opaque(cube) else {
+        return;
+    };
+    level.settings.ocean = crate::settings::OceanQuality::High;
+    level.settings.antialiasing = crate::settings::Antialiasing::Taa;
+    level.scene.remove_instance(level.cubes[1]).unwrap();
+    level.scene.remove_instance(level.cubes[2]).unwrap();
+    let eye = Vec3::new(0., 0., 1.25);
+    level.add_probe(eye, 0);
+    let input = FrameInput::new(Camera {
+        eye,
+        view: Mat4::from_translation(-eye),
+        projection: crate::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.1),
+    });
+    let sea = crate::Ocean::default();
+    let id = level.scene.add_ocean(sea).unwrap();
+    let shader = level
+        .scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "probe gauge".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.z+=0.25*shader_vertex_0(ctx,vec3f(1.,-1.,1.),0.).displacement.y;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ let h=shader_input_0(vec3f(1.,-1.,1.),0.).displacement.y;
+ out.base_color=vec4f(0.5+0.25*h,0.,0.,1.);
+ return out;
+}"#
+                .into(),
+            }
+            .with_resources([id]),
+        )
+        .unwrap();
+    test_support::set_shader(
+        &mut level.scene,
+        &level.queue,
+        level.opaque,
+        (shader, sea.displacement_bound()),
+    );
+    level.compile_in_jobs("ocean probe", &input);
+    let mut last = None;
+    for seconds in [0., 5.] {
+        level
+            .scene
+            .set_ocean(id, crate::Ocean { seconds, ..sea })
+            .unwrap();
+        level.creates_nothing("refresh before render", |l| l.refresh(l.probes[0], &input));
+        let cube = level.cubes();
+        // Face 4 looks along -Z. Mip zero is the resolved capture.
+        let probe = test_support::half(&cube[(4 * 64 * 64 + 32 * 64 + 32) * 8..]) - 0.5;
+        level.creates_nothing("frame after refresh", |l| l.render(&input));
+        let depth = test_support::read(
+            &level.device,
+            &level.queue,
+            level.view.targets.depth.texture(),
+            4,
+        );
+        let index = (SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) as usize;
+        let z = f32::from_le_bytes(depth[index * 4..][..4].try_into().unwrap());
+        let shift = 0.75 - 0.1 / z;
+        println!("t={seconds}s probe {probe}, frame {shift}");
+        assert!(
+            shift.abs() > 0.001 && (probe - shift).abs() < 0.001,
+            "{seconds}s probe {probe}, frame {shift}"
+        );
+        if let Some(previous) = last {
+            let motion = test_support::read(
+                &level.device,
+                &level.queue,
+                level.view.targets.motion.texture(),
+                8,
+            );
+            let dz = test_support::half(&motion[index * 8 + 4..]);
+            let expected: f32 = shift - previous;
+            println!("motion {dz}, depth change {expected}");
+            assert!(
+                expected.abs() > 0.001 && (dz - expected).abs() < 0.001,
+                "motion {dz}, depth change {expected}"
+            );
+        }
+        last = Some(shift);
+    }
+}
+
+// Two consecutive probe refreshes before any frame finishes reuse the same
+// uncommitted ocean surface handle; changing only `Ocean::seconds` must still
+// invalidate cached local shadows while leaving committed motion history intact.
+#[test]
+fn consecutive_ocean_probe_refreshes_update_local_shadows() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    level.settings.ocean = crate::settings::OceanQuality::High;
+    level.settings.soft_shadows = crate::settings::SoftShadows::Off;
+    level.settings.shadow_quality = crate::settings::ShadowQuality::Low;
+    level.scene.remove_instance(level.cubes[1]).unwrap();
+    level.scene.remove_instance(level.cubes[2]).unwrap();
+    // Place the lit opaque wall beyond the default point light's 8 m range.
+    let mut wall = *level.scene.instance(level.cubes[0]).unwrap();
+    wall.pose =
+        Mat4::from_translation(Vec3::new(0., 0., -8.)) * Mat4::from_scale(Vec3::new(16., 16., 0.2));
+    level
+        .scene
+        .set_instance(&level.queue, level.cubes[0], wall)
+        .unwrap();
+    let mut wall_mat = level.scene.material(level.opaque).unwrap();
+    wall_mat.unlit = false;
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, wall_mat)
+        .unwrap();
+    let caster_mat_id = level
+        .scene
+        .add_materials(
+            &level.device,
+            &level.queue,
+            &[crate::asset::Material::default()],
+            &[],
+        )
+        .unwrap()[0];
+    let mut caster_mesh = test_support::cube().meshes.pop().unwrap();
+    let caster_model = level
+        .scene
+        .add_model(
+            &level.device,
+            &level.queue,
+            crate::PreparedModel::new(vec![crate::content::model::ModelMesh {
+                vertices: std::mem::take(&mut caster_mesh.vertices),
+                indices: std::mem::take(&mut caster_mesh.indices),
+                material: caster_mat_id,
+                deformation: Default::default(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    // Place the static ocean-displaced caster to the left of the probe's
+    // centre view so columns 16..56 of face 4 see only the wall and its shadow.
+    level
+        .scene
+        .add_instance(
+            &level.device,
+            &level.queue,
+            crate::InstanceState {
+                pose: Mat4::from_translation(Vec3::new(-2.0, 0., -4.0))
+                    * Mat4::from_scale(Vec3::new(1.0, 4.0, 0.2)),
+                ..crate::InstanceState::new(caster_model)
+            },
+            crate::Mobility::Static,
+        )
+        .unwrap();
+    let sea = crate::Ocean::default();
+    let ocean = level.scene.add_ocean(sea).unwrap();
+    let shader = level
+        .scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "probe shadow caster".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.x+=shader_vertex_0(ctx,vec3f(0.,-1.,0.),0.).displacement.y;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface { return s; }"#
+                    .into(),
+            }
+            .with_resources([ocean]),
+        )
+        .unwrap();
+    test_support::set_shader(
+        &mut level.scene,
+        &level.queue,
+        caster_mat_id,
+        (shader, sea.displacement_bound()),
+    );
+    level
+        .scene
+        .add_light(
+            &level.device,
+            &level.queue,
+            crate::Light {
+                position: Vec3::new(-3., 0., -2.),
+                intensity: 600.,
+                range: 20.,
+                casts_shadow: true,
+                shape: crate::LightShape::Spot {
+                    direction: Vec3::new(3., 0., -6.).normalize(),
+                    inner_angle: 0.5,
+                    outer_angle: 0.7,
+                    radius: 0.,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let eye = Vec3::new(0., 0., -2.);
+    level.add_probe(eye, 0);
+    let input = FrameInput::new(Camera {
+        eye,
+        view: Mat4::from_translation(-eye),
+        projection: crate::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.1),
+    });
+    // Refresh the probe at t=0 and t=2 with NO main frame finished in between.
+    let mut rows = Vec::new();
+    for seconds in [0., 2.] {
+        level
+            .scene
+            .set_ocean(ocean, crate::Ocean { seconds, ..sea })
+            .unwrap();
+        level.refresh(level.probes[0], &input);
+        let cube = level.cubes();
+        // Face 4 looks along -Z at the lit wall; columns 16..56 see only the wall.
+        let row: Vec<f32> = (16..56)
+            .map(|x| test_support::half(&cube[(4 * 64 * 64 + 32 * 64 + x) * 8..]))
+            .collect();
+        rows.push(row);
+    }
+    let lit_count = |row: &[f32]| row.iter().filter(|&&v| v > 0.25).count();
+    let dark_count = |row: &[f32]| row.iter().filter(|&&v| v < 0.05).count();
+    let delta: f32 = rows[0]
+        .iter()
+        .zip(&rows[1])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max);
+    assert!(
+        lit_count(&rows[0]) > 4
+            && dark_count(&rows[0]) > 2
+            && lit_count(&rows[1]) > 4
+            && dark_count(&rows[1]) > 2
+            && delta > 0.2,
+        "shadow must move across the wall between consecutive probe refreshes: \
+         t=0 lit/dark=({}/{}), t=2 lit/dark=({}/{}), max delta={delta}",
+        lit_count(&rows[0]),
+        dark_count(&rows[0]),
+        lit_count(&rows[1]),
+        dark_count(&rows[1]),
+    );
+    // Committed ocean history must still be unpromoted before any main frame finishes.
+    assert_eq!(level.scene.oceans[0].current, 0);
+    assert!(level.scene.oceans[0].committed.is_none());
 }

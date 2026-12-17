@@ -8,7 +8,7 @@ pub(crate) use fog::FogGroups;
 const MAX_GROUPS: usize = 16;
 pub(crate) use inputs::Inputs;
 pub(super) use inputs::Program;
-use inputs::{Cached, Slot};
+use inputs::{Cached, Slot, select_field};
 
 use super::{Scene, SceneError, slots::Slots};
 use crate::shading::{
@@ -32,6 +32,7 @@ pub enum ShaderResource {
 }
 
 enum Field {
+    Ocean(Option<wgpu::Buffer>),
     Texture(Dim, wgpu::TextureView),
     Buffer(wgpu::Buffer),
 }
@@ -41,12 +42,20 @@ impl Field {
         match self {
             Self::Texture(dim, _) => Kind::Texture(*dim),
             Self::Buffer(_) => Kind::Buffer,
+            Self::Ocean(_) => Kind::Ocean,
         }
     }
-    fn binding(&self) -> BindingResource<'_> {
+    fn binding<'a>(&'a self, objects: &'a wgpu::Buffer) -> BindingResource<'a> {
         match self {
             Self::Texture(_, v) => BindingResource::TextureView(v),
-            Self::Buffer(b) => b.as_entire_binding(),
+            Self::Buffer(b) | Self::Ocean(Some(b)) => b.as_entire_binding(),
+            // Only arrayLength is read in the flat variant. Borrow a
+            // minimum-size range of the existing scene storage.
+            Self::Ocean(None) => BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: objects,
+                offset: 0,
+                size: wgpu::BufferSize::new(crate::content::ocean::MIN_BINDING),
+            }),
         }
     }
 }
@@ -67,6 +76,12 @@ impl Fields {
         }
     }
 
+    pub(super) fn add_ocean(&mut self) -> Id {
+        self.slots.insert(Field::Ocean(None))
+    }
+    pub(super) fn set_ocean(&mut self, id: Id, b: Option<wgpu::Buffer>) {
+        *self.slots.get_mut(id).unwrap() = Field::Ocean(b);
+    }
     pub(super) fn velocity(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
         match self.get(id)? {
             Field::Texture(Dim::D3, view) => Ok(view),
@@ -260,7 +275,14 @@ impl Scene {
     pub fn remove_shader_resource(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
         let water = self.water.iter().position(|f| f.ids[0] == id);
-        let ids = water.map_or(std::slice::from_ref(&id), |i| &self.water[i].ids);
+        let ocean = self.oceans.iter().position(|f| f.ids[0] == id);
+        let ids: &[Id] = if let Some(i) = ocean {
+            &self.oceans[i].ids
+        } else if let Some(i) = water {
+            &self.water[i].ids
+        } else {
+            std::slice::from_ref(&id)
+        };
         if self
             .caustics
             .as_ref()
@@ -320,6 +342,9 @@ impl Scene {
         if let Some(index) = water {
             self.water.swap_remove(index);
         }
+        if let Some(index) = ocean {
+            self.oceans.swap_remove(index);
+        }
         Ok(())
     }
 
@@ -328,6 +353,11 @@ impl Scene {
     /// as its old self, including after an abandoned attempt.
     pub fn shader_resource_written(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
+        if self.oceans.iter().any(|f| f.ids[0] == id) {
+            return Err(SceneError::InvalidShaderResource(
+                "use set_ocean to change an ocean",
+            ));
+        }
         if self.water.iter().any(|f| f.ids[0] == id) {
             return Err(SceneError::InvalidShaderResource(
                 "use reset_water to invalidate a water field",
@@ -442,6 +472,7 @@ impl Scene {
                 rendered_users: 0,
                 committed_users: 0,
                 marked: false,
+                plans_motion: false,
                 usage,
                 applied: None,
             })
@@ -462,42 +493,72 @@ impl Scene {
         for field in &self.water {
             let trial = field.trial.as_ref().filter(|_| render);
             let current = field.ids[trial.map_or(field.current.surface, |t| t.state.surface)];
-            let select = |inputs: &mut Inputs| {
-                for slot in &mut inputs.slots {
-                    // Reset invalidates this attempt's previous binding only.
-                    // A plan or an abandoned attempt cannot erase history.
-                    if slot.committed.is_some_and(|id| field.ids.contains(&id)) {
-                        slot.reset = trial.is_some_and(|t| t.reset);
-                    }
-                    if field.ids.contains(&slot.current) && slot.current != current {
-                        slot.current = current;
-                        inputs.revision = super::next_generation();
-                    }
-                }
-            };
-            self.shaders.for_inputs(select);
-            for (_, effect) in self.hdr_effects.slots.iter_mut() {
-                if let Some(inputs) = &mut effect.inputs {
-                    select(inputs);
-                }
-            }
+            select_field(
+                &mut self.shaders,
+                &mut self.hdr_effects,
+                &field.ids,
+                current,
+                trial.is_some_and(|t| t.reset),
+                false,
+            );
         }
+    }
+
+    pub(super) fn select_ocean_inputs(&mut self, render: bool) {
+        for field in &mut self.oceans {
+            let snapshot = if render { field.trial } else { field.committed };
+            let current = field.ids[if render {
+                field.target()
+            } else {
+                field.current
+            }];
+            let changed = field.selected != snapshot;
+            field.selected = snapshot;
+            select_field(
+                &mut self.shaders,
+                &mut self.hdr_effects,
+                &field.ids,
+                current,
+                false,
+                changed,
+            );
+        }
+    }
+
+    // Plan the first animated frame even on first use, before there
+    // are two distinct surfaces. Actual pauses need no temporal mask.
+    pub(crate) fn plan_ocean_motion(&mut self) {
+        self.shaders.for_inputs(|i| {
+            i.plans_motion = i
+                .slots
+                .iter()
+                .any(|s| s.input.kind == Kind::Ocean && s.input.shades);
+        });
     }
 
     /// Probe captures can precede frame preparation. Bind current fields
     /// without creating or advancing a submission snapshot.
     pub(crate) fn prepare_capture_inputs(&mut self) {
         self.select_water_inputs(false);
+        // The capture selected its own surface. Forget the trial so only a
+        // real frame can promote it, keeping the binding for all six faces.
+        for field in &mut self.oceans {
+            field.trial = None;
+        }
         self.shaders.for_inputs(Inputs::select);
     }
 
     /// A discarded compile pass cannot become the next submission.
     pub(crate) fn discard_plan(&mut self) {
         self.frame.open = None;
+        for field in &mut self.oceans {
+            field.trial = None;
+        }
         for field in &mut self.water {
             field.trial = None;
         }
         self.select_water_inputs(false);
+        self.select_ocean_inputs(false);
         self.shaders.for_inputs(Inputs::discard);
     }
 
@@ -531,7 +592,7 @@ impl Scene {
         });
     }
 
-    /// Shared across views; an HDR effect takes none of the scene buffers.
+    /// Shared across views. A flat ocean borrows the object buffer even for HDR.
     pub(crate) fn input_group<'a>(
         &'a self,
         inputs: &'a Inputs,
@@ -556,7 +617,7 @@ impl Scene {
                 for (binding, id) in inputs.bindings(first) {
                     entries.push(BindGroupEntry {
                         binding,
-                        resource: self.fields.get(id).unwrap().binding(),
+                        resource: self.fields.get(id).unwrap().binding(&self.bound[0]),
                     });
                     ids.push(id);
                 }

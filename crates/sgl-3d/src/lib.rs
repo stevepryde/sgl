@@ -39,6 +39,7 @@ pub use content::lighting::{
 pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRefreshPace};
 pub use content::material::{AlphaMode, MaterialOverride, NormalLayer, SurfaceMaterial};
 pub use content::model::{AssetIds, ModelMesh};
+pub use content::ocean::Ocean;
 pub use content::outline::Outline;
 pub use content::particles::{ParticleBurst, ParticlePool};
 pub use content::planar_reflector::PlanarReflector;

@@ -108,6 +108,8 @@ fn programs() -> Vec<(&'static str, String)> {
         )
         .map(|root| (root.name, compose(&[root])))
         .collect();
+    programs.push(("ocean", crate::stages::ocean::program()));
+    programs.push(("ocean_access", ocean_access()));
     // The geometry program with each shadow-mask provider (exactly one, the
     // mask's for the lighting pass while ray-traced shadows run), each
     // contact provider (the contact mask's for the lighting pass while
@@ -334,6 +336,13 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         view::SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY,
     ];
     let mut entries = vec![
+        (
+            "ocean",
+            vec![
+                crate::stages::ocean::HORIZONTAL,
+                crate::stages::ocean::VERTICAL,
+            ],
+        ),
         (view::GEOMETRY.name, geometry.clone()),
         ("geometry_basic", geometry.clone()),
         ("geometry_shadow_mask", geometry.clone()),
@@ -964,6 +973,12 @@ fn rust_mirrors_match_wgsl_layouts() {
             [
                 origin, extent, toward, ior, absorption, f0, depths, size, side, layers, light, pad
             ]
+        ),
+        mirror!(
+            "ocean",
+            "OceanHeader",
+            crate::content::ocean::Header,
+            [tile, eye, options]
         ),
         mirror!(
             "water field",
@@ -1902,5 +1917,83 @@ fn rust_constants_match_wgsl_twins() {
             .map(|&value| naga::Expression::Literal(naga::Literal::F32(value)))
             .collect();
         assert_eq!(components, expected, "{name}");
+    }
+}
+
+// Use the material compiler so both physical bindings and their accessors
+// come from the same specialization as a moving, shaded ocean.
+fn ocean_access() -> String {
+    use super::shader::{
+        self,
+        resources::{Kind, Usage},
+    };
+    let mut source = String::from(
+        "
+struct ShaderParams { unused: vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+    var out=v;
+    out.position+=shader_vertex_0(ctx,v.position,0.).displacement;
+    return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+    var out=s;
+    out.normal=shader_input_0(ctx.position,0.).normal;
+    return out;
+}",
+    );
+    shader::validate(
+        &mut source,
+        Usage::Material(super::bind::BindingTier::Basic),
+        &[Kind::Ocean],
+        &wgpu::Limits::default(),
+    )
+    .unwrap();
+    compose(&[&shader::SHADER_CONTRACT]) + &source
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn ocean_storage_layouts_match_the_dispatch_and_draw() {
+    use crate::content::ocean::{CELL_BYTES, HEADER_BYTES};
+    use naga::{AddressSpace, StorageAccess, TypeInner};
+    let compute = parse("ocean", &crate::stages::ocean::program());
+    let access = parse("ocean access", &ocean_access());
+    let binding = |module: &naga::Module, group, slot, writable| {
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, v)| {
+                v.binding
+                    .as_ref()
+                    .is_some_and(|b| b.group == group && b.binding == slot)
+            })
+            .unwrap();
+        let AddressSpace::Storage { access } = var.space else {
+            panic!("expected storage")
+        };
+        assert_eq!(access.contains(StorageAccess::STORE), writable);
+        var.ty
+    };
+    let stride = |module: &naga::Module, ty| {
+        let TypeInner::Array { stride, .. } = module.types[ty].inner else {
+            panic!("expected array")
+        };
+        stride as usize
+    };
+    assert_eq!(
+        stride(&compute, binding(&compute, 0, 0, false)),
+        size_of::<[f32; 4]>()
+    );
+    assert_eq!(stride(&compute, binding(&compute, 0, 1, true)), CELL_BYTES);
+    for (module, group, slot) in [
+        (&compute, 0, 2),
+        (&access, 1, super::bind::group1::OBJECT_SHADER_DATA + 1),
+        (&access, 1, super::bind::group1::OBJECT_SHADER_DATA + 2),
+    ] {
+        let ty = binding(module, group, slot, group == 0);
+        let TypeInner::Struct { members, .. } = &module.types[ty].inner else {
+            panic!("expected surface")
+        };
+        assert_eq!(members[1].offset as usize, HEADER_BYTES);
+        assert_eq!(stride(module, members[1].ty), CELL_BYTES);
     }
 }

@@ -13,14 +13,16 @@ use wgpu::{
 pub(crate) enum Kind {
     Texture(Dim),
     Buffer,
+    Ocean,
 }
 
 impl Kind {
-    fn coordinate(self) -> &'static str {
+    fn parameters(self) -> &'static str {
         match self {
-            Self::Texture(Dim::D2) => "vec2<u32>",
-            Self::Texture(_) => "vec3<u32>",
-            Self::Buffer => "u32",
+            Self::Texture(Dim::D2) => "p:vec2<u32>",
+            Self::Texture(_) => "p:vec3<u32>",
+            Self::Buffer => "p:u32",
+            Self::Ocean => "p:vec3f, spacing:f32",
         }
     }
 
@@ -30,12 +32,14 @@ impl Kind {
             Self::Texture(Dim::D2Array) => "var $:texture_2d_array<f32>",
             Self::Texture(Dim::D3) => "var $:texture_3d<f32>",
             Self::Buffer => "var<storage,read> $:array<vec4<f32>>",
+            Self::Ocean => "var<storage,read> $:OceanSurface",
             _ => unreachable!(),
         }
     }
 
     fn read(self, field: &str) -> String {
         match self {
+            Self::Ocean => format!("{field}_sample(p,spacing)"),
             Self::Buffer => format!("{field}[min(p,arrayLength(&{field})-1u)]"),
             Self::Texture(Dim::D2Array) => format!(
                 "textureLoad({field},min(p.xy,textureDimensions({field})-1u),min(p.z,textureNumLayers({field})-1u),0)"
@@ -69,10 +73,14 @@ impl Input {
                 self.stages
             },
             ty: match self.kind {
-                Kind::Buffer => BindingType::Buffer {
+                Kind::Buffer | Kind::Ocean => BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
+                    min_binding_size: wgpu::BufferSize::new(if self.kind == Kind::Ocean {
+                        crate::content::ocean::MIN_BINDING
+                    } else {
+                        16
+                    }),
                 },
                 Kind::Texture(view_dimension) => BindingType::Texture {
                     view_dimension,
@@ -127,17 +135,50 @@ pub(crate) fn layout(
     })
 }
 
-fn signature(slot: usize, kind: Kind, vertex: bool) -> String {
-    let coord = kind.coordinate();
-    if vertex {
-        format!("fn shader_vertex_{slot}(ctx:VertexContext,p:{coord})->vec4<f32>")
+fn result(kind: Kind) -> &'static str {
+    if kind == Kind::Ocean {
+        "OceanSample"
     } else {
-        format!("fn shader_input_{slot}(p:{coord})->vec4<f32>")
+        "vec4<f32>"
+    }
+}
+
+fn ocean_type(kinds: &[Kind]) -> String {
+    if kinds.contains(&Kind::Ocean) {
+        "struct OceanSample { displacement:vec3f, normal:vec3f, slope:vec2f, folding:f32, foam:f32 }\n".into()
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) const OCEAN_SURFACE: &str = "
+struct OceanHeader { tile:vec4f, eye:vec4f, options:vec4u }
+struct OceanCell { displacement:vec4f, gradient:vec4f }
+struct OceanSurface { header:OceanHeader, cells:array<OceanCell> }
+";
+
+fn ocean_accessor(field: &str) -> String {
+    use crate::content::ocean::{BAND_RATIO, MAX_BANDS, MODES, SIDE};
+    include_str!("ocean.wgsl")
+        .replace("$FIELD", field)
+        .replace("$SIDE", &SIDE.to_string())
+        .replace("$RADIUS", &(MODES / 2).to_string())
+        .replace("$BANDS", &MAX_BANDS.to_string())
+        .replace("$RATIO", &BAND_RATIO.to_string())
+}
+
+fn signature(slot: usize, kind: Kind, vertex: bool) -> String {
+    let parameters = kind.parameters();
+    let result = result(kind);
+    if vertex {
+        format!("fn shader_vertex_{slot}(ctx:VertexContext,{parameters})->{result}")
+    } else {
+        format!("fn shader_input_{slot}({parameters})->{result}")
     }
 }
 
 pub(super) fn signatures(kinds: &[Kind], usage: Usage) -> String {
-    let mut text = String::new();
+    let mut text = ocean_type(kinds);
     for (slot, &kind) in kinds.iter().enumerate() {
         for vertex in [false, true] {
             if vertex && usage == Usage::Effect {
@@ -145,8 +186,9 @@ pub(super) fn signatures(kinds: &[Kind], usage: Usage) -> String {
             }
             writeln!(
                 text,
-                "{} {{ return vec4<f32>(); }}",
-                signature(slot, kind, vertex)
+                "{} {{ return {}(); }}",
+                signature(slot, kind, vertex),
+                result(kind)
             )
             .unwrap();
         }
@@ -191,7 +233,10 @@ pub(super) fn compose(
             },
         ));
     let mut inputs = Vec::new();
-    let mut text = String::new();
+    let mut text = ocean_type(kinds);
+    if kinds.contains(&Kind::Ocean) {
+        text.push_str(OCEAN_SURFACE);
+    }
     for (slot, &kind) in kinds.iter().enumerate() {
         let current = format!("shader_input_{slot}");
         let prior = format!("shader_vertex_{slot}");
@@ -231,6 +276,11 @@ pub(super) fn compose(
                 kind.declaration().replace('$', &name(index))
             )
             .unwrap();
+        }
+        if kind == Kind::Ocean {
+            for index in binding..=binding + u32::from(input.vertex()) {
+                text.push_str(&ocean_accessor(&name(index)));
+            }
         }
         let read = kind.read(&name(binding));
         if input.vertex() {
@@ -333,4 +383,53 @@ fn check_limits(
         )?;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn ocean_normal_follows_displaced_tangents_and_stays_finite_at_folds() {
+    use crate::{
+        content::ocean::{Header, SIDE},
+        test_support,
+    };
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let scene = crate::Scene::new(&device, &queue);
+    let source = format!(
+        "{}{}{}
+@group(0) @binding(3) var<storage,read> sea:OceanSurface;
+@group(0) @binding(4) var<storage,read_write> output:array<vec4f>;
+@compute @workgroup_size(1) fn observe(@builtin(workgroup_id) id:vec3u) {{
+    let wave=sea_sample(vec3f(f32(id.x),0.,0.),0.);
+    output[id.x]=vec4f(wave.normal,wave.folding);
+}}",
+        ocean_type(&[Kind::Ocean]),
+        OCEAN_SURFACE,
+        ocean_accessor("sea")
+    );
+    // Unit cells. The first is an X wave at pi/3 with kA=0.8, the
+    // second a collapsed cusp, the third a reversed tangent.
+    let header = Header {
+        tile: [0., 0., SIDE as f32, 8.],
+        eye: [0.; 4],
+        options: [1, 0, 0, 0],
+    };
+    let mut data = bytemuck::bytes_of(&header).to_vec();
+    let mut cells = vec![[0f32; 8]; SIDE * SIDE];
+    cells[0][3] = -0.4 * 3f32.sqrt();
+    cells[0][5] = -0.4;
+    cells[1][5] = -1.;
+    cells[2][5] = -1.2;
+    data.extend_from_slice(bytemuck::cast_slice(&cells));
+    let samples = test_support::observe_surface(&device, &queue, &scene, &data, &source, 3, 3);
+    let [x, y, z, _] = samples[0];
+    assert!((-x / y + 1.1547005).abs() < 1e-5 && z.abs() < 1e-6 && y > 0.);
+    assert!(glam::Vec3::from_slice(&samples[0]).is_normalized());
+    for s in &samples[1..] {
+        assert!(
+            s[3] >= 1. && glam::Vec3::from_slice(s) == glam::Vec3::Y,
+            "{s:?}"
+        );
+    }
 }

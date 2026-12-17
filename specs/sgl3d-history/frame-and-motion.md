@@ -759,6 +759,19 @@ deformation and skips exchanging position slots.
 - **Guard.** `scenario_water_field` checks depth and motion across two views,
   retries, pause, cuts, unfinished resets and two-field displacement.
 
+#### M-8c Ocean displacement
+
+- **Rule.** Only finish promotes the ocean instant and the primary
+  footprint used to filter it. Motion compares against the last finished
+  field, translated into the current render frame, even after a submitted
+  retry, a plan, a probe capture or a quality change. Each pose uses its own
+  footprint projected onto the horizontal rest plane. Time is explicit. Off is flat.
+  Surface changes follow M-8a. Cuts reset view history only.
+- **Guard.** `scenario_ocean` measures depth and motion across views,
+  pauses, grazing incidence, origin shifts and abandoned attempts.
+  `ocean_probe_before_a_frame_uses_requested_time_without_stealing_motion`
+  compares captured heights with frame depth and motion.
+
 #### M-9 The scene's rigid-change signal
 
 -  **Rule.** The scene raises `rigid_objects_changed` for a live change no motion vector

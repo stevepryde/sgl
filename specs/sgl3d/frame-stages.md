@@ -234,6 +234,14 @@ clip, the crop, the bound of one level, the lookup and the reflected view's own 
 SGL3D's own ([D-77](../decisions.md)), as are the guard band, its fade and the coverage mask
 ([D-128](../decisions.md)).
 
+Primary Prepare synthesises changed ocean bands under `ocean` before
+selecting shader inputs. All views and casters share the primary quality,
+footprint and instant. Probe bakes and live refreshes synthesise the
+requested instant at the probe centre and face resolution before drawing
+any faces. Compilation plans the same live capture path. A pause reuses the field. Off binds a flat result,
+dispatches nothing and retires private storage on finish. No ocean content
+requires no bindings, programs or passes.
+
 In primary Prepare before shader input selection, advance each local water
 field once for its queued steps, shared by all views. Keep height and
 horizontal face velocities on the GPU. Advance only the region reachable

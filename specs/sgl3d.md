@@ -199,7 +199,9 @@ settings SGL3D has today.
    submerged receivers of the participating directional light take them.
    A flat interface preserves uniform illumination after transmission losses.
    Without a source, field or visible receiver there is no caustics pass.
-   The game owns collision, buoyancy and interactions. It also owns its HDR effect
+   For open water it sets sea state, wind, detail extent, time and optional
+   crest foam. Primary `Settings::ocean` selects quality for the whole scene
+   (off by default). The game owns collision, buoyancy and interactions. It also owns its HDR effect
    (`Scene::add_hdr_effect`: a WGSL function SGL3D runs over each view's
    resolved HDR frame, an underwater colour shift): the game supplies it
    and its parameters, SGL3D owns its pass, inputs, target and place.

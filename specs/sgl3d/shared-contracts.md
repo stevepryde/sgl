@@ -1371,6 +1371,19 @@ The same trace, acceptance predicate, budgets, coverage and specialisation
 run either way. Observed entry points store workgroup totals. Each stage
 reduces them outside its timed trace. Time production with observation off.
 
+### Ocean inputs
+
+An ocean slot provides `shader_vertex_N(ctx, point, spacing)` and
+`shader_input_N(point, spacing)` returning `OceanSample`. Point is a
+rest position in render space, spacing the mesh sampling interval in
+metres (zero for pixel sampling). Displacement is XYZ in metres, slope
+is the rest-coordinate XZ height derivative. The world normal is the unit
+cross product of displaced Z and X tangents, up at collapsed or inverted
+folds and when disabled. Folding is positive horizontal compression
+and foam is optional coverage. Each surface uses one read-only storage
+binding, with another in vertices for motion. The field is private and
+cannot alias an output texture.
+
 ## Shader contract
 
 `shading/shader_contract.wgsl` declares what a game's module (`Scene::add_shader`) takes and
@@ -1438,8 +1451,9 @@ of float4s. Order writes before rendering and report in-place writes.
 `shading` validates the module against isolated accessor signatures and
 then its actual programs. `shader_input_N` reads the current element in
 the surface or effect. `shader_vertex_N` takes the vertex context first
-and selects its frame. Both use integer coordinates at mip zero, clamped
-to the field. No user bindings or write access. Reject stale, conflicting,
+and selects its frame. Texture loads use clamped integer coordinates at
+mip zero and buffer loads use clamped indices. [Ocean inputs](#ocean-inputs)
+use filtered periodic world-space sampling. No user bindings or write access. Reject stale, conflicting,
 unused or incompatible inputs and over-budget layouts before drawing.
 A game-owned view output must not alias a texture read by any view's
 material, vertex history, textured fog field or HDR effect. Reject that frame before encoding.

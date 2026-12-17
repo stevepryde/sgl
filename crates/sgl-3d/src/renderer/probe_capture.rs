@@ -114,7 +114,6 @@ impl Renderer {
         validate_face_size(face_size, &device.limits())?;
         validate_readback_size(face_size, &device.limits())?;
         self.ready_capture(device, queue, scene, view, (settings, None));
-        let scene = &*scene;
         let prefilter = ProbePrefilter::new(
             device,
             self.prefilter_programs(),
@@ -186,7 +185,6 @@ impl Renderer {
         // Decals added since the last frame take their atlas first, and
         // decoded images their mip chains; materials take the frames their
         // meshes have now.
-        scene.prepare_capture_inputs();
         scene.upload_decals(device, queue);
         // Object records set since the last frame, which it draws.
         scene.instances.objects.upload(queue);
@@ -222,7 +220,7 @@ impl Renderer {
     fn encode_capture(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        scene: &Scene,
+        scene: &mut Scene,
         view: &mut View,
         (input, settings): (&FrameInput, &Settings),
         (center, capture): (Vec3, Capture<'_>),
@@ -232,6 +230,19 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         mut face_done: impl FnMut(&mut wgpu::CommandEncoder, u32),
     ) {
+        if !scene.oceans.is_empty() {
+            let size = target.color.texture().width();
+            let camera = crate::view::probe_camera(center, 0);
+            self.shared.ocean.encode(
+                &self.shared.compiler,
+                (device, queue, encoder),
+                scene,
+                settings.ocean,
+                (&camera, [size; 2]),
+                timing,
+            );
+        }
+        scene.prepare_capture_inputs();
         let local_lights = !settings.diagnostics_in_effect().disable.local_lights;
         // The cascades the committed probes light, and those probes: what
         // the last submitted frame left, never a fresher frame's abandoned

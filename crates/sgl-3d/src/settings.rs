@@ -306,12 +306,23 @@ pub enum Sharpening {
     On,
 }
 
+/// Detail shared by all views of an ocean, selected by the primary view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OceanQuality {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
 /// Every rendering setting the renderer resolves into its effective
 /// configuration each frame. Size-affecting choices (preset, scene
 /// resolution, FSR and its quality) take effect at `View::resize`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub ocean: OceanQuality,
     pub preset: RenderPreset,
     pub scene_resolution: SceneResolution,
     pub upscaling: Upscaling,
@@ -439,6 +450,7 @@ impl Default for Settings {
             scene_resolution: SceneResolution::default(),
             upscaling: Upscaling::default(),
             antialiasing: Antialiasing::default(),
+            ocean: OceanQuality::Off,
             fsr_quality: FsrQuality::default(),
             sharpening: Sharpening::default(),
             sharpness: 0.8,

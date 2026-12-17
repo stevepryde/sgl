@@ -20,6 +20,7 @@ pub(crate) mod hdr_effect;
 pub(crate) mod light_culling;
 pub(crate) mod mip_chains;
 pub(crate) mod motion_blur;
+pub(crate) mod ocean;
 pub(crate) mod opaque;
 pub(crate) mod outline;
 pub(crate) mod post;

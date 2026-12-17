@@ -30,6 +30,17 @@ one are unchanged. It cannot be removed while a material names it.
 
 - **`set_…` replaces:** Nothing: a shader is replaced by removing it and adding another.
 
+### Open water
+
+`Scene::add_ocean` registers a shader input. `set_ocean` replaces its
+significant wave height, wind vector, largest repeat length, explicit
+seconds (|seconds| ≤ 10¹²) and crest foam choice. Accept heights of
+0–100 m, wind speeds of 1–100 m/s and repeats of 16–4096 m. Normalise
+the active spectrum at each quality to the requested height before
+filtering. Storage is bounded independently of the visible area.
+Remove with `remove_shader_resource` after the last consumer
+and vertex snapshot release it. No local water field is required.
+
 ### Local water
 
 A game adds a square, constant-depth field with a physical side length,

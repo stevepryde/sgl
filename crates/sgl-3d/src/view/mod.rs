@@ -87,6 +87,18 @@ const PROBE_FACES: [(Vec3, Vec3); 6] = [
     (Vec3::Z, Vec3::Y),
 ];
 
+/// All faces share the same projection and sampling footprint.
+pub(crate) fn probe_camera(center: Vec3, face: u8) -> crate::Camera {
+    let (direction, up) = PROBE_FACES[usize::from(face)];
+    let projection = crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.1);
+    let view = camera::rh::view::look_at_mat4(center, center + direction, up);
+    crate::Camera {
+        view,
+        projection,
+        eye: center,
+    }
+}
+
 fn flag(on: bool, flag: u32) -> u32 {
     if on { flag } else { 0 }
 }
@@ -486,9 +498,9 @@ impl ViewData {
     /// Faces use right-handed views stored as a cube mirrored in world Z, so
     /// scene winding is unchanged; lookups flip Z back.
     pub fn probe_face(center: Vec3, face: u8) -> Self {
-        let (direction, up) = PROBE_FACES[usize::from(face)];
-        let projection = crate::perspective(std::f32::consts::FRAC_PI_2, 1., 0.1);
-        let view = camera::rh::view::look_at_mat4(center, center + direction, up);
+        let crate::Camera {
+            view, projection, ..
+        } = probe_camera(center, face);
         let view_projection = projection * view;
         Self {
             uniform: ViewUniform {

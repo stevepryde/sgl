@@ -1520,10 +1520,17 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
     let depth = scene
         .add_shader_resource(sgl_3d::ShaderResource::Texture2d(depth))
         .map_err(|e| e.to_string())?;
+    // A failed FFT or binding leaves the second panel at the near depth.
+    let ocean = scene
+        .add_ocean(Default::default())
+        .map_err(|e| e.to_string())?;
     const SHIFT: &str = "struct ShaderParams {unused:vec4f}
 fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
  var o=v;
- o.position.z-=shader_vertex_0(ctx,vec2u()).x;
+ let sea=shader_vertex_1(ctx,vec3f(0.,-2.,-4.),0.);
+ if abs(sea.displacement.y)>0.001 {
+  o.position.z-=shader_vertex_0(ctx,vec2u()).x;
+ }
  return o;
 }
 fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}";
@@ -1533,7 +1540,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                 label: "far panel".into(),
                 wgsl: SHIFT.into(),
             }
-            .with_resources([depth]),
+            .with_resources([depth, ocean]),
         )
         .map_err(|e| e.to_string())?;
     for (center, half) in [
@@ -1633,7 +1640,10 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
         view_formats: &[],
     });
     let target = output.create_view(&Default::default());
-    let settings = Settings::default();
+    let settings = Settings {
+        ocean: sgl_3d::settings::OceanQuality::High,
+        ..Default::default()
+    };
     let mut lumas = Vec::new();
     let mut jobs = 0;
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);

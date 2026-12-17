@@ -292,6 +292,10 @@ them through unrefracted. A probe captured on an
 - **[Water caustics](../README.md#water-caustics)** focus one directional
   light through a simulated or authored surface onto a submerged material.
   The camera can see the receiver alone. Select Low or High per view.
+- **[Open water](../README.md#open-water)** (`Scene::add_ocean`) provides
+  world-space displacement, displaced normals, slopes, folding and optional
+  whitecaps at explicit times (|seconds| ≤ 10¹²).
+  Stitched patches and distance filtering cover near and aerial views.
 - **[Local water](../README.md#local-water)** (`Scene::add_water_field`)
   propagates wakes across a bounded, constant-depth basin. Closed cells
   reflect ripples. Fixed steps carry fractional time between frames.

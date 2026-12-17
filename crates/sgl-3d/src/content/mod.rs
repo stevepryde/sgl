@@ -28,6 +28,7 @@ pub mod lod;
 pub(crate) mod material;
 mod material_texture;
 pub(crate) mod model;
+pub(crate) mod ocean;
 pub(crate) mod outline;
 pub(crate) mod particles;
 pub(crate) mod planar_reflector;

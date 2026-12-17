@@ -1062,6 +1062,10 @@ crates/sgl-3d/src/LICENSE-wicked.txt
 
 Wicked Engine, https://github.com/turanszkij/WickedEngine
 Revision 4323a33c94d021d45404adaf863e9b01673ab365, LICENSE.txt. SGL3D adapts
+WickedEngine/wiOcean.cpp and shaders/oceanSimulatorCS.hlsl's Phillips
+spectrum, displacement and packed real transforms in content/ocean.rs
+and stages/ocean.wgsl, and shaders/oceanUpdateGradientFoldingCS.hlsl's
+Jacobian folding in shading/shader/ocean.wgsl. SGL3D adapts
 WickedEngine/wiEmittedParticle.cpp's live lists, indirect update and draw in
 stages/prepare/particles and stages/transparent/particles. SGL3D ports the
 light, decal and probe culling of WickedEngine/shaders/lightCullingCS.hlsl, with

@@ -50,6 +50,7 @@ pub(crate) struct Inputs {
     pub(super) rendered_users: usize,
     pub(super) committed_users: usize,
     pub(super) marked: bool,
+    pub(super) plans_motion: bool,
     pub(super) usage: Usage,
     // Only an effect in HdrEffects::active holds an attempt.
     pub(super) applied: Option<u64>,
@@ -63,7 +64,7 @@ impl Inputs {
         })
     }
 
-    pub(super) fn evict(&mut self, id: Id) {
+    pub(in crate::scene) fn evict(&mut self, id: Id) {
         self.groups
             .retain(|group| !group.get().is_some_and(|g| g.ids.contains(&id)));
     }
@@ -165,7 +166,8 @@ impl Inputs {
     /// Recoverable displacement has real motion. Surface changes and lost
     /// vertex history additionally need the local temporal mask.
     pub(crate) fn rejects(&self) -> bool {
-        self.lost()
+        self.plans_motion
+            || self.lost()
             || (self.committed_users > 0
                 && self
                     .slots
@@ -229,6 +231,7 @@ impl Inputs {
     }
 
     pub(super) fn discard(&mut self) {
+        self.plans_motion = false;
         self.rendered_users = 0;
         for s in &mut self.slots {
             s.rendered = None;
@@ -252,6 +255,35 @@ impl Inputs {
                 s.committed = s.rendered.take();
                 s.reset = false;
             }
+        }
+    }
+}
+
+pub(super) fn select_field(
+    shaders: &mut crate::scene::shaders::Shaders,
+    effects: &mut crate::scene::hdr_effects::HdrEffects,
+    ids: &[Id],
+    current: Id,
+    reset: bool,
+    changed: bool,
+) {
+    let select = |inputs: &mut Inputs| {
+        for slot in &mut inputs.slots {
+            // Reset invalidates this attempt's previous binding only.
+            // A plan or an abandoned attempt cannot erase history.
+            if slot.committed.is_some_and(|id| ids.contains(&id)) {
+                slot.reset = reset;
+            }
+            if ids.contains(&slot.current) && (slot.current != current || changed) {
+                slot.current = current;
+                inputs.revision = crate::scene::next_generation();
+            }
+        }
+    };
+    shaders.for_inputs(select);
+    for (_, effect) in effects.slots.iter_mut() {
+        if let Some(inputs) = &mut effect.inputs {
+            select(inputs);
         }
     }
 }

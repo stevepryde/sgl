@@ -217,6 +217,53 @@ all ray consumers releases it. Prepare retries resource fallbacks.
 Run the [benchmark](../../examples/sgl-3d/examples/bench.rs) with
 `--case displaced-` and optionally `--hardware-ray-tracing` for two mesh sizes.
 
+## Open water
+
+Set the primary view's `settings.ocean` to `OceanQuality::Low`, `Medium` or
+`High`. Call `let id = scene.add_ocean(sea)?;` with an `Ocean` and register
+the material shader with `source.with_resources([id])`. The default sea
+has 1.5 m significant wave height, XZ wind (10, 4) m/s and a 256 m longest
+repeat. Set `sea.foam = true` for crest coverage. Set `sea.seconds` (|seconds| ≤ 10¹²) and
+call `scene.set_ocean(id, sea)?` before rendering. All cameras and shadows
+share the instant. Leave time unchanged to pause. A probe captures the
+requested instant without advancing frame history. Each quality preserves
+the requested significant height before distance filtering. Use heights
+of 0–100 m, wind speeds of 1–100 m/s and repeats of 16–4096 m.
+
+Use `sea.patches(material, settings.ocean)` for indexed mesh rings around
+the shot. Place each as a separate model at the same translation to cull
+independently. The innermost ring has the finest spacing. Keep the centre
+near the low-altitude route or use your own streamed meshes. Set
+`MaterialShader::displacement_bound` to `sea.displacement_bound()` or a
+bound covering all intended heights and additional vertex motion.
+
+```wgsl
+let point = (ctx.model * vec4f(v.position, 1.)).xyz;
+let sea = shader_vertex_0(ctx, point, v.uv.x);
+out.position += sea.displacement;
+out.normal = sea.normal;
+out.custom.x = sea.foam;
+```
+
+The last argument is vertex spacing in metres. Sample at the undisplaced
+render-space point, including after `move_origin`. For per-pixel detail,
+pass the rest point through `custom` and call `shader_input_0(point, 0.)`.
+`OceanSample.folding` measures compression even with foam off. To layer
+a local wake, bind `[id, wake]`. The world normal accounts for horizontal
+displacement and defaults to up for collapsed or inverted folds. `slope`
+holds the rest-coordinate height derivatives. For a wake sampled in world
+XZ, add `w.x` to height and normalise `sea.normal + sea.normal.y *
+vec3f(w.y, 0., w.z)`. Fade that contribution to zero at the basin edge.
+Both fields fit together
+on Basic. Neither requires transmission or ray data.
+
+`Off` (default) returns a flat sample and releases field storage on frame
+finish. Remove the patches when no surface is wanted. After detaching
+shader users, remove the shader and call `scene.remove_shader_resource(id)`.
+Run `cargo run --release -p sgl-3d-examples --example water -- --run ocean`
+for the [flight](../../examples/sgl-3d/examples/support/ocean.rs) and its
+[material](../../examples/sgl-3d/examples/support/ocean.wgsl).
+
 ## Local water
 
 `Scene::add_water_field(WaterField::default(), &[])` creates a 32 m square,

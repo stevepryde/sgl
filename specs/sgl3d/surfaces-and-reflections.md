@@ -616,6 +616,19 @@ ray-geometry snapshot when deferred) so its rays see a coherent pose
 ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). A material's vertex
 function then places the deformed vertex, in every pass that draws it
 ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).
+
+## Ocean geometry
+
+Sample periodic bands at undisplaced positions in the scene's original
+world frame. Fade each band continuously to zero before its shortest
+wave falls below two samples on the mesh or primary image. Project the
+pixel interval onto the horizontal rest plane at each pose, accounting
+for grazing incidence. Adjacent patches share edge vertices and sampling
+intervals. Use ordinary indexed
+geometry and material displacement bounds for camera and caster culling.
+Local disturbances add height and gradients before forming the normal.
+Rays, transmission and local water are independent.
+
 ## Programmable surfaces
 
 A shader may read registered resources through SGL-provided accessors.

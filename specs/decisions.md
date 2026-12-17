@@ -1332,3 +1332,17 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   0.012 or 0.242 ms median CPU tree time. With hardware rays, 16 BLAS
   builds and one TLAS build raised whole-frame median GPU time by 0.030
   or 0.086 ms over unchanged panels. Both budgets matched static pixels.
+
+- **D-236 — Share a spectral sea across views (#1108).** Adapt Wicked
+  Engine 4323a33's directional Phillips spectrum and horizontal folding.
+  At 1280×720 on Apple M5 Metal a single 64² tile with wrapped neighbour
+  differences took 2.020 ms median GPU frame time. Four disjoint bands
+  reached 0.5 m wavelengths instead of 8 m and took 2.276 ms. Evolve
+  phases in double precision for long game clocks and transform analytic
+  derivatives alongside displacement to avoid a third dispatch and
+  short-wave slope loss. High took 2.219 ms including 0.022 ms synthesis,
+  against 2.041 ms for six vertex Gerstner waves on the same patches.
+  Accept the extra cost and 1.516 MiB per sea for filtered pixel detail,
+  displaced normals and crest coverage. One buffer per instant leaves
+  room for a local wake on Basic. Keep it opt-in. See
+  [Prepare](sgl3d/frame-stages.md) and M-8c.

@@ -1657,3 +1657,154 @@ fn displaced_hardware_fallback_narrows_direct_reflection_reach() {
         crate::RayDisplacement::Inactive
     );
 }
+
+// Exercise both sides of the ocean surface and the game's input groups.
+// A hidden draw can leave either parity dormant for many frames.
+#[test]
+fn ocean_pauses_reuses_and_releases_its_storage() {
+    use crate::{Ocean, settings::OceanQuality};
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-ocean-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let held = || {
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        (hub.buffers.num_allocated, hub.bind_groups.num_allocated)
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (asset, _) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let material = asset.materials[0];
+    let plain = scene.material(material).unwrap();
+    let id = scene.add_ocean(Default::default()).unwrap();
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "ocean trace".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position+=shader_vertex_0(ctx,v.position,0.).displacement;
+ out.custom=vec4f(v.position,1.);
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface{
+ var out=s;
+ out.normal=shader_input_0(ctx.custom.xyz,0.).normal;
+ return out;
+}
+"#
+                .into(),
+            }
+            .with_resources([id]),
+        )
+        .unwrap();
+    test_support::set_shader(&mut scene, &queue, material, (shader, 3.));
+    let mut settings = Settings {
+        antialiasing: settings::Antialiasing::Taa,
+        ..Default::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output = crate::view::targets::target(
+        &device,
+        "ocean output",
+        SIZE,
+        crate::shading::gbuffer::COLOR,
+    );
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let mut draw = |scene: &mut Scene, level, seconds, visible| {
+        settings.ocean = level;
+        let center = -scene.origin().as_vec3();
+        let eye = center + Vec3::new(seconds as f32 * 0.02, 2., 6.);
+        let camera = Camera {
+            eye,
+            view: glam::camera::rh::view::look_at_mat4(
+                eye,
+                if visible { center } else { eye + Vec3::Z },
+                Vec3::Y,
+            ),
+            projection: crate::perspective(1., 1., 0.1),
+        };
+        scene
+            .set_ocean(
+                id,
+                Ocean {
+                    seconds,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &FrameInput::new(camera),
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    let high = OceanQuality::High;
+    let off = OceanQuality::Off;
+    for _ in 0..3 {
+        draw(&mut scene, off, 0., true);
+    }
+    // Warm both TAA mask parities too. The first changing surface makes
+    // them resident for the lifetime of the view, independent of the sea.
+    let flat_buffers = held().0;
+    draw(&mut scene, high, 1., true);
+    draw(&mut scene, high, 2., true);
+    draw(&mut scene, off, 2., true);
+    let base = held();
+    assert_eq!(base.0, flat_buffers);
+    for time in [1., 2., 2., 3., 3., 4.] {
+        draw(&mut scene, high, time, true);
+    }
+    let warm = trace().len();
+    for i in 5..=21 {
+        let shift = if i % 2 == 0 { 16. } else { -16. };
+        scene.move_origin(&device, &queue, Vec3::X * shift).unwrap();
+        draw(&mut scene, high, i as f64, !(7..19).contains(&i));
+    }
+    let events = trace();
+    let events = &events[warm..];
+    assert!(count(events, "DispatchWorkgroups") > 0);
+    for event in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(count(events, event), 0, "{event}");
+    }
+    let start = trace().len();
+    draw(&mut scene, high, 22., true);
+    let moving = trace();
+    let dispatches = count(&moving[start..], "DispatchWorkgroups");
+    draw(&mut scene, high, 22., true);
+    let pause = trace();
+    assert_eq!(
+        count(&pause[moving.len()..], "DispatchWorkgroups") + 2,
+        dispatches
+    );
+    assert!(held().0 > base.0);
+    draw(&mut scene, off, 22., true);
+    assert_eq!(held(), base);
+    draw(&mut scene, high, 22., true);
+    scene.set_material(&queue, material, plain).unwrap();
+    scene.remove_shader(shader).unwrap();
+    scene.remove_shader_resource(id).unwrap();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(held().0 <= base.0 && held().1 <= base.1);
+    drop((output, renderer, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

@@ -231,6 +231,12 @@ map, and the picture has no mips.
 [Features](features.md#content),
 [`examples/monitor.rs`](../../../examples/sgl-3d/examples/monitor.rs).
 
+### Open sea
+
+Use [open water](../README.md#open-water) for a shared swell across views
+and shadows. Advance `Ocean::seconds` explicitly, including when replaying
+a shot. A local water field can supply extra wake detail near a hull.
+
 ### A wake that persists off camera
 
 Use [local water](../README.md#local-water) for a pond, harbour or pool.

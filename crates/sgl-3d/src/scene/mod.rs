@@ -2,7 +2,8 @@
 //! removes (shaders, materials, models, instances, selections, lights,
 //! decals, environments, probes, dynamic GI volumes and transient geometry),
 //! with the GPU buffers that mirror it and the ray-query structures built
-//! from its geometry. Ray emission chains follow the frame's active
+//! from its geometry. Oceans retain the primary sampling footprint for
+//! motion. Ray emission chains follow the frame's active
 //! consumers. When hardware ray tracing is in effect the scene builds
 //! acceleration structures nearest its camera first (`rays::acceleration`).
 pub(crate) mod candidates;
@@ -27,6 +28,7 @@ pub(crate) mod mesh_ranges;
 pub(crate) mod models;
 pub(crate) mod named_surfaces;
 pub(crate) mod objects;
+pub(crate) mod ocean;
 pub(crate) mod origin;
 pub(crate) mod particles;
 pub(crate) mod planar_reflectors;
@@ -104,6 +106,7 @@ pub struct Scene {
     ray_data: RayData,
     fields: shader_resources::Fields,
     pub(crate) caustics: Option<Box<caustics::Source>>,
+    pub(crate) oceans: Vec<ocean::Field>,
     pub(crate) water: Vec<water::Field>,
     pub(crate) ray_emission: ray_emission::Emission,
     pub(crate) shaders: shaders::Shaders,
@@ -237,6 +240,7 @@ impl Scene {
             ray_data: options.ray_data,
             fields: Default::default(),
             caustics: None,
+            oceans: Vec::new(),
             water: Vec::new(),
             ray_emission: Default::default(),
             shaders: shaders::Shaders::default(),
@@ -314,6 +318,16 @@ impl Scene {
         let buffers = Self::buffers(&self.instances, &self.rays);
         if buffers != self.bound {
             self.scene_group = scene_group(device, &self.scene_layout, &buffers);
+            if buffers[0] != self.bound[0] && !self.oceans.is_empty() {
+                // Cached flat inputs borrow the old object record even in HDR.
+                for (_, effect) in self.hdr_effects.slots.iter_mut() {
+                    if let Some(inputs) = &mut effect.inputs {
+                        for field in &self.oceans {
+                            inputs.evict(field.ids[0]);
+                        }
+                    }
+                }
+            }
             self.bound = buffers;
             self.shaders.for_inputs(|i| i.clear_groups());
             self.ray_emission.forget_groups();
@@ -637,6 +651,7 @@ impl Scene {
             return false;
         }
         self.frame.open = None;
+        self.finish_oceans();
         for field in &mut self.water {
             field.finish();
         }
@@ -703,6 +718,8 @@ impl Scene {
 #[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneResources {
+    /// Ocean field, transform scratch and spectrum bytes.
+    pub ocean: u64,
     /// Geometry, materials and BVHs across both ray buffers, excluding the
     /// separately reported instance entries. Allocated, used through the
     /// last occupied word and live bytes.
@@ -748,6 +765,7 @@ impl Scene {
             .map_or((0, 0), |acceleration| acceleration.held());
         let [draw_candidates, draw_sets, level_chains] = self.candidates.bytes();
         SceneResources {
+            ocean: self.oceans.iter().map(ocean::Field::bytes).sum(),
             ray_source: self.rays.allocated_bytes() - instance_entries,
             ray_source_used: ray_source_used * 4 - instance_entries,
             ray_source_live: ray_source_live * 4 - instance_entries,
