@@ -453,9 +453,11 @@ fn frame(
     batches: &[Batch<'_>],
 ) -> Vec<Vec<[u32; 8]>> {
     scene.begin_frame(device, queue);
+    scene.prepare_displacements(device, queue, 0, true, |_, _| true);
     scene
         .prepare_acceleration_structures(device, queue, eye, form)
         .expect("the device holds a TLAS");
+    scene.finish_displacements(device, queue, true);
     scene.update_rays(queue, 0, true);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -467,11 +469,11 @@ fn frame(
         None,
     );
     scene.encode_acceleration_structures(&mut encoder);
-    let tlas = scene
+    let tlas = &scene
         .acceleration_structures()
         .expect("structures were built")
         .tlas()
-        .0;
+        .raw;
     let readbacks: Vec<_> = batches
         .iter()
         .map(|batch| {
@@ -1893,4 +1895,127 @@ fn abandoned_deformed_updates_retry_without_advancing_age() {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let err = pollster::block_on(validation.pop());
     assert!(err.is_none(), "{err:?}");
+}
+
+// A masked cube exercises the portable fallback on baseline and the BLAS
+// on candidates. The wedge's near face lies at z = 0.5 + x/2. Rays from
+// z = 3 through the vacated silhouette must miss even after an in-place edit.
+#[test]
+fn displaced_rays_hit_the_sloping_face_at_its_analytic_distance() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|l| l) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (_, id) = test_support::add_static(
+        &device,
+        &queue,
+        &mut scene,
+        test_support::masked(test_support::cube(), 0.5),
+    );
+    let poses = test_support::ray_cube(&device, &queue, &mut scene, id);
+    let mut deform = Deform::new(&device);
+    for form in forms(&device) {
+        let query = Query::with_path(&device, Some(form));
+        for (at, pose) in poses.iter().enumerate() {
+            let positions = pose.iter().map(|&[x, y, z]| [x, y, z + x * 0.5]).collect();
+            scene
+                .set_instance_ray_positions(id, Some(positions))
+                .unwrap();
+            let rays: Vec<_> = (0..128)
+                .map(|i| {
+                    let x = (i % 64) as f32 / 80. - 0.39;
+                    let y = if i < 64 { at as f32 + 1.125 } else { 0. };
+                    [x, y, 3., 0., 0., 0., -1., 6.]
+                })
+                .collect();
+            let hits = frame(
+                (&device, &queue),
+                &mut scene,
+                (&query, &mut deform, form),
+                Vec3::Z * 3.,
+                &[Batch {
+                    function: Function::Nearest,
+                    sides: AS_RASTER,
+                    receiver: [0; 2],
+                    rays: &rays,
+                }],
+            );
+            let mut error = 0f32;
+            for (ray, hit) in rays.iter().zip(&hits[0]) {
+                // The cube maps both Z faces left to right. Its left half is a cutout.
+                if ray[1] == 0. || ray[0] < 0. {
+                    assert_eq!(hit[0], 0);
+                    continue;
+                }
+                assert_ne!(hit[0], 0, "{form:?} {ray:?}");
+                let distance = f32::from_bits(hit[4]);
+                assert!(distance.is_finite());
+                error = error.max((distance - (2.5 - ray[0] / 2.)).abs());
+            }
+            eprintln!("{form:?} max distance error {error} m");
+            assert!(error < 1e-5);
+        }
+    }
+}
+
+// Only the nearer cube fits. Both must follow the edit even as the camera
+// swaps their coverage, with exactly one build of each kind.
+#[test]
+fn displaced_rays_build_only_the_admitted_blas() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
+        max_tlas_instance_count: 1,
+        ..limits
+    }) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (ids, a) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let poses = test_support::ray_cube(&device, &queue, &mut scene, a);
+    let b = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::X * 4.),
+                ..InstanceState::new(ids.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let mut deform = Deform::new(&device);
+    let form = RayQueryForm::Baseline;
+    let query = Query::with_path(&device, Some(form));
+    // Freeze the instance binding at the first frame's high water. Its
+    // only private tree must transfer from B to A before A can be traced.
+    for (at, positions) in poses.into_iter().enumerate() {
+        if at == 1 {
+            scene.rays.limit_bvh_to_current_use(true);
+        }
+        for id in [a, b] {
+            scene
+                .set_instance_ray_positions(id, Some(positions.clone()))
+                .unwrap();
+        }
+        let rays = [0.1, 4.1].map(|x| [x, 1.2 + at as f32, 3., 0., 0., 0., -1., 6.]);
+        let before = crate::counters::snapshot();
+        let hits = frame(
+            (&device, &queue),
+            &mut scene,
+            (&query, &mut deform, form),
+            Vec3::new(4. * at as f32, 1., 3.),
+            &[Batch {
+                function: Function::Nearest,
+                sides: AS_RASTER,
+                receiver: [0; 2],
+                rays: &rays,
+            }],
+        );
+        let cost = crate::counters::snapshot().since(&before);
+        for (hit, expected) in hits[0].iter().zip([a, b]) {
+            assert_ne!(hit[0], 0);
+            assert_eq!(hit[1] as usize, expected.index());
+        }
+        assert_eq!(cost.deformed_blas_builds, 1);
+        assert_eq!(cost.step(crate::counters::BuildStep::RayBvh).calls, 1);
+    }
 }

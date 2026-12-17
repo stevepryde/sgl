@@ -61,6 +61,13 @@ use glam::{Mat4, Vec3};
 
 /// The near plane of local-light shadow faces, in metres.
 pub(crate) const LOCAL_SHADOW_NEAR: f32 = 0.02;
+
+/// Shared by shadow map placement and traced caster reach.
+pub(crate) fn local_shadow_eligible(light: &crate::Light) -> bool {
+    light.casts_shadow
+        && light.shadow_opacity > crate::shading::lights::SHADOW_OPACITY_CUTOFF
+        && light.range > LOCAL_SHADOW_NEAR
+}
 /// Each local-light shadow cube face's direction and up, in face order.
 const LOCAL_SHADOW_FACES: [(Vec3, Vec3); 6] = [
     (Vec3::X, Vec3::NEG_Y),
@@ -308,6 +315,15 @@ pub(super) fn pack_ambient_floor(
     }
 }
 
+/// Shared by the frame uniform and CPU shadow-ray reach.
+pub(crate) fn shadow_softness(input: &FrameInput) -> f32 {
+    if input.shadow_softness.is_finite() {
+        input.shadow_softness.max(0.)
+    } else {
+        1.
+    }
+}
+
 /// The frame data of `input` seen from `eye` with the directional
 /// `shadow`. The `fog` argument describes the layout of
 /// the frame's fog volume while it has one (its fog or its sky's aerial
@@ -394,11 +410,7 @@ pub(crate) fn frame_uniform(
         reflection_intensity: input.reflection_environment.intensity,
         elapsed_seconds: input.elapsed_seconds as f32,
         visibility_mask: input.visibility_mask,
-        shadow_softness: if input.shadow_softness.is_finite() {
-            input.shadow_softness.max(0.)
-        } else {
-            1.
-        },
+        shadow_softness: shadow_softness(input),
         flags: flag(fog.is_some(), FRAME_FOG)
             | flag(
                 matches!(input.backdrop, Backdrop::Color(_)),

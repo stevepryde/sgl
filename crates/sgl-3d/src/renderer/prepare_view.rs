@@ -34,7 +34,7 @@ pub(super) enum Role {
 /// receiver on. `shown` holds this frame's pictures.
 pub(super) fn begin(
     view: &mut View,
-    device: &wgpu::Device,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
     shared: &Shared,
     scene: &Scene,
     (input, settings): (&FrameInput, &Settings),
@@ -47,7 +47,7 @@ pub(super) fn begin(
     if scene.materials.counts.holds_receivers() {
         view.targets.hold_surface(device);
     }
-    let effective = effective::resolve(
+    let mut effective = effective::resolve(
         settings,
         input,
         effective::SceneContent {
@@ -61,7 +61,65 @@ pub(super) fn begin(
             view.cull.occlusion_supported(),
         ),
     );
+    // The same jittered, culled list selects the reflection path and its
+    // ray reach. TAA needs its context here. Other contexts can wait for
+    // actual TLAS availability and the receiver decision.
+    let context_jitter = if effective.taa {
+        prepare_context(view, shared, device, queue, &effective, history)
+    } else {
+        None
+    };
+    let jitter = view.antialiasing.prepare(
+        &effective,
+        view.sizes,
+        history,
+        (context_jitter, shared.compiler.planning()),
+    );
+    history.camera.jitter = jitter.map_or([0.; 2], |j| j.ndc);
+    Prepare::camera_draws(
+        scene,
+        input,
+        history,
+        &effective,
+        jitter,
+        view.sizes.render,
+        &mut view.views,
+    );
+    effective.receivers = effective.receivers && view.views.blended.holds_receivers(scene);
     (history, effective)
+}
+
+fn prepare_context(
+    view: &mut View,
+    shared: &Shared,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    effective: &Effective,
+    history: HistoryFrame,
+) -> Option<[f32; 2]> {
+    let View {
+        post_fx,
+        post,
+        hdr_effect,
+        depth_of_field,
+        motion_blur,
+        sizes,
+        ..
+    } = view;
+    let compiler = &shared.compiler;
+    let noise = history.noise(history.frames);
+    let needed = effective.post_fx.then_some(effective.taa);
+    if post_fx.as_deref().map(PostFx::taa) != needed {
+        *post_fx = needed.map(|taa| Box::new(PostFx::new(device, queue, taa, compiler)));
+        // Cached presentation groups may hold TAA's outputs.
+        post.forget_inputs();
+        hdr_effect.forget_inputs();
+        depth_of_field.forget_inputs();
+        motion_blur.forget_inputs();
+    }
+    post_fx
+        .as_mut()
+        .map(|fx| fx.prepare(device, sizes.render, noise, history.valid))
 }
 
 /// A view's frame between its head and its remaining stages: its history,
@@ -89,18 +147,32 @@ pub(super) fn begin_view(
     (device, queue, encoder): (&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder),
     scene: &Scene,
     (input, timing): (&FrameInput, Option<&GpuTiming>),
-    (mut history, effective): (HistoryFrame, Effective),
+    (history, effective): (HistoryFrame, Effective),
     (role, attempt, finished): (Role, u64, &Arc<AtomicBool>),
 ) -> Begun {
     let primary = role == Role::Primary;
     let update_gi = primary && history.capture.is_none_or(|phase| phase.index == 0);
+    let hardware = HardwareRays::of(
+        &effective,
+        scene,
+        shared.prepare.hardware_rays(),
+        shared.ray_form.as_ref(),
+    );
+    let effective = effective::reflection_path(effective, hardware.is_some());
+    if !effective.taa {
+        prepare_context(view, shared, device, queue, &effective, history);
+        if effective.fsr
+            && let Some(fx) = &mut view.post_fx
+        {
+            fx.set_jitter(history.camera.jitter);
+        }
+    }
     let Shared {
         compiler,
         pipelines,
         prepare,
         deform,
         dynamic_gi,
-        ray_form,
         ..
     } = shared;
     let View {
@@ -115,11 +187,6 @@ pub(super) fn begin_view(
         shadows,
         fog,
         reflections,
-        antialiasing,
-        hdr_effect,
-        depth_of_field,
-        motion_blur,
-        post,
         outline,
         rendered,
         targets_generation,
@@ -138,46 +205,6 @@ pub(super) fn begin_view(
     if primary {
         prepare.particles.encode(compiler, encoder, scene, timing);
     }
-    let hardware = HardwareRays::of(
-        &effective,
-        scene,
-        prepare.hardware_rays(),
-        ray_form.as_ref(),
-    );
-    // TAA needs its context for jitter before prepare builds the draw lists.
-    // Only a Crystal-only context that could be bypassed waits for the list.
-    let without_receivers =
-        super::effective::without_blended_receivers(effective, hardware.is_some());
-    let defer = effective.receivers && effective.post_fx != without_receivers.post_fx;
-    let noise = history.noise(history.frames);
-    let mut prepare_context = |effective: &Effective, post_fx: &mut Option<Box<PostFx>>| {
-        let needed = effective.post_fx.then_some(effective.taa);
-        if post_fx.as_deref().map(PostFx::taa) != needed {
-            *post_fx = needed.map(|taa| Box::new(PostFx::new(device, queue, taa, compiler)));
-            // Cached presentation groups may hold TAA's outputs.
-            post.forget_inputs();
-            hdr_effect.forget_inputs();
-            depth_of_field.forget_inputs();
-            motion_blur.forget_inputs();
-        }
-        post_fx
-            .as_mut()
-            .map(|fx| fx.prepare(device, sizes.render, noise, history.valid))
-    };
-    let context_jitter = if defer {
-        None
-    } else {
-        prepare_context(&without_receivers, post_fx)
-    };
-    let jitter = antialiasing.prepare(
-        &effective,
-        *sizes,
-        history,
-        if defer { None } else { post_fx.as_deref_mut() },
-        (context_jitter, compiler.planning()),
-    );
-    // The camera history commits the jitter this frame applies.
-    history.camera.jitter = jitter.map_or([0.; 2], |jitter| jitter.ndc);
     *rendered = Some(Pending {
         attempt,
         finished: finished.clone(),
@@ -195,25 +222,10 @@ pub(super) fn begin_view(
         input,
         history,
         &effective,
-        jitter,
         sizes.render,
         views,
         &bindings.frame,
     );
-    let effective = if effective.receivers
-        && effective.screen_space != without_receivers.screen_space
-        && views.blended.holds_receivers(scene)
-    {
-        effective
-    } else {
-        without_receivers
-    };
-    if defer {
-        prepare_context(&effective, post_fx);
-        if let (Some(fx), Some(jitter)) = (post_fx.as_mut(), jitter) {
-            fx.set_jitter(jitter.ndc);
-        }
-    }
     targets.begin_depth(device, post_fx.is_some());
     if let Some(fx) = post_fx.as_mut()
         && !effective

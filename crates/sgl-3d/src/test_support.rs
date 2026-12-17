@@ -1419,3 +1419,43 @@ pub(crate) fn fog_field(device: &wgpu::Device, scene: &mut crate::Scene) -> crat
             .unwrap(),
     )
 }
+
+/// Give a fixture cube a movable ray silhouette without changing its raster mesh.
+pub(crate) fn ray_cube(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &mut crate::Scene,
+    id: crate::InstanceId,
+) -> [std::sync::Arc<[[f32; 3]]>; 2] {
+    let model = scene.instance(id).unwrap().model;
+    let mut asset = cube();
+    let mesh = asset.meshes.remove(0);
+    let material = scene.models.get(model).unwrap().meshes[0].material;
+    let poses = [1., 2.].map(|dy| {
+        mesh.vertices
+            .iter()
+            .map(|v| {
+                let [x, y, z] = v.position;
+                [x, y + dy, z]
+            })
+            .collect()
+    });
+    let model_mesh = crate::ModelMesh {
+        vertices: mesh.vertices,
+        indices: mesh.indices,
+        material,
+        deformation: Default::default(),
+    };
+    scene
+        .set_model(
+            device,
+            queue,
+            model,
+            crate::PreparedModel::new(vec![model_mesh])
+                .unwrap()
+                .with_ray_displacement()
+                .unwrap(),
+        )
+        .unwrap();
+    poses
+}

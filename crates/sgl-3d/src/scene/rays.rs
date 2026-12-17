@@ -26,6 +26,7 @@ use storage::Storage;
 
 pub(crate) mod acceleration;
 mod bvh;
+pub(crate) mod displaced;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod hardware_tests;
 pub(crate) mod instances;
@@ -254,6 +255,7 @@ fn words<T>() -> usize {
 pub(crate) struct SceneRays {
     ray_data: RayData,
     source: Storage,
+    displacement_scratch: Option<Box<bvh::DisplacedBuild>>,
     /// Binding 2. Word zero locates the slot-indexed instance entries.
     instances: Option<Storage>,
     pub(super) visibility_mask: u32,
@@ -286,6 +288,7 @@ impl SceneRays {
         }
         Self {
             ray_data,
+            displacement_scratch: None,
             source: Storage::new(
                 device,
                 "scene geometry and materials",
@@ -321,6 +324,23 @@ impl SceneRays {
         self.instances
             .as_ref()
             .map_or(self.source(), |store| &store.buffer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit_bvh_to_current_use(&mut self, limited: bool) {
+        self.instances
+            .as_mut()
+            .unwrap()
+            .limit_to_current_use(limited);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cap_displaced_storage(&mut self, source_extra: u64, bvh_extra: u64) {
+        self.source.cap_free_words(source_extra, VERTEX_WORDS);
+        self.instances
+            .as_mut()
+            .unwrap()
+            .cap_free_words(bvh_extra, bvh::NODE_WORDS as u32);
     }
 
     fn allocate_bvh(

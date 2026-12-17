@@ -779,7 +779,7 @@ impl TracedShadows {
             if let Some(maps) = ctx.scene.materials.ray_maps() {
                 pass.set_bind_group(2, maps, &[]);
             }
-            pass.set_bind_group(3, trace_group, &[]);
+            pass.set_bind_group(3, &trace_group, &[]);
             pass.dispatch_workgroups(groups[0], groups[1], 1);
         }
         // Each word of the slot table that holds a light, its own chain;
@@ -881,9 +881,8 @@ impl TracedShadows {
             .flat_map(|pass| &pass.groups);
         self.paths
             .cached_groups()
-            .chain(upsample.filter_map(CachedGroup::cached))
-            .chain(self.denoiser.cached_groups())
-            .cloned()
+            .chain(upsample.filter_map(CachedGroup::cached).cloned())
+            .chain(self.denoiser.cached_groups().cloned())
             .collect()
     }
 }

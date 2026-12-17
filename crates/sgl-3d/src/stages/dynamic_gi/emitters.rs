@@ -26,7 +26,11 @@ impl Emitters {
             .map(|&(id, index)| {
                 let instance = scene.instances.get(id).expect("registered light");
                 let model = scene.drawn_model(instance.state.model);
-                let bounds = instance.mesh_bounds(model, index).unwrap_or(model.bounds);
+                let bounds = if instance.displaced().is_some() {
+                    instance.ray_bounds(model)
+                } else {
+                    instance.mesh_bounds(model, index).unwrap_or(model.bounds)
+                };
                 crate::scene::static_edits::posed_bounds(bounds, instance.state.pose)
             })
     }

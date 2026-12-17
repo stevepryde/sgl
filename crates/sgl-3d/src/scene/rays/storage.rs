@@ -30,6 +30,29 @@ impl Storage {
         }
     }
 
+    pub fn available(&self) -> u64 {
+        self.limit - u64::from(self.words.end()) + self.words.free_units()
+    }
+
+    #[cfg(test)]
+    pub fn limit_to_current_use(&mut self, limited: bool) {
+        self.limit = if limited {
+            // Occupy holes left by model replacement, so only ranges
+            // released after this point can satisfy new tree requests.
+            self.words = Ranges::new(self.words.end());
+            u64::from(self.words.end())
+        } else {
+            u64::from(super::bvh::LEAF_BIT)
+        };
+    }
+
+    #[cfg(test)]
+    pub fn cap_free_words(&mut self, extra: u64, align: u32) {
+        let start = self.words.end().next_multiple_of(align.max(1));
+        self.words = Ranges::new(start);
+        self.limit = u64::from(start) + extra;
+    }
+
     pub fn allocate(
         &mut self,
         device: &wgpu::Device,

@@ -35,6 +35,7 @@ pub(crate) struct Instance {
     stale: bool,
     /// Its pose of its model's deformation, when the model deforms.
     pub deformation: Option<InstanceDeformation>,
+    pub displaced: Option<Box<super::rays::displaced::Positions>>,
     /// What it changes of the materials its model draws with
     /// (`Scene::set_instance_material_override`), which its object record
     /// carries to the camera, the casters and the rays; none for the
@@ -83,6 +84,7 @@ impl Instance {
             coverage: Default::default(),
             stale: false,
             deformation,
+            displaced: None,
             material_override: None,
             shader_data: [0.; 4],
             submitted_shader_data: None,
@@ -297,6 +299,8 @@ pub(crate) struct Instances {
     /// instance finds them, which a traced frame bounds and the local
     /// lights' shadows test every frame.
     pub moving: Vec<InstanceId>,
+    pub displaced: Vec<InstanceId>,
+    pub displacement_live: bool,
     /// Changes to the set of rigid area sources. Motion alone leaves
     /// the indices valid because the shader follows the current pose.
     pub emitter_revision: u64,
@@ -331,6 +335,8 @@ impl Instances {
             active: Vec::new(),
             active_rendered: 0,
             moving: Vec::new(),
+            displaced: Vec::new(),
+            displacement_live: false,
             emitter_revision: 0,
             of_model: std::collections::HashMap::new(),
         }
@@ -775,6 +781,7 @@ impl Scene {
                 .place(id.index(), (state.model, &meshes), taken, deformed)?;
         }
         if previous != state.model {
+            self.clear_ray_positions(id);
             self.models.get_mut(previous)?.instances -= 1;
             self.models.get_mut(state.model)?.instances += 1;
             self.instances.unlist(previous, id);
@@ -794,8 +801,9 @@ impl Scene {
             } else if previous == state.model
                 && self.instances.get(id)?.mobility == Mobility::Moving
             {
-                let from = posed_bounds(before, old.pose);
-                let to = posed_bounds(after, state.pose);
+                let bounds = self.instances.get(id)?.ray_edit_bounds(before);
+                let from = posed_bounds(bounds, old.pose);
+                let to = posed_bounds(bounds, state.pose);
                 self.gi_edits.mover(
                     if old.capture_visible { from } else { to },
                     if state.capture_visible { to } else { from },
@@ -840,6 +848,7 @@ impl Scene {
     /// Removes an instance. Its index is reused under a new identity.
     pub fn remove_instance(&mut self, id: InstanceId) -> Result<(), SceneError> {
         self.instances.get(id)?;
+        self.clear_ray_positions(id);
         self.footprint_departure(id);
         self.footprints.remove(id);
         let mut instance = self
@@ -943,7 +952,10 @@ impl Scene {
         instance.material_override = desired;
         let instance = self.instances.get(id)?;
         let owner = self.drawn_model(model);
-        let bounds = posed_bounds(self.shaded_bounds(owner), instance.state.pose);
+        let bounds = posed_bounds(
+            instance.ray_edit_bounds(self.shaded_bounds(owner)),
+            instance.state.pose,
+        );
         // Masked geometry can change coverage without crossing the
         // override fade threshold. Rays and shadow maps see the same cutout.
         let coverage_changed = instance.cast_override(owner) != cast;

@@ -143,12 +143,18 @@ mod bench {
         gpu_median_ms: Option<f64>,
         gpu_p95_ms: Option<f64>,
         passes_ms: BTreeMap<String, f64>,
+        first_frame_wall_ms: f64,
         frame_wall_median_ms: f64,
         frame_wall_p95_ms: f64,
         cpu_scene_median_ms: f64,
         cpu_render_median_ms: f64,
         cpu_finish_median_ms: f64,
         cpu_total_p95_ms: f64,
+        cpu_total_median_ms: f64,
+        ray_bvh_builds_per_frame: f64,
+        ray_bvh_cpu_median_ms: f64,
+        ray_bytes: u64,
+        live_ray_bytes: u64,
         draws: usize,
         camera_draws: usize,
         blended_draws: usize,
@@ -181,11 +187,17 @@ mod bench {
                 "gpu_median_ms": self.gpu_median_ms.map(round4),
                 "gpu_p95_ms": self.gpu_p95_ms.map(round4),
                 "passes_ms": passes,
+                "first_frame_wall_ms": round4(self.first_frame_wall_ms),
                 "frame_wall_median_ms": round4(self.frame_wall_median_ms),
                 "frame_wall_p95_ms": round4(self.frame_wall_p95_ms),
                 "cpu_scene_median_ms": round4(self.cpu_scene_median_ms),
                 "cpu_render_median_ms": round4(self.cpu_render_median_ms),
                 "cpu_finish_median_ms": round4(self.cpu_finish_median_ms),
+                "cpu_total_median_ms": round4(self.cpu_total_median_ms),
+                "ray_bvh_builds_per_frame": round2(self.ray_bvh_builds_per_frame),
+                "ray_bvh_cpu_median_ms": round4(self.ray_bvh_cpu_median_ms),
+                "ray_bytes": self.ray_bytes,
+                "live_ray_bytes": self.live_ray_bytes,
                 "cpu_total_p95_ms": round4(self.cpu_total_p95_ms),
                 "draws": self.draws,
                 "camera_draws": self.camera_draws,
@@ -454,12 +466,15 @@ mod bench {
         let mut cpu_render = Vec::with_capacity(frames);
         let mut cpu_finish = Vec::with_capacity(frames);
         let mut cpu_total = Vec::with_capacity(frames);
+        let mut first_frame_wall_ms = 0.;
         let mut frame_walls = Vec::with_capacity(frames);
 
         let mut total_writes: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut total_buffers: u64 = 0;
         let mut non_churn_buffers: u64 = 0;
+        let mut bvh_cpu = Vec::with_capacity(frames);
+        let mut bvh_builds = 0;
         let mut total_deformed_blas_builds: u64 = 0;
         let mut total_tlas_builds: u64 = 0;
         let mut last_rt_hardware: u32 = 0;
@@ -535,12 +550,18 @@ mod bench {
             ctx.renderer.finish_frame(scene);
             let wall_ms = frame_wall_start.elapsed().as_secs_f64() * 1000.0;
 
+            if frame_index == 0 {
+                first_frame_wall_ms = wall_ms;
+            }
             if let Some(before) = counters_before {
                 let delta = sgl_3d::diagnostics::counters().since(&before);
                 let writes: u64 = delta.uploads.iter().map(|u| u.writes).sum();
                 total_writes += writes;
                 total_bytes += delta.uploaded_bytes();
                 total_buffers += delta.buffers_created;
+                let bvh = delta.step(sgl_3d::diagnostics::BuildStep::RayBvh);
+                bvh_builds += bvh.calls;
+                bvh_cpu.push(bvh.nanoseconds as f64 * 1e-6);
                 total_deformed_blas_builds += delta.deformed_blas_builds;
                 total_tlas_builds += delta.tlas_builds;
                 last_rt_hardware = ctx.renderer.ray_tracing_stats().hardware;
@@ -597,7 +618,9 @@ mod bench {
         let (cpu_scene_median_ms, _) = median_and_p95(&mut cpu_scene);
         let (cpu_render_median_ms, _) = median_and_p95(&mut cpu_render);
         let (cpu_finish_median_ms, _) = median_and_p95(&mut cpu_finish);
-        let (_, cpu_total_p95_ms) = median_and_p95(&mut cpu_total);
+        let resources = scene.diagnostic_resources();
+        let (ray_bvh_cpu_median_ms, _) = median_and_p95(&mut bvh_cpu);
+        let (cpu_total_median_ms, cpu_total_p95_ms) = median_and_p95(&mut cpu_total);
         let (frame_wall_median_ms, frame_wall_p95_ms) = median_and_p95(&mut frame_walls);
 
         let (camera_draws, blended_draws, cascade_draws, local_shadow_draws) = last_draws;
@@ -614,12 +637,18 @@ mod bench {
             gpu_median_ms,
             gpu_p95_ms,
             passes_ms,
+            first_frame_wall_ms,
             frame_wall_median_ms,
             frame_wall_p95_ms,
             cpu_scene_median_ms,
             cpu_render_median_ms,
             cpu_finish_median_ms,
             cpu_total_p95_ms,
+            cpu_total_median_ms,
+            ray_bvh_cpu_median_ms,
+            ray_bvh_builds_per_frame: bvh_builds as f64 / frames as f64,
+            ray_bytes: resources.ray_source + resources.instance_entries,
+            live_ray_bytes: resources.ray_source_live + resources.instance_entries,
             draws,
             camera_draws,
             blended_draws,
@@ -2492,6 +2521,142 @@ mod bench {
     }
 
     // -------------------------------------------------------------------------
+    // Sixteen panels behind the eye, visible in the mirror and to the sun.
+    // The two position arrays are shared by all instances. Keep the raster
+    // scene fixed so the measurements isolate the cost of ray geometry.
+    fn displaced(
+        ctx: &mut Context,
+        opts: &Options,
+        name: &'static str,
+        strips: u32,
+        edits: usize,
+        trace: bool,
+    ) -> Result<CaseResult, Box<dyn Error>> {
+        use std::sync::Arc;
+        let mut scene = Scene::new(&ctx.device, &ctx.queue);
+        let mirror = empty_asset(
+            vec![rectangle(
+                -4. * Vec3::Z,
+                Vec3::Z,
+                Vec3::X,
+                [20., 12.],
+                1.,
+                0,
+            )],
+            vec![simple_material([1.; 3], 0.8, 0.045)],
+            vec![],
+        );
+        let mirror = scene.add_asset(&ctx.device, &ctx.queue, mirror)?.model;
+        scene.add_instance(
+            &ctx.device,
+            &ctx.queue,
+            InstanceState::new(mirror),
+            Mobility::Static,
+        )?;
+        let material = scene.add_materials(
+            &ctx.device,
+            &ctx.queue,
+            &[Material {
+                double_sided: true,
+                casts_directional_shadow: true,
+                ..Default::default()
+            }],
+            &[],
+        )?[0];
+        let surface = |slope: f32| -> Arc<[[f32; 3]]> {
+            (0..=strips)
+                .flat_map(|i| {
+                    let x = 2. * i as f32 / strips as f32 - 1.;
+                    let y = x * slope;
+                    [[x, y - 0.8, 2.], [x, y + 0.8, 2.]]
+                })
+                .collect()
+        };
+        let poses = [surface(-0.2), surface(0.2)];
+        let model = PreparedModel::new(vec![ModelMesh {
+            material,
+            vertices: surface(0.)
+                .iter()
+                .map(|&p| vertex(p.into(), Vec3::Z, [0.; 2], Vec3::X))
+                .collect(),
+            indices: (0..strips)
+                .flat_map(|i| [0, 2, 3, 0, 3, 1].map(|v| v + 2 * i))
+                .collect(),
+            deformation: Default::default(),
+        }])?
+        .with_ray_displacement()?;
+        let model = scene.add_model(&ctx.device, &ctx.queue, model)?;
+        let mut ids = Vec::new();
+        for i in 0..16 {
+            let pose = Mat4::from_translation(Vec3::new(
+                2. * (i % 4) as f32 - 3.,
+                2. * (i / 4) as f32 - 3.,
+                0.,
+            ));
+            let id = scene.add_instance(
+                &ctx.device,
+                &ctx.queue,
+                InstanceState {
+                    pose,
+                    ..InstanceState::new(model)
+                },
+                Mobility::Static,
+            )?;
+            scene.set_instance_ray_positions(id, Some(poses[0].clone()))?;
+            ids.push(id);
+        }
+        let settings = Settings {
+            hardware_ray_tracing: ctx.hardware_rt,
+            ray_traced_shadows: trace,
+            dynamic_gi: DynamicGiQuality::Off,
+            antialiasing: Antialiasing::Off,
+            screen_space_reflections: ScreenSpaceReflections::Full,
+            world_space_reflections: if trace {
+                WorldSpaceReflections::All
+            } else {
+                WorldSpaceReflections::Off
+            },
+            ambient_occlusion: AmbientOcclusionQuality::Off,
+            atmosphere: false,
+            ..Default::default()
+        };
+        let mut view = View::new(
+            &ctx.renderer,
+            &ctx.device,
+            &ctx.queue,
+            ctx.output_format,
+            ctx.size,
+            1.,
+            &settings,
+        )?;
+        let size = ctx.size;
+        measure_case(
+            ctx,
+            name,
+            &mut scene,
+            &mut view,
+            &settings,
+            opts.warmup,
+            opts.frames,
+            true,
+            |frame, scene, _, _| {
+                for &id in &ids[..edits] {
+                    scene.set_instance_ray_positions(id, Some(poses[frame % 2].clone()))?;
+                }
+                let mut input = FrameInput::new(look_camera(Vec3::ZERO, -Vec3::Z, size, 55.));
+                input.directional_lights[0] = Some(DirectionalLight {
+                    direction: -Vec3::Z,
+                    color: [1.; 3],
+                    illuminance: 6.,
+                    angular_diameter: 0.,
+                    shadow: Some(DirectionalShadow::DEFAULT),
+                    ..Default::default()
+                });
+                Ok((input, false))
+            },
+        )
+    }
+
     // Entry point & formatting
 
     async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
@@ -2665,6 +2830,20 @@ mod bench {
             }
         }
 
+        for (name, strips, edits, trace) in [
+            ("displaced-small-raster", 8, 16, false),
+            ("displaced-small-unchanged", 8, 0, true),
+            ("displaced-small-sparse", 8, 1, true),
+            ("displaced-small-moving", 8, 16, true),
+            ("displaced-large-raster", 128, 16, false),
+            ("displaced-large-unchanged", 128, 0, true),
+            ("displaced-large-sparse", 128, 1, true),
+            ("displaced-large-moving", 128, 16, true),
+        ] {
+            if !opts.cases.is_empty() && opts.matches(name) {
+                results.push(displaced(&mut ctx, &opts, name, strips, edits, trace)?);
+            }
+        }
         let wall_ms = suite_start.elapsed().as_secs_f64() * 1000.0;
         if opts.json {
             let payload = json!({

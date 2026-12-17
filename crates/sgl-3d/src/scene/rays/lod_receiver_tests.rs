@@ -84,7 +84,7 @@ fn trace(
     if form.is_some() {
         scene.encode_acceleration_structures(&mut encoder);
     }
-    let tlas = form.map(|_| scene.acceleration_structures().unwrap().tlas().0);
+    let tlas = form.map(|_| &scene.acceleration_structures().unwrap().tlas().raw);
     for (at, (ray, receiver)) in rays.iter().enumerate() {
         let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("LOD receiver geometric ray"),

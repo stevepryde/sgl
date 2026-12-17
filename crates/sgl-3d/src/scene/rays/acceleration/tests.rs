@@ -112,11 +112,11 @@ fn bind_tlas((device, queue): (&wgpu::Device, &wgpu::Queue), scene: &Scene) {
         compilation_options: Default::default(),
         cache: None,
     });
-    let tlas = scene
+    let tlas = &scene
         .acceleration_structures()
         .expect("structures were built")
         .tlas()
-        .0;
+        .raw;
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("TLAS test"),
         layout: &layout,
@@ -211,7 +211,7 @@ fn held(scene: &Scene) -> Vec<(u32, u8)> {
         .acceleration_structures()
         .expect("structures were built")
         .tlas()
-        .0
+        .raw
         .get()
         .iter()
         .map_while(|instance| instance.as_ref())
@@ -1022,4 +1022,77 @@ fn rebuilding_deforming_blases_allocates_nothing_once_warm() {
     let error = pollster::block_on(validation.pop());
     assert!(error.is_none(), "{error:?}");
     assert_eq!(constrained[1..], [0; 7], "{constrained:?}");
+}
+
+#[test]
+fn replacing_displaced_model_with_skinned_releases_obsolete_blas_on_skip() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|l| l) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let ids = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let id = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState::new(ids.model),
+            Mobility::Moving,
+        )
+        .unwrap();
+    let [positions, _] = test_support::ray_cube(&device, &queue, &mut scene, id);
+    scene
+        .set_instance_ray_positions(id, Some(positions))
+        .unwrap();
+    let attempt = scene.begin_frame(&device, &queue);
+    scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+    scene
+        .prepare_acceleration_structures(&device, &queue, Vec3::Z * 3., RayQueryForm::Baseline)
+        .unwrap();
+    scene.finish_displacements(&device, &queue, true);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    scene.encode_acceleration_structures(&mut encoder);
+    queue.submit([encoder.finish()]);
+    assert!(scene.finish_frame(attempt));
+    assert_eq!(
+        scene
+            .acceleration
+            .as_ref()
+            .unwrap()
+            .blases
+            .deformed_held_count(),
+        1
+    );
+    // Replace the displaced model with a skinned model on the same moving
+    // instance, then disable ray consumers via `skip_acceleration_structures`:
+    // the obsolete displaced BLAS must still be released.
+    let mut skinned = triangles(Vec3::ZERO, 1);
+    skinned.deformation.influences = vec![
+        crate::deformation::Influence {
+            joints: [0; 4],
+            weights: [1., 0., 0., 0.],
+        };
+        3
+    ];
+    let mesh = crate::content::model::ModelMesh {
+        vertices: skinned.vertices,
+        indices: skinned.indices,
+        material: ids.materials[0],
+        deformation: skinned.deformation,
+    };
+    let prepared = crate::PreparedModel::new(vec![mesh]).unwrap();
+    scene
+        .set_model(&device, &queue, ids.model, prepared)
+        .unwrap();
+    scene.skip_acceleration_structures();
+    assert_eq!(
+        scene
+            .acceleration
+            .as_ref()
+            .unwrap()
+            .blases
+            .deformed_held_count(),
+        0
+    );
 }

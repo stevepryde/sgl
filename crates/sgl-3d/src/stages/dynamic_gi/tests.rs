@@ -5288,3 +5288,142 @@ fn each_probe_ray_returns_sky_or_classification_only() {
         assert_eq!(seen[1] as usize, second * 32, "tick {tick}: {seen:?}");
     }
 }
+
+// A panel raised to (0,10,0) casts through (5,5,0) onto (10,0,0).
+// The same blocker seen from its rest plane casts upward instead.
+#[test]
+fn displaced_emitter_shadow_and_moving_receiver_follow_the_raised_panel() {
+    use super::{buffers::VolumeUniform, emitters, frame};
+    use bytemuck::Zeroable;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let material = scene
+        .add_materials(
+            &device,
+            &queue,
+            &[crate::asset::Material {
+                emissive: [2.; 3],
+                ..Default::default()
+            }],
+            &[],
+        )
+        .unwrap()[0];
+    let points = [[-0.2, 0., -0.2], [0., 0., 0.2], [0.2, 0., -0.2]];
+    let mesh = crate::ModelMesh {
+        material,
+        vertices: points
+            .map(|position| crate::asset::Vertex {
+                position,
+                normal: [0., -1., 0.],
+                tangent: [1., 0., 0., 1.],
+                color: [1.; 4],
+                uv: [0.; 2],
+                uv1: [0.; 2],
+            })
+            .to_vec(),
+        indices: vec![0, 2, 1],
+        deformation: Default::default(),
+    };
+    let model = scene
+        .add_model(
+            &device,
+            &queue,
+            crate::PreparedModel::new(vec![mesh])
+                .unwrap()
+                .with_ray_displacement()
+                .unwrap(),
+        )
+        .unwrap();
+    let id = scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Moving)
+        .unwrap();
+    let sources = emitters::Cache::default().sources(&scene, !0);
+    scene
+        .set_instance_ray_positions(id, Some(points.map(|[x, _, z]| [x, 10., z]).into()))
+        .unwrap();
+    scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+    scene.finish_displacements(&device, &queue, false);
+    let mut moving = frame::MovingBounds::default();
+    let placement = DynamicGiVolume {
+        origin: Vec3::new(0., 10., 0.),
+        spacing: Vec3::ONE,
+        probes: [2; 3],
+    };
+    frame::moving_bounds(&scene, &placement, Vec3::ZERO, &mut moving);
+    let [panel] = moving.bounds.as_slice() else {
+        panic!("raised panel absent from probe allocation")
+    };
+    assert!(panel.min[1] <= 0. && panel.max[1] >= 10.);
+    let revision = scene.gi_edits.revision();
+    let blocker = Vec3::new(5., 5., 0.);
+    scene.gi_edits.record([blocker - 0.1, blocker + 0.1], true);
+    let mut volume = VolumeUniform {
+        origin: [10., 0., 0.],
+        spacing: [0.25; 3],
+        probes: [2; 3],
+        max_distance: 0.375,
+        ..VolumeUniform::zeroed()
+    };
+    let mut bounds = Vec::new();
+    frame::local_edits(&scene, &sources, &[], revision, &mut volume, &mut bounds);
+    let probe = Vec3::from_array(volume.origin);
+    assert!(
+        bounds.iter().any(|b| b.kind == 1
+            && probe.cmpge(Vec3::from_array(b.min)).all()
+            && probe.cmple(Vec3::from_array(b.max)).all()),
+        "shadow does not reach the probe"
+    );
+}
+
+// No material, pose, light or view changes after convergence. Only the
+// portable binding regains enough capacity for the requested geometry.
+#[test]
+fn displaced_recovery_wakes_settled_probes() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut scene, input, (id, _)) = floor_scene(&device, &queue);
+    let [positions, _] = test_support::ray_cube(&device, &queue, &mut scene, id);
+    scene
+        .set_instance_ray_positions(id, Some(positions))
+        .unwrap();
+    scene.rays.limit_bvh_to_current_use(true);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let paused = render_until_paused(
+        (&device, &queue),
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        400,
+    );
+    assert!(paused.is_some());
+    assert_eq!(
+        scene.ray_displacement(id).unwrap(),
+        crate::RayDisplacement::DeviceLimit
+    );
+    scene.rays.limit_bvh_to_current_use(false);
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert_eq!(
+        scene.ray_displacement(id).unwrap(),
+        crate::RayDisplacement::Active
+    );
+    assert!(!renderer.test_dynamic_gi().test_paused(&device, &queue, 0));
+    assert!(
+        renderer
+            .test_dynamic_gi()
+            .test_traced_rays(&device, &queue, 0)
+            > 0
+    );
+}

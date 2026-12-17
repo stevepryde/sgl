@@ -57,6 +57,7 @@ pub(crate) struct Model {
     /// Changes when its geometry is replaced.
     pub geometry: u64,
     pub ray: RayModel,
+    pub ray_template: Option<Box<super::rays::displaced::Template>>,
     ray_ranges: ModelRanges,
     /// Where each mesh's vertices and indices lie in the ray source.
     pub ray_meshes: Vec<RayMeshWords>,
@@ -317,6 +318,14 @@ impl Models {
                 placed.write(queue, geometry, mesh);
             }
         });
+        let ray_template = model.ray_displacement.then(|| {
+            Box::new(super::rays::displaced::Template::new(
+                model.rays.words(),
+                &model.meshes[0].indices,
+                words.meshes[0].vertex_count,
+                words.meshes[0].vertices - words.ray.mesh_word,
+            ))
+        });
         let meshes = model
             .meshes
             .into_iter()
@@ -346,6 +355,7 @@ impl Models {
             meshes,
             geometry: super::next_generation(),
             ray: words.ray,
+            ray_template,
             ray_ranges: words.ranges,
             ray_meshes: words.meshes,
             ray_class: RayClass::None,
@@ -496,6 +506,11 @@ impl Scene {
                 self.footprint_departure(instance);
             }
         }
+        if self.models.get(id)?.ray_template.is_some() {
+            for instance in self.instances.of_model(id).to_vec() {
+                self.clear_ray_positions(instance);
+            }
+        }
         for (_, instance) in self.instances.slots.iter_mut() {
             if instance.state.model == id
                 && let Some(previous) = instance.deformation.take()
@@ -520,6 +535,7 @@ impl Scene {
         model.bounds = built.bounds;
         model.geometry = built.geometry;
         model.ray = built.ray;
+        model.ray_template = built.ray_template;
         model.ray_meshes = built.ray_meshes;
         model.ray_class = built.ray_class;
         model.ray_directional_caster = built.ray_directional_caster;

@@ -44,7 +44,7 @@ pub(super) fn moving_bounds(
             .map(|(id, instance)| {
                 let model = scene.drawn_model(instance.state.model);
                 let posed = crate::scene::static_edits::posed_bounds(
-                    instance.bounds(model),
+                    instance.ray_edit_bounds(instance.bounds(model)),
                     instance.state.pose,
                 );
                 (id.index(), posed)

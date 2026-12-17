@@ -1269,7 +1269,6 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   basin-wide disturbances at both measured resolutions without a GPU scan
   or feedback delay. See [Prepare](sgl3d/frame-stages.md) and M-8b.
 
-<<<<<<< HEAD
 - **D-231 — Share the planar picture with transmitting receivers (#1109).**
   As in three.js r187 (456a78f, MIT) `Water2.js`, hide the surface from
   its reflection and divide light once at the interface. SGL already refracts
@@ -1321,3 +1320,15 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   move in depth without repeating projection. A smooth shoulder deliberately
   loses flux at extreme peaks. No upstream code was copied. See
   [Water caustics](sgl3d/surfaces-and-reflections.md#water-caustics).
+
+- **D-235 — Share model-space positions for displaced rays (#1115).**
+  SGL f6322715 already packs ray attributes, inline portable triangles
+  and fast-build pose BLASes. Wicked Engine 4323a33c (`wiScene.cpp`
+  4215–4256, MIT) updates dirty geometry and can refit it. Reuse SGL's
+  builds with one CPU position array instead of reading back a GPU
+  deformation or retaining another pose history. Upload 28 bytes per
+  changed vertex. Only instances outside the TLAS rebuild inline trees.
+  On M5 Metal at 640×360, editing 16 panels of 16 or 256 triangles took
+  0.012 or 0.242 ms median CPU tree time. With hardware rays, 16 BLAS
+  builds and one TLAS build raised whole-frame median GPU time by 0.030
+  or 0.086 ms over unchanged panels. Both budgets matched static pixels.

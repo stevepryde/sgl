@@ -57,6 +57,9 @@ pub enum SceneError {
     MissingDecodedImage,
     /// A prepared model's ray-data capability differs from this scene's.
     RayDataMismatch,
+    /// Requires a rigid single mesh prepared for ray displacement, an opaque
+    /// or masked material and one position per vertex.
+    InvalidRayDisplacement,
     /// A compressed image's sides are not multiples of its block size or
     /// exceed 16384, or it holds no level, more than a full chain, or a level
     /// of the wrong size; an ETC2/ASTC decoded companion must match level 0,
@@ -257,6 +260,7 @@ impl std::fmt::Display for SceneError {
             Self::MissingDecodedImage => "ETC2/ASTC material rays and decals need a matching decoded level 0 companion",
             #[cfg(target_arch = "wasm32")]
             Self::MissingDecodedImage => "ETC2/ASTC material rays and decals need a matching decoded level 0 companion, and decals decoded texels, which a browser image lacks",
+            Self::InvalidRayDisplacement => "ray displacement needs one position per vertex of an opted-in rigid opaque or masked mesh",
             Self::RayDataMismatch => "the prepared model and scene must use the same ray-data capability",
             Self::CompressedImageViews => {
                 "a compressed image sampled as both colour and data needs DownlevelFlags::VIEW_FORMATS"

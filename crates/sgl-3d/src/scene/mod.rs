@@ -455,7 +455,7 @@ impl Scene {
                 return None;
             }
             let model = self.drawn_model(instance.state.model);
-            if model.ray.bvh_root == 0 {
+            if model.ray.bvh_root == 0 || instance.ray_inactive() {
                 return None;
             }
             if let Some(tlas) = tlas
@@ -465,7 +465,7 @@ impl Scene {
             }
             Some(rays::instances::bounded(
                 id.index(),
-                model.bounds,
+                instance.ray_bounds(model),
                 instance.state.pose,
             ))
         };
@@ -533,7 +533,7 @@ impl Scene {
             (&mut self.ray_instances, eye, form),
         );
         self.refresh_scene_group(device);
-        Some(stats)
+        stats
     }
 
     /// Records the frame's acceleration-structure builds, which

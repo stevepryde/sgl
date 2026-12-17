@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` rays use rest positions unless opted into `Scene::set_instance_ray_positions`.
+  Add `InvalidRayDisplacement` to exhaustive `SceneError` matches.
 - `sgl-3d::Scene::set_water_caustics` adds optional directional focusing
   and the `water caustics` GPU timing group. Add
   `water_caustics: CausticsQuality::Off` to exhaustive `Settings` literals.

@@ -192,6 +192,31 @@ If the scene buffer cannot fit the chain, rays keep authored emission.
 Run `cargo run -p sgl-3d-examples --release --example dynamic_gi -- --stripe`
 for a moving panel and its reflection. See [the shared texture](../../examples/sgl-3d/examples/support/stripe.rs).
 
+### Displaced ray geometry
+
+World reflections, dynamic GI and traced shadows normally intersect the
+rest mesh. For a rigid opaque or masked surface, call
+`PreparedModel::new(meshes)?.with_ray_displacement()?` before adding the
+model. Use one indexed triangle mesh with ray data enabled. Before rendering,
+call `scene.set_instance_ray_positions(id, Some(positions))?` with an
+`Arc<[[f32; 3]]>` of finite model-space positions in original vertex order.
+Share the array across instances. Only changes need submitting.
+
+Keep the raster vertex function and its displacement bound in sync with
+those positions. Ray hits keep the original triangles, material, normals,
+tangents, UVs and cutout map. Shader code does not run at a hit. Local
+shadow maps still follow the raster shader and its inputs.
+
+`scene.ray_displacement(id)?` reports `Active` after Prepare selects the
+positions, `Inactive` while pending or outside active ray coverage, and
+`DeviceLimit` for a fallback to rest positions. Unsupported inputs return
+`SceneError::InvalidRayDisplacement`. Pass `None` to return to `Rest` and
+release the private geometry. Replacing the model clears registrations.
+Temporary culling keeps warmed geometry while space permits. Turning off
+all ray consumers releases it. Prepare retries resource fallbacks.
+Run the [benchmark](../../examples/sgl-3d/examples/bench.rs) with
+`--case displaced-` and optionally `--hardware-ray-tracing` for two mesh sizes.
+
 ## Local water
 
 `Scene::add_water_field(WaterField::default(), &[])` creates a 32 m square,
@@ -383,7 +408,7 @@ On both paths, each 2×2 block traces a world ray if any pixel needs one,
 so thin glossy strips keep their reflection beside rough surfaces.
 Changing the sample preserves history on slopes and rejects it across creases.
 World reflections lift their origin and stay above the
-reflecting triangle (prior to custom vertex-shader displacement) even when
+reflecting triangle in the selected ray geometry even when
 a normal map points the reflection into it. Glossy hits filter material
 maps by receiver roughness, hit distance, incidence and UV scale. Mirrors
 and masked visibility tests sample level 0.

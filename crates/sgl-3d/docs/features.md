@@ -297,6 +297,13 @@ them through unrefracted. A probe captured on an
   reflect ripples. Fixed steps carry fractional time between frames.
   All views share height, slopes and optional foam.
   Floaters can sample the finished surface asynchronously.
+- **[Displaced ray geometry](../README.md#displaced-ray-geometry)** lets
+  an instance supply model-space positions for world reflections, dynamic GI
+  and traced shadows. Prepare updates reachable edits across all views,
+  including off-camera casters. A changed mesh costs a packed vertex upload
+  and either a portable triangle BVH rebuild or a hardware BLAS build.
+  Unchanged meshes reuse their geometry. Clear with
+  `Scene::set_instance_ray_positions(id, None)`.
 - **[GPU inputs](../README.md#gpu-inputs-for-shaders-and-hdr-effects)** for
   either program accept float textures (2D, array, 3D) and read-only
   storage buffers. Share a simulation across draws and views. Alternate
@@ -601,8 +608,7 @@ Environment and probe specular always apply. On top of them:
   the ray moves within a block. Switching across a crease or roughness
   boundary discards incompatible history locally. With `All`, escaped rays resolve
   against the sharp reflection environment. A ray lifts off
-  its own opaque triangle (using the ray-source triangle plane prior to
-  custom vertex-shader displacement) and bounces off it before tracing if
+  its own opaque triangle (using the selected ray-source positions) and bounces off it before tracing if
   directed inward. Glossy hits select
   material mips from the reflecting surface's roughness and the footprint
   at the hit. Mirrors (roughness up to 0.05) and cut-out tests use level zero.

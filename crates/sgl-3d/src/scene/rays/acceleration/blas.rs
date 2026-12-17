@@ -186,6 +186,10 @@ pub(super) struct Blases {
 }
 
 impl Blases {
+    pub fn release_displaced(&mut self) {
+        self.deformed.release_displaced();
+    }
+
     /// Drops the BLASes of removed models and instances, of models whose
     /// class `form` no longer traces (`RayClass::traced`) and of instances
     /// whose model rays pass through.
@@ -202,7 +206,7 @@ impl Blases {
                 .get(id)
                 .is_some_and(|model| model.ray_class.traced(form) && model.deformation.is_none())
         });
-        self.deformed.forget_removed(models, instances, rays);
+        self.deformed.forget_removed(models, instances, rays, form);
         self.building.clear();
     }
 
@@ -399,6 +403,21 @@ impl Blases {
         matches!(self.models.get(&id), Some(ModelBlas::LeftOut { geometry: g }) if *g == geometry)
     }
 
+    pub fn displaced(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Limits),
+        source: (
+            InstanceId,
+            &Model,
+            &crate::scene::rays::displaced::Positions,
+        ),
+        form: RayQueryForm,
+        builds: &mut Vec<BlasBuild>,
+    ) -> Option<(wgpu::Blas, bool)> {
+        self.deformed
+            .displaced(gpu, source, form, builds, &mut self.spare_lists)
+    }
+
     /// Resolves every deforming instance in `deforming` under the recurring
     /// deformed-BLAS budget, returning the count left out due to limits/OOM.
     #[allow(clippy::too_many_arguments)]
@@ -500,6 +519,7 @@ impl Blases {
                     revision,
                     candidate_masks,
                     has_snapshot,
+                    displaced,
                 } => {
                     self.deformed.commit_build(
                         id,
@@ -508,6 +528,7 @@ impl Blases {
                         revision,
                         candidate_masks,
                         has_snapshot,
+                        displaced,
                         #[cfg(any(test, feature = "diagnostics"))]
                         triangles,
                     );
@@ -531,6 +552,11 @@ impl Blases {
             .fold((0, 0), |(count, sum), triangles| {
                 (count + 1, sum + triangles)
             })
+    }
+
+    #[cfg(test)]
+    pub fn deformed_held_count(&self) -> usize {
+        self.deformed.held().count()
     }
 }
 

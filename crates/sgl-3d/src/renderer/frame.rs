@@ -267,7 +267,7 @@ fn frame(
         mirrors.extend(shows.iter().map(|shown| shown.reflector));
         let (history, effective) = begin(
             frame.view,
-            device,
+            (device, queue),
             shared,
             scene,
             (frame.input, &settings),
@@ -290,9 +290,15 @@ fn frame(
             let reflected = held
                 .iter_mut()
                 .find(|held| held.reflector == shown.reflector)?;
+            reflected.view.views.reflected = Some(crate::view::Reflected {
+                reflector: shown.reflector,
+                plane: shown.plane,
+                clip: shown.clip,
+                crest: shown.crest,
+            });
             let (history, effective) = begin(
                 &mut reflected.view,
-                device,
+                (device, queue),
                 shared,
                 scene,
                 (&shown.input, &reflected_settings),
@@ -336,6 +342,24 @@ fn frame(
     let traced = effectives
         .clone()
         .any(|effective| Prepare::traces(scene, effective));
+    if !scene.instances.displaced.is_empty() && (traced || scene.instances.displacement_live) {
+        let listed = begun.iter().zip(views.iter()).filter_map(|(begun, frame)| {
+            begun
+                .as_ref()
+                .map(|(_, effective)| (*effective, frame.input, frame.view.sizes.render))
+        });
+        let reflected = reflections
+            .iter()
+            .flatten()
+            .map(|(shown, (_, effective))| (*effective, &shown.input, shown.crop.size));
+        shared.prepare.reach.displacements(
+            (device, queue),
+            scene,
+            views[0].input.visibility_mask,
+            traced,
+            listed.chain(reflected),
+        );
+    }
     shared.run_scene(
         (device, queue),
         scene,
@@ -434,12 +458,6 @@ fn frame(
                 continue;
             };
             let view = &mut *reflected.view;
-            view.views.reflected = Some(crate::view::Reflected {
-                reflector: shown.reflector,
-                plane: shown.plane,
-                clip: shown.clip,
-                crest: shown.crest,
-            });
             let began = begin_view(
                 shared,
                 view,

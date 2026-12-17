@@ -257,14 +257,19 @@ Keep warm storage across intermittent receiver visibility. A missing source,
 light or receiving instance, an omitted view at finish, resize or disable
 retires the view's projection. Removing a field evicts its input groups.
 
-1. **Prepare**: upload scene changes (in the frame's primary view); advance the optional particle
+1. **Prepare**: upload scene changes (in the frame's primary view).
+   Build each jittered camera's CPU draw lists. Cull sprite batches by
+   their bounds and sort them by the view depth of the bounds' centre
+   (`view::sprites`). Keep blended draws on opposite sides of a blended
+   batch's depth separate. The local-light faces plan their own lists in
+   the shadow stage. Use the visible blended receivers to select direct
+   or hybrid reflections and resolve
+   [displaced ray positions](rays-and-culling.md#displaced-ray-positions)
+   for the union of tracing views before acceleration selection, portable
+   bounds, dynamic GI, reflections and shadow rays. Advance the optional particle
    pool once for the requested step, even outside all cameras (`particle simulation`).
-   With no step or burst there is no simulation dispatch. Then build the views; cull the camera's
-   sprite batches against its frustum by their bounds, each placed by the
-   view depth of its bounds' centre (`view::sprites`), and its blended list
-   on the CPU, which never merges two draws on either side of a blended
-   batch's depth (the local-light faces plan theirs in the shadow
-   stage); list the lights and decals whose bounds reach the camera's
+   With no step or burst there is no simulation dispatch.
+   List the lights and decals whose bounds reach the camera's
    frustum as its tiles' candidates, which the light culling stage culls
    in Opaque, and cluster those of probe captures, ray hits and the dynamic
    GI probe rays' grid; deform, in the frame's primary view, in one compute pass before any pass draws scene

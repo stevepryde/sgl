@@ -4,6 +4,10 @@
 use super::history::HistoryFrame;
 use glam::{DMat4, DVec3, Mat4};
 
+/// Hybrid ray range and sky reprojection distance in metres (Wicked
+/// Engine 4323a33, Postprocess_RTReflection, wiRenderer.h).
+pub(crate) const RANGE: f32 = 1000.;
+
 /// The cameras of the reflections' shared temporal reprojection
 /// (`temporal_reprojection.wgsl`, `TemporalView`).
 #[derive(Clone, Copy, Debug, PartialEq)]

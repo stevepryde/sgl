@@ -1376,3 +1376,284 @@ fn water_caustics_reuse_projection_and_retire_absent_consumers() {
     drop((renderer, view, output, scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+// Separate SGL's CPU edits and triangle builder from wgpu's own queue
+// staging allocations. Observe the real uploads through wgpu's trace.
+#[test]
+fn displaced_rays_reuse_geometry_and_scratch() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-displaced-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (_, id) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let poses = test_support::ray_cube(&device, &queue, &mut scene, id);
+    let baseline = scene.diagnostic_resources();
+    let mut cycle = || {
+        for positions in &poses {
+            scene
+                .set_instance_ray_positions(id, Some(positions.clone()))
+                .unwrap();
+            scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+            scene.finish_displacements(&device, &queue, false);
+            scene.update_rays(&queue, !0, false);
+            queue.submit([]);
+        }
+    };
+    cycle();
+    let start = trace().len();
+    cycle();
+    let warm = trace();
+    assert_eq!(count(&warm[start..], "CreateBuffer"), 0);
+    assert_eq!(count(&warm[start..], "CreateBindGroup"), 0);
+    let allocations = test_support::allocations(|| {
+        for positions in &poses {
+            scene
+                .set_instance_ray_positions(id, Some(positions.clone()))
+                .unwrap();
+        }
+    });
+    assert_eq!(allocations, 0);
+    scene.set_instance_ray_positions(id, None).unwrap();
+    assert_eq!(
+        scene.diagnostic_resources().ray_source_live,
+        baseline.ray_source_live
+    );
+    drop((scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+// The hardware path has independent descriptor lists and a per-instance
+// cache. Count SGL's selection and commit on edited frames, outside wgpu's
+// recording and staging. The encoder counters prove a rebuild was exercised.
+#[test]
+fn displaced_rays_reuse_hardware_build_storage() {
+    let Some((device, queue)) = test_support::ray_tracing_device(|l| l) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (_, id) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let poses = test_support::ray_cube(&device, &queue, &mut scene, id);
+    for i in 0..6 {
+        scene
+            .set_instance_ray_positions(id, Some(poses[i % 2].clone()))
+            .unwrap();
+        let attempt = scene.begin_frame(&device, &queue);
+        scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+        let start = crate::counters::snapshot();
+        let mut allocations = test_support::allocations(|| {
+            scene
+                .prepare_acceleration_structures(
+                    &device,
+                    &queue,
+                    glam::Vec3::ZERO,
+                    crate::shading::RayQueryForm::Baseline,
+                )
+                .unwrap();
+        });
+        scene.finish_displacements(&device, &queue, true);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        scene.encode_acceleration_structures(&mut encoder);
+        queue.submit([encoder.finish()]);
+        allocations += test_support::allocations(|| assert!(scene.finish_frame(attempt)));
+        if i >= 3 {
+            assert_eq!(
+                crate::counters::snapshot()
+                    .since(&start)
+                    .deformed_blas_builds,
+                1
+            );
+            assert_eq!(allocations, 0);
+        }
+    }
+}
+
+// Observe the actual admitted wgpu handle and the triangle builder, counting
+// host allocations outside queue staging and command recording.
+fn displaced_camera_cycle(swap: bool) {
+    use super::effective;
+    use crate::content::identity::Identity;
+    let Some((device, queue)) = test_support::ray_tracing_device(|limits| wgpu::Limits {
+        max_tlas_instance_count: 1,
+        ..limits
+    }) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (model, a) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let [positions, _] = test_support::ray_cube(&device, &queue, &mut scene, a);
+    scene
+        .set_instance_ray_positions(a, Some(positions.clone()))
+        .unwrap();
+    let b = if swap {
+        let id = scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::X * 4.),
+                    ..InstanceState::new(model.model)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        scene
+            .set_instance_ray_positions(id, Some(positions))
+            .unwrap();
+        id
+    } else {
+        a
+    };
+    let mut shared = super::shared::Shared::new(&device);
+    let settings = Settings {
+        world_space_reflections: settings::WorldSpaceReflections::Moving,
+        screen_space_reflections: settings::ScreenSpaceReflections::Full,
+        hardware_ray_tracing: true,
+        ray_traced_shadows: false,
+        dynamic_gi: settings::DynamicGiQuality::Off,
+        ..Default::default()
+    };
+    let eyes = [
+        Vec3::Z * 3.,
+        if swap {
+            Vec3::new(4., 0., 3.)
+        } else {
+            -Vec3::Z * 2000.
+        },
+    ];
+    let mut handles: [Option<wgpu::Blas>; 2] = [None, None];
+    for tick in 0..10 {
+        let index = tick % 2;
+        let eye = eyes[index];
+        let input = FrameInput::new(Camera {
+            eye,
+            view: Mat4::from_translation(-eye),
+            projection: crate::perspective(1., 1., 0.1),
+        });
+        let effective = effective::resolve(
+            &settings,
+            &input,
+            effective::SceneContent::of(&scene, &input),
+            shared.device(false, false),
+        );
+        let attempt = scene.begin_frame(&device, &queue);
+        let before = crate::counters::snapshot();
+        let mut allocations = test_support::allocations(|| {
+            shared.prepare.reach.displacements(
+                (&device, &queue),
+                &mut scene,
+                !0,
+                true,
+                std::iter::once((effective, &input, SIZE)),
+            );
+            scene
+                .prepare_acceleration_structures(
+                    &device,
+                    &queue,
+                    eye,
+                    crate::shading::RayQueryForm::Baseline,
+                )
+                .unwrap();
+            scene.finish_displacements(&device, &queue, true);
+        });
+        let accel = scene.acceleration_structures().unwrap();
+        if swap || index == 0 {
+            assert!(accel.holds([a, b][index].index()));
+            let blas = accel.admitted_blas().unwrap();
+            assert_eq!(handles[index].get_or_insert_with(|| blas.clone()), blas);
+        } else {
+            assert!(accel.admitted_blas().is_none());
+            assert_eq!(
+                scene.ray_displacement(a).unwrap(),
+                crate::RayDisplacement::Inactive
+            );
+        }
+        scene.update_rays(&queue, !0, true);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        scene.encode_acceleration_structures(&mut encoder);
+        queue.submit([encoder.finish()]);
+        allocations += test_support::allocations(|| assert!(scene.finish_frame(attempt)));
+        if tick >= 4 {
+            let delta = crate::counters::snapshot().since(&before);
+            assert_eq!(delta.step(crate::counters::BuildStep::RayBvh).calls, 0);
+            assert_eq!(delta.deformed_blas_builds + delta.blas_builds, 0);
+            assert_eq!(allocations, 0, "tick {tick}");
+        }
+    }
+}
+
+#[test]
+fn displaced_hybrid_reach_oscillation_reuses_geometry() {
+    displaced_camera_cycle(false)
+}
+
+#[test]
+fn displaced_one_slot_swaps_reuse_both_trees_and_blases() {
+    displaced_camera_cycle(true)
+}
+
+#[test]
+fn displaced_hardware_fallback_narrows_direct_reflection_reach() {
+    use super::effective;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (_, id) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let [positions, _] = test_support::ray_cube(&device, &queue, &mut scene, id);
+    let mut state = *scene.instance(id).unwrap();
+    state.pose = Mat4::from_translation(Vec3::Z * 2000.);
+    scene.set_instance(&queue, id, state).unwrap();
+    scene
+        .set_instance_ray_positions(id, Some(positions))
+        .unwrap();
+    let input = FrameInput::new(Camera {
+        eye: Vec3::Z * 3.,
+        view: Mat4::from_translation(-Vec3::Z * 3.),
+        projection: crate::perspective(1., 1., 0.1),
+    });
+    let settings = Settings {
+        world_space_reflections: settings::WorldSpaceReflections::All,
+        screen_space_reflections: settings::ScreenSpaceReflections::Full,
+        hardware_ray_tracing: true,
+        ray_traced_shadows: false,
+        dynamic_gi: settings::DynamicGiQuality::Off,
+        ..Default::default()
+    };
+    let mut effective = effective::resolve(
+        &settings,
+        &input,
+        effective::SceneContent::of(&scene, &input),
+        effective::Device {
+            fsr_running: false,
+            fused_supported: true,
+            occlusion_supported: false,
+            ray_queries: Some(crate::shading::RayQueryForm::Baseline),
+            tier: crate::shading::bind::BindingTier::Extended,
+        },
+    );
+    effective.hardware_ray_tracing =
+        crate::view::effective::HardwareRayTracing::On(crate::shading::RayQueryForm::Baseline);
+    let mut shared = super::shared::Shared::new(&device);
+    shared.prepare.reach.displacements(
+        (&device, &queue),
+        &mut scene,
+        !0,
+        true,
+        std::iter::once((effective, &input, SIZE)),
+    );
+    assert_eq!(
+        scene.ray_displacement(id).unwrap(),
+        crate::RayDisplacement::Active
+    );
+    shared.prepare.reach.narrow_for_portable(&mut scene);
+    scene.finish_displacements(&device, &queue, false);
+    assert_eq!(
+        scene.ray_displacement(id).unwrap(),
+        crate::RayDisplacement::Inactive
+    );
+}

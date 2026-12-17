@@ -3240,3 +3240,46 @@ fn stationary_taa_at_a_basin_edge_creates_no_program_after_compile() {
         assert_eq!(level.programs(), planned, "jitter phase {phase}");
     }
 }
+
+// Planning can encode a BLAS but cannot submit it. The first real frame
+// must build it without a lazy shader or pipeline, even after another edit.
+#[test]
+fn displaced_rays_retry_planned_builds_without_new_programs() {
+    let Some(mut level) = Level::on(Gpu::RayTracing, test_support::cube()) else {
+        return;
+    };
+    level.settings.hardware_ray_tracing = true;
+    level.settings.ray_traced_shadows = true;
+    let id = level.cubes[0];
+    let [first, second] = test_support::ray_cube(&level.device, &level.queue, &mut level.scene, id);
+    level
+        .scene
+        .set_instance_ray_positions(id, Some(first))
+        .unwrap();
+    let input = Level::input(0.);
+    level.compile_all(&input);
+    let programs = level.programs();
+    let start = crate::counters::snapshot();
+    level.render(&input);
+    assert_eq!(
+        crate::counters::snapshot()
+            .since(&start)
+            .deformed_blas_builds,
+        1
+    );
+    assert_eq!(level.programs(), programs);
+    level
+        .scene
+        .set_instance_ray_positions(id, Some(second))
+        .unwrap();
+    level.compile_all(&input);
+    let start = crate::counters::snapshot();
+    level.render(&input);
+    assert_eq!(
+        crate::counters::snapshot()
+            .since(&start)
+            .deformed_blas_builds,
+        1
+    );
+    assert_eq!(level.programs(), programs);
+}

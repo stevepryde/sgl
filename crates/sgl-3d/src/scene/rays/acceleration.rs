@@ -24,8 +24,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod blas;
+mod tlas;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use blas::MOST_VERTICES_PER_FRAME;
+pub(crate) use tlas::{Tlas, TlasBinding};
 
 use blas::{BlasBuild, Blases, ResolvedDeformed};
 
@@ -99,7 +101,8 @@ pub(crate) struct RayCoverage {
 #[derive(Clone, PartialEq)]
 struct TlasSource {
     id: InstanceId,
-    blas: wgpu::Blas,
+    // A displaced candidate only gets its BLAS after the TLAS capacity cut.
+    blas: Option<wgpu::Blas>,
     deformation: Option<u64>,
 }
 
@@ -147,10 +150,7 @@ struct FrameWork {
 /// tracing is in effect on a device that has it.
 pub(crate) struct AccelerationStructures {
     blases: Blases,
-    tlas: wgpu::Tlas,
-    /// Changes whenever `tlas` is replaced, so that a tracing pass's cached
-    /// group binds the TLAS it holds (`CachedGroup::get_from`).
-    tlas_generation: u64,
+    tlas: Option<Tlas>,
     capacity: usize,
     /// Paired with the CPU descriptors in `tlas`, in slot order. Once any
     /// input changes they stay uncommitted until a recorded build finishes.
@@ -172,6 +172,7 @@ pub(crate) struct AccelerationStructures {
     frame_deformed_ids: Vec<InstanceId>,
     /// True between `prepare` and `finish_frame`/`skip_frame` for a hardware-traced frame.
     frame_traced: bool,
+    has_displaced: bool,
     frame: Option<FrameWork>,
     /// What `prepare` gathers, kept between frames so that it allocates
     /// nothing once they have grown (AR-14), and emptied after each: the
@@ -224,25 +225,6 @@ pub(super) fn allocated<T>(device: &wgpu::Device, create: impl FnOnce() -> T) ->
     }
 }
 
-/// A TLAS of `capacity` instances, at least one, so wgpu builds it even
-/// when it holds none (wgpu-core 30 sizes its scratch from the capacity,
-/// `device/ray_tracing.rs` 242–255, and skips only a build with nothing at
-/// all to build, `command/ray_tracing.rs` 303–308). Bevy's flags
-/// (`binder.rs` 74–81): `PREFER_FAST_BUILD`, Wicked Engine's for a TLAS it
-/// rebuilds every frame (4323a33c `wiScene.cpp` 487), built no faster on
-/// Metal at 4,000 instances, and at 30,000 saved 5.6 ms a frame's build
-/// for 4 ms more on each million rays (D-122).
-fn tlas(device: &wgpu::Device, capacity: usize) -> Option<wgpu::Tlas> {
-    allocated(device, || {
-        device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("scene TLAS"),
-            max_instances: capacity as u32,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        })
-    })
-}
-
 /// A 3×4 row-major affine transform of `pose`, as a TLAS instance takes it
 /// (Bevy's `tlas_transform`, `binder.rs` 449–453).
 fn tlas_transform(pose: Mat4) -> [f32; 12] {
@@ -257,8 +239,7 @@ impl AccelerationStructures {
     pub fn new(device: &wgpu::Device) -> Option<Self> {
         Some(Self {
             blases: Blases::default(),
-            tlas: tlas(device, 1)?,
-            tlas_generation: crate::scene::next_generation(),
+            tlas: Some(Tlas::new(device, 1)?),
             capacity: 1,
             sources: Vec::new(),
             tlas_committed: false,
@@ -272,6 +253,7 @@ impl AccelerationStructures {
             committed_deformed_ids: Vec::new(),
             frame_deformed_ids: Vec::new(),
             frame_traced: false,
+            has_displaced: false,
             frame: None,
             traced: Vec::new(),
             deforming: Vec::new(),
@@ -295,7 +277,13 @@ impl AccelerationStructures {
         queue: &wgpu::Queue,
         (models, instances, rays): (&Models, &Instances, &mut super::SceneRays),
         (entries, eye, form): (&mut super::instances::RayInstances, Vec3, RayQueryForm),
-    ) -> RayTracingStats {
+    ) -> Option<RayTracingStats> {
+        if self.tlas.is_none() {
+            self.tlas = Some(Tlas::new(device, self.capacity).or_else(|| {
+                self.capacity = 1;
+                Tlas::new(device, 1)
+            })?);
+        }
         let limits = device.limits();
         // The last frame's builds' list, emptied, for this frame's.
         let mut builds = match self.frame.take() {
@@ -307,6 +295,7 @@ impl AccelerationStructures {
         }
         self.blases.cancel_deformed_frame();
         self.frame_traced = false;
+        let mut displaced = false;
         self.blases.forget_removed(models, instances, rays, form);
         self.blases.compact(device, queue);
         self.reserve(device, &limits, entries.capacity());
@@ -323,7 +312,10 @@ impl AccelerationStructures {
                 .slots
                 .get(instance.state.model)
                 .expect("an instance's model lives");
-            if !instance.state.capture_visible || model.ray_class == RayClass::None {
+            if !instance.state.capture_visible
+                || model.ray_class == RayClass::None
+                || instance.ray_inactive()
+            {
                 continue;
             }
             entries.set_geometry_map(id.index(), model.geometry_map());
@@ -333,11 +325,24 @@ impl AccelerationStructures {
                 } else {
                     stats.left_out += 1;
                 }
-            } else if model.ray_class.traced(form) {
-                traced.push(id);
-            } else {
-                // A predicate instance (the baseline form).
+            } else if !model.ray_class.traced(form) {
+                // Baseline masked instances only need the portable tree.
                 stats.portable += 1;
+            } else if instance.displaced().is_some() {
+                displaced = true;
+                held.push(TlasEntry {
+                    source: TlasSource {
+                        id,
+                        blas: None,
+                        deformation: None,
+                    },
+                    pose: instance.state.pose,
+                    mask: instance_mask(instance.mobility, model.ray_directional_caster),
+                    masked: model.ray_class == RayClass::Masked,
+                    deformed_rebuilt: false,
+                });
+            } else {
+                traced.push(id);
             }
         }
         self.blases.choose_models(
@@ -360,7 +365,7 @@ impl AccelerationStructures {
             held.push(TlasEntry {
                 source: TlasSource {
                     id,
-                    blas: blas.clone(),
+                    blas: Some(blas.clone()),
                     deformation: None,
                 },
                 pose: instance.state.pose,
@@ -409,7 +414,7 @@ impl AccelerationStructures {
             held.push(TlasEntry {
                 source: TlasSource {
                     id: item.id,
-                    blas: item.blas,
+                    blas: Some(item.blas),
                     deformation: Some(item.effective_revision),
                 },
                 pose: instance.state.pose,
@@ -418,7 +423,7 @@ impl AccelerationStructures {
                 deformed_rebuilt: item.rebuilt,
             });
         }
-        let kept = keep(
+        let mut kept = keep(
             &mut held,
             self.capacity,
             |entry| entry.source.id.index(),
@@ -431,9 +436,41 @@ impl AccelerationStructures {
                     .slots
                     .get(instance.state.model)
                     .expect("an instance's model lives");
-                distance(eye, posed_bounds(instance.bounds(model), entry.pose))
+                distance(eye, posed_bounds(instance.ray_bounds(model), entry.pose))
             },
         );
+        if displaced {
+            self.has_displaced = true;
+            // A displaced instance outside the TLAS needs only its portable
+            // tree. Backfill refused builds from the same nearest-first order.
+            let mut admitted = 0;
+            held.retain_mut(|entry| {
+                let id = entry.source.id;
+                if admitted >= kept || id.index() >= CUSTOM_INDICES {
+                    return true;
+                }
+                if entry.source.blas.is_none() {
+                    let instance = instances.get(id).expect("a live instance");
+                    let model = models.get(instance.state.model).expect("a live model");
+                    let positions = instance.displaced().expect("pending displacement");
+                    let Some((blas, rebuilt)) = self.blases.displaced(
+                        (device, &limits),
+                        (id, model, positions),
+                        form,
+                        &mut builds,
+                    ) else {
+                        stats.portable += 1;
+                        stats.left_out += 1;
+                        return false;
+                    };
+                    entry.source.blas = Some(blas);
+                    entry.deformed_rebuilt = rebuilt;
+                }
+                admitted += 1;
+                true
+            });
+            kept = admitted;
+        }
         for entry in &held[kept..] {
             stats.left_out += 1;
             stats.portable += u32::from(entry.source.deformation.is_none());
@@ -479,7 +516,7 @@ impl AccelerationStructures {
             self.resolved_deformed,
             self.held_entries,
         ) = (traced, deforming, resolved_deformed, held);
-        stats
+        Some(stats)
     }
 
     /// Grows the TLAS's capacity with the instance entries (`entries`), up
@@ -488,10 +525,9 @@ impl AccelerationStructures {
     fn reserve(&mut self, device: &wgpu::Device, limits: &wgpu::Limits, entries: usize) {
         let capacity = entries.min(limits.max_tlas_instance_count as usize);
         if capacity > self.capacity
-            && let Some(grown) = tlas(device, capacity)
+            && let Some(grown) = Tlas::new(device, capacity)
         {
-            self.tlas = grown;
-            self.tlas_generation = crate::scene::next_generation();
+            self.tlas = Some(grown);
             self.capacity = capacity;
             self.sources.clear();
             self.tlas_committed = false;
@@ -503,6 +539,14 @@ impl AccelerationStructures {
     /// which chooses it again, so nothing records it against the ray source
     /// as it is now.
     pub fn skip_frame(&mut self) {
+        if std::mem::take(&mut self.has_displaced) {
+            // The TLAS descriptors also retain BLAS handles. The next traced
+            // frame repopulates them from the surviving model and pose caches.
+            self.hold(&[]);
+            self.tlas = None;
+            self.tlas_committed = false;
+            self.blases.release_displaced();
+        }
         self.frame_traced = false;
         self.prepared_deformed_ray_revision = self.deformed_ray_revision;
         self.blases.cancel_deformed_frame();
@@ -526,6 +570,7 @@ impl AccelerationStructures {
     /// Sets the TLAS's instances to `held`, each named by its entry's
     /// index (part of `TlasSource::id`), and clears any trailing slots.
     fn hold(&mut self, held: &[TlasEntry]) {
+        let tlas = &mut self.tlas.as_mut().unwrap().raw;
         let masks = &mut self.spare_masks;
         masks.clear();
         let mut statics = 0;
@@ -544,15 +589,15 @@ impl AccelerationStructures {
             let same_source = self.sources.get(slot) == Some(&entry.source);
             if !entry.deformed_rebuilt
                 && same_source
-                && self.tlas[slot].as_ref().is_some_and(|instance| {
+                && tlas[slot].as_ref().is_some_and(|instance| {
                     instance.transform == transform && instance.mask == entry.mask
                 })
             {
                 continue;
             }
             self.tlas_committed = false;
-            self.tlas[slot] = Some(wgpu::TlasInstance::new(
-                &entry.source.blas,
+            tlas[slot] = Some(wgpu::TlasInstance::new(
+                entry.source.blas.as_ref().expect("an admitted BLAS"),
                 transform,
                 index as u32,
                 entry.mask,
@@ -564,7 +609,7 @@ impl AccelerationStructures {
             }
         }
         for slot in held.len()..self.sources.len() {
-            self.tlas[slot] = None;
+            tlas[slot] = None;
             self.tlas_committed = false;
         }
         self.sources.truncate(held.len());
@@ -618,7 +663,7 @@ impl AccelerationStructures {
                 }
             }
         }
-        let tlas = (!self.tlas_committed).then_some(&self.tlas);
+        let tlas = (!self.tlas_committed).then(|| &self.tlas.as_ref().unwrap().raw);
         self.with_entries(frame, source, |entries| {
             encoder.build_acceleration_structures(entries, tlas);
         });
@@ -716,8 +761,8 @@ impl AccelerationStructures {
 
     /// The TLAS, which a tracing pass binds, and its generation, which
     /// changes whenever it is replaced.
-    pub fn tlas(&self) -> (&wgpu::Tlas, u64) {
-        (&self.tlas, self.tlas_generation)
+    pub fn tlas(&self) -> &Tlas {
+        self.tlas.as_ref().expect("prepared TLAS")
     }
 
     /// Revision of the static entries held after the budget and capacity cut.
@@ -729,6 +774,11 @@ impl AccelerationStructures {
     /// entry is at `index`.
     pub fn holds(&self, index: usize) -> bool {
         self.masks.get(index).is_some_and(|&mask| mask != 0)
+    }
+
+    #[cfg(test)]
+    pub fn admitted_blas(&self) -> Option<&wgpu::Blas> {
+        self.sources.first().and_then(|entry| entry.blas.as_ref())
     }
 
     /// The BLASes it holds and their triangles.

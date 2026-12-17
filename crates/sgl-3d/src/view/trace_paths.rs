@@ -8,7 +8,7 @@ use crate::shading::{self, Module, RayQueryForm};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::WasmNotSend;
 
 /// The hardware path's form on the renderer's device (the architecture's
@@ -80,9 +80,31 @@ impl HardwareProgram {
     }
 }
 
-struct TraceBindings {
+struct PortableBindings {
     layout: wgpu::PipelineLayout,
-    groups: Vec<CachedGroup>,
+    sets: Vec<CachedGroup>,
+}
+
+struct HardwareBindings {
+    layout: wgpu::PipelineLayout,
+    groups: Arc<Mutex<TraceGroups>>,
+}
+
+struct TraceGroups {
+    generation: Option<u64>,
+    sets: Vec<CachedGroup>,
+}
+
+impl crate::scene::rays::acceleration::TlasBinding for Mutex<TraceGroups> {
+    fn forget_tlas(&self, generation: u64) {
+        let mut cache = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.generation == Some(generation) {
+            cache.sets.iter_mut().for_each(CachedGroup::forget);
+            cache.generation = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -103,8 +125,8 @@ pub(crate) struct TracePaths {
     /// Its groups 0 and 1: the lit layout and the scene's.
     layouts: [wgpu::BindGroupLayout; 2],
     shaders: HashMap<Option<HardwareProgram>, SharedModule>,
-    portable: Option<TraceBindings>,
-    hardware: Option<TraceBindings>,
+    portable: Option<PortableBindings>,
+    hardware: Option<HardwareBindings>,
     #[cfg(feature = "diagnostics")]
     observation: Option<Observation>,
 }
@@ -114,8 +136,8 @@ pub(crate) struct TracePaths {
 struct Observation {
     // A full queue skips the dispatch but keeps the warmed resources.
     active: bool,
-    portable: Option<TraceBindings>,
-    hardware: Option<TraceBindings>,
+    portable: Option<PortableBindings>,
+    hardware: Option<HardwareBindings>,
     costs: Vec<super::ray_observation::Costs>,
 }
 
@@ -149,8 +171,13 @@ impl TracePaths {
     pub fn forget_inputs(&mut self) {
         #[cfg(feature = "diagnostics")]
         self.observe(false, false);
-        for path in self.portable.iter_mut().chain(&mut self.hardware) {
-            for group in &mut path.groups {
+        if let Some(path) = &mut self.portable {
+            for group in &mut path.sets {
+                group.forget();
+            }
+        }
+        if let Some(path) = &mut self.hardware {
+            for group in &mut path.groups.lock().unwrap().sets {
                 group.forget();
             }
         }
@@ -220,55 +247,150 @@ impl TracePaths {
         ));
     }
 
-    fn bindings(
+    fn create_layouts(
+        &self,
+        device: &wgpu::Device,
+        hardware: bool,
+        observed: bool,
+    ) -> (wgpu::PipelineLayout, wgpu::BindGroupLayout) {
+        let mut entries = self.entries.clone();
+        #[cfg(feature = "diagnostics")]
+        if observed {
+            entries.push(super::ray_observation::entry());
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = observed;
+        if hardware {
+            entries.push(shading::bind::tlas_entry());
+        }
+        let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(self.label),
+            entries: &entries,
+        });
+        let [lit, scene] = &self.layouts;
+        let maps = shading::bind::ray_maps::layout(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(self.label),
+            bind_group_layouts: &[Some(lit), Some(scene), maps.as_ref(), Some(&group)],
+            immediate_size: 0,
+        });
+        (layout, group)
+    }
+
+    fn portable_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        observed: bool,
+    ) -> &mut PortableBindings {
+        let needs = {
+            #[cfg(feature = "diagnostics")]
+            {
+                if observed {
+                    self.observation.as_ref().unwrap().portable.is_none()
+                } else {
+                    self.portable.is_none()
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = observed;
+                self.portable.is_none()
+            }
+        };
+        if needs {
+            let (layout, group) = self.create_layouts(device, false, observed);
+            let built = PortableBindings {
+                layout,
+                sets: vec![CachedGroup::new(group)],
+            };
+            #[cfg(feature = "diagnostics")]
+            if observed {
+                self.observation.as_mut().unwrap().portable = Some(built);
+            } else {
+                self.portable = Some(built);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                self.portable = Some(built);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if observed {
+            return self
+                .observation
+                .as_mut()
+                .unwrap()
+                .portable
+                .as_mut()
+                .unwrap();
+        }
+        self.portable.as_mut().unwrap()
+    }
+
+    fn hardware_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        observed: bool,
+    ) -> &mut HardwareBindings {
+        let needs = {
+            #[cfg(feature = "diagnostics")]
+            {
+                if observed {
+                    self.observation.as_ref().unwrap().hardware.is_none()
+                } else {
+                    self.hardware.is_none()
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = observed;
+                self.hardware.is_none()
+            }
+        };
+        if needs {
+            let (layout, group) = self.create_layouts(device, true, observed);
+            let built = HardwareBindings {
+                layout,
+                groups: Arc::new(Mutex::new(TraceGroups {
+                    generation: None,
+                    sets: vec![CachedGroup::new(group)],
+                })),
+            };
+            #[cfg(feature = "diagnostics")]
+            if observed {
+                self.observation.as_mut().unwrap().hardware = Some(built);
+            } else {
+                self.hardware = Some(built);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                self.hardware = Some(built);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if observed {
+            return self
+                .observation
+                .as_mut()
+                .unwrap()
+                .hardware
+                .as_mut()
+                .unwrap();
+        }
+        self.hardware.as_mut().unwrap()
+    }
+
+    fn pipeline_layout(
         &mut self,
         device: &wgpu::Device,
         hardware: bool,
         observed: bool,
-    ) -> &mut TraceBindings {
-        let slot = if hardware {
-            &mut self.hardware
+    ) -> wgpu::PipelineLayout {
+        if hardware {
+            self.hardware_bindings(device, observed).layout.clone()
         } else {
-            &mut self.portable
-        };
-        #[cfg(feature = "diagnostics")]
-        let slot = if observed {
-            let obs = self.observation.as_mut().unwrap();
-            if hardware {
-                &mut obs.hardware
-            } else {
-                &mut obs.portable
-            }
-        } else {
-            slot
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = observed;
-        slot.get_or_insert_with(|| {
-            let mut entries = self.entries.clone();
-            #[cfg(feature = "diagnostics")]
-            if observed {
-                entries.push(super::ray_observation::entry());
-            }
-            if hardware {
-                entries.push(shading::bind::tlas_entry());
-            }
-            let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(self.label),
-                entries: &entries,
-            });
-            let [lit, scene] = &self.layouts;
-            let maps = shading::bind::ray_maps::layout(device);
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(self.label),
-                bind_group_layouts: &[Some(lit), Some(scene), maps.as_ref(), Some(&group)],
-                immediate_size: 0,
-            });
-            TraceBindings {
-                layout,
-                groups: vec![CachedGroup::new(group)],
-            }
-        })
+            self.portable_bindings(device, observed).layout.clone()
+        }
     }
 
     fn program(
@@ -276,10 +398,7 @@ impl TracePaths {
         device: &wgpu::Device,
         program: Option<HardwareProgram>,
     ) -> (SharedModule, wgpu::PipelineLayout) {
-        let layout = self
-            .bindings(device, program.is_some(), false)
-            .layout
-            .clone();
+        let layout = self.pipeline_layout(device, program.is_some(), false);
         let shader = self.shaders.entry(program).or_insert_with(|| {
             let root = self.root;
             let arrays =
@@ -391,10 +510,7 @@ impl TracePaths {
                 .entry((key, observed))
                 .or_default()
                 .get(compiler, label, || {
-                    let layout = self
-                        .bindings(device, program.is_some(), true)
-                        .layout
-                        .clone();
+                    let layout = self.pipeline_layout(device, program.is_some(), true);
                     let shader = self.shaders[&program].clone();
                     move |creator: &Creator<'_>| {
                         create(creator, shader.get(creator.device()), &layout, true)
@@ -412,7 +528,7 @@ impl TracePaths {
         device: &wgpu::Device,
         hardware: Option<HardwareRays<'_>>,
         entries: &[(u32, wgpu::BindingResource<'_>)],
-    ) -> &wgpu::BindGroup {
+    ) -> wgpu::BindGroup {
         self.group_at(device, hardware, 0, entries)
     }
 
@@ -424,7 +540,7 @@ impl TracePaths {
         hardware: Option<HardwareRays<'_>>,
         set: usize,
         entries: &[(u32, wgpu::BindingResource<'_>)],
-    ) -> &wgpu::BindGroup {
+    ) -> wgpu::BindGroup {
         let label = self.label;
         #[cfg(feature = "diagnostics")]
         let costs = self
@@ -436,10 +552,6 @@ impl TracePaths {
         let observed = costs.is_some();
         #[cfg(not(feature = "diagnostics"))]
         let observed = false;
-        let path = self.bindings(device, hardware.is_some(), observed);
-        while path.groups.len() <= set {
-            path.groups.push(path.groups[0].sibling());
-        }
         let entries = entries.iter().cloned();
         #[cfg(feature = "diagnostics")]
         let entries = entries.chain(costs.as_ref().map(|view| {
@@ -448,26 +560,65 @@ impl TracePaths {
                 wgpu::BindingResource::TextureView(view),
             )
         }));
-        path.groups[set].get_from(
-            device,
-            label,
-            entries.chain(
-                hardware.map(|rays| (shading::bind::hardware::SCENE_TLAS, rays.tlas.as_binding())),
-            ),
-            hardware.map(|rays| rays.tlas_generation),
-        )
+        if let Some(rays) = hardware {
+            let path = self.hardware_bindings(device, observed);
+            let mut cache = path.groups.lock().unwrap();
+            if cache.generation != Some(rays.tlas.generation) {
+                cache.sets.iter_mut().for_each(CachedGroup::forget);
+                cache.generation = Some(rays.tlas.generation);
+                let weak = Arc::downgrade(&path.groups);
+                rays.tlas.track(weak);
+            }
+            while cache.sets.len() <= set {
+                let sibling = cache.sets[0].sibling();
+                cache.sets.push(sibling);
+            }
+            cache.sets[set]
+                .get_from(
+                    device,
+                    label,
+                    entries.chain(std::iter::once((
+                        shading::bind::hardware::SCENE_TLAS,
+                        rays.tlas.raw.as_binding(),
+                    ))),
+                    Some(rays.tlas.generation),
+                )
+                .clone()
+        } else {
+            let path = self.portable_bindings(device, observed);
+            while path.sets.len() <= set {
+                let sibling = path.sets[0].sibling();
+                path.sets.push(sibling);
+            }
+            path.sets[set]
+                .get_from(device, label, entries, None)
+                .clone()
+        }
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl TracePaths {
     /// The groups its paths keep, for tests that observe their reuse.
-    pub(crate) fn cached_groups(&self) -> impl Iterator<Item = &wgpu::BindGroup> {
-        self.portable
-            .iter()
-            .chain(&self.hardware)
-            .flat_map(|path| &path.groups)
-            .filter_map(CachedGroup::cached)
+    pub(crate) fn cached_groups(&self) -> impl Iterator<Item = wgpu::BindGroup> {
+        let portable = self.portable.iter().flat_map(|path| {
+            path.sets
+                .iter()
+                .filter_map(CachedGroup::cached)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let hardware = self.hardware.iter().flat_map(|path| {
+            path.groups
+                .lock()
+                .unwrap()
+                .sets
+                .iter()
+                .filter_map(CachedGroup::cached)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        portable.chain(hardware)
     }
 }
 
@@ -694,7 +845,7 @@ fn shoot(i:u32) {
                 if let Some(maps) = scene.materials.ray_maps() {
                     pass.set_bind_group(2, maps, &[]);
                 }
-                pass.set_bind_group(3, group, &[]);
+                pass.set_bind_group(3, &group, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
             #[cfg(feature = "diagnostics")]

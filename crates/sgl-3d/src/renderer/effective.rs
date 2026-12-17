@@ -281,6 +281,16 @@ pub(super) fn first_frame(settings: &Settings, device: Device) -> Effective {
     )
 }
 
+/// Resolve against the receivers actually drawn. Hardware availability
+/// can fall back to portable if allocating the TLAS failed.
+pub(super) fn reflection_path(effective: Effective, hardware: bool) -> Effective {
+    if effective.receivers {
+        effective
+    } else {
+        without_blended_receivers(effective, hardware)
+    }
+}
+
 /// The view's configuration if its blended list holds no reflection receiver.
 /// Keep the selected lobe cutoff and fade, world reach and source identity.
 pub(super) fn without_blended_receivers(mut effective: Effective, hardware: bool) -> Effective {
@@ -693,6 +703,15 @@ mod ray_data_tests {
                 .shared
                 .prepare
                 .run_scene(&device, &queue, &mut scene, &effective, &input, traced);
+            crate::stages::prepare::Prepare::camera_draws(
+                &scene,
+                &input,
+                history,
+                &effective,
+                None,
+                [16; 2],
+                &mut renderer.view.views,
+            );
             crate::stages::prepare::Prepare::run_view(
                 &device,
                 &queue,
@@ -700,7 +719,6 @@ mod ray_data_tests {
                 &input,
                 history,
                 &effective,
-                None,
                 [16; 2],
                 &mut renderer.view.views,
                 &renderer.view.bindings.frame,

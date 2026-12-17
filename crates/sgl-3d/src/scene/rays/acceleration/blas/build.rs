@@ -33,6 +33,7 @@ pub(super) enum Built {
         revision: u64,
         candidate_masks: bool,
         has_snapshot: bool,
+        displaced: bool,
     },
 }
 

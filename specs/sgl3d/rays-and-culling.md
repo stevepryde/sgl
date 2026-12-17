@@ -2,6 +2,41 @@
 
 Part of [SGL3D architecture](../sgl3d-architecture.md#designs-that-span-stages).
 
+## Displaced ray positions
+
+Only registered geometry with active consumers requests displaced ray
+intersections. Consumers share the same submitted representation and its
+bounds. A disabled or unsupported representation reports its fallback.
+Rest geometry and uninvolved acceleration structures do not acquire
+per-frame update work.
+
+Primary Prepare considers capture visibility, material mask and all views.
+Hybrid reflection origins can be anywhere in their widened frustum, so
+grow the union of rest and displaced bounds by the ray range before testing.
+Use the same blended receiver list as reflection selection. A hardware
+view that keeps screen tracing still has finite reach. Test local shadow
+casters against both the attenuation range and sampled source extent,
+including the frame's sanitized softness for point and spot lights.
+Direct rays, GI visibility and a shadow-casting sun can reach arbitrarily
+far. Never require camera visibility. All reachable edits take effect
+together, bounded by the registered vertex and triangle counts and the
+scene allocation limits. The instance reports its selection through
+`Scene::ray_displacement`. A refused allocation leaves rest geometry.
+
+Use the existing per-instance fast-build BLAS cache, without pose deferral
+or snapshot copies. Only portable coverage requires a private EqualCounts
+triangle BVH. Reuse both until geometry changes. Queue writes survive
+abandonment and encoded builds become reusable only on finish. Release
+private ranges on disable or removal. Retain warmed geometry across
+temporary culling and TLAS admission changes while space permits. Reclaim
+idle ranges before falling back and retry when coverage or capacity changes.
+Retire dependent TLAS bindings with the structure. Keep the common
+allocator's high-water storage.
+
+GI uses the selected emitter bounds and the union of rest and displaced
+receiver bounds. Journal geometry changes on entry to and recovery from
+resource fallback so settled probes resume tracing.
+
 ## Hardware ray tracing
 
 Where the device has wgpu's

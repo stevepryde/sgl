@@ -2705,6 +2705,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "log",
  "pollster",
  "serde_json",
  "sgl-2d",

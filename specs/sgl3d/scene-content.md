@@ -123,6 +123,15 @@ records](shared-contracts.md)).
 
 - **`set_…` replaces:** Its state; its deformation (`set_instance_deformation`); its material override (`set_instance_material_override`).
 
+`PreparedModel::with_ray_displacement` retains one CPU template for a
+single rigid, ray-enabled mesh with triangles. An opaque or masked instance
+can supply `Scene::set_instance_ray_positions` with shared, finite model-space
+positions in the original vertex order. Identical positions are a no-op.
+None, removal or model replacement releases the registration. This does
+not change raster positions, motion, shader inputs or emission. The game
+updates its vertex shader and displacement bound as usual. Those inputs
+continue to invalidate local shadow maps. Changed ray bounds notify GI.
+
 ### Light
 
 A point, spot or rectangle light: position, shape (a spot's direction and cone, a

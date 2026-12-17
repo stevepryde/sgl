@@ -268,6 +268,15 @@ impl TestRenderer {
         shared
             .prepare
             .run_scene(device, queue, scene, &effective, &input, traced);
+        crate::stages::prepare::Prepare::camera_draws(
+            scene,
+            &input,
+            history,
+            &effective,
+            None,
+            view.sizes.render,
+            &mut view.views,
+        );
         let values = crate::stages::prepare::Prepare::run_view(
             device,
             queue,
@@ -275,7 +284,6 @@ impl TestRenderer {
             &input,
             history,
             &effective,
-            None,
             view.sizes.render,
             &mut view.views,
             &view.bindings.frame,

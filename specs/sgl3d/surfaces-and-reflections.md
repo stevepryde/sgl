@@ -477,7 +477,7 @@ A ray's direction, density and material cone spread have one owner,
 direction and its density together. Both paths recover the receiver's
 eye-facing triangle plane from its raster identity and current ray-source
 vertex positions (skipping degenerate rest triangles; custom vertex-shader
-displacement follows the existing ray limitation below), snap
+displacement follows the ray geometry contract below), snap
 below-plane depth-rounded origins back onto that triangle plane, lift by a
 tight scale-adaptive ULP offset via `scene_offset_ray_origin` (Falcor
 `759aad0`, `computeRayOrigin`), and bounce inward directions off that plane
@@ -777,7 +777,9 @@ blended face of the volume in front of it, so nothing absorbs over its
 path; a game that needs it covers it with its own effect, such as a fog
 volume while the camera is inside. What does not see the shader:
 rays (world-space reflections, dynamic GI, ray-traced shadows
-and the hardware path's BLASes) see the rest geometry and the plain
+and the hardware path's BLASes) see rest positions unless the instance
+supplies [displaced ray positions](rays-and-culling.md#displaced-ray-positions).
+In either case hits use the authored shading frame and the plain
 record, as no reference engine's rays evaluate a material's functions,
 and a masked shader whose coverage differs from its base map's is cut out
 of rays by the map; probe captures hold the capture's instant; and a

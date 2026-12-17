@@ -301,6 +301,79 @@ struct LeafPrimitive {
     e2: [f32; 3],
 }
 
+impl LeafPrimitive {
+    fn new(mesh: u32, triangle: u32, [a, b, c]: [Vec3; 3]) -> Self {
+        Self {
+            v0: a.to_array(),
+            mesh,
+            e1: (b - a).to_array(),
+            triangle,
+            e2: (c - a).to_array(),
+        }
+    }
+}
+
+/// One scene-wide builder for changing single-mesh positions. EqualCounts
+/// has a fixed storage requirement for the life of the topology.
+#[derive(Default)]
+pub(super) struct DisplacedBuild {
+    triangles: Vec<Primitive<LeafPrimitive>>,
+    leaves: Vec<u32>,
+    pub words: Vec<u32>,
+}
+
+impl DisplacedBuild {
+    pub fn capacity(indices: &[u32]) -> usize {
+        words::<LeafPrimitive>(indices.len() / 3)
+    }
+
+    pub fn build(&mut self, positions: &[[f32; 3]], indices: &[u32], base: u32) -> u32 {
+        self.triangles.clear();
+        self.triangles.extend(
+            indices
+                .chunks_exact(3)
+                .enumerate()
+                .map(|(triangle, indices)| {
+                    let p = [0, 1, 2].map(|i| Vec3::from_array(positions[indices[i] as usize]));
+                    Primitive::new(
+                        p[0].min(p[1]).min(p[2]),
+                        p[0].max(p[1]).max(p[2]),
+                        LeafPrimitive::new(0, triangle as u32, p),
+                    )
+                }),
+        );
+        self.words.clear();
+        append_primitives(
+            &mut self.triangles,
+            Split::EqualCounts,
+            &mut self.words,
+            &mut self.leaves,
+            base,
+        )
+        .rebased_root(0)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn displaced_rays_reuse_portable_tree_storage() {
+    let mut positions: Vec<_> = (0..768)
+        .map(|i| [(i % 16) as f32, (i / 16) as f32, 0.])
+        .collect();
+    let indices: Vec<_> = (0..768).collect();
+    let mut build = DisplacedBuild::default();
+    build.build(&positions, &indices, 10);
+    for (i, point) in positions.iter_mut().enumerate() {
+        point[2] = (i % 17) as f32;
+    }
+    assert_eq!(
+        crate::test_support::allocations(|| {
+            build.build(&positions, &indices, 10);
+        }),
+        0
+    );
+}
+
 /// Compact handle carried during SAH partitioning before writing inline
 /// `LeafPrimitive` records once each leaf is finalized.
 #[derive(Clone, Copy)]
@@ -366,13 +439,7 @@ pub(super) fn append(meshes: &[RayMesh<'_>], words: &mut Vec<u32>, base: u32) ->
             let p0 = Vec3::from_array(mesh.vertices[mesh.indices[base_idx] as usize].position);
             let p1 = Vec3::from_array(mesh.vertices[mesh.indices[base_idx + 1] as usize].position);
             let p2 = Vec3::from_array(mesh.vertices[mesh.indices[base_idx + 2] as usize].position);
-            let record = LeafPrimitive {
-                v0: p0.to_array(),
-                mesh: tri.mesh,
-                e1: (p1 - p0).to_array(),
-                triangle: tri.triangle,
-                e2: (p2 - p0).to_array(),
-            };
+            let record = LeafPrimitive::new(tri.mesh, tri.triangle, [p0, p1, p2]);
             out.extend_from_slice(bytemuck::cast_slice(&[record]));
         },
     )

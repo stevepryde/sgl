@@ -24,9 +24,7 @@ use super::shape::{LightView, Shape};
 use crate::content::identity::{Identity, LightId};
 use crate::content::light::Light;
 use crate::scene::static_edits::posed_bounds;
-use crate::shading::lights::{
-    LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT, LocalShadowRecord, SHADOW_OPACITY_CUTOFF,
-};
+use crate::shading::lights::{LOCAL_SHADOW_CUBE, LOCAL_SHADOW_SPOT, LocalShadowRecord};
 use crate::view::clusters::ViewVolume;
 use crate::view::culling::clip_intersects;
 use crate::view::draw_list::{DrawInstances, DrawList, moving_caster_draws};
@@ -641,12 +639,7 @@ fn gather_candidates(
         scene
             .lights
             .on()
-            .filter(|(_, light)| {
-                enabled
-                    && light.casts_shadow
-                    && light.shadow_opacity > SHADOW_OPACITY_CUTOFF
-                    && light.range > LOCAL_SHADOW_NEAR
-            })
+            .filter(|(_, light)| enabled && crate::view::local_shadow_eligible(light))
             .filter_map(|(id, light)| {
                 let shadow = LightView::new(light)?;
                 coverage(id, light, &shadow).map(|coverage| (id, shadow, coverage))

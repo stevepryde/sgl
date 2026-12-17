@@ -20,10 +20,7 @@ pub(crate) mod classify;
 
 /// Wicked's default RT reflection downscale.
 const DOWNSCALE: u32 = 2;
-/// Hybrid ray limit and escaped-sky reprojection distance, in metres: Wicked's default RT
-/// reflection range (4323a33 `Postprocess_RTReflection`,
-/// wiRenderer.h).
-const RANGE: f32 = 1000.;
+use reflection_camera::RANGE;
 
 pub(crate) struct Inputs<'a> {
     /// The opaque depth, and the surface depth nearer than it under a
@@ -701,7 +698,7 @@ impl WorldReflections {
             if let Some(maps) = maps {
                 pass.set_bind_group(2, maps, &[]);
             }
-            pass.set_bind_group(3, trace_group, &[]);
+            pass.set_bind_group(3, &trace_group, &[]);
             pass.dispatch_workgroups_indirect(&t.lists.count, classify::GROUPS_OFFSET);
         }
         let sampler = || wgpu::BindingResource::Sampler(&self.sampler);

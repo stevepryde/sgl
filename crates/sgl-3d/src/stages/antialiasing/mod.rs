@@ -93,7 +93,6 @@ impl Antialiasing {
         effective: &Effective,
         sizes: Sizes,
         history: HistoryFrame,
-        post_fx: Option<&mut PostFx>,
         (context_jitter, planning): (Option<[f32; 2]>, bool),
     ) -> Option<Jitter> {
         if effective.taa {
@@ -107,9 +106,6 @@ impl Antialiasing {
                 ndc: upscaler.prepare(sizes.render, history.valid, planning),
                 mip_bias: fsr::mip_bias(sizes.render, sizes.scene),
             };
-            if let Some(post_fx) = post_fx {
-                post_fx.set_jitter(jitter.ndc);
-            }
             Some(jitter)
         } else {
             None

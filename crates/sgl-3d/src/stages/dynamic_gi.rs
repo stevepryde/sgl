@@ -553,10 +553,10 @@ impl DynamicGi {
                 if let Some(observer) = observer.as_deref() {
                     observer.prepare(ctx.device, &mut trace.paths, cascade, &volume.rays);
                 }
-                let trace_group = trace
-                    .paths
-                    .group_at(ctx.device, ctx.hardware_rays, cascade, &entries)
-                    .clone();
+                let trace_group =
+                    trace
+                        .paths
+                        .group_at(ctx.device, ctx.hardware_rays, cascade, &entries);
                 Some((volume, uniform, trace_group))
             });
         let timing = ctx.timing;

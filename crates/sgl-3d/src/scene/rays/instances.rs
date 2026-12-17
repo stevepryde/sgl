@@ -274,6 +274,16 @@ impl RayInstances {
         self.mark(index);
     }
 
+    /// Keep the inverse pose set by instance edits and origin moves.
+    pub fn set_geometry(&mut self, index: usize, mesh: u32, root: u32) {
+        let entry = &mut self.entries[index];
+        if entry.mesh_word != mesh || entry.bvh_root != root {
+            entry.mesh_word = mesh;
+            entry.bvh_root = root;
+            self.mark(index);
+        }
+    }
+
     /// Hardware preparation sees every traced instance, including static
     /// instances whose material edits changed the mapping without a pose edit.
     pub fn set_geometry_map(&mut self, index: usize, word: u32) {

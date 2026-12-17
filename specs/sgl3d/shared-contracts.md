@@ -784,6 +784,14 @@ buffer.
 
 ## Ray source
 
+A [displaced instance](rays-and-culling.md#displaced-ray-positions) redirects
+only its ray entry to a single mesh record and packed vertex block in the
+existing geometry binding. Its indices still name the raster triangles,
+including receiver exclusion. The material, UV sets and colours are unchanged.
+The portable root names displaced inline triangles in the instance binding.
+The hardware build reads the same packed positions. Neither adds bindings,
+object fields, vertex formats, shaders, passes or history.
+
 Each material, texture and model owns ranges of the ray buffers. A material owns
 its record. On native devices with non-uniform texture and sampler binding arrays,
 the three tracing passes bind the scene's existing colour and data views and

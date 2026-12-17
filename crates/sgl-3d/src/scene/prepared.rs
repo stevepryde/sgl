@@ -23,6 +23,7 @@ use glam::{Vec2, Vec3};
 /// operation consumes it.
 pub struct PreparedModel {
     ray_data: RayData,
+    pub(super) ray_displacement: bool,
     pub(super) bounds: [Vec3; 2],
     pub(super) meshes: Vec<PreparedMesh>,
     pub(super) rays: PreparedRayModel,
@@ -115,6 +116,21 @@ impl PreparedModel {
     ) -> Result<Self, SceneError> {
         let streams = vec![Vec::new(); meshes.len()];
         Self::prepare(meshes, streams, options)
+    }
+
+    /// Retain the topology and packed attributes of one rigid mesh so its
+    /// instances can supply displaced positions to rays. No GPU work until
+    /// a registered instance is in reach of a ray consumer.
+    pub fn with_ray_displacement(mut self) -> Result<Self, SceneError> {
+        if self.ray_data == RayData::Disabled
+            || self.deformation.is_some()
+            || self.meshes.len() != 1
+            || self.meshes[0].indices.len() < 3
+        {
+            return Err(SceneError::InvalidRayDisplacement);
+        }
+        self.ray_displacement = true;
+        Ok(self)
     }
 
     /// The ray-data capability this model was prepared for.
@@ -289,6 +305,7 @@ impl PreparedModel {
             .collect();
         Ok(Self {
             ray_data: options.ray_data,
+            ray_displacement: false,
             bounds,
             meshes,
             rays,

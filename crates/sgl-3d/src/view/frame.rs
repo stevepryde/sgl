@@ -54,9 +54,7 @@ pub(crate) struct FrameContext<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct HardwareRays<'a> {
     pub coverage: RayCoverage,
-    pub tlas: &'a wgpu::Tlas,
-    /// Changes whenever the scene replaces its TLAS.
-    pub tlas_generation: u64,
+    pub tlas: &'a crate::scene::rays::acceleration::Tlas,
     /// The form the device's tracing programs take, which falls back from
     /// candidates to the baseline when a candidate program fails
     /// (`TracePaths::pipeline`).
@@ -85,11 +83,9 @@ impl<'a> HardwareRays<'a> {
         structures: &'a crate::scene::rays::acceleration::AccelerationStructures,
         device_form: &'a DeviceRayForm,
     ) -> Self {
-        let (tlas, tlas_generation) = structures.tlas();
         Self {
             coverage: structures.coverage(),
-            tlas,
-            tlas_generation,
+            tlas: structures.tlas(),
             device_form,
         }
     }
