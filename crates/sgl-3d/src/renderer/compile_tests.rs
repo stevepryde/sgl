@@ -1121,6 +1121,7 @@ fn taa() -> Stages {
             "water caustics",
             "water receiver",
             "ocean",
+            "waterline",
             "depth of field",
             "fused scene geometry and lighting",
             "instance footprints",
@@ -1229,7 +1230,7 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &[],
+        reaches: &["waterline"],
     }
 }
 
@@ -1345,6 +1346,29 @@ impl Level {
         let (shader, _) = test_support::field_shader(device, scene);
         scene.set_shader_resources(shader, &[water]).unwrap();
         test_support::set_shader(scene, queue, shaded.materials[0], (shader, 0.5));
+        if matches!(
+            stages.settings.antialiasing,
+            crate::settings::Antialiasing::Taa | crate::settings::Antialiasing::Fsr3
+        ) {
+            let mut top = test_support::cube();
+            top.materials[0].alpha = crate::AlphaMode::Blend {
+                receives_screen_space_reflections: true,
+                keeps_specular: true,
+            };
+            top.materials[0].transmission = 1.;
+            top.materials[0].unlit = false;
+            let (ids, instance) = test_support::add_static(device, queue, scene, top);
+            place(scene, instance, Vec3::new(-1., 0., 1.));
+            scene
+                .set_water_medium(Some(crate::WaterMedium {
+                    surface: ids.materials[0],
+                    field: Some(water),
+                    bounds: [Vec3::new(-16., -2., -16.), Vec3::new(16., 0.5, 16.)],
+                    extinction: Vec3::ONE,
+                    in_scattering: Vec3::ZERO,
+                }))
+                .unwrap();
+        }
         let mut deforming = test_support::cube();
         for mesh in &mut deforming.meshes {
             mesh.deformation.influences = vec![

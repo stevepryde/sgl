@@ -277,6 +277,40 @@ Gerstner wave example, use
 [Features](features.md#content),
 [`examples/planar_reflections.rs`](../../../examples/sgl-3d/examples/planar_reflections.rs).
 
+### Diving through water
+
+Give one upward-facing top its own transmitting receiver material as above.
+Set the material's `ior` (at least 1), then attach the basin in the scene's
+render coordinates. For example, for a 16 m square pool 2 m deep,
+
+```rust
+scene.set_water_medium(Some(sgl_3d::WaterMedium {
+    surface,
+    bounds: [Vec3::new(-8., -2., -8.), Vec3::new(8., 0., 8.)],
+    extinction: Vec3::new(0.4, 0.16, 0.1),
+    in_scattering: Vec3::new(0.01, 0.08, 0.11),
+    field: None,
+}))?;
+```
+
+The top lies at maximum Y. Use `Some(field)` for a [local wave field](../README.md#local-water)
+spanning the square from minimum XZ. Displace the receiver at cell centres,
+with the diagonal joining the +X and +Z corners. Keep the maximum wave
+excursion smaller than the depth. Detach with `scene.set_water_medium(None)?`
+before removing the surface or the field.
+
+Extinction is per metre in RGB. In-scattering is the linear RGB light each
+channel approaches with depth. These replace the top's finite thickness,
+tint and ordinary blend. Leave the basin out of game-authored fog. Each
+camera sees the first continuous underwater interval per ray. Local waves
+extend from the outer cell centres to the basin walls. Blended surfaces,
+sprites, glow, particles and mist use the part of that interval in front
+of them. Total internal reflection blocks fragments beyond the interface
+in both perspective and orthographic views. A submerged camera can see
+out through Snell's window. Basic samples straight through the interface.
+Extended bends the sample where visible. Underwater reflections without a confirmed submerged hit fall
+back to scattering along the reflected path.
+
 The examples live in the repository, not the published crate:
 <https://github.com/stevepryde/sgl/tree/main/examples/sgl-3d/examples>.
 [`examples/offscreen.rs`](../../../examples/sgl-3d/examples/offscreen.rs) is the loop to copy

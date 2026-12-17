@@ -262,7 +262,7 @@ impl TestRenderer {
             scene,
             effective.shadow_filter == crate::view::effective::ShadowFilter::Soft,
         );
-        let history = view.begin_history(scene, &input);
+        let history = view.begin_history(scene, &input, false);
         let traced = crate::stages::prepare::Prepare::traces(scene, &effective);
         scene.begin_frame(device, queue);
         shared

@@ -37,12 +37,18 @@ pub(super) fn begin(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     shared: &Shared,
     scene: &Scene,
-    (input, settings): (&FrameInput, &Settings),
+    (input, settings, waterline): (&FrameInput, &Settings, Option<crate::WaterMedium>),
     shown: &[super::reflected::Shown],
     capture: Option<crate::view::capture::Phase>,
 ) -> (HistoryFrame, Effective) {
     view.settle(true);
-    let mut history = view.begin_history(scene, input);
+    // Once outside, no water pass remains to mask the last wet pixels.
+    // Keep the committed paths until the departure actually finishes.
+    let departure = waterline.is_none() && view.transparent.waterline.has_history();
+    let mut history = view.begin_history(scene, input, departure);
+    if waterline.is_none() && !departure {
+        view.transparent.release_waterline();
+    }
     history.capture = capture;
     if scene.materials.counts.holds_receivers() {
         view.targets.hold_surface(device);
@@ -85,7 +91,9 @@ pub(super) fn begin(
         view.sizes.render,
         &mut view.views,
     );
-    effective.receivers = effective.receivers && view.views.blended.holds_receivers(scene);
+    effective.waterline = waterline;
+    effective.receivers =
+        (effective.receivers && view.views.blended.holds_receivers(scene)) || waterline.is_some();
     (history, effective)
 }
 
@@ -175,6 +183,7 @@ pub(super) fn begin_view(
         dynamic_gi,
         ..
     } = shared;
+    let reset_on_retry = view.requires_reset(scene, input);
     let View {
         sizes,
         targets,
@@ -210,6 +219,7 @@ pub(super) fn begin_view(
         finished: finished.clone(),
         history,
         generation: *targets_generation,
+        reset_on_retry,
     });
     // The camera's statistics: those completed so far, and none copied yet
     // this frame.

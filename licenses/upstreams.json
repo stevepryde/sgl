@@ -242,5 +242,11 @@
     "path": "crates/sgl-audio/src/LICENSE-mit-kemar.txt",
     "url": "https://sound.media.mit.edu/resources/KEMAR/README",
     "prefix": "MIT Media Lab KEMAR HRTF measurements, https://sound.media.mit.edu/resources/KEMAR.html\nBill Gardner and Keith Martin, \"HRTF Measurements of a KEMAR Dummy-Head\nMicrophone\", MIT Media Lab Perceptual Computing Technical Report #280, 1994.\nsgl-audio's src/hrtf_kemar.bin derives from the archive's diffuse-field\nequalized set (diffuse.tar.Z), made minimum phase, shortened and rescaled by\nscripts/kemar-hrtf.ts. The archive's README, whose notice applies, follows.\n\n"
+  },
+  {
+    "component": "WebGL Water",
+    "path": "crates/sgl-3d/src/stages/transparent/LICENSE-webgl-water.txt",
+    "url": "https://raw.githubusercontent.com/evanw/webgl-water/73eda8be832b649367b25ea5690c1f0181bb56ad/README.md",
+    "prefix": "WebGL Water, https://github.com/evanw/webgl-water\nRevision 73eda8be832b649367b25ea5690c1f0181bb56ad. SGL3D adapts the slab\nintersection and two-sided water shader in renderer.js for waterline.wgsl.\nThe licence declaration in renderer.js reads:\n\nCopyright 2011 Evan Wallace\nReleased under the MIT license\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n\nUpstream README:\n"
   }
 ]

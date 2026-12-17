@@ -300,6 +300,43 @@ fn forbidden_declarations_are_refused() {
     );
 }
 
+// A game targeting Basic must not accidentally rely on a development
+// device with more sampled slots than the WebGPU floor.
+#[wasm_bindgen_test(unsupported = test)]
+fn basic_rejects_a_second_fragment_texture_even_on_a_larger_device() {
+    use super::resources::{Kind, Usage};
+    let mut source = with("").replace(
+        "return s;",
+        "var o=s; o.base_color=shader_input_0(vec2u())+shader_input_1(vec2u()); return o;",
+    );
+    let result = super::validate(
+        &mut source,
+        Usage::Material(BindingTier::Basic),
+        &[Kind::Texture(wgpu::TextureViewDimension::D2); 2],
+        &wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 47,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(ShaderError::Limit {
+            resource: "sampled textures per stage",
+            ..
+        })
+    ));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn a_water_only_helper_is_reserved_before_the_first_dive() {
+    assert_eq!(
+        refused(&with("fn air_to()->f32{return 1.;}")),
+        ShaderError::NameTaken {
+            name: "air_to".into()
+        }
+    );
+}
+
 // Plausible defect: a module missing a function, or with the wrong
 // signature, reaching composition, where SGL3D's calls fail; a parse error
 // placed in SGL3D's library rather than the game's line; SGL3D's globals

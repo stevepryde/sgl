@@ -50,6 +50,7 @@ pub(crate) mod static_edits;
 pub(crate) mod textures;
 pub(crate) mod transient;
 pub(crate) mod water;
+pub(crate) mod water_medium;
 
 pub use error::SceneError;
 
@@ -109,6 +110,7 @@ pub struct Scene {
     pub(crate) oceans: Vec<ocean::Field>,
     pub(crate) water: Vec<water::Field>,
     pub(crate) ray_emission: ray_emission::Emission,
+    water_medium: Option<water_medium::WaterMedium>,
     pub(crate) shaders: shaders::Shaders,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
@@ -243,6 +245,7 @@ impl Scene {
             oceans: Vec::new(),
             water: Vec::new(),
             ray_emission: Default::default(),
+            water_medium: None,
             shaders: shaders::Shaders::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),
             selections: selections::Selections::default(),

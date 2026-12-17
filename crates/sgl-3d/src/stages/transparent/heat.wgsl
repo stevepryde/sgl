@@ -8,6 +8,9 @@
 const HEAT_TAPS_PER_AXIS:i32=2;
 struct View {
  camera:mat4x4<f32>,
+ // Third row of the view matrix: axial depth is -dot(view_z, vec4(position, 1.)),
+ // exact for both perspective and orthographic projections.
+ view_z:vec4<f32>,
  // Render pixels per scene pixel on each axis: displacement is authored in
  // scene pixels and this pass runs at the render size (below it under FSR).
  render_per_scene:vec2<f32>,
@@ -19,13 +22,17 @@ struct Vertex {
  @builtin(position) p:vec4<f32>,
  @location(0) displacement:vec2<f32>,
  @location(1) weight:f32,
+ @location(2) view_depth:f32,
 }
 @vertex fn vs(@location(0) position:vec3<f32>, @location(1) displacement:vec2<f32>, @location(2) weight:f32)->Vertex {
- return Vertex(view.camera*vec4(position,1.),displacement*view.render_per_scene,weight);
+ let world=vec4(position,1.);
+ return Vertex(view.camera*world,displacement*view.render_per_scene,weight,-dot(view.view_z,world));
 }
-// Where the heat lies in front of the opaque depth, at weight above 0.
+// Where the heat lies in front of the opaque depth (and any totally reflecting
+// water interface), at weight above 0.
 fn covers(v:Vertex)->bool {
- return v.weight>0. && textureLoad(depth,vec2<i32>(v.p.xy),0)<=v.p.z;
+ let pixel=vec2<i32>(v.p.xy);
+ return v.weight>0. && textureLoad(depth,pixel,0)<=v.p.z && heat_water_allows(pixel,v.view_depth);
 }
 // Where it does not cover or displaces nothing, a fragment writes nothing,
 // so an earlier triangle's warp of the pixel stands: the pass does not blend,
@@ -50,7 +57,7 @@ fn heat(v:Vertex)->vec4<f32> {
     if any(tap<vec2(0)) || any(tap>=size) {
      return original;
     }
-    if textureLoad(depth,tap,0)>v.p.z {
+    if textureLoad(depth,tap,0)>v.p.z || !heat_water_tap_allows(pixel,tap,v.view_depth) {
      return original;
     }
     color+=textureLoad(source,tap,0)*weight;

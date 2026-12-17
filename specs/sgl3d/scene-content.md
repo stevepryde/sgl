@@ -60,6 +60,16 @@ selects its current trial surface. A 2D float texture uses the same channels
 and reports writes like other shader inputs. Detach before removing either
 resource. Moving the render origin translates the placement.
 
+### Water medium
+
+`Scene::set_water_medium` replaces one optional axis-aligned basin in
+render coordinates. Its upper Y is the still surface. A lit, transmitting
+Blend receiver names its top by material identity and supplies the IOR.
+Use that material only for the upward-facing top. RGB extinction per metre
+and equilibrium radiance specify the homogeneous medium. An optional
+`WaterField` spans its XZ footprint from the minimum corner. Detach before
+removing either input. Origin moves translate the basin.
+
 ### HDR effect
 
 A game's WGSL module (`ShaderSource`): `struct EffectParams` and `hdr_effect` over the

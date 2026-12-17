@@ -76,6 +76,8 @@ pub(crate) struct GeometryPipelines {
     scene: wgpu::BindGroupLayout,
     /// `lit`'s, then the blended group 3.
     blended: PassLayout,
+    wet: Option<PassLayout>,
+    scene_layout: wgpu::BindGroupLayout,
     /// `lit`'s, then the shadow mask's group 3.
     shadow_masked: PassLayout,
     /// `lit`'s, then the contact mask's group 3.
@@ -215,6 +217,8 @@ impl GeometryPipelines {
             lit: layout("lit scene geometry", &[lit, scene, material]),
             scene: scene.clone(),
             water: HashMap::new(),
+            wet: None,
+            scene_layout: scene.clone(),
             blended: layout("blended scene geometry", &[lit, scene, material, blended]),
             shadow_masked: layout(
                 "shadow-masked scene lighting",
@@ -323,12 +327,14 @@ impl GeometryPipelines {
             && let GeometryPass::Blended {
                 temporal_masks,
                 planar: true,
+                water,
             } = pass
         {
             let mut fallback = key;
             fallback.pass = GeometryPass::Blended {
                 temporal_masks,
                 planar: false,
+                water,
             };
             self.pipeline(scene, fallback);
         }
@@ -398,12 +404,39 @@ impl GeometryPipelines {
                 (Program::Caster, &self.pulled_shadow, "shadow caster")
             }
             CaptureShadow | LocalShadow => (Program::Caster, &self.shadow, "shadow caster"),
+            Blended { water: true, .. } => {
+                let device = scene.materials.device();
+                let layout = self.wet.get_or_insert_with(|| {
+                    let frame = shading::bind::water_frame(device, true);
+                    let ordinary = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("wet blended geometry"),
+                        bind_group_layouts: &[
+                            Some(&frame),
+                            Some(&self.scene_layout),
+                            Some(&self.blended.material),
+                            self.blended.extra.as_ref(),
+                        ],
+                        immediate_size: 0,
+                    });
+                    PassLayout {
+                        frame,
+                        ordinary,
+                        material: self.blended.material.clone(),
+                        extra: self.blended.extra.clone(),
+                    }
+                });
+                (
+                    Program::Geometry(GeometryForm::WaterBlended),
+                    &*layout,
+                    "wet blended geometry",
+                )
+            }
             Blended { .. } => (
                 Program::Geometry(GeometryForm::Blended),
                 &self.blended,
                 "blended scene geometry",
             ),
-            Receivers => (
+            Receivers | WaterReceiver => (
                 Program::Geometry(GeometryForm::Plain),
                 &self.lit,
                 "blended receivers",
@@ -549,7 +582,7 @@ impl GeometryPipelines {
                 temporal_masks: true,
                 ..
             } => (SOURCE_VS_ENTRY, Some(BLENDED_MASKED_FS_ENTRY)),
-            Receivers => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
+            Receivers | WaterReceiver => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
             TemporalComposition { .. } => (SOURCE_VS_ENTRY, Some(TEMPORAL_COMPOSITION_FS_ENTRY)),
             PlanarCoverage => (SOURCE_VS_ENTRY, Some(PLANAR_COVERAGE_FS_ENTRY)),
             VolumeEntry => (SOURCE_VS_ENTRY, Some(VOLUME_ENTRY_FS_ENTRY)),

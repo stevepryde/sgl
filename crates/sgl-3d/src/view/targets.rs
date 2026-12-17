@@ -398,6 +398,15 @@ impl SharedTargets {
         view == &self.depth || self.previous_depth.as_ref() == Some(view)
     }
 
+    /// Includes a receiver depth when its pass provided the surface.
+    pub fn holds_surface_depth(&self, view: &wgpu::TextureView) -> bool {
+        self.holds_depth(view)
+            || self
+                .surface
+                .as_ref()
+                .is_some_and(|s| &s.depth == view || s.previous_depth.as_ref() == Some(view))
+    }
+
     /// The last finished frame's depth: its surface's where its receivers
     /// `drew` one (`surface`), else the opaque one's.
     ///

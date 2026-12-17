@@ -763,3 +763,9 @@ rejection repeats (R-16, R-29).
 - Velvet's trace, the mip chain's filtered levels and resolve: per frame; only its temporal
   pass keeps history, the chain's first level (R-24).
 - The receiver pass: the surface is rebuilt in every frame it runs.
+
+### Waterline (M-8d)
+
+A participating receiver takes the current resolved picture or traced
+light. Its refraction, internal reflection and medium are composed after
+SSR, outside Crystal and Velvet history. The receiver still owns motion.

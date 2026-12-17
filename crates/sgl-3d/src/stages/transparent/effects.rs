@@ -50,13 +50,14 @@ pub(crate) struct Effects {
 
 impl Effects {
     pub fn new(creator: &Creator<'_>, unlit: &wgpu::BindGroupLayout) -> Creation<Self> {
-        Self::pipelines(creator, unlit, None)
+        Self::pipelines(creator, unlit, None, false)
     }
 
     pub(super) fn pipelines(
         creator: &Creator<'_>,
         unlit: &wgpu::BindGroupLayout,
         particles: Option<&wgpu::BindGroupLayout>,
+        water: bool,
     ) -> Creation<Self> {
         let root = if particles.is_some() {
             &super::particles::DRAW
@@ -66,7 +67,9 @@ impl Effects {
         let device = creator.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("additive glow"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[root]).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::shading::compose_transparent(&[root], water).into(),
+            ),
         });
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("soft effect depth"),

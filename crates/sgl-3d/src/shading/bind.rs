@@ -27,6 +27,8 @@ pub(crate) mod group0 {
     pub(crate) const DECALS: u32 = 25;
     pub(crate) const FOG_VOLUME: u32 = 27;
     pub(crate) const FOG_SAMPLER: u32 = 28;
+    pub(crate) const BASIN: u32 = 31;
+    pub(crate) const WATER_SPAN: u32 = 32;
     pub(crate) const LIGHT_GRID: u32 = 30;
     pub(crate) const DYNAMIC_GI_PROBES: u32 = 29;
 }
@@ -388,6 +390,32 @@ pub(crate) fn lit(device: &wgpu::Device, tier: BindingTier) -> LitLayout {
         layout: layout(device, "lit frame", &lit_entries()),
         tier,
     }
+}
+
+pub(crate) const WATER_SPAN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+
+pub(crate) fn water_frame_entries(lit: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = if lit { lit_entries() } else { unlit_entries() };
+    entries.extend([
+        uniform(BASIN),
+        // Integer pixel loads only. Keep Basic's last sampled slot
+        // available to the material's fragment shader.
+        wgpu::BindGroupLayoutEntry {
+            binding: WATER_SPAN,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::ReadOnly,
+                format: WATER_SPAN_FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+    ]);
+    entries
+}
+
+pub(crate) fn water_frame(device: &wgpu::Device, lit: bool) -> wgpu::BindGroupLayout {
+    layout(device, "water frame", &water_frame_entries(lit))
 }
 
 /// bind_unlit.wgsl.

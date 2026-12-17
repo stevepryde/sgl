@@ -14,3 +14,8 @@ fn frame_fog_premultiplied(color:vec3<f32>,alpha:vec3<f32>,pixel:vec2<f32>,view_
  }
  return fog_composite_premultiplied(color,alpha,fog_volume_sample(fog_volume,fog_sampler,pixel/view.viewport,view_depth,frame.fog));
 }
+// Masked sprites have opaque depth. Wet composites apply both media
+// in the resolve. Incident radiance always uses ordinary frame fog.
+fn masked_fog(color:vec3f,pixel:vec2f,depth:f32)->vec3f {
+ return frame_fog(color,pixel,depth);
+}

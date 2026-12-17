@@ -586,6 +586,7 @@ fn source_inputs<'a: 'p, 'p>(
             .effective
             .fog_layout(ctx.input)
             .map(|layout| source::SourceFog {
+                defer_composite: ctx.effective.waterline.is_some(),
                 layout,
                 sky_affect: ctx.input.fog.sky_affect.clamp(0., 1.),
             }),

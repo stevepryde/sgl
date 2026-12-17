@@ -557,6 +557,10 @@ current capabilities and limits.
   whose pyramids #192 found would cost more than they save on the
   examples' routes, remains unbuilt.
 
+- A bounded water medium can follow a transmitting receiver through a dive
+  (#1110). Games supply its bounds, optical properties and optional local
+  wave field. See [Waterline](sgl3d/surfaces-and-reflections.md#waterline).
+
 ### Planned
 
 Nothing remains in the roadmap order. DLSS and MetalFX upscaling (12,

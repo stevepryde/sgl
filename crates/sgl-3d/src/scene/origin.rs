@@ -57,6 +57,9 @@ impl Scene {
             .move_origin(queue, to, &super::lights::cookie_rects(decals));
         self.decals.move_origin(to);
         self.planar_reflectors.move_origin(to);
+        if let Some(m) = &mut self.water_medium {
+            m.bounds = m.bounds.map(|p| p - to);
+        }
         self.transient.move_origin(queue, to);
         self.sprites.move_origin(queue, to);
         if let Some(pool) = &mut self.particles {
@@ -90,6 +93,9 @@ impl Scene {
             && self.lights.moves_finitely(to)
             && self.decals.moves_finitely(to)
             && self.planar_reflectors.moves_finitely(to)
+            && self
+                .water_medium
+                .is_none_or(|m| m.bounds.iter().all(|&p| (p - to).is_finite()))
             && self.transient.moves_finitely(to)
             && self.sprites.moves_finitely(to)
             && self

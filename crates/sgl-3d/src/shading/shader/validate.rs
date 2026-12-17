@@ -333,6 +333,10 @@ pub(crate) fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(Str
             geometry_program(GeometryForm::Blended, tier, shader, false),
         ));
     }
+    programs.push((
+        "wet blended geometry".to_owned(),
+        geometry_program(GeometryForm::WaterBlended, tier, shader, false),
+    ));
     programs.push(("casters".to_owned(), caster_program(tier, shader, false)));
     programs
 }

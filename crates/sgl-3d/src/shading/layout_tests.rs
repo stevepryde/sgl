@@ -64,7 +64,9 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::fog::fields::FIELDS,
         &crate::stages::fog::VOLUMETRIC_FOG,
         &crate::stages::transparent::heat::HEAT,
+        &crate::stages::transparent::heat::HEAT_WET,
         &crate::stages::transparent::transmission::COPY,
+        &crate::stages::transparent::waterline::WATERLINE,
         &crate::stages::opaque::ambient_occlusion::XE_GTAO,
         &crate::view::post_fx::TRACED_INPUTS,
         &crate::stages::reflections::probe_culling::PROBE_CULLING,
@@ -469,8 +471,16 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![heat::VS_ENTRY, heat::FS_ENTRY, heat::FS_MASKED_ENTRY],
         ),
         (
+            heat::HEAT_WET.name,
+            vec![heat::VS_ENTRY, heat::FS_ENTRY, heat::FS_MASKED_ENTRY],
+        ),
+        (
             "hdr_effect",
             vec![FULLSCREEN_VS_ENTRY, super::hdr_effect::FRAGMENT_ENTRY],
+        ),
+        (
+            "waterline",
+            vec![super::FULLSCREEN_VS_ENTRY, "water_fs", "water_temporal_fs"],
         ),
         (
             transmission::COPY.name,
@@ -1171,6 +1181,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::shading::deformation::mirrors())
     .chain(crate::scene::probes::mirrors())
     .chain(crate::stages::reflections::source::mirrors())
+    .chain([crate::stages::transparent::waterline::mirror()])
     .chain(crate::stages::reflections::probe_culling::mirrors())
     .chain(crate::stages::reflections::world::mirrors())
     .chain(crate::stages::reflections::world::classify::mirrors())
@@ -1434,7 +1445,10 @@ fn vertex_layouts_match_wgsl_inputs() {
         ),
         (
             &[&heat::HEAT_LAYOUT][..],
-            &[(heat::HEAT.name, heat::VS_ENTRY)][..],
+            &[
+                (heat::HEAT.name, heat::VS_ENTRY),
+                (heat::HEAT_WET.name, heat::VS_ENTRY),
+            ][..],
         ),
         (
             &[&mist::MIST_LAYOUT][..],
@@ -1996,4 +2010,47 @@ fn ocean_storage_layouts_match_the_dispatch_and_draw() {
         assert_eq!(members[1].offset as usize, HEADER_BYTES);
         assert_eq!(stride(module, members[1].ty), CELL_BYTES);
     }
+}
+
+// The dry material can already fill all 16 sampled slots. Ask wgpu to
+// create the actual wet layout on a device limited to WebGPU's floor.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn basic_wet_blend_fits_a_fragment_texture() {
+    use super::{bind, shader};
+    use shader::resources::{self, Kind, Usage};
+    let Some(adapter) = crate::test_support::adapter() else {
+        return;
+    };
+    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let tier = bind::BindingTier::Basic;
+    let usage = Usage::Material(tier);
+    let mut source = String::from(
+        r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=shader_input_0(vec2u());
+ return out;
+}
+"#,
+    );
+    let shader = shader::validate(
+        &mut source,
+        usage,
+        &[Kind::Texture(wgpu::TextureViewDimension::D2)],
+        &device.limits(),
+    )
+    .unwrap();
+    let _ = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Basic wet blended material with a fragment input"),
+        bind_group_layouts: &[
+            Some(&bind::water_frame(&device, true)),
+            Some(&resources::layout(&device, usage, &shader.inputs)),
+            Some(&bind::group2::material(&device, tier)),
+            Some(&bind::blended(&device, tier)),
+        ],
+        immediate_size: 0,
+    });
 }

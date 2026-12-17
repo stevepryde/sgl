@@ -8,16 +8,43 @@
 //! a fragment reads.
 use crate::content::transient::HeatDistortion;
 use crate::scene::transient::Transient;
+use crate::shading::bind::WATER_SPAN_FORMAT;
 use crate::shading::gbuffer::COLOR as HDR;
 use crate::shading::vertex::{VertexLayout, vertex_layout};
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::{attachment, hold, mask_targets, target};
 
-pub(crate) static HEAT: crate::shading::Module = crate::shading::Module {
-    name: "heat_distortion",
+static HEAT_BASE: crate::shading::Module = crate::shading::Module {
+    name: "heat_distortion_base",
     source: sgl_post_fx::embed_wgsl!("heat.wgsl"),
     deps: &[],
+};
+pub(crate) static HEAT: crate::shading::Module = crate::shading::Module {
+    name: "heat_distortion",
+    source: "\
+fn heat_water_allows(_pixel:vec2<i32>, _depth:f32)->bool { return true; }
+fn heat_water_tap_allows(_pixel:vec2<i32>, _tap:vec2<i32>, _depth:f32)->bool { return true; }
+",
+    deps: &[&HEAT_BASE],
+};
+pub(crate) static HEAT_WET: crate::shading::Module = crate::shading::Module {
+    name: "heat_distortion_wet",
+    source: "\
+@group(0) @binding(3) var water_span:texture_storage_2d<rg32float,read>;
+// Signed water interval: a negative exit marks total internal reflection at -interval.y.
+fn heat_water_allows(pixel:vec2<i32>, depth:f32)->bool {
+ let interval=textureLoad(water_span,pixel).xy;
+ return !(interval.y<0. && depth> -interval.y);
+}
+fn heat_water_tap_allows(pixel:vec2<i32>, tap:vec2<i32>, depth:f32)->bool {
+ let here=textureLoad(water_span,pixel).xy;
+ let there=textureLoad(water_span,tap).xy;
+ if (here.y<0.) != (there.y<0.) { return false; }
+ return !(there.y<0. && depth> -there.y);
+}
+",
+    deps: &[&HEAT_BASE],
 };
 /// The entry points the shimmer's pipeline is created with.
 pub(crate) const VS_ENTRY: &str = "vs";
@@ -32,6 +59,7 @@ pub(crate) const HEAT_LAYOUT: VertexLayout =
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct View {
     camera: [[f32; 4]; 4],
+    view_z: [f32; 4],
     render_per_scene: [f32; 2],
     _pad: [f32; 2],
 }
@@ -41,12 +69,14 @@ pub(crate) struct Heat {
     /// `pipeline` also marking the temporal transparency and composition mask
     /// (`mask_targets`).
     pipeline_masked: wgpu::RenderPipeline,
-    /// The camera, the snapshot and the depth, remade when either target is.
+    /// The camera, the snapshot, the depth and (when wet) the resolved water span.
     group: CachedGroup,
     view: wgpu::Buffer,
     /// The snapshot: this frame's colour wherever this frame's heat reads
     /// it (`Reach::read`), and whatever an earlier frame left elsewhere.
     source: Option<wgpu::TextureView>,
+    /// Whether this variant binds `water_span` at binding 3.
+    water: bool,
 }
 
 /// Where a frame's heat reaches, each `[x, y, width, height]` in pixels of
@@ -125,46 +155,67 @@ fn reach(
     })
 }
 impl Heat {
-    pub fn new(creator: &Creator<'_>) -> Creation<Self> {
+    pub fn new(creator: &Creator<'_>, water: bool) -> Creation<Self> {
         let device = creator.device();
+        let all_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::ReadOnly,
+                    format: WATER_SPAN_FORMAT,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
+        ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("heat snapshot layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            label: Some(if water {
+                "wet heat snapshot layout"
+            } else {
+                "heat snapshot layout"
+            }),
+            entries: &all_entries[..3 + usize::from(water)],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bounded heat shimmer"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&HEAT]).into()),
+            label: Some(if water {
+                "wet bounded heat shimmer"
+            } else {
+                "bounded heat shimmer"
+            }),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::shading::compose(&[if water { &HEAT_WET } else { &HEAT }]).into(),
+            ),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -212,6 +263,7 @@ impl Heat {
                 label: Some("heat stable camera"),
                 contents: bytemuck::bytes_of(&View {
                     camera: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    view_z: [0., 0., 1., 0.],
                     render_per_scene: [1.; 2],
                     _pad: [0.; 2],
                 }),
@@ -227,6 +279,7 @@ impl Heat {
                 group: CachedGroup::new(layout),
                 view,
                 source,
+                water,
             })
     }
     /// Lets go of the snapshot and the group binding it and the depth, so
@@ -251,12 +304,15 @@ impl Heat {
         encoder: &mut wgpu::CommandEncoder,
         transient: &Transient,
         matrix: &[[f32; 4]; 4],
+        view_z: [f32; 4],
         scene: [u32; 2],
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
+        water_span: Option<&wgpu::TextureView>,
         temporal_masks: Option<&[wgpu::TextureView; 2]>,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
+        debug_assert_eq!(water_span.is_some(), self.water);
         if transient.heat_count == 0 {
             return;
         }
@@ -278,6 +334,7 @@ impl Heat {
         );
         let view = View {
             camera: *matrix,
+            view_z,
             render_per_scene,
             _pad: [0.; 2],
         };
@@ -297,15 +354,28 @@ impl Heat {
                 depth_or_array_layers: 1,
             },
         );
-        let group = self.group.get(
-            device,
-            "heat current source and depth",
-            &[
-                (0, self.view.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(source)),
-                (2, wgpu::BindingResource::TextureView(depth)),
-            ],
-        );
+        let group = if let Some(span) = water_span {
+            self.group.get(
+                device,
+                "wet heat current source, depth and water span",
+                &[
+                    (0, self.view.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(source)),
+                    (2, wgpu::BindingResource::TextureView(depth)),
+                    (3, wgpu::BindingResource::TextureView(span)),
+                ],
+            )
+        } else {
+            self.group.get(
+                device,
+                "heat current source and depth",
+                &[
+                    (0, self.view.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(source)),
+                    (2, wgpu::BindingResource::TextureView(depth)),
+                ],
+            )
+        };
         let load = |view| super::loaded(attachment(view), true);
         // The colour, then the composition mask where it marks it.
         let attachments = [
@@ -345,7 +415,7 @@ mod tests {
             return;
         };
         pollster::block_on(async {
-            let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+            let mut heat = Heat::new(&crate::view::compile::Creator::now(&device), false).now();
             let mut transient = Transient::new(&device);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32> {let p=vec2(f32((i<<1u)&2u),f32(i&2u));return vec4(p*2.-1.,.75,1.);}".into()) });
             let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -453,9 +523,11 @@ mod tests {
                         &mut encoder,
                         &transient,
                         &glam::Mat4::IDENTITY.to_cols_array_2d(),
+                        [0., 0., 1., 0.],
                         size,
                         &color,
                         &depth,
+                        None,
                         None,
                         None,
                     );
@@ -687,7 +759,7 @@ mod tests {
             size,
             wgpu::TextureFormat::Depth32Float,
         );
-        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device), false).now();
         let mut transient = Transient::new(&device);
         // Two triangles over the whole frame at device depth `z`.
         let plume = |z: f32, displacement: [f32; 2], weight: f32| {
@@ -737,9 +809,11 @@ mod tests {
                 &mut encoder,
                 &transient,
                 &glam::Mat4::IDENTITY.to_cols_array_2d(),
+                [0., 0., 1., 0.],
                 size,
                 &color,
                 &depth,
+                None,
                 None,
                 None,
             );
@@ -836,7 +910,7 @@ mod tests {
             size,
             wgpu::TextureFormat::Depth32Float,
         );
-        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device), false).now();
         let mut transient = Transient::new(&device);
         // The whole frame, in front of the cleared depth.
         let vertices = [
@@ -872,9 +946,11 @@ mod tests {
             &mut encoder,
             &transient,
             &glam::Mat4::IDENTITY.to_cols_array_2d(),
+            [0., 0., 1., 0.],
             size,
             &color,
             &depth,
+            None,
             None,
             None,
         );
@@ -917,7 +993,7 @@ mod tests {
             size,
             wgpu::TextureFormat::Depth32Float,
         );
-        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut heat = Heat::new(&crate::view::compile::Creator::now(&device), false).now();
         let mut transient = Transient::new(&device);
         let seven = crate::test_support::to_half(7.);
         let poison: Vec<u16> = (0..size[0] * size[1])
@@ -977,9 +1053,11 @@ mod tests {
                 &mut encoder,
                 &transient,
                 &glam::Mat4::IDENTITY.to_cols_array_2d(),
+                [0., 0., 1., 0.],
                 size,
                 &color,
                 &depth,
+                None,
                 None,
                 None,
             );

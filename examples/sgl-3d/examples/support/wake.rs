@@ -12,7 +12,7 @@ pub fn add(
     queue: &wgpu::Queue,
     water: Material,
     n: u32,
-) -> Result<ShaderResourceId, Box<dyn Error>> {
+) -> Result<(ShaderResourceId, sgl_3d::MaterialId), Box<dyn Error>> {
     let field = WaterField {
         extent: 64.,
         resolution: n,
@@ -85,7 +85,7 @@ pub fn add(
     };
     let model = scene.add_model(device, queue, PreparedModel::new(vec![mesh])?)?;
     scene.add_instance(device, queue, InstanceState::new(model), Mobility::Static)?;
-    Ok(id)
+    Ok((id, material))
 }
 
 pub fn advance(

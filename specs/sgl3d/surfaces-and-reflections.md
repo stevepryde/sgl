@@ -629,6 +629,31 @@ geometry and material displacement bounds for camera and caster culling.
 Local disturbances add height and gradients before forming the normal.
 Rays, transmission and local water are independent.
 
+## Waterline
+
+An opt-in water top uses its displaced receiver depth and normal, and
+opaque depth behind it. Clip the ray to the basin sides and bottom. Intersect
+the still plane or local field between eye and near plane even where the
+receiver is clipped. Walk the field triangles across uncovered strips and
+behind nearer receivers, clamping the rim to the last sample. Model the
+first connected interval per ray. Share its axial endpoints with later
+transparent draws, clipping it to each fragment before applying either
+medium. Additive light takes transmittance alone. Water contributes
+`T = exp(-extinction * length)` and `(1-T) * equilibrium` over that interval
+alone. Air uses the current fog volume outside it. On a sky ray the sky's
+fog share applies both before basin entry and after exit. At the top,
+split reflection and refraction once by dielectric Fresnel. Total internal
+reflection passes no light from above: later transparent draws and heat
+distortion reject fragments behind a reflecting interface and heat taps never
+cross it. Accept only a reconstructed
+submerged hit on the reflected ray inside the basin.
+Pictures without verifiable hit positions contribute only from the air side.
+Extract the air interval before applying the sky fog share. Extended
+samples the projected refracted background, falling back to the straight
+sample on a miss or foreground. Basic uses the straight sample and keeps
+the same optical split. This replaces the participating material's ordinary
+thickness path. Other transmitting and opaque planar receivers keep D-231.
+
 ## Programmable surfaces
 
 A shader may read registered resources through SGL-provided accessors.
@@ -787,8 +812,8 @@ whose shader does not read the path, and SGL3D's own volumes
 (`KHR_materials_volume`'s authored thickness), draw nothing into the
 layers. An opaque object inside a volume, seen from inside it, has no
 blended face of the volume in front of it, so nothing absorbs over its
-path; a game that needs it covers it with its own effect, such as a fog
-volume while the camera is inside. What does not see the shader:
+path. For a water basin, use the [waterline](#waterline) instead.
+Other media seen from inside still require a game effect. What does not see the shader:
 rays (world-space reflections, dynamic GI, ray-traced shadows
 and the hardware path's BLASes) see rest positions unless the instance
 supplies [displaced ray positions](rays-and-culling.md#displaced-ray-positions).

@@ -170,6 +170,9 @@ pub(crate) struct Pending {
     pub finished: Arc<AtomicBool>,
     pub history: HistoryFrame,
     pub generation: u64,
+    /// Only F-1 resets persist on an abandoned attempt. A speculative
+    /// departure from water applies to the dry draw alone.
+    pub reset_on_retry: bool,
 }
 
 impl View {
@@ -531,16 +534,26 @@ impl View {
             && !settings.diagnostics_in_effect().disable.culling
     }
 
+    pub(super) fn requires_reset(&self, scene: &Scene, input: &FrameInput) -> bool {
+        input.camera_cut
+            || self.pending_reset
+            || self.finished.is_none()
+            || self.finished != scene.last_finished()
+    }
+
     /// The history of a frame of `scene` seen by `input`'s camera, in the
     /// render frame of the scene's origin. It continues only from the
     /// scene's last finished frame, when that frame rendered this view, and
     /// not while a reset is pending (a resize, or a reset rendered and not
     /// finished).
-    pub(crate) fn begin_history(&self, scene: &Scene, input: &FrameInput) -> HistoryFrame {
-        let reset = input.camera_cut
-            || self.pending_reset
-            || self.finished.is_none()
-            || self.finished != scene.last_finished();
+    pub(crate) fn begin_history(
+        &self,
+        scene: &Scene,
+        input: &FrameInput,
+        departure: bool,
+    ) -> HistoryFrame {
+        let requires_reset = self.requires_reset(scene, input);
+        let reset = departure || requires_reset;
         let camera = CameraFrame {
             view: input.camera.view,
             projection: input.camera.projection,
@@ -553,6 +566,12 @@ impl View {
             input.elapsed_seconds,
             input.visibility_mask,
         );
+        // Keep the alternating frame index on a speculative water departure so
+        // an abandoned dry draw writes to the opposite TAA parity without
+        // clobbering the last finished wet history or breaking frame continuity.
+        if departure && !requires_reset {
+            frame.frames = self.history.frames();
+        }
         self.history
             .set_backdrop(&mut frame, crate::view::backdrop_yaw(input));
         frame
@@ -583,12 +602,13 @@ impl View {
             attempt,
             history,
             generation,
+            reset_on_retry,
             ..
         }) = self.rendered.take()
         else {
             return;
         };
-        if !finished && !history.valid {
+        if !finished && reset_on_retry {
             self.pending_reset = true;
         }
         let advance_temporal = finished && history.capture.is_none();
@@ -617,6 +637,7 @@ impl View {
         self.antialiasing.settle(advance_temporal);
         self.sky.settle(finished);
         self.reflections.settle(advance_temporal);
+        self.transparent.settle_waterline(advance_temporal);
         self.opaque.settle(advance_temporal);
         self.traced_shadows.settle(advance_temporal);
     }

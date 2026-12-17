@@ -265,6 +265,8 @@ fn frame(
             }
         }
         if !renders(index) {
+            // No submission for this view. A finished gap already invalidates
+            // camera history. Planning and abandoned skips must leave it intact.
             view.reflections.idle_planar(!view.reflected.is_empty());
             begun.push(None);
             continue;
@@ -273,12 +275,17 @@ fn frame(
         let mirrors = &mut frame.view.views.mirrors;
         mirrors.clear();
         mirrors.extend(shows.iter().map(|shown| shown.reflector));
+        let waterline = crate::stages::transparent::waterline::visible(
+            scene,
+            frame.input,
+            frame.view.sizes.render,
+        );
         let (history, effective) = begin(
             frame.view,
             (device, queue),
             shared,
             scene,
-            (frame.input, &settings),
+            (frame.input, &settings, waterline),
             shows,
             sample,
         );
@@ -309,7 +316,7 @@ fn frame(
                 (device, queue),
                 shared,
                 scene,
-                (&shown.input, &reflected_settings),
+                (&shown.input, &reflected_settings, None),
                 &[],
                 sample,
             );

@@ -274,6 +274,9 @@ impl Scene {
     /// have let it go. Evicts any dormant alternating group that held it.
     pub fn remove_shader_resource(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
+        if self.water_medium.is_some_and(|m| m.field == Some(id)) {
+            return Err(SceneError::ShaderResourceInUse);
+        }
         let water = self.water.iter().position(|f| f.ids[0] == id);
         let ocean = self.oceans.iter().position(|f| f.ids[0] == id);
         let ids: &[Id] = if let Some(i) = ocean {

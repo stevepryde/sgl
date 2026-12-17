@@ -38,3 +38,16 @@ fn projected_view_depth(projection:mat4x4<f32>,z:f32,oblique:f32)->f32 {
  }
  return clamp(-(p[3][2]-z*p[3][3])/denominator,0.,SCENE_DEPTH_FAR);
 }
+
+// Whether `projection` divides by view depth (a perspective projection)
+// rather than keeping clip w at 1 (an orthographic one): Filament ef1a133's
+// isPerspectiveProjection (shaders/src/surface_getters.fs 62–64).
+fn projection_perspective(projection:mat4x4<f32>)->bool {
+ return projection[2][3]!=0.;
+}
+// Raster position w is reciprocal linear depth only under perspective,
+// including oblique clipping. Orthographic depth comes from device z.
+fn fragment_view_depth(projection:mat4x4f,clip:vec4f)->f32 {
+ if projection_perspective(projection) {return 1./clip.w;}
+ return projected_view_depth(projection,clip.z,0.);
+}

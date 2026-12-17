@@ -264,6 +264,16 @@ Run `cargo run --release -p sgl-3d-examples --example water -- --run ocean`
 for the [flight](../../examples/sgl-3d/examples/support/ocean.rs) and its
 [material](../../examples/sgl-3d/examples/support/ocean.wgsl).
 
+## Diving through water
+
+Use [a bounded water medium](docs/README.md#diving-through-water) for a
+camera that crosses the top or looks out from below. The scene has none
+by default. A level basin needs only a lit transmitting receiver and
+`Scene::set_water_medium`. For a moving waterline, use the same local field
+on the receiver and in the medium. Basic material shaders can read one
+fragment texture input with or without water in view. Run
+`cargo run --release -p sgl-3d-examples --example water -- --run dive`.
+
 ## Local water
 
 `Scene::add_water_field(WaterField::default(), &[])` creates a 32 m square,

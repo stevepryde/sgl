@@ -19,7 +19,9 @@ pub enum SceneError {
     UnknownDecal,
     /// The decal image was removed, or another scene issued its identity.
     UnknownDecalImage,
-    /// A model's mesh uses the material.
+    /// Invalid water bounds, coefficients, field or top material.
+    InvalidWaterMedium,
+    /// A mesh or water medium uses the material.
     MaterialInUse,
     /// An instance uses the model, or it is a level of detail of a mesh.
     ModelInUse,
@@ -239,7 +241,8 @@ impl std::fmt::Display for SceneError {
             Self::UnknownEnvironment => "the environment is not in this scene",
             Self::UnknownDecal => "the decal is not in this scene",
             Self::UnknownDecalImage => "the decal image is not in this scene",
-            Self::MaterialInUse => "a model's mesh uses the material",
+            Self::InvalidWaterMedium => "invalid water bounds, optics, field or transmitting receiver",
+            Self::MaterialInUse => "a mesh or water medium uses the material",
             Self::ModelInUse => "an instance uses the model, or it is a level of detail",
             Self::DecalImageInUse => "a decal or a light's cookie uses the decal image",
             Self::UnknownSpriteImage => "the sprite image is not in this scene",

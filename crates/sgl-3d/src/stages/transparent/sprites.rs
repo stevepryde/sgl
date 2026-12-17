@@ -71,11 +71,13 @@ struct Programs {
 }
 
 impl Programs {
-    fn new(creator: &Creator<'_>, unlit: &wgpu::BindGroupLayout) -> Creation<Self> {
+    fn new(creator: &Creator<'_>, unlit: &wgpu::BindGroupLayout, water: bool) -> Creation<Self> {
         let device = creator.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprites"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&SPRITES]).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::shading::compose_transparent(&[&SPRITES], water).into(),
+            ),
         });
         let batch = crate::shading::sprite::batch_layout(device);
         let order = crate::shading::sprite::order_layout(device);
@@ -87,9 +89,14 @@ impl Programs {
             })
         };
         let masked_layout = layout("masked sprites", &[Some(unlit), Some(&batch)]);
+        let wet = water.then(|| crate::shading::bind::water_frame(device, false));
         let blended_layout = layout(
             "blended sprites",
-            &[Some(unlit), Some(&batch), Some(&order)],
+            &[
+                Some(wet.as_ref().unwrap_or(unlit)),
+                Some(&batch),
+                Some(&order),
+            ],
         );
         let [reactive, composition] = mask_targets();
         let [kept, marked] = composition_targets();
@@ -296,6 +303,7 @@ impl OrderKey {
 #[derive(Default)]
 pub(crate) struct Sprites {
     programs: Compiled<Programs>,
+    wet: Compiled<Programs>,
     /// The view's order of each blended batch it drew in its last frame.
     orders: HashMap<SpriteBatchId, Order>,
     order_layout: Option<wgpu::BindGroupLayout>,
@@ -308,13 +316,21 @@ pub(crate) struct Sprites {
 impl Sprites {
     /// The programs, where the frame has them: none in a planning pass
     /// whose job is still queued, which leaves the draws out.
-    fn programs(&mut self, ctx: &FrameContext<'_>) -> Option<&Programs> {
-        let unlit = ctx.bindings.unlit.clone();
-        self.programs
-            .get(ctx.compiler, "sprites", move || {
-                move |creator: &Creator<'_>| Programs::new(creator, &unlit)
-            })
-            .map(|programs| &*programs)
+    fn programs(&mut self, ctx: &FrameContext<'_>, water: bool) -> Option<&Programs> {
+        let slot = if water {
+            &mut self.wet
+        } else {
+            &mut self.programs
+        };
+        slot.get(
+            ctx.compiler,
+            if water { "wet sprites" } else { "sprites" },
+            || {
+                let unlit = ctx.bindings.unlit.clone();
+                move |creator: &Creator<'_>| Programs::new(creator, &unlit, water)
+            },
+        )
+        .map(|programs| &*programs)
     }
 
     /// Orders each of the camera's blended batches back to front from its
@@ -410,7 +426,7 @@ impl Sprites {
         if ctx.views.sprites.masked().is_empty() {
             return false;
         }
-        let Some(programs) = self.programs(ctx) else {
+        let Some(programs) = self.programs(ctx, false) else {
             return false;
         };
         let targets = ctx.targets;
@@ -449,10 +465,10 @@ impl Sprites {
     /// mark in a frame with the temporal masks (`masks`), and the programs
     /// are ready, compiled here where a frame needs them (none in a
     /// planning pass whose job is still queued).
-    pub fn ready_masked(&mut self, ctx: &FrameContext<'_>, masks: bool) -> bool {
+    pub fn ready_masked(&mut self, ctx: &FrameContext<'_>, masks: bool, water: bool) -> bool {
         let sprites = &ctx.views.sprites;
         (!sprites.masked().is_empty() || (masks && !sprites.footprints.is_empty()))
-            && self.programs(ctx).is_some()
+            && self.programs(ctx, water).is_some()
     }
 
     /// Frame item 9's masked colour, in the transparent stage's pass
@@ -469,8 +485,13 @@ impl Sprites {
         views: &crate::view::FrameViews,
         camera_unlit: &wgpu::BindGroup,
         masks: bool,
+        water: bool,
     ) {
-        let Some(programs) = self.programs.ready() else {
+        let Some(programs) = (if water {
+            self.wet.ready()
+        } else {
+            self.programs.ready()
+        }) else {
             return;
         };
         pass.set_bind_group(0, camera_unlit, &[]);
@@ -512,8 +533,8 @@ impl Sprites {
     /// Whether the blended batches can be drawn this frame: the camera has
     /// some and the programs are ready, compiled here where a frame needs
     /// them (none in a planning pass whose job is still queued).
-    pub fn ready_blended(&mut self, ctx: &FrameContext<'_>) -> bool {
-        !ctx.views.sprites.blended().is_empty() && self.programs(ctx).is_some()
+    pub fn ready_blended(&mut self, ctx: &FrameContext<'_>, water: bool) -> bool {
+        !ctx.views.sprites.blended().is_empty() && self.programs(ctx, water).is_some()
     }
 
     /// Draws blended batch `listed` in the blended pass `pass`, with the
@@ -527,9 +548,16 @@ impl Sprites {
         camera_unlit: &wgpu::BindGroup,
         listed: &ListedBatch,
         masked: bool,
+        water: bool,
     ) {
-        let (Some(order), Some(programs)) = (self.orders.get(&listed.id), self.programs.ready())
-        else {
+        let (Some(order), Some(programs)) = (
+            self.orders.get(&listed.id),
+            if water {
+                self.wet.ready()
+            } else {
+                self.programs.ready()
+            },
+        ) else {
             return;
         };
         let batch = scene

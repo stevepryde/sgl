@@ -325,7 +325,7 @@ pub struct RigView {
     pub settings: Settings,
     /// The camera's pose (world).
     camera: Pose,
-    output: (wgpu::TextureView, [u32; 2]),
+    pub(crate) output: (wgpu::TextureView, [u32; 2]),
     /// The render texture it draws into in place of its output
     /// ([`Rig::add_producer`]).
     produces: Option<RenderTextureId>,
@@ -1136,6 +1136,7 @@ pub fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Image {
     let format = texture.format();
     type Decode = fn(&[u8]) -> [f32; 4];
     let (bytes, decode): (u32, Decode) = match format {
+        wgpu::TextureFormat::R8Unorm => (1, |t| [f32::from(t[0]) / 255., 0., 0., 0.]),
         wgpu::TextureFormat::Rgba16Float => (8, |t| {
             std::array::from_fn(|c| diagnostics::half(&t[c * 2..c * 2 + 2]))
         }),

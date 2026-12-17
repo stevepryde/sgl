@@ -52,12 +52,15 @@ const NOISE_CELL_TEXELS: u32 = 16;
 /// mist_noise.wgsl's `MIST_NOISE_TEXELS`.
 const NOISE_TEXELS: u32 = NOISE_PERIOD * NOISE_CELL_TEXELS;
 
-pub(crate) struct Mist {
+pub(super) struct Pipelines {
     mist: wgpu::RenderPipeline,
     /// `mist` also writing the temporal masks (`mask_targets`).
     mist_masked: wgpu::RenderPipeline,
     /// Depth-only pass for displaced planar reflectors' pictures.
     depth: wgpu::RenderPipeline,
+}
+pub(crate) struct Mist {
+    pipelines: Pipelines,
     /// The noise table and its sampler, the pipelines' group 1.
     noise: wgpu::BindGroup,
     /// What the view's last `order` ordered, which the next keeps where it
@@ -101,9 +104,75 @@ impl Mist {
         frame: &wgpu::BindGroupLayout,
     ) -> Creation<Self> {
         let device = creator.device();
+        let (programs, noise_layout) = Self::pipelines(creator, frame, false);
+        let table = crate::counters::texture_init(
+            device,
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("mist noise"),
+                size: wgpu::Extent3d {
+                    width: NOISE_TEXELS,
+                    height: NOISE_TEXELS,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &noise_table(),
+        );
+        // The table repeats, and is read at its one level, as the noise
+        // was evaluated: unfiltered beyond the lattice's own interpolation.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mist noise"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let noise = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mist noise"),
+            layout: &noise_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &table.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let buffer = buffer(device, 1);
+        programs.map(move |pipelines| Self {
+            pipelines,
+            noise,
+            ordered: None,
+            seen: Vec::new(),
+            positions: Vec::new(),
+            buffer,
+        })
+    }
+
+    pub(super) fn pipelines(
+        creator: &Creator<'_>,
+        frame: &wgpu::BindGroupLayout,
+        water: bool,
+    ) -> (Creation<Pipelines>, wgpu::BindGroupLayout) {
+        let device = creator.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mist"),
-            source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[&MIST]).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::shading::compose_transparent(&[&MIST], water).into(),
+            ),
         });
         let noise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mist noise"),
@@ -202,65 +271,16 @@ impl Mist {
             multiview_mask: None,
             cache: None,
         });
-        let table = crate::counters::texture_init(
-            device,
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("mist noise"),
-                size: wgpu::Extent3d {
-                    width: NOISE_TEXELS,
-                    height: NOISE_TEXELS,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &noise_table(),
-        );
-        // The table repeats, and is read at its one level, as the noise
-        // was evaluated: unfiltered beyond the lattice's own interpolation.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("mist noise"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let noise = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mist noise"),
-            layout: &noise_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &table.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        let buffer = buffer(device, 1);
-        mist.zip(mist_masked)
-            .zip(depth)
-            .map(move |((mist, mist_masked), depth)| Self {
-                mist,
-                mist_masked,
-                depth,
-                noise,
-                ordered: None,
-                seen: Vec::new(),
-                positions: Vec::new(),
-                buffer,
-            })
+        (
+            mist.zip(mist_masked)
+                .zip(depth)
+                .map(|((mist, mist_masked), depth)| Pipelines {
+                    mist,
+                    mist_masked,
+                    depth,
+                }),
+            noise_layout,
+        )
     }
 
     /// Orders the scene's mist that may show in the frame's view back to
@@ -339,15 +359,22 @@ impl Mist {
     /// onto its beauty under the unlit group 0 `frame`: blended and tested
     /// against the pass's depth without writing it, and onto the temporal
     /// masks where the pass writes them (`masked`).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup, masked: bool) {
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &wgpu::BindGroup,
+        masked: bool,
+        wet: Option<&Pipelines>,
+    ) {
         // Nothing to draw; WebGPU warns of an empty draw.
         if self.positions.is_empty() {
             return;
         }
+        let pipelines = wet.unwrap_or(&self.pipelines);
         pass.set_pipeline(if masked {
-            &self.mist_masked
+            &pipelines.mist_masked
         } else {
-            &self.mist
+            &pipelines.mist
         });
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, &self.noise, &[]);
@@ -359,7 +386,7 @@ impl Mist {
         if self.positions.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.depth);
+        pass.set_pipeline(&self.pipelines.depth);
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, &self.noise, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));

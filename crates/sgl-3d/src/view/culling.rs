@@ -85,6 +85,13 @@ impl Frustum {
         self.classify(bounds) != Relation::Outside
     }
 
+    /// Reversed Z puts the near clip last. Optical paths start at the eye.
+    pub fn reaches_from_eye(mut self, view: Mat4, bounds: [Vec3; 2]) -> bool {
+        self.planes[5] = -view.row(2).as_dvec4();
+        self.error[5] = self.planes[5].abs() * (32. * f64::from(f32::EPSILON));
+        self.reaches(bounds)
+    }
+
     fn classify(&self, bounds: [Vec3; 2]) -> Relation {
         // Empty or nonfinite input must not produce a false visibility rejection.
         if !bounds[0].is_finite() || !bounds[1].is_finite() {

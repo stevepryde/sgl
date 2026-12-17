@@ -51,6 +51,9 @@ impl Scene {
         values: SurfaceMaterial,
     ) -> Result<(), SceneError> {
         let old = self.materials.get(id)?.values;
+        if self.water_medium.is_some_and(|m| m.surface == id) {
+            crate::WaterMedium::validate_surface(values)?;
+        }
         if old != values {
             self.edited();
         }
@@ -147,6 +150,7 @@ impl Scene {
             .caustics
             .as_ref()
             .is_some_and(|s| s.config.receiver == id)
+            || self.water_medium.is_some_and(|m| m.surface == id)
         {
             return Err(SceneError::MaterialInUse);
         }

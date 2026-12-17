@@ -459,7 +459,7 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
 -  **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8,
   render size) when TAA or FSR runs and a writer marks them in that frame for that view
   (`Effective::temporal_masks`, settled after prepare from the view's lists,
-  `stages::transparent::writers` ): its blended list holds a surface (M-11); its camera list
+  `stages::transparent::writers` ): its view reaches a water medium (M-8d); its blended list holds a surface (M-11); its camera list
   holds a set of a material whose shading changes in this frame, or it shows a planar
   reflector's picture (M-16); it admits a particle box for additive glow or draws glow,
   mist or heat (M-17a–c); it lists a blended
@@ -771,6 +771,21 @@ deformation and skips exchanging position slots.
   pauses, grazing incidence, origin shifts and abandoned attempts.
   `ocean_probe_before_a_frame_uses_requested_time_without_stealing_motion`
   compares captured heights with frame depth and motion.
+
+#### M-8d Waterline crossings
+
+- **Rule.** A change of wet coverage, side at the near plane,
+  crossing direction or total internal reflection marks composition 1 and
+  maximum reactive weight, even on a surface-owning receiver (exception
+  to M-11). Compare against the last finished classification. Only finish
+  promotes the trial image. Planning and abandoned frames preserve the
+  committed paths and TAA continuity, as does changing the reflection method.
+  Cuts, target resizes and gaps between finished frames invalidate them.
+  Leaving the basin's reach or detaching it restarts accumulation on the
+  dry draw since no pass remains to mark departures. Only a finished dry
+  frame releases the committed images. This departure alone never raises
+  F-1's pending reset on a retry.
+- **Guard.** `scenario_underwater_waterline` and the renderer waterline tests.
 
 #### M-9 The scene's rigid-change signal
 

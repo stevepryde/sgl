@@ -179,7 +179,7 @@ pub(super) fn finish_view(
     transparent.encode_sprite_depth(&mut ctx);
     if effective.screen_space.is_none() && reflections.incident().is_some() {
         // The blended draw's cached groups may still bind the previous SSR result.
-        transparent.resize();
+        transparent.forget_reflections();
     }
     // The surface reflections and the temporal consumers read from here on:
     // the nearest receiver's over the opaque depth.

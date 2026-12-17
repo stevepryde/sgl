@@ -210,6 +210,7 @@ fn infinite_lit_colour_completes_as_the_scene_colour_bound() {
                 sampler: &no_fog.1,
             },
             frame_fog: case.fog.map(|_| SourceFog {
+                defer_composite: false,
                 // A 100 m fog of one slice, without aerial slices.
                 layout: crate::shading::fog::FogLayout {
                     inverse_length: 1. / 100.,

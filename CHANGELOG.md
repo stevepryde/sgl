@@ -24,6 +24,12 @@ docs and specs the entry links.
   HDR texture with `ray emission mips` timing. No game-code changes are needed.
 - `sgl-3d` `Scene::update_fog_fields` adds local 3D density and emission
   alongside fog boxes. Set `fog_fields: true` in exhaustive `Settings` literals.
+- `sgl-3d::Scene::add_shader` validates wet blends and caps Basic materials at
+  16 sampled textures per stage. Pack extra fragment inputs into one texture
+  and rename helpers reported by `NameTaken`.
+- `sgl-3d` `Scene::set_water_medium` adds an optional bounded waterline to
+  transmitting receivers, including submerged views and a `waterline` GPU
+  timing group. No game-code changes are needed.
 - `sgl-3d` adds `Scene::add_ocean` and the `ocean` GPU timing group.
   Add `ocean: OceanQuality::Off` to exhaustive `Settings` literals.
 - `sgl-3d::Scene::add_water_field` adds persistent local waves, async surface

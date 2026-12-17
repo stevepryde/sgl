@@ -245,6 +245,12 @@ them through unrefracted. A probe captured on an
   Alpha fades all of a blended surface's light, or with `keeps_specular`
   only its reflected and transmitted diffuse light and emission, its
   reflections staying full (glass).
+- **[Diving through water](README.md#diving-through-water)**. One optional
+  `WaterMedium` partitions camera rays at the displaced top, even inside the
+  near clip. Both tiers apply extinction, in-scattering and internal reflection.
+  The `waterline` pass uses a colour copy and a depth interval (16 bytes
+  per render pixel together). Temporal AA adds two single-byte path images.
+  Views missing the basin skip the pass and drop these targets.
 - **Transmissive glass and water** (`SurfaceMaterial::transmission`,
   `thickness`, `attenuation_distance`, `attenuation_color`, `dispersion`;
   the IOR refracts): the light behind the surface passes through it,

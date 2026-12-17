@@ -1533,7 +1533,12 @@ fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialV
  }
  return o;
 }
-fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}";
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var o=s;
+ o.base_color=vec4f(vec3f(shader_input_0(vec2u()).x/16.),1.);
+ return o;
+}";
+    let mut far_panel = None;
     let shift = scene
         .add_shader(
             ShaderSource {
@@ -1570,6 +1575,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
         if center.x > 0. {
             let id = ids.materials[0];
             let mut material = scene.material(id).map_err(|e| e.to_string())?;
+            far_panel = Some(id);
             material.shader = Some(MaterialShader {
                 shader: shift,
                 displacement_bound: 8.,
@@ -1647,7 +1653,61 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     let mut lumas = Vec::new();
     let mut jobs = 0;
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    for effect in [None, Some(applied)] {
+    for (effect, dive) in [(None, false), (Some(applied), false), (None, true)] {
+        if dive {
+            // Exercise the wet blend with a real fragment texture input.
+            let id = far_panel.expect("fixture has a far panel");
+            let mut panel_material = scene.material(id).map_err(|e| e.to_string())?;
+            panel_material.alpha = sgl_3d::AlphaMode::Blend {
+                receives_screen_space_reflections: false,
+                keeps_specular: false,
+            };
+            scene
+                .set_material(queue, id, panel_material)
+                .map_err(|e| e.to_string())?;
+            // The same white panels now straddle a waterline just above
+            // the lower rays at near clip. Only the lower half darkens.
+            let ids = scene
+                .add_asset(
+                    device,
+                    queue,
+                    Asset {
+                        meshes: vec![panel(Vec3::ZERO, Vec3::X * 16., -Vec3::Z * 16., 0)],
+                        materials: vec![Material {
+                            alpha: sgl_3d::AlphaMode::Blend {
+                                receives_screen_space_reflections: true,
+                                keeps_specular: true,
+                            },
+                            ior: 1.,
+                            transmission: 1.,
+                            ..material([1.; 4], 0., 0.)
+                        }],
+                        images: Vec::new(),
+                        rig: Default::default(),
+                        ignored: Vec::new(),
+                        lights: Default::default(),
+                        instanced: Vec::new(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            scene
+                .add_instance(
+                    device,
+                    queue,
+                    InstanceState::new(ids.model),
+                    Mobility::Static,
+                )
+                .map_err(|e| e.to_string())?;
+            scene
+                .set_water_medium(Some(sgl_3d::WaterMedium {
+                    surface: ids.materials[0],
+                    bounds: [Vec3::splat(-16.), Vec3::new(16., 0., 16.)],
+                    extinction: Vec3::splat(0.4),
+                    in_scattering: Vec3::ZERO,
+                    field: None,
+                }))
+                .map_err(|e| e.to_string())?;
+        }
         let mut renderer = Renderer::new(device);
         let mut view = View::new(
             &renderer,
@@ -1664,6 +1724,10 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             view: Mat4::IDENTITY,
             projection: sgl_3d::perspective(1., SIZE[0] as f32 / SIZE[1] as f32, 0.1),
         });
+        if dive {
+            input.camera.eye.y = 0.01;
+            input.camera.view = Mat4::from_translation(-input.camera.eye);
+        }
         input.hdr_effect = effect;
         input.camera_cut = true;
         let (ran, _) = until_ready(|| {
@@ -1704,6 +1768,15 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             renderer.finish_frame(&mut scene);
         }
         let pixels = sgl_3d::diagnostics::read_async(device, queue, &output, 4).await;
+        if dive {
+            let x = 3 * SIZE[0] / 4;
+            let above = luma(&pixels, [x, SIZE[1] / 4]);
+            let below = luma(&pixels, [x, 3 * SIZE[1] / 4]);
+            if above < 20. || below >= above * 0.5 {
+                return Err(format!("waterline far panel above {above}, below {below}"));
+            }
+            continue;
+        }
         let row = SIZE[1] / 2;
         lumas.push([
             luma(&pixels, [SIZE[0] / 4, row]),
@@ -3549,7 +3622,10 @@ async fn core_set(report: &mut String) -> Result<(), String> {
             label: Some("SGL3D browser smoke, FSR's core set"),
             required_features: (sgl_3d::graphics_device::features(&adapter) | fsr)
                 - wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            required_limits: sgl_3d::graphics_device::limits(&adapter),
+            required_limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 16,
+                ..sgl_3d::graphics_device::limits(&adapter)
+            },
             ..Default::default()
         })
         .await
@@ -3564,6 +3640,12 @@ async fn core_set(report: &mut String) -> Result<(), String> {
         let uncaptured = uncaptured.clone();
         move |error| uncaptured.lock().unwrap().push(error.to_string())
     }));
+    let detail = hdr_effect(&device, &queue).await?;
+    let _ = writeln!(
+        report,
+        "ok waterline at {} sampled textures per stage: {detail}",
+        device.limits().max_sampled_textures_per_shader_stage
+    );
     let mut timing = None;
     let mut scene = Scene::new(&device, &queue);
     let content = add_content(&device, &queue, &mut scene)?;

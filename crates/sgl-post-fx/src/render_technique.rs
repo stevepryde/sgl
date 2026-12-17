@@ -443,17 +443,12 @@ thread_local! {
 }
 
 /// PROVENANCE.md DFX-67: one pass's bind groups, kept across frames as
-/// Diligent's shader resource bindings outlive them. It holds two, the
-/// period of the ping-pong histories and of a caller's alternating depth
-/// buffers, each with the layout and the resources it binds, which it
-/// holds so that none is freed and its identity reused while its group is
-/// kept. A group is found again by comparing those with the pass's entries,
-/// which allocates nothing; a pass whose entries match neither replaces the
-/// one used less recently, so a replaced resource is let go once the pass
-/// has bound two others. `clear` lets go of both.
-#[derive(Default)]
-pub(crate) struct KeptBindGroups {
-    kept: [Option<KeptBindGroup>; 2],
+/// Diligent's shader resource bindings outlive them. Keep one slot per
+/// recurring combination (normally two ping-pong phases). Layouts and
+/// resources stay alive for identity comparison. A new combination
+/// replaces the next slot. Resize and explicit input changes clear all.
+pub(crate) struct KeptBindGroups<const N: usize = 2> {
+    kept: [Option<KeptBindGroup>; N],
     /// The one the last `get` returned.
     last: usize,
 }
@@ -509,9 +504,18 @@ impl KeptBindGroup {
     }
 }
 
-impl KeptBindGroups {
+impl<const N: usize> Default for KeptBindGroups<N> {
+    fn default() -> Self {
+        Self {
+            kept: [const { None }; N],
+            last: 0,
+        }
+    }
+}
+
+impl<const N: usize> KeptBindGroups<N> {
     /// `tech`'s group of `entries`: a kept one that binds them, or one made
-    /// in place of the group used less recently.
+    /// in the next slot.
     pub(crate) fn get(
         &mut self,
         device: &wgpu::Device,
@@ -524,7 +528,12 @@ impl KeptBindGroups {
             kept.as_ref()
                 .is_some_and(|kept| kept.binds(layout, entries))
         });
-        let slot = found.unwrap_or(1 - self.last);
+        let slot = found.unwrap_or_else(|| {
+            self.kept
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or((self.last + 1) % N)
+        });
         if found.is_none() {
             // What the replaced group bound goes before its successor is made.
             self.kept[slot] = None;
@@ -543,7 +552,7 @@ impl KeptBindGroups {
 
     /// Lets go of the kept groups and what they bind.
     pub(crate) fn clear(&mut self) {
-        self.kept = [None, None];
+        self.kept = [const { None }; N];
     }
 
     /// The kept groups.

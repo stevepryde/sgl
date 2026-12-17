@@ -1,3 +1,5 @@
+//! Run `--run dive` to cross the local wave field. `waterline`, `submerged`
+//! and `dry` hold the eye at, below and outside the basin respectively.
 //! Run `--run planar` to reflect the banks and jetty in moving, refracting water.
 //! A lake of programmable water (`Scene::add_shader`): the example's own
 //! Gerstner waves (`support/gerstner.wgsl`, which SGL3D does not ship) move
@@ -114,6 +116,10 @@ enum Waves {
     Ocean,
     Wake,
     Rain,
+    Dive,
+    Waterline,
+    Submerged,
+    Dry,
     /// Its chunks' vertices by the shader, with the time held at zero.
     Still,
     /// Its chunks' morph targets, weighted every frame (`--morph`).
@@ -176,6 +182,22 @@ fn runs(morph: bool) -> Vec<Run> {
         ocean("ocean-medium", OceanQuality::Medium),
         ocean("ocean", OceanQuality::High),
         run("velvet", base),
+        Run {
+            waves: Waves::Dive,
+            ..run("dive", base)
+        },
+        Run {
+            waves: Waves::Waterline,
+            ..run("waterline", base)
+        },
+        Run {
+            waves: Waves::Submerged,
+            ..run("submerged", base)
+        },
+        Run {
+            waves: Waves::Dry,
+            ..run("dry", base)
+        },
         Run {
             waves: Waves::Wake,
             ..run("wake", base)
@@ -885,6 +907,9 @@ fn camera(index: usize, orbit: bool, size: [u32; 2], origin: Vec3) -> Camera {
 struct Times {
     groups: BTreeMap<&'static str, Vec<f64>>,
     totals: Vec<f64>,
+    passes: Vec<f64>,
+    draws: Vec<f64>,
+    uploads: Vec<f64>,
     /// Bytes a frame gave the scene for the water: morph weights, or a
     /// replaced model's vertices and indices.
     uploaded: usize,
@@ -904,6 +929,8 @@ impl Times {
         }
         let measured = self.totals.len();
         self.totals.push(frame.total_ms);
+        self.passes
+            .push(frame.passes.iter().map(|p| f64::from(p.passes)).sum());
         for pass in frame.passes {
             // Crystal's, Velvet's, DiligentFX's and the cascades' passes,
             // each as one group.
@@ -941,6 +968,12 @@ impl Times {
         if self.totals.is_empty() {
             println!("{name:<20} no GPU timestamps");
         } else {
+            let (count, peak) = quantiles(&self.passes, self.passes.len());
+            let (draws, peak_draws) = quantiles(&self.draws, self.draws.len());
+            let (uploaded, peak_uploads) = quantiles(&self.uploads, self.uploads.len());
+            println!(
+                "  timed passes {count} / {peak}, camera and blended list draws {draws} / {peak_draws}, uploads {uploaded} / {peak_uploads} B"
+            );
             let (median, p95) = quantiles(&self.totals, self.totals.len());
             println!(
                 "{name:<20} frame {median:7.3} / {p95:7.3} ms ({} frames)",
@@ -964,6 +997,7 @@ impl Times {
             "ocean",
             "water field",
             "water caustics",
+            "waterline",
             "deform",
             "cull",
             "directional shadow",
@@ -1066,31 +1100,40 @@ fn render(
                 &mut patches,
             )?)
         }
-        Waves::Wake | Waves::Rain => {
+        Waves::Wake
+        | Waves::Rain
+        | Waves::Dive
+        | Waves::Waterline
+        | Waves::Submerged
+        | Waves::Dry => {
             let (ior, attenuation_color, attenuation_distance) = (
                 water.ior,
                 water.attenuation_color,
                 water.attenuation_distance,
             );
-            field = Some(wake::add(
-                &mut scene,
-                device,
-                queue,
-                water,
-                options.field_cells,
-            )?);
+            let (id, surface) = wake::add(&mut scene, device, queue, water, options.field_cells)?;
+            field = Some(id);
             if run.settings.water_caustics != sgl_3d::settings::CausticsQuality::Off {
                 scene.set_water_caustics(Some(sgl_3d::WaterCaustics {
                     ior,
                     attenuation_color,
                     attenuation_distance,
                     ..sgl_3d::WaterCaustics::new(
-                        field.unwrap(),
+                        id,
                         bed.unwrap(),
                         Vec3::new(-32., 0., -56.),
                         64.,
                         [0.5, 2.5],
                     )
+                }))?;
+            }
+            if !matches!(run.waves, Waves::Wake | Waves::Rain) {
+                scene.set_water_medium(Some(sgl_3d::WaterMedium {
+                    surface,
+                    field: Some(id),
+                    bounds: [Vec3::new(-32., -2., -56.), Vec3::new(32., 0., 8.)],
+                    extinction: Vec3::new(0.4, 0.16, 0.1),
+                    in_scattering: Vec3::new(0.01, 0.08, 0.11),
                 }))?;
             }
         }
@@ -1175,6 +1218,7 @@ fn render(
     let mut origin = Vec3::ZERO;
     let frames = options.frames;
     for index in 0..frames {
+        let before = sgl_3d::diagnostics::counters().uploaded_bytes();
         if run.resize_and_cut && index == frames / 3 {
             size = RESIZED;
             texture = output(device, size);
@@ -1223,6 +1267,27 @@ fn render(
                 eye + Vec3::new(0., -0.14 - 0.7 * t * t, -1.),
                 Vec3::Y,
             );
+        }
+        if matches!(
+            run.waves,
+            Waves::Dive | Waves::Waterline | Waves::Submerged | Waves::Dry
+        ) {
+            let (eye, direction) = match run.waves {
+                Waves::Dry => (Vec3::new(0., 4., -60.), -Vec3::Z),
+                Waves::Submerged => (Vec3::new(-6., -1., -12.), Vec3::new(0., -0.65, -1.)),
+                Waves::Dive => (
+                    Vec3::new(
+                        -6.,
+                        (std::f32::consts::PI * index as f32 / (frames - 1) as f32).cos(),
+                        -12.,
+                    ),
+                    -Vec3::Z,
+                ),
+                _ => (Vec3::new(-6., 0.01, -12.), -Vec3::Z),
+            };
+            input.camera.eye = eye - origin;
+            input.camera.view =
+                camera::rh::view::look_at_mat4(eye - origin, eye - origin + direction, Vec3::Y);
         }
         input.camera_cut = index == 0 || (run.resize_and_cut && index == 2 * frames / 3);
         input.elapsed_seconds = seconds;
@@ -1291,6 +1356,13 @@ fn render(
                     .filter(|&&id| stats.for_model(id).1 > 0)
                     .count(),
             );
+        }
+        if index >= WARM_UP {
+            let draws = scene_view.diagnostic_draws();
+            times.draws.push((draws.camera + draws.blended) as f64);
+            times
+                .uploads
+                .push((sgl_3d::diagnostics::counters().uploaded_bytes() - before) as f64);
         }
         if index % options.every == options.every - 1 || index + 1 == frames {
             save(

@@ -28,20 +28,30 @@ pub(crate) const GAME_MODULE_HEADER: &str = "\n// ---- module game shader\n";
 /// `roots` composed with `shader`: the default provider and no binding of
 /// its inputs, or the bindings of its parameter blocks and instance data
 /// and the game's module after them.
-fn shaded(roots: &[&'static Module], shader: ProgramShader<'_>, water: bool) -> String {
+fn shaded(
+    roots: &[&'static Module],
+    shader: ProgramShader<'_>,
+    caustics: bool,
+    water_fog: bool,
+) -> String {
+    let mut all = roots.to_vec();
+    if caustics {
+        all.push(&super::WATER_PARAMS);
+    }
+    if water_fog {
+        all.push(&super::WATER_OPTICS);
+    }
     let compose = |roots: &[&'static Module]| {
         super::compose_with(roots, |module| {
-            if water && std::ptr::eq(module, &super::WATER_RADIANCE) {
+            if caustics && std::ptr::eq(module, &super::WATER_RADIANCE) {
                 super::WATER_LOOKUP.source
+            } else if water_fog && std::ptr::eq(module, &super::FRAME_FOG) {
+                sgl_post_fx::embed_wgsl!("water_fog.wgsl")
             } else {
                 module.source
             }
         })
     };
-    let mut all = roots.to_vec();
-    if water {
-        all.push(&super::WATER_PARAMS);
-    }
     match shader {
         ProgramShader::Default => {
             all.extend([&SHADER_DEFAULT, &SHADER_INPUTS_NONE]);
@@ -101,6 +111,7 @@ pub(crate) enum GeometryForm {
     Plain,
     Camera { shadows: CameraShadows },
     Blended,
+    WaterBlended,
 }
 
 impl GeometryForm {
@@ -110,6 +121,7 @@ impl GeometryForm {
     pub fn distinct(self, tier: BindingTier, shader: ProgramShader<'_>) -> bool {
         match self {
             Self::Plain => false,
+            Self::WaterBlended => true,
             Self::Camera { shadows } => shadows != CameraShadows::Maps,
             Self::Blended => {
                 tier == BindingTier::Extended && matches!(shader, ProgramShader::Game(_))
@@ -201,7 +213,9 @@ pub(crate) fn geometry_program(
     } else {
         &super::CONTACT_SHADOW_NONE
     };
-    let depth = if form == GeometryForm::Blended && form.distinct(tier, shader) {
+    let depth = if matches!(form, GeometryForm::Blended | GeometryForm::WaterBlended)
+        && GeometryForm::Blended.distinct(tier, shader)
+    {
         &SHADER_SCENE_DEPTH
     } else {
         &SHADER_SCENE_DEPTH_NONE
@@ -218,6 +232,7 @@ pub(crate) fn geometry_program(
         ],
         shader,
         shadows.has_water(),
+        form == GeometryForm::WaterBlended,
     )
 }
 
@@ -280,6 +295,7 @@ pub(crate) fn caster_program(
             &SHADER_SCENE_DEPTH_NONE,
         ],
         shader,
+        false,
         false,
     )
 }

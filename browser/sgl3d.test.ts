@@ -82,6 +82,9 @@ test(
       // core set would pass every other check.
       expect(lines).toContain("ok FSR resource set: SdkFormats");
       expect(lines).toContain("ok FSR resource set without tier2: Core");
+      // The adapter offers 48. A device that silently kept that limit
+      // would never exercise wet material pipelines on Basic.
+      expect(lines.some((line) => line.startsWith("ok waterline at 16 sampled textures per stage:"))).toBe(true);
       const coreRan = lines.find((line) => line.startsWith("ok FSR3 Quality, core set:"));
       expect(coreRan).toContain("antialiasing Fsr3,");
       expect(coreRan).not.toContain("FSR off");

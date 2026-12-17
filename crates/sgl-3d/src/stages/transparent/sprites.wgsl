@@ -65,16 +65,15 @@ fn sprite_masked(i:SpriteFragment)->vec3<f32> {
  return gbuffer_encode_velocity(i.current_clip,i.previous_clip);
 }
 // A masked batch's colour (Frame item 9), at the depth its depth pass wrote,
-// fogged where it lies. A fragment's position w is one over its view
-// depth.
+// fogged where it lies.
 @fragment fn sprite_masked_fs(i:SpriteFragment)->@location(0) vec4<f32> {
- return vec4(frame_fog(sprite_masked(i),i.clip.xy,1./i.clip.w),1.);
+ return vec4(masked_fog(sprite_masked(i),i.clip.xy,fragment_view_depth(view.projection,i.clip)),1.);
 }
 // A blended sprite, premultiplied as blended surfaces are and fogged where
 // it lies.
 fn sprite_blended(i:SpriteFragment)->vec4<f32> {
  let texel=sprite_texel(i);
- return vec4(frame_fog_premultiplied(texel.rgb*texel.a,vec3(texel.a),i.clip.xy,1./i.clip.w),texel.a);
+ return vec4(frame_fog_premultiplied(texel.rgb*texel.a,vec3(texel.a),i.clip.xy,fragment_view_depth(view.projection,i.clip)),texel.a);
 }
 @fragment fn sprite_blended_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  return sprite_blended(i);
@@ -83,7 +82,7 @@ fn sprite_blended(i:SpriteFragment)->vec4<f32> {
 // (as additive glow is, D-44), multiplied by alpha in the blend stage.
 fn sprite_additive(i:SpriteFragment)->vec4<f32> {
  let texel=sprite_texel(i);
- return vec4(frame_fog_premultiplied(texel.rgb,vec3(0.),i.clip.xy,1./i.clip.w),texel.a);
+ return vec4(frame_fog_premultiplied(texel.rgb,vec3(0.),i.clip.xy,fragment_view_depth(view.projection,i.clip)),texel.a);
 }
 @fragment fn sprite_additive_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  return sprite_additive(i);
@@ -114,7 +113,7 @@ struct SpriteMasked {
  return SpriteMasked(color,temporal_reactive(color.a),color.a);
 }
 @fragment fn sprite_masked_masked_fs(i:SpriteFragment)->SpriteMasked {
- let color=vec4(frame_fog(sprite_masked(i),i.clip.xy,1./i.clip.w),1.);
+ let color=vec4(masked_fog(sprite_masked(i),i.clip.xy,fragment_view_depth(view.projection,i.clip)),1.);
  return SpriteMasked(color,temporal_reactive(0.),select(0.,1.,sprite_marks));
 }
 // Where a changed masked batch's sprites stood in the last submitted frame,

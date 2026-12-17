@@ -36,8 +36,7 @@ fn mist_alpha(i:Mist)->vec2<f32> {
 fn mist_color(i:Mist)->vec4<f32> {
  let sample=mist_alpha(i);
  let color=mix(frame.mist_thin_color,frame.mist_dense_color,sample.x);
- // A fragment's position w is one over its view depth.
- return vec4(frame_fog(color,i.clip.xy,1./i.clip.w),sample.y);
+ return vec4(frame_fog(color,i.clip.xy,fragment_view_depth(view.projection,i.clip)),sample.y);
 }
 @fragment fn mist_fs(i:Mist)->@location(0) vec4<f32> {
  return mist_color(i);

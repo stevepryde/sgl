@@ -372,6 +372,47 @@ impl FrameBindings {
             .expect("FrameBindings::refresh before drawing")
     }
 
+    pub fn water_group<'a>(
+        &self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        group: &'a mut CachedGroup,
+        lit: bool,
+        basin: &wgpu::Buffer,
+        span: &wgpu::TextureView,
+    ) -> &'a wgpu::BindGroup {
+        let extra = [
+            (group0::BASIN, basin.as_entire_binding()),
+            (group0::WATER_SPAN, wgpu::BindingResource::TextureView(span)),
+        ];
+        let buffers = [&self.camera_view, &self.frame];
+        if lit {
+            let probes = scene.specular_probes().unwrap_or(&self.empty_probes);
+            let entries = lit_entries(
+                (&self.shadow_maps, &self.fog),
+                (scene, self.environment(), buffers, probes),
+                (
+                    &self.groups().clusters[0],
+                    self.local_shadows(),
+                    &self.dynamic_gi,
+                ),
+            );
+            group.get_from(
+                device,
+                "wet surfaces",
+                entries.into_iter().chain(extra),
+                None,
+            )
+        } else {
+            let entries = unlit_entries(&self.fog, scene, self.environment(), buffers);
+            group.get_from(
+                device,
+                "wet effects",
+                entries.into_iter().chain(extra),
+                None,
+            )
+        }
+    }
     pub fn camera_lit(&self) -> &wgpu::BindGroup {
         &self.groups().camera_lit
     }

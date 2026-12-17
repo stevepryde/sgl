@@ -101,6 +101,28 @@ pub(crate) fn compose(roots: &[&'static Module]) -> String {
     compose_with(roots, |module| module.source)
 }
 
+pub(crate) static WATER_OPTICS: Module = Module {
+    name: "water_optics",
+    source: sgl_post_fx::embed_wgsl!("water_optics.wgsl"),
+    deps: &[&UNIFORMS, &PBR, &SCENE_COLOR],
+};
+
+/// Only transparent pipelines over a resolved basin bind the ray interval.
+pub(crate) fn compose_transparent(roots: &[&'static Module], water: bool) -> String {
+    if !water {
+        return compose(roots);
+    }
+    let mut all = roots.to_vec();
+    all.push(&WATER_OPTICS);
+    compose_with(&all, |module| {
+        if std::ptr::eq(module, &FRAME_FOG) {
+            sgl_post_fx::embed_wgsl!("water_fog.wgsl")
+        } else {
+            module.source
+        }
+    })
+}
+
 fn compose_with(roots: &[&'static Module], source: impl Fn(&Module) -> &'static str) -> String {
     fn visit(module: &'static Module, ordered: &mut Vec<&'static Module>) {
         if let Some(seen) = ordered.iter().find(|seen| seen.name == module.name) {
@@ -145,7 +167,7 @@ fn compose_with(roots: &[&'static Module], source: impl Fn(&Module) -> &'static 
 pub(crate) static UNIFORMS: Module = Module {
     name: "uniforms",
     source: sgl_post_fx::embed_wgsl!("uniforms.wgsl"),
-    deps: &[&FOG, &DYNAMIC_GI],
+    deps: &[&FOG, &DYNAMIC_GI, &VIEW_DEPTH],
 };
 pub(crate) static BIND_LIT: Module = Module {
     name: "bind_lit",

@@ -171,6 +171,9 @@ pub(crate) struct PostFx {
     frame_index: u32,
     jitter: [f32; 2],
     reset_accumulation: bool,
+    /// 1×1 far-plane (0.0) depth bound on reset frames so a speculative reset
+    /// never clears or mutates the last finished frame's depth buffer.
+    cleared_depth: wgpu::TextureView,
 }
 
 /// What the next frame's effects need of a frame.
@@ -312,6 +315,22 @@ impl PostFx {
             jitter: [0.; 2],
 
             reset_accumulation: true,
+            cleared_depth: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("cleared previous depth"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: crate::shading::gbuffer::DEPTH,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
         }
     }
 
@@ -435,27 +454,15 @@ impl PostFx {
         }
 
         let last = self.history.last().filter(|_| !self.reset_accumulation);
-        let previous_depth = t.previous_depth(last.is_some_and(|last| last.receivers));
+        let previous_depth = if self.reset_accumulation {
+            // A new history has no previous frame: bind a zeroed 1×1 far-plane
+            // depth so reprojection fails without clearing the last finished
+            // frame's depth buffer (preserving it across abandoned departures).
+            &self.cleared_depth
+        } else {
+            t.previous_depth(last.is_some_and(|last| last.receivers))
+        };
         let camera = camera_attribs(view, projection, self.jitter, size, self.frame_index);
-        if self.reset_accumulation {
-            // A new history has no previous frame: its previous depth is the
-            // far plane, as Diligent's depth buffers are cleared when created
-            // (Tutorial27_PostProcessing), so reprojection fails and the
-            // frame seeds the effects' history. The previous camera is this
-            // frame's (Hydrogent's HnBeginFrameTask on its first frame).
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("DiligentFX previous depth reset"),
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: previous_depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-        }
         let previous_camera = match (last, previous) {
             (Some(last), Some(previous)) => camera_attribs(
                 previous.view,
@@ -485,6 +492,9 @@ impl PostFx {
         let drawn_over = self.history.left().is_some_and(|frame| frame.drawn_over);
         self.result_drawn_over = drawn_over || (self.result_drawn_over && !finished);
         self.history.settle(finished);
+        if let Some(taa) = &mut self.taa {
+            taa.settle(finished);
+        }
     }
 
     /// DiligentFX SSR of `radiance` after `begin`, over the surface's `depth`

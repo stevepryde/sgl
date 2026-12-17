@@ -1808,3 +1808,217 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     drop((output, renderer, scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+// A water surface may stay on screen through many turns of depth and
+// temporal parity while the wave field pauses. Exercise both wave buffers
+// against both depth parities, then leave the basin entirely. wgpu's live
+// object report catches even a cached group retaining a discarded target.
+#[test]
+fn waterline_retains_live_parities_and_releases_dry_views() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("waterline-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut renderer = crate::Renderer::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let field = scene.add_water_field(Default::default(), &[]).unwrap();
+    let ids = scene
+        .add_asset(
+            &device,
+            &queue,
+            square(
+                16.,
+                Material {
+                    transmission: 1.,
+                    ior: 1.33,
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..InstanceState::new(ids.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    // Keep a second blend visible while the top comes and goes.
+    let pane = scene.add_asset(&device, &queue, pane()).unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::new(0., -1.6, -1.5))
+                    * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                    * Mat4::from_scale(Vec3::splat(7.)),
+                ..InstanceState::new(pane.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let m = crate::WaterMedium {
+        surface: ids.materials[0],
+        bounds: [Vec3::new(-16., -2., -16.), Vec3::new(16., 0., 16.)],
+        extinction: Vec3::ONE,
+        in_scattering: Vec3::Y,
+        field: Some(field),
+    };
+    let settings = Settings {
+        preset: settings::RenderPreset::Low,
+        antialiasing: settings::Antialiasing::Taa,
+        screen_space_reflections: settings::ScreenSpaceReflections::Off,
+        ..Default::default()
+    };
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let output = crate::view::targets::target(&device, "dive", SIZE, format);
+    let mut view =
+        crate::View::new(&renderer, &device, &queue, format, SIZE, 1., &settings).unwrap();
+    let measure = std::cell::Cell::new(false);
+    let mut draw = |scene: &mut Scene, eye: Vec3| {
+        // Measure the production cache lookup in isolation from the
+        // driver's command recording and trace serialization.
+        view.transparent.measure_blended = if measure.get() {
+            Some(|work| {
+                assert_eq!(test_support::allocations(work), 0, "warm blended bindings");
+            })
+        } else {
+            None
+        };
+        let input = FrameInput::new(Camera {
+            eye,
+            view: Mat4::from_rotation_x(if eye.z != 0. {
+                0.
+            } else if eye.y < 0. {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.6
+            }) * Mat4::from_translation(-eye),
+            projection: crate::perspective(1., 1., 0.1),
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &mut [crate::ViewFrame {
+                view: &mut view,
+                input: &input,
+                settings: &settings,
+                output: crate::ViewOutput::Texture(&output),
+                timing: None,
+            }],
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        view.settle(false);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    let dry = Vec3::new(0., -1., -17.);
+    let textures = || {
+        instance
+            .generate_report()
+            .unwrap()
+            .hub_report()
+            .textures
+            .num_allocated
+    };
+    scene.set_water_medium(Some(m)).unwrap();
+    draw(&mut scene, dry);
+    draw(&mut scene, dry);
+    let outside = trace();
+    assert!(
+        !outside.contains("waterline")
+            && !outside.contains("water span")
+            && !outside.contains("water background")
+            && !outside.contains("water path"),
+        "dry scene compiled or drew a waterline"
+    );
+    let cycle = |scene: &mut Scene, draw: &mut dyn FnMut(&mut Scene, Vec3)| {
+        for i in 0..12 {
+            if i == 0 || i == 6 {
+                scene
+                    .advance_water(
+                        field,
+                        1. / 60.,
+                        &[crate::WaterImpulse {
+                            center: [16.; 2],
+                            height: 0.1,
+                            radius: 2.,
+                        }],
+                    )
+                    .unwrap();
+            }
+            draw(scene, Vec3::Y * if i % 4 < 2 { 0.2 } else { -1. });
+        }
+    };
+    cycle(&mut scene, &mut draw);
+    let warm = trace().len();
+    measure.set(true);
+    cycle(&mut scene, &mut draw);
+    measure.set(false);
+    let steady = trace();
+    let frames = &steady[warm..];
+    assert!(frames.contains("waterline"));
+    assert_eq!(
+        frames.matches("blended receivers").count(),
+        6,
+        "two top frames and two submerged frames per cycle"
+    );
+    assert!(frames.matches("transparent draws").count() >= 12);
+    let held = || {
+        let report = instance.generate_report().unwrap();
+        let h = report.hub_report();
+        [
+            h.bind_groups.num_allocated,
+            h.buffers.num_allocated,
+            h.textures.num_allocated,
+            h.texture_views.num_allocated,
+            h.render_pipelines.num_allocated,
+        ]
+    };
+    let peak = held();
+    for kind in [
+        "CreateTexture",
+        "CreateTextureView",
+        "CreateBuffer",
+        "CreateBindGroup",
+        "CreateRenderPipeline",
+    ] {
+        assert_eq!(count(frames, kind), 0, "dive recreated {kind}");
+    }
+    let live = textures();
+    draw(&mut scene, dry);
+    assert!(
+        textures() + 4 <= live,
+        "dry view retained the snapshot or path history"
+    );
+    draw(&mut scene, Vec3::Y);
+    let active = textures();
+    scene.set_water_medium(None).unwrap();
+    draw(&mut scene, dry);
+    assert!(
+        textures() + 4 <= active,
+        "disabled water retained private textures"
+    );
+    eprintln!(
+        "water groups/buffers/textures/views/pipelines {peak:?} -> {:?}",
+        held()
+    );
+    drop((view, output, renderer, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

@@ -218,6 +218,7 @@ pub(crate) struct Effective {
     pub receivers: bool,
     /// At least one shown picture belongs to a transmitting surface.
     pub planar_receivers: bool,
+    pub waterline: Option<crate::WaterMedium>,
     /// The opaque stage takes its fused form, a depth prepass and the
     /// G-buffer and lighting in one pass at its depth: the device has the
     /// attachments, unless the ray-traced shadow stage, which reads the

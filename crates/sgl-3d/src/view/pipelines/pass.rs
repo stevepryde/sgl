@@ -69,12 +69,14 @@ pub(crate) enum GeometryPass {
     Blended {
         temporal_masks: bool,
         planar: bool,
+        water: bool,
     },
     /// Blended receivers of screen-space reflections as the surface: their
     /// traced lobe into the receiver layer and their motion into the
     /// G-buffer's, over the surface depth, tested strictly nearer and
     /// written. Draws only the receiver batches of the blended list.
     Receivers,
+    WaterReceiver,
     /// The temporal transparency and composition mask, 1 over the opaque
     /// surfaces whose shading changes where their geometry stands still
     /// (`Scene::shading_changes`), with the reactive mask kept
@@ -184,6 +186,7 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::CaptureShadow
         | GeometryPass::LocalShadow
         | GeometryPass::Receivers
+        | GeometryPass::WaterReceiver
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
@@ -241,7 +244,7 @@ pub(crate) fn targets(
         ],
         Depth | DirectionalShadow | PairedShadow | CaptureShadow | LocalShadow => Vec::new(),
         Blended { .. } => vec![Some(gbuffer::COLOR)],
-        Receivers => vec![Some(gbuffer::RECEIVER), Some(gbuffer::MOTION)],
+        Receivers | WaterReceiver => vec![Some(gbuffer::RECEIVER), Some(gbuffer::MOTION)],
         TemporalComposition { .. }
         | PlanarCoverage
         | VolumeEntry

@@ -72,6 +72,8 @@ tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampl
 the runtime light grid and dynamic GI probe texture, filtered with its
 `linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
 Blended draws add seven and two in group 3 (below), for totals of 35 and 15.
+Basic material shaders stay within 16 sampled textures per stage, including
+one optional fragment texture input, even if the device offers more.
 Compute sees eight textures in lit group 0, since only fragments read fog.
 Field injection reuses lit group 0 and the fog injection group with
 reversed parity (three sampled textures, two storage buffers and one
@@ -1494,6 +1496,21 @@ apply to this read too. Only the receiving material specialises camera
 lighting group 3 with a uniform and one filtered 3D texture, alongside
 the optional shadow mask. This fits the existing Basic reservation of
 two sampled textures for group 3. No light, vertex or G-buffer record grows.
+
+### Water paths
+
+At a nearer receiver only, receiver A distinguishes the participating
+boundary (+1 entry, −1 exit, zero otherwise). Waterline owns the eye-to-hit
+partition for reflection and transparency, including the clipped interval.
+Each active view owns its HDR snapshot, RG32Float entry and exit depths
+along the view axis (zero for dry pixels), bindings and, with temporal
+AA, a pair of path classifications. A negative exit encodes total internal
+reflection. Fragments past its absolute depth are discarded, and heat
+distortion rejects coverage behind a reflecting interface and taps across
+it. Wet transparent shaders bind the interval as a read-only storage texture
+and the basin as a uniform in group 0, leaving the Basic tier's sixteenth
+sampled texture available for a game shader. Dry shaders keep the ordinary
+frame layout and fog provider. No private view is bound to probe captures.
 
 ## HDR effect contract
 

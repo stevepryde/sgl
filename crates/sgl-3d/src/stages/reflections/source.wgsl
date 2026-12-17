@@ -19,6 +19,7 @@ struct SourceCamera {
  @align(16) fog:FogLayout,
 }
 const SOURCE_FOG:u32=1u;
+const DEFER_COMPOSITE:u32=4u;
 const SOURCE_ORTHOGRAPHIC:u32=2u;
 // The frame's fog volume (stages/fog.wgsl) and its sampler.
 @group(0) @binding(25) var source_fog_volume:texture_3d<f32>;
@@ -127,6 +128,7 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f
  var completed_alpha=alpha;
  var traced_fallback=vec4(0.);
  var fog:vec4<f32>;
+ let defer=(camera.flags&DEFER_COMPOSITE)!=0u;
  if z>0. {
   completed_alpha=1.;
   fog=source_fog(source_view_depth(world,camera),id,size,camera);
@@ -153,14 +155,15 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f
     } else {
      // Within binary16's range, so composition never weighs an infinity
      // by a share of 0.
-     traced_fallback=vec4(min(environment*fog.a,vec3(65504.)),fog.a);
+     let transmission=select(fog.a,1.,defer);
+     traced_fallback=vec4(min(environment*transmission,vec3(65504.)),transmission);
     }
    }
   }
  } else {
   fog=source_sky_fog(id,size,camera);
  }
- return CompletedSource(vec4(fog_composite(incoming,fog),completed_alpha),vec4(fog_composite(incident,fog),completed_alpha),traced_fallback);
+ return CompletedSource(vec4(select(fog_composite(incoming,fog),incoming,defer),completed_alpha),vec4(fog_composite(incident,fog),completed_alpha),traced_fallback);
 }
 
 // Lit colour, read through finite_scene_color, as is the ambient light

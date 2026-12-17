@@ -331,9 +331,13 @@ fn check_limits(
         end,
         limits.max_bindings_per_bind_group,
     )?;
+    let mut sampled_limit = limits.max_sampled_textures_per_shader_stage;
     let mut entries = base(usage);
     if let Usage::Material(tier) = usage {
-        entries.extend(bind::lit_entries());
+        if tier == BindingTier::Basic {
+            sampled_limit = sampled_limit.min(16);
+        }
+        entries.extend(bind::water_frame_entries(true));
         entries.extend(bind::group2::material_entries(tier));
         // Blending has the most sampled textures. Pulled casters have
         // the most vertex storage buffers. Neither consumes the other's budget.
@@ -350,11 +354,13 @@ fn check_limits(
     }
     for stage in [Stages::VERTEX, Stages::FRAGMENT] {
         let mut sampled = 0;
+        let mut storage_textures = 0;
         let mut storage = 0;
         let mut uniforms = 0;
         for e in entries.iter().filter(|e| e.visibility.contains(stage)) {
             match e.ty {
                 BindingType::Texture { .. } => sampled += 1,
+                BindingType::StorageTexture { .. } => storage_textures += 1,
                 BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { .. },
                     ..
@@ -363,10 +369,11 @@ fn check_limits(
                 _ => {}
             }
         }
+        limit("sampled textures per stage", sampled, sampled_limit)?;
         limit(
-            "sampled textures per stage",
-            sampled,
-            limits.max_sampled_textures_per_shader_stage,
+            "storage textures per stage",
+            storage_textures,
+            limits.max_storage_textures_per_shader_stage,
         )?;
         // A pulled caster binds one geometry stream and the positions
         // slab counted above. Indexed geometry uses two streams instead.

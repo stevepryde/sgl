@@ -121,7 +121,8 @@ pub(super) fn shadow_maps(
 pub(super) fn temporal_masks(effective: Effective, composite: CompositeDraws) -> Effective {
     Effective {
         composite,
-        temporal_masks: (effective.taa || effective.fsr) && composite.any(),
+        temporal_masks: (effective.taa || effective.fsr)
+            && (composite.any() || effective.waterline.is_some()),
         ..effective
     }
 }
@@ -519,6 +520,7 @@ pub(super) fn resolve(
         contact_shadows,
         shadow_maps: ShadowMapDraws::ALL,
         planar_receivers: content.planar_receivers,
+        waterline: None,
         receivers: content.receivers
             && (screen_space.is_some()
                 || content.planar_receivers

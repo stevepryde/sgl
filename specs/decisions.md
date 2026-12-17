@@ -1346,3 +1346,17 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   displaced normals and crest coverage. One buffer per instant leaves
   room for a local wake on Basic. Keep it opt-in. See
   [Prepare](sgl3d/frame-stages.md) and M-8c.
+
+- **D-237 — Resolve one bounded water interval per camera ray (#1110).**
+  Evan Wallace's [WebGL Water](https://github.com/evanw/webgl-water/blob/73eda8be832b649367b25ea5690c1f0181bb56ad/renderer.js)
+  (MIT) intersects the pool and separates reflection and refraction on
+  both sides. Use scene bounds, D-231's displaced receiver, opaque depth
+  and the top material's IOR. The D-41 layers alone miss the segment
+  before the near clip and submerged hits with no visible interface.
+  Classify those against the level plane or local field. Compose air only
+  outside the interval and resolve the top once before ordinary transmission.
+  The [waterline](sgl3d/surfaces-and-reflections.md#waterline) owns no
+  targets in dry views. Temporal views compare finished path classes
+  (M-8d) so stable surfaces still accumulate. On M5 Metal at 1080p the
+  resolve took 0.475 ms median above the basin and 0.688 ms submerged.
+  Default, disabled and behind-camera output matched the parent byte for byte.

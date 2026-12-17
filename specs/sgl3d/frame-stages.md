@@ -452,7 +452,19 @@ retires the view's projection. Removing a field evicts its input groups.
    With hardware rays, `All` and no blended receiver in the view, omit the
    screen-space method and its incident draw, keeping planar pictures and
    tracing the remaining opaque reflections directly (D-213).
-9. **Transparent**: reject a particle box outside the view before per-particle culling.
+   In views reaching the water medium, defer camera fog on the composite
+   to the waterline resolve. SSR incident radiance keeps its own fog.
+   Reflected cameras keep their own plane clipping.
+
+9. **Transparent**: Resolve bounded water after reflections and masked sprite colour, before
+   ordinary transmission. Time the fullscreen draw under `waterline`. The
+   receiver pass already drew the top on both sides. Omit its finite-volume
+   blend. Wet views write the water span in metres of view depth alongside
+   colour. Only the wet transparent variants read it and the basin optical
+   coefficients through group 0. Skip the resolve and drop private inputs
+   when the view cannot reach the displaced basin.
+
+   Reject a particle box outside the view before per-particle culling.
    Once per admitted view, compact live indices against its jittered clip planes
    (`particle culling`). Reuse that list for indirect additive quads beside glow
    in both beauty draws, including its depth fade, fog and masks. Draw

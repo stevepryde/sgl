@@ -443,6 +443,10 @@ impl DrawList {
         self.batches.is_empty()
     }
 
+    pub fn batch_material(&self, index: usize) -> crate::MaterialId {
+        self.batches[index].key.material
+    }
+
     pub fn planar_receiver(&self, scene: &Scene, index: usize) -> Option<crate::PlanarReflectorId> {
         let material = &scene
             .drawn_material(self.batches[index].key.material)
@@ -470,12 +474,14 @@ impl DrawList {
 
     /// Whether it draws a transmissive material, which samples the
     /// transparent stage's copy of the composed frame.
-    pub fn holds_transmissive(&self, scene: &Scene) -> bool {
+    pub fn holds_transmissive(&self, scene: &Scene, water: Option<crate::MaterialId>) -> bool {
         self.batches.iter().any(|batch| {
-            scene
-                .drawn_material(batch.key.material)
-                .values
-                .transmissive()
+            Some(batch.key.material) != water && {
+                scene
+                    .drawn_material(batch.key.material)
+                    .values
+                    .transmissive()
+            }
         })
     }
 

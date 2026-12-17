@@ -44,6 +44,7 @@ struct Programs {
 #[derive(Default)]
 pub(crate) struct Particles {
     programs: Compiled<Programs>,
+    wet: Compiled<Effects>,
     camera: Option<wgpu::BindGroup>,
     depth: [Option<(wgpu::TextureView, wgpu::BindGroup)>; 2],
 }
@@ -72,6 +73,19 @@ impl Particles {
             return;
         }
         let pool = ctx.scene.particles.as_ref().unwrap();
+        if ctx.effective.waterline.is_some() {
+            self.wet.get(ctx.compiler, "wet particles", || {
+                let draw = pool.layouts.draw.clone();
+                move |creator| {
+                    Effects::pipelines(
+                        creator,
+                        &shading::bind::water_frame(creator.device(), false),
+                        Some(&draw),
+                        true,
+                    )
+                }
+            });
+        }
         let Some(program) = self
             .programs
             .get(ctx.compiler, "particle visibility and glow", || {
@@ -103,7 +117,7 @@ impl Particles {
                         cache: None,
                     });
                     pipeline
-                        .zip(Effects::pipelines(creator, &unlit, Some(&draw)))
+                        .zip(Effects::pipelines(creator, &unlit, Some(&draw), false))
                         .map(move |(pipeline, glow)| Programs {
                             pipeline,
                             camera,
@@ -145,6 +159,7 @@ impl Particles {
         unlit: &wgpu::BindGroup,
         (device, depth, exposure): (&wgpu::Device, &wgpu::TextureView, &wgpu::TextureView),
         masked: bool,
+        water: bool,
     ) {
         let Some(program) = self.programs.ready() else {
             return;
@@ -165,7 +180,15 @@ impl Particles {
             i
         };
         let group = &self.depth[index].as_ref().expect("populated above").1;
-        program.glow.bind(pass, unlit, group, masked);
+        let glow = if water {
+            let Some(wet) = self.wet.ready() else {
+                return;
+            };
+            wet
+        } else {
+            &program.glow
+        };
+        glow.bind(pass, unlit, group, masked);
         pass.set_bind_group(2, &pool.rendered().draw, &[]);
         pass.draw_indirect(&pool.draw_args, 0);
     }

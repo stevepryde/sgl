@@ -190,6 +190,10 @@ lighting. The scene names the bounded surface and receiver, the view owns
 the light volume, and shading owns the directional radiance lookup. See
 [Water caustics](sgl3d/surfaces-and-reflections.md#water-caustics).
 
+A participating water boundary uses the receiver pass in item 7 and one
+view-local resolve in Transparent (item 9, [D-237](decisions.md)). No
+camera-wide underwater switch or second scene render is involved.
+
 ## Shared contracts
 
 Single-owner layouts, encodings, and cross-stage interfaces (`ViewData`, bind

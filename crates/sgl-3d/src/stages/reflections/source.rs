@@ -167,6 +167,7 @@ struct SourceCamera {
 }
 /// `SourceCamera::flags`: completion and composition apply the fog.
 const SOURCE_FOG: u32 = 1;
+const DEFER_COMPOSITE: u32 = 4;
 /// `SourceCamera::flags`: the projection is orthographic, keeping clip w at
 /// 1, so every receiver's view vector is the camera's backward axis
 /// (`pbr_view`); the Rust twin of uniforms.wgsl's `projection_perspective`
@@ -176,6 +177,7 @@ const SOURCE_ORTHOGRAPHIC: u32 = 2;
 /// The frame's fog volume as completion and composition apply it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SourceFog {
+    pub defer_composite: bool,
     /// The volume's slices (the frame's `FogLayout`).
     pub layout: crate::shading::fog::FogLayout,
     /// The share of its fog the sky takes, 0..=1 (`Fog::sky_affect`).
@@ -199,6 +201,11 @@ impl SourceCamera {
                 |fog| fog.layout,
             ),
             flags: if fog.is_some() { SOURCE_FOG } else { 0 }
+                | if fog.is_some_and(|f| f.defer_composite) {
+                    DEFER_COMPOSITE
+                } else {
+                    0
+                }
                 | if camera.proj[2][3] == 0. {
                     SOURCE_ORTHOGRAPHIC
                 } else {

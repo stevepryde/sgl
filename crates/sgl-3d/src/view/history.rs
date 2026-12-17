@@ -280,6 +280,11 @@ impl CameraHistory {
         };
     }
 
+    /// The next frame index continuing from the last finished frame.
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+
     /// Commits `frame`, which the caller submitted.
     pub fn finish(&mut self, frame: HistoryFrame) {
         self.previous = Some(frame.camera);

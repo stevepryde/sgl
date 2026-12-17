@@ -301,11 +301,16 @@ struct ReceiverOutput {
  @location(0) receiver:vec4<f32>,
  @location(1) motion:vec4<f32>,
 }
+override water_receiver:bool=false;
 @fragment fn receiver_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->ReceiverOutput {
  let front=object_front_face(i,raster_front);
  let recorded=stable_material(stable_raster_surface(i,front));
  let lobe=gbuffer_traced_lobe(recorded.normal,recorded.material,recorded.f0);
- return ReceiverOutput(gbuffer_encode_receiver(lobe),fragment_velocity(i));
+ var receiver=gbuffer_encode_receiver(lobe);
+ if water_receiver {
+  receiver.a=select(-1.,1.,front);
+ }
+ return ReceiverOutput(receiver,fragment_velocity(i));
 }
 
 // The volume layers (stages/transparent/volumes.rs): the blended materials
@@ -463,8 +468,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  let held=transmission_frame_held();
  // The share of its pixel whose fog it scatters, by channel.
  let fogged=select(vec3(own_share),coverage*(vec3(1.)-through*transmitted.passed),held);
- // A fragment's position w is one over its view depth.
- let color=frame_fog_premultiplied(premultiplied,fogged,i.clip.xy,1./i.clip.w)+transmitted.light*through*coverage;
+ let color=frame_fog_premultiplied(premultiplied,fogged,i.clip.xy,fragment_view_depth(view.projection,i.clip))+transmitted.light*through*coverage;
  return BlendedColor(vec4(color,select(own_share,coverage,held)),own,coverage);
 }
 // The mean share of the light along its view a surface reflects, its coat

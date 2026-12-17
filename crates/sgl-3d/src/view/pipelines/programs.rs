@@ -48,6 +48,7 @@ struct Programs {
     /// at group 3, indexed by `camera_slot`.
     camera: [Slot; CAMERA_SLOTS],
     blended: Slot,
+    wet: Slot,
     caster: Slot,
 }
 
@@ -119,6 +120,9 @@ impl ProgramSet {
                 (&mut programs.camera[camera_slot(shadows)], name)
             }
             Program::Geometry(GeometryForm::Blended) => (&mut programs.blended, "blended geometry"),
+            Program::Geometry(GeometryForm::WaterBlended) => {
+                (&mut programs.wet, "wet blended geometry")
+            }
             Program::Caster => (&mut programs.caster, "casters"),
         };
         let maps = if occlusion_specular {
@@ -150,9 +154,14 @@ impl ProgramSet {
         self.programs
             .iter()
             .flat_map(|programs| {
-                [&programs.geometry, &programs.blended, &programs.caster]
-                    .into_iter()
-                    .chain(&programs.camera)
+                [
+                    &programs.geometry,
+                    &programs.blended,
+                    &programs.wet,
+                    &programs.caster,
+                ]
+                .into_iter()
+                .chain(&programs.camera)
             })
             .filter(|module| module.as_ref().is_some_and(SharedModule::created))
             .count()

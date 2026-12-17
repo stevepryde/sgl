@@ -2410,3 +2410,50 @@ fn subpixel_strips_and_bars(peak: f32, aa: settings::Antialiasing) {
         assert!(step[1] < 1. / 8., "bar flash: {step:?}");
     }
 }
+
+// A separate basin changes the camera's fog pass. It cannot remove the
+// incident panel's fog from the radiance traced by a dry mirror.
+#[test]
+fn distant_water_preserves_a_dry_mirrors_fogged_incident_radiance() {
+    let Some(mut f) = Frames::new(world(smooth_metal(), 4.), environment(0.), true, SIZE) else {
+        return;
+    };
+    f.settings.atmosphere = true;
+    f.input.atmosphere = true;
+    f.input.fog = sgl_3d::Fog {
+        density: 0.1,
+        albedo: [0.; 3],
+        ambient: 0.,
+        length: 16.,
+        ..Default::default()
+    };
+    let mut water = material([1.; 4], 0., 0.);
+    water.alpha = sgl_3d::AlphaMode::Blend {
+        receives_screen_space_reflections: true,
+        keeps_specular: true,
+    };
+    water.transmission = 1.;
+    let surface = f
+        .scene
+        .add_materials(&f.device, &f.queue, &[water], &[])
+        .unwrap()[0];
+    let medium = sgl_3d::WaterMedium {
+        surface,
+        bounds: [Vec3::new(3., -2., -9.), Vec3::new(5., 0., -7.)],
+        extinction: Vec3::ONE,
+        in_scattering: Vec3::ZERO,
+        field: None,
+    };
+    for method in METHODS {
+        f.settings.reflection_method = method;
+        let [off, on] = [None, Some(medium)].map(|water| {
+            f.scene.set_water_medium(water).unwrap();
+            f.render(FRAMES, true);
+            f.luminance_at(&f.composite(), PANEL_MIRROR)
+        });
+        assert!(
+            off > 0.25 && (on - off).abs() < 0.01,
+            "{method:?} reflected panel off {off} on {on}"
+        );
+    }
+}

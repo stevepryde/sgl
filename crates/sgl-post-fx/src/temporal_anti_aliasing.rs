@@ -90,9 +90,14 @@ struct History {
     frame: u32,
     last: Option<u32>,
     reset: bool,
+    // Previous committed `(last, reset)` saved before an unsettled execute so
+    // an abandoned render (compile, unsubmitted, or unfinished) restores continuity.
+    saved: Option<(Option<u32>, bool)>,
     color: [wgpu::TextureView; 2],
     params: wgpu::Buffer,
-    groups: [KeptBindGroups; MAX_MASKS + 1],
+    // Each history parity sees opaque or receiver depth this frame
+    // and independently either source from the previous frame.
+    groups: [KeptBindGroups<8>; MAX_MASKS + 1],
 }
 
 impl History {
@@ -122,6 +127,7 @@ impl History {
             frame: 0,
             last: None,
             reset: true,
+            saved: None,
             color,
             params: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("TAA inputs"),
@@ -296,6 +302,19 @@ impl TemporalAntiAliasing {
         );
     }
 
+    /// Commits or discards the last render's frame tracking so an abandoned
+    /// render does not break continuity with the last finished frame.
+    pub fn settle(&mut self, finished: bool) {
+        for h in self.histories.values_mut() {
+            if let Some((last, reset)) = h.saved.take()
+                && !finished
+            {
+                h.last = last;
+                h.reset = reset;
+            }
+        }
+    }
+
     /// Resolve once. A compiler that has not supplied the pipeline yet
     /// returns Pending and advances no history. Use the input in that case.
     pub fn execute(&mut self, inputs: &mut RenderAttributes<'_, '_>) -> PostFxExecutionStatus {
@@ -308,6 +327,9 @@ impl TemporalAntiAliasing {
             .expect("prepare TAA resources before execution");
         if !tech.is_initialized_pso() {
             return PostFxExecutionStatus::Pending;
+        }
+        if h.saved.is_none() {
+            h.saved = Some((h.last, h.reset));
         }
         h.reset = h.restart() || inputs.taa_attribs.reset_accumulation != 0;
         h.last = Some(h.frame);

@@ -222,6 +222,7 @@ impl PipelineKey {
                 || !matches!(
                     pass,
                     GeometryPass::Receivers
+                        | GeometryPass::WaterReceiver
                         | GeometryPass::Depth
                         | GeometryPass::TemporalComposition { .. }
                         | GeometryPass::PlanarCoverage
@@ -306,6 +307,7 @@ impl PipelineKey {
             GeometryPass::VolumeExit | GeometryPass::VolumeSecondExit => {
                 self.variant.cull.mirrored()
             }
+            GeometryPass::WaterReceiver => Cull::None,
             pass if pass.directional_caster() => Cull::None,
             _ => self.variant.cull,
         }
@@ -388,6 +390,9 @@ impl PipelineKey {
         }
         if self.pass.pulled() {
             constants.push(deformed);
+        }
+        if self.pass == GeometryPass::WaterReceiver {
+            constants.push(("water_receiver", 1.));
         }
         if let GeometryPass::Blended { planar, .. } = self.pass {
             constants.push(("planar_receiver", f64::from(u8::from(planar))));
