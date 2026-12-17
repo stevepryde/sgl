@@ -247,6 +247,16 @@ temporal masks, then discards its snapshots without advancing the fields.
 A pause dispatches no simulation. No fields require no programs,
 targets or commands. Time active compute under `water field`.
 
+In Opaque, after light culling and shadow masks, project the optional
+water field into a receiver volume (`water caustics`) before fused or
+separate lighting. Preserve draw order across receiver and ordinary materials.
+Cull against the camera list, receiver meshes, basin bounds and stable
+frustum widened for jitter, independently of any water draw. Reuse unchanged
+lighting across camera movement and foam-only edits. Shadows apply at the receiver, outside that cache.
+Keep warm storage across intermittent receiver visibility. A missing source,
+light or receiving instance, an omitted view at finish, resize or disable
+retires the view's projection. Removing a field evicts its input groups.
+
 1. **Prepare**: upload scene changes (in the frame's primary view); advance the optional particle
    pool once for the requested step, even outside all cameras (`particle simulation`).
    With no step or burst there is no simulation dispatch. Then build the views; cull the camera's

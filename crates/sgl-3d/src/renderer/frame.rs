@@ -114,6 +114,11 @@ pub(super) fn render(
             assert!(
                 !scene.samples_output(
                     output.texture(),
+                    scene.caustics.is_some()
+                        && views
+                            .iter()
+                            .any(|v| v.settings.water_caustics
+                                != crate::settings::CausticsQuality::Off),
                     views.iter().filter_map(|v| v
                         .input
                         .hdr_effect

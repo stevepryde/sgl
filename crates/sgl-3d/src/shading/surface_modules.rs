@@ -60,6 +60,7 @@ pub(crate) static SURFACE: Module = Module {
     name: "surface",
     source: sgl_post_fx::embed_wgsl!("surface.wgsl"),
     deps: &[
+        &WATER_RADIANCE,
         &SURFACE_OPTIONS,
         &ANISOTROPY,
         &IRIDESCENCE,

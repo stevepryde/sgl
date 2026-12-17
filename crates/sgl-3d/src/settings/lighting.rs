@@ -189,3 +189,12 @@ pub enum ContactShadows {
     /// 191 pixels.
     Long,
 }
+
+/// Resolution of direct light focused by [crate::WaterCaustics].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CausticsQuality {
+    #[default]
+    Off,
+    Low,
+    High,
+}

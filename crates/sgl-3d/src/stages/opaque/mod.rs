@@ -44,12 +44,15 @@
 //! Honours: ambient occlusion (quality and radius), the fused form (device
 //! capability, diagnostics), the diagnostics layers compiled into the geometry
 //! pipelines.
-//! Timing groups: fused `depth prepass`, `depth prepass late` (occlusion
+//! Water caustics project the field into a view-owned volume just before
+//! lighting. Only the receiving material binds it alongside the mask.
+//! Timing groups: optional `water caustics`, fused `depth prepass`, `depth prepass late` (occlusion
 //! culling), `opaque geometry + lighting`; two-pass `geometry`,
 //! `geometry late` (occlusion culling), `opaque lighting`; the sky is timed
 //! with the last; then `ambient occlusion`.
 pub(crate) mod ambient_occlusion;
 pub(crate) mod backdrop;
+pub(crate) mod caustics;
 
 use crate::counters::Moment;
 use crate::view::cached_group::CachedGroup;
@@ -62,6 +65,7 @@ use crate::view::targets::{CaptureFace, attachment};
 use backdrop::BackdropPass;
 
 pub(crate) struct Opaque {
+    caustics: caustics::Caustics,
     backdrop: backdrop::BackdropDraw,
     ambient_occlusion: Compiled<ambient_occlusion::AmbientOcclusion>,
     /// Whether ambient occlusion ran this frame.
@@ -79,6 +83,7 @@ impl Opaque {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
+        self.caustics.release();
         self.shadow_mask.forget();
         self.contact_shadow.forget();
         if let Some(ambient_occlusion) = self.ambient_occlusion.ready_mut() {
@@ -94,6 +99,7 @@ impl Opaque {
         [shadow_mask, contact_shadow]: [&wgpu::BindGroupLayout; 2],
     ) -> Self {
         Self {
+            caustics: Default::default(),
             backdrop: backdrop::BackdropDraw::new(unlit),
             ambient_occlusion: Compiled::default(),
             ambient_occlusion_ran: false,
@@ -261,6 +267,7 @@ impl Opaque {
     /// with `mask` at its group 3 where contact shadows ran, then the sky
     /// where no surface is.
     fn encode_fused(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
+        let receiver = self.caustics.prepare(ctx, mask);
         let targets = ctx.targets;
         let layout = targets.gbuffer();
         let attachments = [
@@ -302,16 +309,19 @@ impl Opaque {
             ..Default::default()
         });
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-        let shadows = self.bind_mask(ctx.device, &mut pass, mask);
-        ctx.views.camera.list.draw(
+        let (shadows, dry) = self.mask_group(ctx.device, mask);
+        caustics::draw(
             ctx.scene,
             ctx.pipelines,
+            &ctx.views.camera.list,
             &mut pass,
             GeometryPass::Fused {
                 shadows,
                 deferred_gi: ctx.effective.deferred_gi,
                 targets: layout,
             },
+            receiver,
+            dry,
         );
         if let Some(backdrop) = &backdrop {
             backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());
@@ -320,16 +330,15 @@ impl Opaque {
         ctx.views.camera.recorded_since(started);
     }
 
-    /// Binds `mask` at `pass`'s group 3, where the frame has one, and
+    /// Returns the mask group for ordinary draws, where the frame has one, and
     /// returns where the camera's surfaces take their shadows from.
-    fn bind_mask(
+    fn mask_group(
         &mut self,
         device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>,
         mask: Option<CameraMask<'_>>,
-    ) -> CameraShadows {
+    ) -> (CameraShadows, Option<&wgpu::BindGroup>) {
         match mask {
-            None => CameraShadows::Maps,
+            None => (CameraShadows::Maps, None),
             Some(CameraMask::Traced(shadow_mask)) => {
                 let group = self.shadow_mask.get(
                     device,
@@ -345,8 +354,7 @@ impl Opaque {
                         ),
                     ],
                 );
-                pass.set_bind_group(3, group, &[]);
-                CameraShadows::ShadowMask
+                (CameraShadows::ShadowMask, Some(group))
             }
             Some(CameraMask::Contact(contact)) => {
                 let group = self.contact_shadow.get(
@@ -357,8 +365,7 @@ impl Opaque {
                         wgpu::BindingResource::TextureView(contact),
                     )],
                 );
-                pass.set_bind_group(3, group, &[]);
-                CameraShadows::ContactMask
+                (CameraShadows::ContactMask, Some(group))
             }
         }
     }
@@ -464,6 +471,7 @@ impl Opaque {
     /// 3 where ray-traced or contact shadows ran, then the sky where no
     /// surface is. It keeps the motion the G-buffer pass wrote.
     fn encode_lighting_pass(&mut self, ctx: &mut FrameContext<'_>, mask: Option<CameraMask<'_>>) {
+        let receiver = self.caustics.prepare(ctx, mask);
         let targets = ctx.targets;
         let layout = targets.gbuffer();
         let mut attachments = [
@@ -499,16 +507,19 @@ impl Opaque {
             ..Default::default()
         });
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
-        let shadows = self.bind_mask(ctx.device, &mut pass, mask);
-        ctx.views.camera.list.draw(
+        let (shadows, dry) = self.mask_group(ctx.device, mask);
+        caustics::draw(
             ctx.scene,
             ctx.pipelines,
+            &ctx.views.camera.list,
             &mut pass,
             GeometryPass::Lighting {
                 shadows,
                 deferred_gi: ctx.effective.deferred_gi,
                 source_id: layout.source_id,
             },
+            receiver,
+            dry,
         );
         if let Some(backdrop) = &backdrop {
             backdrop::BackdropDraw::draw(backdrop, &mut pass, ctx.bindings.camera_unlit());

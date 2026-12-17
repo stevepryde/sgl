@@ -232,6 +232,48 @@ Run `cargo run --release -p sgl-3d-examples --example water -- --run wake`
 for [static geometry](../../examples/sgl-3d/examples/support/wake.rs) and
 [the shader](../../examples/sgl-3d/examples/support/wake.wgsl).
 
+## Water caustics
+
+Focus one directional light onto a pool floor or submerged hull. Use the
+same field and optical properties as the water surface. The camera can
+be underwater or looking away from the source. No water draw is required.
+
+```rust,ignore
+use sgl_3d::{WaterCaustics, glam::Vec3, settings::CausticsQuality};
+
+// The default 32 m field, centred on the origin. The floor is 2 m down.
+let mut pool = WaterCaustics::new(field, floor, Vec3::new(-16., 0., -16.), 32., [0.6, 2.1]);
+pool.ior = water.ior;
+pool.attenuation_color = water.attenuation_color;
+pool.attenuation_distance = water.attenuation_distance;
+scene.set_water_caustics(Some(pool))?;
+settings.water_caustics = CausticsQuality::Low;
+```
+
+- One square per scene, one lit opaque or masked receiver material.
+  `origin` gives minimum XZ and rest Y in render metres. `light` selects
+  a `FrameInput::directional_lights` slot (default 0). Only that light's
+  direct contribution changes inside the volume, subject to its shadows.
+  Planar reflected cameras inherit caustics. Specular probe faces, ray
+  hits and indirect light omit them.
+- `field` is a local water handle or a registered `ShaderResource::Texture2d`.
+  For authored fields supply height in metres and negative X/Z slopes in
+  RGB at cell centres in mip zero, U along +X and V along +Z. Report
+  in-place writes with `Scene::shader_resource_written`. Keep the field
+  separate from view outputs.
+- Give positive depths below rest, shallow to deep. Start below the lowest
+  trough and include all receiving depths. Keep the interval tight.
+  Low interpolates four 96 × 96 planes and High eight 192 × 192 planes.
+  Light escaping the sides is lost. Peaks soften above 4× and stay below
+  8×. The projection approximates shallow water without tracing submerged
+  occluders along bent rays.
+- Each view reuses the projection across camera motion and pauses. Off
+  (default) releases the view's projection. Detach with
+  `scene.set_water_caustics(None)?` before removing the material or field.
+
+Run `cargo run --release -p sgl-3d-examples --example water -- --run caustics-high`
+to light the bed beneath the wake.
+
 ## HDR effects
 
 Games run a custom full-screen WGSL pass on a view's resolved linear HDR frame

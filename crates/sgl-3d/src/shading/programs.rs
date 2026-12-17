@@ -4,12 +4,12 @@
 //! pipelines name. `view::pipelines` creates its pipelines from them; they
 //! are the shading layer's so that the scene can compose and validate the
 //! same programs (specs/sgl3d-architecture.md, Shader contract).
+use super::Module;
 use super::bind::BindingTier;
 use super::shader::{
     SHADER_DEFAULT, SHADER_INPUTS_BOUND, SHADER_INPUTS_NONE, SHADER_SCENE_DEPTH,
     SHADER_SCENE_DEPTH_NONE,
 };
-use super::{Module, compose};
 
 /// The material shader a program composes: SGL3D's default provider, whose
 /// functions return their argument, or a game's module
@@ -28,15 +28,26 @@ pub(crate) const GAME_MODULE_HEADER: &str = "\n// ---- module game shader\n";
 /// `roots` composed with `shader`: the default provider and no binding of
 /// its inputs, or the bindings of its parameter blocks and instance data
 /// and the game's module after them.
-fn shaded(roots: &[&'static Module], shader: ProgramShader<'_>) -> String {
+fn shaded(roots: &[&'static Module], shader: ProgramShader<'_>, water: bool) -> String {
+    let compose = |roots: &[&'static Module]| {
+        super::compose_with(roots, |module| {
+            if water && std::ptr::eq(module, &super::WATER_RADIANCE) {
+                super::WATER_LOOKUP.source
+            } else {
+                module.source
+            }
+        })
+    };
+    let mut all = roots.to_vec();
+    if water {
+        all.push(&super::WATER_PARAMS);
+    }
     match shader {
         ProgramShader::Default => {
-            let mut all = roots.to_vec();
             all.extend([&SHADER_DEFAULT, &SHADER_INPUTS_NONE]);
             compose(&all)
         }
         ProgramShader::Game(source) => {
-            let mut all = roots.to_vec();
             all.push(&SHADER_INPUTS_BOUND);
             let mut program = compose(&all);
             program.push_str(GAME_MODULE_HEADER);
@@ -59,6 +70,23 @@ pub(crate) enum CameraShadows {
     /// The directional light with the frame's cascades, the lesser of its
     /// cascades and the contact mask (`shading::bind::contact_shadow`).
     ContactMask,
+    WaterMaps,
+    WaterShadowMask,
+    WaterContactMask,
+}
+
+impl CameraShadows {
+    pub fn water(self) -> Self {
+        match self {
+            Self::Maps => Self::WaterMaps,
+            Self::ShadowMask => Self::WaterShadowMask,
+            Self::ContactMask => Self::WaterContactMask,
+            wet => wet,
+        }
+    }
+    pub fn has_water(self) -> bool {
+        self.water() == self
+    }
 }
 
 /// Which geometry program a pass draws with: the one every pass but the
@@ -157,12 +185,18 @@ pub(crate) fn geometry_program(
         GeometryForm::Camera { shadows } => shadows,
         _ => CameraShadows::Maps,
     };
-    let mask = if shadows == CameraShadows::ShadowMask {
+    let mask = if matches!(
+        shadows,
+        CameraShadows::ShadowMask | CameraShadows::WaterShadowMask
+    ) {
         &super::SHADOW_MASK
     } else {
         &super::SHADOW_MASK_NONE
     };
-    let contact = if shadows == CameraShadows::ContactMask {
+    let contact = if matches!(
+        shadows,
+        CameraShadows::ContactMask | CameraShadows::WaterContactMask
+    ) {
         &super::CONTACT_SHADOW
     } else {
         &super::CONTACT_SHADOW_NONE
@@ -183,6 +217,7 @@ pub(crate) fn geometry_program(
             depth,
         ],
         shader,
+        shadows.has_water(),
     )
 }
 
@@ -245,5 +280,6 @@ pub(crate) fn caster_program(
             &SHADER_SCENE_DEPTH_NONE,
         ],
         shader,
+        false,
     )
 }

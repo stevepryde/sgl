@@ -317,7 +317,9 @@ pub(crate) fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(Str
     )];
     for (label, shadows) in [
         ("geometry with the shadow mask", ShadowMask),
-        ("geometry with the contact mask", ContactMask),
+        // The wet provider declares a superset of the dry names. Include
+        // its globals in registration without adding another validation pass.
+        ("geometry with the contact mask", ContactMask.water()),
     ] {
         let form = GeometryForm::Camera { shadows };
         programs.push((

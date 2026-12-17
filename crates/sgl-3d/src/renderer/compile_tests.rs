@@ -1053,6 +1053,7 @@ struct Stages {
 fn every_pass() -> Settings {
     use crate::settings::*;
     Settings {
+        water_caustics: CausticsQuality::Low,
         preset: RenderPreset::High,
         scene_resolution: SceneResolution::Full,
         antialiasing: Antialiasing::Taa,
@@ -1116,6 +1117,8 @@ fn taa() -> Stages {
             "cull",
             "deform",
             "water field",
+            "water caustics",
+            "water receiver",
             "depth of field",
             "fused scene geometry and lighting",
             "instance footprints",
@@ -1316,6 +1319,15 @@ impl Level {
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
         let water = scene.add_water_field(Default::default(), &[]).unwrap();
+        scene
+            .set_water_caustics(Some(crate::WaterCaustics::new(
+                water,
+                shaded.materials[0],
+                Vec3::new(-16., 1., -16.),
+                32.,
+                [0.5, 4.],
+            )))
+            .unwrap();
         scene
             .advance_water(
                 water,
@@ -2892,6 +2904,44 @@ fn planning_releases_unsubmitted_vertex_inputs() {
 }
 
 #[test]
+fn caustics_field_cannot_alias_the_output() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let shared = crate::view::targets::target(&level.device, "shared", SIZE, FORMAT);
+    let field = level
+        .scene
+        .add_shader_resource(crate::ShaderResource::Texture2d(shared.texture().clone()))
+        .unwrap();
+    level
+        .scene
+        .set_water_caustics(Some(crate::WaterCaustics::new(
+            field,
+            level.opaque,
+            Vec3::new(-4., 2., -4.),
+            8.,
+            [0.5, 4.],
+        )))
+        .unwrap();
+    level.settings.water_caustics = crate::settings::CausticsQuality::Low;
+    let input = Level::input(0.);
+    level.compile_all(&input);
+    let before = level.programs();
+    level.render(&input);
+    assert_eq!(level.programs(), before);
+    level.output = shared.texture().clone();
+    let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(level.compile(&input));
+    }))
+    .expect_err("output overwrites the water field");
+    let message = refusal
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| refusal.downcast_ref::<String>().map(String::as_str));
+    assert!(message.is_some_and(|s| s.contains("ViewOutput::Texture aliases a live shader input")));
+}
+
+#[test]
 fn an_earlier_output_cannot_overwrite_a_later_views_effect_input() {
     let Some(mut level) = Level::new() else {
         return;
@@ -3142,4 +3192,51 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     let before = level.programs();
     level.render(&input);
     assert_eq!(level.programs(), before);
+}
+
+// A jittered visibility test can change the only opaque material from
+// wet to dry after planning and synchronously compile a missing program.
+#[test]
+fn stationary_taa_at_a_basin_edge_creates_no_program_after_compile() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let scene = &mut level.scene;
+    scene.remove_instance(level.cubes[1]).unwrap();
+    scene.remove_instance(level.cubes[2]).unwrap();
+    let mut floor = *scene.instance(level.cubes[0]).unwrap();
+    floor.pose = Mat4::from_scale(Vec3::new(16., 0.001, 16.));
+    scene
+        .set_instance(&level.queue, level.cubes[0], floor)
+        .unwrap();
+    let eye = Vec3::Y * 4.;
+    let mut input = FrameInput::new(Camera {
+        eye,
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, -Vec3::Z),
+        projection: crate::perspective(2. * 0.75_f32.atan(), 4. / 3., 0.1),
+    });
+    input.directional_lights[0] = Some(DirectionalLight {
+        direction: -Vec3::Y,
+        ..Default::default()
+    });
+    // The 64-pixel image covers [-4,4] metres at the floor. The basin
+    // starts 0.1 pixel before the right edge and extends out of view.
+    let field = scene.add_water_field(Default::default(), &[]).unwrap();
+    scene
+        .set_water_caustics(Some(crate::WaterCaustics::new(
+            field,
+            level.opaque,
+            Vec3::new(4. - 0.1 * 8. / SIZE[0] as f32, 2., -16.),
+            32.,
+            [1., 3.],
+        )))
+        .unwrap();
+    level.settings.antialiasing = crate::settings::Antialiasing::Taa;
+    level.settings.water_caustics = crate::settings::CausticsQuality::Low;
+    level.compile_all(&input);
+    let planned = level.programs();
+    for phase in 0..16 {
+        level.render(&input);
+        assert_eq!(level.programs(), planned, "jitter phase {phase}");
+    }
 }

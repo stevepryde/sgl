@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::Scene::set_water_caustics` adds optional directional focusing
+  and the `water caustics` GPU timing group. Add
+  `water_caustics: CausticsQuality::Off` to exhaustive `Settings` literals.
 - `sgl-3d::Scene::set_ray_emission` — authored ray emission → optional linear
   HDR texture with `ray emission mips` timing. No game-code changes are needed.
 - `sgl-3d` `Scene::update_fog_fields` adds local 3D density and emission

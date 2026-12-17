@@ -459,15 +459,15 @@ impl GpuList {
     }
 
     /// Its indexed list's draws whose material `drawn` holds for, where it
-    /// has one and the early phase draws; then per set whose material
-    /// `drawn` holds for, in set order, one
-    /// indirect draw of each of `phases`' commands, whose instances are the
-    /// sections in the set's region of that phase's cluster list, with its
-    /// pipeline and material and, in a pass whose casters pull from it, its
-    /// positions slab's group 3; then, where the view pairs and the early
-    /// phase draws, an opaque set's one indexed indirect draw of its paired
-    /// command over `PAIRED_INDICES`, whose instances are the sections in
-    /// its paired region, with its paired pipeline.
+    /// has one and the early phase draws; then per phase in `phases`, per set
+    /// whose material `drawn` holds for, in set order, one indirect draw of
+    /// that phase's command, whose instances are the sections in the set's
+    /// region of that phase's cluster list, with its pipeline and material
+    /// and, in a pass whose casters pull from it, its positions slab's
+    /// group 3; then, where the view pairs and the early phase draws, an
+    /// opaque set's one indexed indirect draw of its paired command over
+    /// `PAIRED_INDICES`, whose instances are the sections in its paired
+    /// region, with its paired pipeline.
     fn issue(
         &self,
         scene: &Scene,
@@ -484,9 +484,50 @@ impl GpuList {
             debug_assert_eq!(kind, GeometryPass::DirectionalShadow);
             issued += indexed.issue(scene, pipelines, pass, drawn);
         }
-        if self.drawn.is_empty() {
-            return issued;
+        issued
+            + self.issue_sets(
+                scene,
+                pipelines,
+                pass,
+                kind,
+                phases,
+                self.drawn.iter().filter(|set| drawn(set.material)),
+            )
+    }
+
+    /// Specialise camera lighting at a material boundary without changing
+    /// the order of phases or sets. Equal depth leaves the last draw in
+    /// charge of both the G-buffer and its illumination.
+    pub fn draw_runs(
+        &self,
+        scene: &Scene,
+        pipelines: &mut GeometryPipelines,
+        pass: &mut wgpu::RenderPass<'_>,
+        receiver: MaterialId,
+        mut select: impl FnMut(bool, &mut wgpu::RenderPass<'_>) -> GeometryPass,
+    ) {
+        let wet = |set: &DrawnSet| set.material == receiver;
+        for &phase in self.phases() {
+            for run in self.drawn.chunk_by(|a, b| wet(a) == wet(b)) {
+                let kind = select(wet(&run[0]), pass);
+                self.issue_sets(scene, pipelines, pass, kind, &[phase], run.iter());
+            }
         }
+    }
+
+    fn issue_sets<'a>(
+        &self,
+        scene: &Scene,
+        pipelines: &mut GeometryPipelines,
+        pass: &mut wgpu::RenderPass<'_>,
+        kind: GeometryPass,
+        phases: &[Phase],
+        sets: impl Iterator<Item = &'a DrawnSet> + Clone,
+    ) -> usize {
+        if self.drawn.is_empty() {
+            return 0;
+        }
+        let mut issued = 0;
         pass.set_bind_group(1, &scene.scene_group, &[]);
         let paired = self.paired && phases.contains(&Phase::Early);
         debug_assert!(!paired || kind == GeometryPass::DirectionalShadow);
@@ -498,16 +539,17 @@ impl GpuList {
         let command = std::mem::size_of::<DrawCommand>() as u64;
         let first = std::mem::size_of::<CullStatistics>() as u64;
         let mut positions = None;
-        for set in self.drawn.iter().filter(|set| drawn(set.material)) {
-            let bound = binder.bind(pass, scene, set.variant, set.material);
-            if kind.binds_caster_positions() && positions != Some(set.positions) {
-                pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
-                positions = Some(set.positions);
-            }
-            let region = |at: u32| {
-                u64::from(at + set.region.start) * stride..u64::from(at + set.region.end) * stride
-            };
-            for phase in phases {
+        for &phase in phases {
+            for set in sets.clone() {
+                let bound = binder.bind(pass, scene, set.variant, set.material);
+                if kind.binds_caster_positions() && positions != Some(set.positions) {
+                    pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
+                    positions = Some(set.positions);
+                }
+                let region = |at: u32| {
+                    u64::from(at + set.region.start) * stride
+                        ..u64::from(at + set.region.end) * stride
+                };
                 let (regions, index) = match phase {
                     Phase::Early => (&self.regions, set.index),
                     Phase::Late => (&self.late_regions, self.commands + set.index),
@@ -518,17 +560,17 @@ impl GpuList {
                     pass.draw_indirect(&self.draws, first + u64::from(index) * command);
                 }
                 issued += 1;
-            }
-            if paired && set.variant.alpha == Alpha::Opaque {
-                let index = 2 * self.commands + set.index;
-                if binder.bind_paired(pass, scene) {
-                    pass.set_vertex_buffer(
-                        DRAW_INSTANCE_SLOT,
-                        self.regions.slice(region(self.paired_region)),
-                    );
-                    pass.draw_indexed_indirect(&self.draws, first + u64::from(index) * command);
+                if paired && phase == Phase::Early && set.variant.alpha == Alpha::Opaque {
+                    let index = 2 * self.commands + set.index;
+                    if binder.bind_paired(pass, scene) {
+                        pass.set_vertex_buffer(
+                            DRAW_INSTANCE_SLOT,
+                            self.regions.slice(region(self.paired_region)),
+                        );
+                        pass.draw_indexed_indirect(&self.draws, first + u64::from(index) * command);
+                    }
+                    issued += 1;
                 }
-                issued += 1;
             }
         }
         issued

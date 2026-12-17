@@ -102,7 +102,7 @@ impl MaterialMaps {
 /// refraction `ior` seen from air, ((ior − 1) / (ior + 1))², as
 /// KHR_materials_ior and Fresnel's equations give it, written so that an
 /// infinite IOR gives 1.
-fn ior_f0(ior: f32) -> f32 {
+pub(crate) fn ior_f0(ior: f32) -> f32 {
     let r = 1. - 2. / (ior + 1.);
     r * r
 }

@@ -238,6 +238,13 @@ Queue steps before rendering and use the returned shader input on a static
 grid. See [the wake example](../../../examples/sgl-3d/examples/support/wake.rs)
 for solid posts and a moving disturbance.
 
+### Light on a pool floor
+
+Give [`Scene::set_water_caustics`](../README.md#water-caustics) the surface
+field, floor material and pool bounds. Match the water's IOR and attenuation.
+Choose `settings::CausticsQuality::Low` or `High` for `Settings::water_caustics`.
+Use the same field even when the camera is below the surface.
+
 ### A mirror or a water plane
 
 A flat surface that should mirror the scene, off-screen and moving things

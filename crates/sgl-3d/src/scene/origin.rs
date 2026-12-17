@@ -41,6 +41,9 @@ impl Scene {
         // Light grid and dynamic GI origins stay in the frame the scene was created in,
         // so they translate with the sum.
         self.origin += to.as_dvec3();
+        if let Some(s) = &mut self.caustics {
+            s.config.origin -= to;
+        }
         self.instances
             .move_origin(to, &self.models, &mut self.ray_instances);
         self.ray_instances.rebuild_statics();
@@ -71,8 +74,12 @@ impl Scene {
     /// translates finite: each owner checks what its `move_origin`
     /// translates, with its own arithmetic, before any of them changes.
     fn moves_finitely(&self, to: Vec3) -> bool {
-        self.light_grid()
-            .is_none_or(|grid| (grid.origin - to).is_finite())
+        self.caustics
+            .as_ref()
+            .is_none_or(|s| (s.config.origin - to).is_finite())
+            && self
+                .light_grid()
+                .is_none_or(|grid| (grid.origin - to).is_finite())
             && self.instances.moves_finitely(to)
             && self
                 .footprints

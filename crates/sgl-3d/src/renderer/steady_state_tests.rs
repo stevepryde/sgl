@@ -1126,3 +1126,253 @@ fn in_place_ray_emission_and_alternating_inputs_reuse_the_chain() {
     drop((mips, compiler, scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+// Count actual project dispatches, retained device objects and binding churn.
+// Repeated fields separated by long hidden stretches defeat parity-only caches.
+#[test]
+fn water_caustics_reuse_projection_and_retire_absent_consumers() {
+    use crate::settings::{Antialiasing, CausticsQuality};
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-caustics-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let held = || {
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [
+            hub.buffers.num_allocated,
+            hub.textures.num_allocated,
+            hub.texture_views.num_allocated,
+            hub.bind_groups.num_allocated,
+        ]
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (ids, _) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    let fields = [0; 4].map(|_| {
+        let view = crate::view::targets::target(
+            &device,
+            "authored water",
+            SIZE,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        scene
+            .add_shader_resource(crate::ShaderResource::Texture2d(view.texture().clone()))
+            .unwrap()
+    });
+    let basin = |field| {
+        crate::WaterCaustics::new(
+            field,
+            ids.materials[0],
+            Vec3::new(-4., 2., -4.),
+            8.,
+            [0.5, 4.],
+        )
+    };
+    let mut renderer = crate::Renderer::new(&device);
+    let settings = Settings {
+        antialiasing: Antialiasing::Taa,
+        water_caustics: CausticsQuality::Low,
+        ..Default::default()
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut view =
+        crate::View::new(&renderer, &device, &queue, format, SIZE, 1., &settings).unwrap();
+    let output = crate::view::targets::target(&device, "output", SIZE, format);
+    let camera = |at| {
+        let eye = Vec3::Z * 4.;
+        let mut input = FrameInput::new(Camera {
+            eye,
+            view: glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Y),
+            projection: crate::perspective(1., 1., 0.1),
+        });
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::new(0., -1., -1.),
+            ..Default::default()
+        });
+        input
+    };
+    let facing = camera(Vec3::ZERO);
+    let away = camera(Vec3::Z * 8.);
+    let mut draw =
+        |scene: &mut Scene, view: &mut crate::View, input: &FrameInput, settings: &Settings| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let render_allocations = test_support::allocations(|| {
+                renderer.render(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    scene,
+                    &mut [crate::ViewFrame {
+                        view,
+                        input,
+                        settings,
+                        output: crate::ViewOutput::Texture(&output),
+                        timing: None,
+                    }],
+                )
+            });
+            queue.submit([encoder.finish()]);
+            let finish_allocations = test_support::allocations(|| renderer.finish_frame(scene));
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            (render_allocations, finish_allocations)
+        };
+    for _ in 0..6 {
+        draw(&mut scene, &mut view, &facing, &settings);
+    }
+    let baseline = held();
+    scene.set_water_caustics(Some(basin(fields[0]))).unwrap();
+    assert!(matches!(
+        scene.remove_shader_resource(fields[0]),
+        Err(crate::SceneError::ShaderResourceInUse)
+    ));
+    draw(&mut scene, &mut view, &away, &settings);
+    assert_eq!(held(), baseline);
+    let start = trace().len();
+    draw(&mut scene, &mut view, &facing, &settings);
+    let cold = trace();
+    assert!(cold[start..].contains("water caustics"));
+    let active = held();
+    assert!(active[1] > baseline[1] && active[0] > baseline[0]);
+    draw(&mut scene, &mut view, &facing, &settings);
+    let still = trace();
+    assert!(!still[cold.len()..].contains("water caustics"));
+    scene.shader_resource_written(fields[0]).unwrap();
+    draw(&mut scene, &mut view, &facing, &settings);
+    let changed = trace();
+    assert!(changed[still.len()..].contains("water caustics"));
+    // An unchanged frame omits the scatter and resolve dispatches.
+    assert_eq!(
+        count(&changed[still.len()..], "DispatchWorkgroups"),
+        count(&still[cold.len()..], "DispatchWorkgroups") + 2,
+    );
+    eprintln!("caustics [buffers, textures, views, groups] dry {baseline:?}, active {active:?}");
+    let mut cycle = |scene: &mut Scene, view: &mut crate::View| {
+        let mut counts = [(0, 0); 12];
+        for (tick, index) in [0, 1, 2, 3, 3, 3, 3, 3, 3, 2, 1, 0].into_iter().enumerate() {
+            assert_eq!(
+                test_support::allocations(|| scene
+                    .set_water_caustics(Some(basin(fields[index])))
+                    .unwrap()),
+                0
+            );
+            counts[tick] = draw(
+                scene,
+                view,
+                if (4..9).contains(&tick) {
+                    &away
+                } else {
+                    &facing
+                },
+                &settings,
+            );
+        }
+        counts
+    };
+    cycle(&mut scene, &mut view);
+    let warm = trace().len();
+    let counts = cycle(&mut scene, &mut view);
+    // wgpu allocates to record commands and serialise the trace. Keep the
+    // full counts for stack attribution, separate from the CPU-only finish.
+    assert!(counts.iter().all(|&(_, finish)| finish == 0), "{counts:?}");
+    eprintln!("warm (render, finish) allocations including wgpu trace: {counts:?}");
+    let all = trace();
+    for action in [
+        "CreateBindGroup",
+        "CreateTexture",
+        "CreateBuffer",
+        "CreateTextureView",
+        "CreateComputePipeline",
+        "CreateRenderPipeline",
+    ] {
+        assert_eq!(count(&all[warm..], action), 0, "{action}");
+    }
+    let before = held();
+    scene.remove_shader_resource(fields[1]).unwrap();
+    let after = held();
+    assert!(
+        after[3] < before[3] && after[1] < before[1],
+        "dormant field held by a group"
+    );
+    let disabled = Settings {
+        water_caustics: CausticsQuality::Off,
+        ..settings
+    };
+    draw(&mut scene, &mut view, &facing, &disabled);
+    let dry = held();
+    draw(&mut scene, &mut view, &facing, &settings);
+    assert!(held()[1] > dry[1]);
+    scene.set_water_caustics(None).unwrap();
+    assert_eq!(held(), dry);
+    scene.set_water_caustics(Some(basin(fields[0]))).unwrap();
+    draw(&mut scene, &mut view, &facing, &settings);
+    // A finished scene attempt omitting this view retires the lease.
+    scene.test_frame(&device, &queue);
+    assert_eq!(held(), dry);
+    draw(&mut scene, &mut view, &facing, &settings);
+    view.resize(&device, [128, 128], 1., &settings);
+    let resized = held();
+    scene.set_water_caustics(None).unwrap();
+    assert_eq!(held(), resized, "resize held the old projection");
+    // Foam swaps the backing buffer, but has no optical effect. Compare
+    // actual dispatch counts against a pause and a reset.
+    view.resize(&device, SIZE, 1., &settings);
+    let water = scene
+        .add_water_field(
+            crate::WaterField {
+                extent: 8.,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    scene.set_water_caustics(Some(basin(water))).unwrap();
+    scene
+        .advance_water(
+            water,
+            0.01,
+            &[crate::WaterImpulse {
+                center: [4.; 2],
+                radius: 1.,
+                height: 0.1,
+            }],
+        )
+        .unwrap();
+    draw(&mut scene, &mut view, &facing, &settings);
+    let mut dispatches = |scene: &mut Scene| {
+        let from = trace().len();
+        draw(scene, &mut view, &facing, &settings);
+        count(&trace()[from..], "DispatchWorkgroups")
+    };
+    let paused = dispatches(&mut scene);
+    scene.set_water_foam(water, true).unwrap();
+    assert_eq!(dispatches(&mut scene), paused + 1, "foam only republishes");
+    scene.reset_water(water).unwrap();
+    assert_eq!(dispatches(&mut scene), paused + 2, "reset must reproject");
+    // Both cameras see the cube bounds, but the reflected camera omits
+    // its own material. Only the main view may dispatch projection.
+    let mirror = scene
+        .add_planar_reflector(crate::PlanarReflector::new(Vec3::Z * 0.5, Vec3::Z))
+        .unwrap();
+    let mut material = scene.material(ids.materials[0]).unwrap();
+    material.planar_reflector = Some(mirror);
+    scene
+        .set_material(&queue, ids.materials[0], material)
+        .unwrap();
+    draw(&mut scene, &mut view, &facing, &disabled);
+    assert_eq!(view.planar_reflections(&device).len(), 1);
+    let start = trace().len();
+    draw(&mut scene, &mut view, &facing, &disabled);
+    let off = trace();
+    draw(&mut scene, &mut view, &facing, &settings);
+    assert_eq!(
+        count(&trace()[off.len()..], "DispatchWorkgroups"),
+        count(&off[start..], "DispatchWorkgroups") + 2
+    );
+    drop((renderer, view, output, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

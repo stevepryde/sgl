@@ -1092,10 +1092,33 @@ struct CompileLevel {
 impl CompileLevel {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Box<Self>, String> {
         let mut scene = Scene::new(device, queue);
-        let model = scene
+        let ids = scene
             .add_asset(device, queue, world())
-            .map_err(|e| format!("add_asset: {e}"))?
-            .model;
+            .map_err(|e| format!("add_asset: {e}"))?;
+        let model = ids.model;
+        let field = scene
+            .add_water_field(Default::default(), &[])
+            .map_err(|e| e.to_string())?;
+        scene
+            .advance_water(
+                field,
+                0.01,
+                &[sgl_3d::WaterImpulse {
+                    center: [15., 16.],
+                    radius: 1.,
+                    height: 0.25,
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+        scene
+            .set_water_caustics(Some(sgl_3d::WaterCaustics::new(
+                field,
+                ids.materials[0],
+                Vec3::new(-16., 2., -16.),
+                32.,
+                [0.5, 2.5],
+            )))
+            .map_err(|e| e.to_string())?;
         scene
             .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
             .map_err(|e| format!("add_instance: {e}"))?;
@@ -1117,7 +1140,10 @@ impl CompileLevel {
                 }),
             )
             .map_err(|e| e.to_string())?;
-        let settings = Settings::default();
+        let settings = Settings {
+            water_caustics: sgl_3d::settings::CausticsQuality::Low,
+            ..Settings::default()
+        };
         let renderer = Renderer::new(device);
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("compile level output"),

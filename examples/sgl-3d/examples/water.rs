@@ -16,6 +16,7 @@
 //! `cargo run --release -p sgl-3d-examples --example water [-- --frames N] [--run NAME]... [--chunks N] [--morph] [--size WxH] [--every N]`
 //!
 //! `--run wake` drives a pair of impulses past the jetty posts for 1.5 s.
+//! `--run caustics-low` and `--run caustics-high` focus that wake on the bed.
 //! `--run rain` spreads impacts across the same basin. Choose the grid
 //! with `--field-cells 256` or `--field-cells 512`.
 //!
@@ -159,6 +160,20 @@ fn runs(morph: bool) -> Vec<Run> {
         Run {
             waves: Waves::Wake,
             ..run("wake", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            ..run(
+                "caustics-low",
+                with(|s| s.water_caustics = sgl_3d::settings::CausticsQuality::Low),
+            )
+        },
+        Run {
+            waves: Waves::Wake,
+            ..run(
+                "caustics-high",
+                with(|s| s.water_caustics = sgl_3d::settings::CausticsQuality::High),
+            )
         },
         Run {
             waves: Waves::Rain,
@@ -928,6 +943,7 @@ impl Times {
         }
         for group in [
             "water field",
+            "water caustics",
             "deform",
             "cull",
             "directional shadow",
@@ -1003,6 +1019,11 @@ fn render(
     let mut field = None;
     match run.waves {
         Waves::Wake | Waves::Rain => {
+            let (ior, attenuation_color, attenuation_distance) = (
+                water.ior,
+                water.attenuation_color,
+                water.attenuation_distance,
+            );
             field = Some(wake::add(
                 &mut scene,
                 device,
@@ -1010,6 +1031,20 @@ fn render(
                 water,
                 options.field_cells,
             )?);
+            if run.settings.water_caustics != sgl_3d::settings::CausticsQuality::Off {
+                scene.set_water_caustics(Some(sgl_3d::WaterCaustics {
+                    ior,
+                    attenuation_color,
+                    attenuation_distance,
+                    ..sgl_3d::WaterCaustics::new(
+                        field.unwrap(),
+                        world.materials[1],
+                        Vec3::new(-32., 0., -56.),
+                        64.,
+                        [0.5, 2.5],
+                    )
+                }))?;
+            }
         }
         Waves::Shader | Waves::Still => {
             let shader = scene.add_shader(ShaderSource {

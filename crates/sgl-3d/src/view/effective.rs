@@ -207,6 +207,7 @@ pub(crate) struct Effective {
     /// (`renderer::effective::shadow_stages`), between the opaque stage's
     /// depth and lighting parts in either form.
     pub contact_shadows: Option<ContactShadows>,
+    pub water_caustics: crate::settings::CausticsQuality,
     /// The shadow maps the frame draws: every one until the frame knows
     /// what reads them, then those something reads
     /// (`renderer::effective::shadow_maps`).

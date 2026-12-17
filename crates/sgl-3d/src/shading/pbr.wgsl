@@ -309,3 +309,10 @@ fn pbr_anisotropic_specular(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,alphas:vec2<f32>
  let gl=nv*length(vec3(at*dot(t,l),ab*dot(b,l),nl));
  return pbr_fresnel_schlick(clamp(dot(v,h),0.,1.),f0,f90)*distribution*(0.5/max(gv+gl,.000001));
 }
+
+// The reciprocal of the record's IOR `ior` (at least 1, or 0), which
+// refraction takes: 0 for an infinite one (KHR_materials_ior's 0), whose
+// rays leave along -n. The max keeps the branch select does not take finite.
+fn transmission_eta(ior:f32)->f32 {
+ return select(1./max(ior,1.),0.,ior==0.);
+}

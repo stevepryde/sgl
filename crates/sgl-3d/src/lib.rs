@@ -64,6 +64,7 @@ pub use renderer::{
     Compilation, CompileError, CompileJob, PlanarReflectionStats, Renderer, View, ViewError,
     ViewFrame, ViewOutput,
 };
+pub use scene::caustics::WaterCaustics;
 pub use scene::light_grid::PreparedLightRegion;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::shader_resources::ShaderResource;

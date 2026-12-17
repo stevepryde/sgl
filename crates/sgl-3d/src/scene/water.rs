@@ -118,6 +118,7 @@ impl Step {
 pub(crate) struct State {
     pub source: usize,
     pub surface: usize,
+    pub optical_revision: u64,
     pub seconds: f64,
     pub area: Step,
     // After promoting a reset, the old committed pair still holds waves.
@@ -141,7 +142,7 @@ pub(crate) struct Field {
     pub current: State,
     pub trial: Option<Trial>,
     pub pending: Vec<Step>,
-    extent: f32,
+    pub(super) extent: f32,
     remainder: f64,
     deferred: Vec<WaterImpulse>,
     pub reset: bool,
@@ -180,6 +181,11 @@ impl Field {
         if publish || self.reset {
             state.retired = self.reset;
             state.surface ^= 1;
+            // Foam alone republishes the same heights and slopes on the
+            // other buffer. Only a wave step or reset changes projection.
+            if self.reset || !self.pending.is_empty() {
+                state.optical_revision = state.optical_revision.wrapping_add(1);
+            }
         }
         self.trial = Some(Trial {
             state,

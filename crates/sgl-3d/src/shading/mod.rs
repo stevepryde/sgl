@@ -8,6 +8,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod anisotropy_tests;
 pub(crate) mod bind;
+pub(crate) mod caustics;
 pub(crate) mod clusters;
 pub(crate) mod culling;
 pub(crate) mod decals;
@@ -268,6 +269,21 @@ pub(crate) static SCENE_COLOR_FILTER: Module = Module {
     name: "scene_color_filter",
     source: sgl_post_fx::embed_wgsl!("scene_color_filter.wgsl"),
     deps: &[&SCENE_COLOR, &FINITE],
+};
+pub(crate) static WATER_PARAMS: Module = Module {
+    name: "water_projection",
+    source: sgl_post_fx::embed_wgsl!("caustics_params.wgsl"),
+    deps: &[],
+};
+static WATER_LOOKUP: Module = Module {
+    name: "water_lookup",
+    source: sgl_post_fx::embed_wgsl!("caustics.wgsl"),
+    deps: &[&WATER_PARAMS, &BIND_LIT],
+};
+static WATER_RADIANCE: Module = Module {
+    name: "water_radiance",
+    source: "fn water_radiance(index:u32,position:vec3f,radiance:vec3f)->vec3f {return radiance;}",
+    deps: &[],
 };
 pub(crate) static PBR: Module = Module {
     name: "pbr",

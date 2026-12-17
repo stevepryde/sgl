@@ -107,9 +107,10 @@ a compute pass), lent by the renderer from the scene as the ray-hit group is; gr
 unchanged ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)). The opaque stage's lighting
 pass, in its two-pass form while ray-traced shadows run, binds the ray-traced shadow stage's
 mask and slot table at its group 3 (`bind_shadow_mask.wgsl`), one sampled texture more, 14
-on Basic and 29 on Extended; every other lit composition binds none, the opaque stage's
-lighting part binding the contact mask there instead while contact shadows run ([Ray-traced
-shadows](../sgl3d-architecture.md#designs-that-span-stages)). On Metal, wgpu 30 caps a stage's buffers of every kind
+on Basic and 29 on Extended before shader inputs. Contact shadows use a
+contact mask there instead ([Ray-traced shadows](lighting-and-shadows.md)).
+[Water caustics](#focused-directional-light) add one sampled texture and a
+uniform to the receiving draws alone. On Metal, wgpu 30 caps a stage's buffers of every kind
 (storage, uniform, vertex) and acceleration structures together at 29
 (`max_buffers_and_acceleration_structures_per_shader_stage`, checked when a pipeline layout
 is created), down from 31 per kind in wgpu 29; `graphics_device::limits` requests the
@@ -1393,9 +1394,10 @@ game's interpolants), or the game's module, last, after `shader_inputs_bound.wgs
 `shader_scene_depth.wgsl` for a game's shader's blended draws on the Extended tier and
 `shader_scene_depth_none.wgsl` for every other. `shading::programs` composes the geometry
 program of each `GeometryForm` (plain; the opaque stage's camera lighting's with what it
-binds at group 3, the shadow mask's or contact mask's provider; a game's shader's blended
+binds at group 3, the optional shadow mask, contact mask or caustics lookup; a game's shader's blended
 draws', with scene depth) and the caster program, for `view::pipelines` and `add_shader` 's
-validation alike. `add_shader` (`shading::shader::validate`) records whether
+validation alike. Validation includes the caustics declarations with the
+contact mask, reserving the names of both providers. `add_shader` (`shading::shader::validate`) records whether
 `material_surface` reaches `scene_volume_path` , itself or through a function it calls (the
 shader reads its volume path, which draws its materials' meshes into the volume layers), and
 refuses a module with the typed `ShaderError` and adds nothing: a directive; a name SGL3D's
@@ -1461,6 +1463,15 @@ game includes this in its material bound. Asynchronous probes copy the
 nearest cell from the last finished step into caller-owned readback storage
 and report its accumulated simulation time. Completion follows submission
 and GPU progress, possibly several display frames later.
+
+### Focused directional light
+
+A caustics source reads the water surface encoding above, also accepted
+in mip zero of a registered 2D texture. Output alias and lifetime rules
+apply to this read too. Only the receiving material specialises camera
+lighting group 3 with a uniform and one filtered 3D texture, alongside
+the optional shadow mask. This fits the existing Basic reservation of
+two sampled textures for group 3. No light, vertex or G-buffer record grows.
 
 ## HDR effect contract
 

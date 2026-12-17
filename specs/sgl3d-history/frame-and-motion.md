@@ -753,6 +753,9 @@ deformation and skips exchanging position slots.
   until the next finish. Even a submitted reset leaves the finished state
   and surface intact until promotion. Clear retired storage before sparse
   reuse. A paused surface measures against itself.
+- Caustics use this trial's slopes. They have no motion or temporal history.
+  A projection written by an unfinished attempt cannot satisfy a later
+  cache hit. A planning pass never publishes a projection.
 - **Guard.** `scenario_water_field` checks depth and motion across two views,
   retries, pause, cuts, unfinished resets and two-field displacement.
 

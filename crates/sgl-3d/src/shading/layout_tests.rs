@@ -77,6 +77,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::post::local_exposure::LOCAL_EXPOSURE_PASSES,
         &crate::stages::exposure::EXPOSURE,
         &crate::stages::water::WATER,
+        &crate::stages::opaque::caustics::PROJECT,
         &crate::stages::deform::DEFORM,
         &crate::stages::mip_chains::MIP_CHAIN,
         &crate::stages::mip_chains::emission::REFRESH,
@@ -170,6 +171,28 @@ fn programs() -> Vec<(&'static str, String)> {
             (
                 "geometry_contact_shadow_basic",
                 geometry_program(contact, Basic, Default, false),
+            ),
+            (
+                "geometry_water",
+                geometry_program(
+                    Camera {
+                        shadows: ContactMask.water(),
+                    },
+                    Basic,
+                    game,
+                    false,
+                ),
+            ),
+            (
+                "geometry_water_traced",
+                geometry_program(
+                    Camera {
+                        shadows: ShadowMask.water(),
+                    },
+                    Extended,
+                    Default,
+                    false,
+                ),
             ),
             ("caster", caster_program(Extended, Default, false)),
             ("caster_basic", caster_program(Basic, Default, false)),
@@ -322,6 +345,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ("geometry_shader_shadow_mask", geometry.clone()),
         ("geometry_shader_contact_shadow", geometry.clone()),
         ("geometry_shader_blended", geometry.clone()),
+        ("geometry_water", geometry.clone()),
+        ("geometry_water_traced", geometry.clone()),
         ("geometry_occlusion_specular", geometry.clone()),
         ("geometry_occlusion_specular_shader", geometry.clone()),
         ("blended_occlusion_specular_shader", geometry),
@@ -577,6 +602,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         (crate::stages::water::WATER.name, vec!["advance", "publish"]),
+        (
+            crate::stages::opaque::caustics::PROJECT.name,
+            vec!["simulate", "authored_field", "resolve"],
+        ),
         (deform::DEFORM.name, vec![deform::DEFORM_ENTRY]),
         (
             mip_chains::emission::REFRESH.name,
@@ -928,6 +957,14 @@ fn wgsl_constant(module: &naga::Module, name: &str) -> Option<naga::Literal> {
 fn rust_mirrors_match_wgsl_layouts() {
     use super::uniforms::*;
     let mirrors = [
+        mirror!(
+            "water caustics",
+            "WaterProjection",
+            super::caustics::Params,
+            [
+                origin, extent, toward, ior, absorption, f0, depths, size, side, layers, light, pad
+            ]
+        ),
         mirror!(
             "water field",
             "WaterStep",
@@ -1534,6 +1571,33 @@ fn rust_binding_names_match_wgsl_bindings() {
         (3, "shadow_mask", shadow_mask::MASK),
         (3, "shadow_mask_slots", shadow_mask::SLOTS),
         (3, "contact_shadow_mask", contact_shadow::MASK),
+        (3, "caustic_basin", bind::caustics::PARAMS),
+        (3, "caustic_light", bind::caustics::VOLUME),
+        (
+            0,
+            "pool",
+            crate::stages::opaque::caustics::gpu::bindings::POOL,
+        ),
+        (
+            0,
+            "flux",
+            crate::stages::opaque::caustics::gpu::bindings::FLUX,
+        ),
+        (
+            0,
+            "focused",
+            crate::stages::opaque::caustics::gpu::bindings::FOCUSED,
+        ),
+        (
+            0,
+            "cells",
+            crate::stages::opaque::caustics::gpu::bindings::CELLS,
+        ),
+        (
+            0,
+            "authored",
+            crate::stages::opaque::caustics::gpu::bindings::AUTHORED,
+        ),
     ];
     let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
         entries.iter().map(|entry| entry.binding).collect()
@@ -1616,6 +1680,26 @@ fn rust_binding_names_match_wgsl_bindings() {
             &[super::RayQueryForm::Baseline.tlas_root()],
             3,
             numbers(&[bind::tlas_entry()]),
+        ),
+        (
+            "water_lookup",
+            &[&super::WATER_LOOKUP],
+            3,
+            numbers(&bind::caustics::entries()),
+        ),
+        (
+            "water_caustics",
+            &[&crate::stages::opaque::caustics::PROJECT],
+            0,
+            {
+                let mut all = numbers(&crate::stages::opaque::caustics::gpu::entries(false));
+                all.extend(numbers(&crate::stages::opaque::caustics::gpu::entries(
+                    true,
+                )));
+                all.sort_unstable();
+                all.dedup();
+                all
+            },
         ),
         (
             "bind_shadow_mask",

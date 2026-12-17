@@ -527,6 +527,39 @@ pub(crate) fn blended_entries(tier: BindingTier) -> Vec<wgpu::BindGroupLayoutEnt
     .collect()
 }
 
+pub(crate) mod caustics {
+    use super::*;
+    pub const PARAMS: u32 = 13;
+    pub const VOLUME: u32 = 14;
+    pub fn entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+        [
+            wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ..uniform(PARAMS)
+            },
+            texture(
+                VOLUME,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D3,
+            ),
+        ]
+    }
+    pub fn lighting(
+        device: &wgpu::Device,
+        shadows: crate::shading::programs::CameraShadows,
+    ) -> wgpu::BindGroupLayout {
+        use crate::shading::programs::CameraShadows::*;
+        let mut entries = entries().to_vec();
+        match shadows {
+            WaterShadowMask => entries.extend(shadow_mask_entries()),
+            WaterContactMask => entries.extend(contact_shadow_entries()),
+            WaterMaps => {}
+            _ => unreachable!(),
+        }
+        layout(device, "water receiver", &entries)
+    }
+}
+
 /// The lighting pass's group 3 while ray-traced shadows run:
 /// bind_shadow_mask.wgsl's mask and slot table.
 pub(crate) fn shadow_mask(device: &wgpu::Device) -> wgpu::BindGroupLayout {

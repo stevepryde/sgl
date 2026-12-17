@@ -676,7 +676,7 @@ fn surface_rect_light_transmitted(surface:Surface,reflectance:SurfaceReflectance
 // 621–640).
 fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,context:ShadeContext,transmits:bool,back:vec3<f32>,sun:vec2<f32>)->LightSample {
  let l=normalize(frame.directional_lights[index].direction_to_light);
- let radiance=frame.directional_lights[index].color*frame.directional_lights[index].illuminance;
+ let radiance=water_radiance(index,position,frame.directional_lights[index].color*frame.directional_lights[index].illuminance);
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
  if light_faces(normal,coat_normal,l,disc) {

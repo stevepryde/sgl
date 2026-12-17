@@ -48,6 +48,23 @@ shadows and at ray hits: Bevy's `alpha_discard` and its shadow casters'
 (`MAY_DISCARD`), after a fragment's last derivative. The portable ray
 traversal's one acceptance predicate rejects cut-out texels, so nearest,
 any-hit and visibility queries agree.
+
+## Water caustics
+
+`Settings::water_caustics` selects Off, Low or High. Each source sample
+weights incoming sunlight by projected area relative to a horizontal cell,
+`max(dot(n,L),0)/(n.y * L.y)` for unit normal and direction toward the sun.
+Limit the ratio to seven at grazing incidence. Subtract Fresnel reflection
+and Beer–Lambert absorption along the refracted path. At matching indices
+only absorption remains. Integrate the translated subcell footprints over
+receiver texels, losing only the portions beyond the walls. Accumulate
+overlapping footprints and soften peaks.
+Interpolate in depth over the supplied interval below the lowest trough.
+Only camera opaque and masked lighting multiplies the selected light's
+radiance there. Other lights, ambient, emission, probes and ray hits
+are unchanged. This approximates a shallow pool without underwater ray
+occlusion or multiple scattering. See [D-234](../decisions.md).
+
 ## Blended surfaces
 
 Sorted, in the transparent stage, writing no depth,

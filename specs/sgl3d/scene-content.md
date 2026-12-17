@@ -40,6 +40,15 @@ gameplay. Foam is optional. Omitting steps pauses, removing the resource
 after detaching consumers releases the solver and both surfaces. Queueing
 no probes requires no query resources.
 
+### Water caustics
+
+`Scene::set_water_caustics` places one square field in the render frame,
+naming a lit opaque or masked receiver material, directional light slot,
+water optical properties and submerged depth interval. A water handle
+selects its current trial surface. A 2D float texture uses the same channels
+and reports writes like other shader inputs. Detach before removing either
+resource. Moving the render origin translates the placement.
+
 ### HDR effect
 
 A game's WGSL module (`ShaderSource`): `struct EffectParams` and `hdr_effect` over the

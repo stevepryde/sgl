@@ -6,6 +6,7 @@
 //! consumers. When hardware ray tracing is in effect the scene builds
 //! acceleration structures nearest its camera first (`rays::acceleration`).
 pub(crate) mod candidates;
+pub(crate) mod caustics;
 mod decal_atlas;
 pub(crate) mod decals;
 pub(crate) mod deformation;
@@ -102,6 +103,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Scene {
     ray_data: RayData,
     fields: shader_resources::Fields,
+    pub(crate) caustics: Option<Box<caustics::Source>>,
     pub(crate) water: Vec<water::Field>,
     pub(crate) ray_emission: ray_emission::Emission,
     pub(crate) shaders: shaders::Shaders,
@@ -234,6 +236,7 @@ impl Scene {
         Self {
             ray_data: options.ray_data,
             fields: Default::default(),
+            caustics: None,
             water: Vec::new(),
             ray_emission: Default::default(),
             shaders: shaders::Shaders::default(),
@@ -641,6 +644,9 @@ impl Scene {
         self.shaders.for_inputs(|i| i.finish());
         self.finish_effect_inputs(attempt);
         self.ray_emission.finish(attempt);
+        if let Some(source) = &mut self.caustics {
+            source.finish(attempt);
+        }
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();

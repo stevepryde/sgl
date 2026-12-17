@@ -31,12 +31,6 @@
 // surfaces pay nothing for it otherwise, as films_enabled spares lit
 // fragments a film.
 override transmission_enabled:bool=true;
-// The reciprocal of the record's IOR `ior` (at least 1, or 0), which
-// refraction takes: 0 for an infinite one (KHR_materials_ior's 0), whose
-// rays leave along -n. The max keeps the branch select does not take finite.
-fn transmission_eta(ior:f32)->f32 {
- return select(1./max(ior,1.),0.,ior==0.);
-}
 fn getVolumeTransmissionRay(n:vec3<f32>,v:vec3<f32>,thickness:f32,ior:f32,modelMatrix:mat4x4<f32>)->vec3<f32> {
  // Direction of refracted light.
  let refractionVector=refract(-v,normalize(n),transmission_eta(ior));

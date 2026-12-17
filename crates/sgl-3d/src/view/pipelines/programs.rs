@@ -23,7 +23,7 @@ pub(super) enum Program {
 }
 
 /// The camera lighting's program slots: one for each of `CameraShadows`.
-const CAMERA_SLOTS: usize = 3;
+const CAMERA_SLOTS: usize = 6;
 
 /// The camera lighting program's slot for its shadows provider.
 fn camera_slot(shadows: CameraShadows) -> usize {
@@ -31,6 +31,9 @@ fn camera_slot(shadows: CameraShadows) -> usize {
         CameraShadows::Maps => 0,
         CameraShadows::ShadowMask => 1,
         CameraShadows::ContactMask => 2,
+        CameraShadows::WaterMaps => 3,
+        CameraShadows::WaterShadowMask => 4,
+        CameraShadows::WaterContactMask => 5,
     }
 }
 
@@ -111,6 +114,7 @@ impl ProgramSet {
                     CameraShadows::Maps => "camera geometry",
                     CameraShadows::ShadowMask => "geometry with the shadow mask",
                     CameraShadows::ContactMask => "geometry with the contact mask",
+                    _ => "geometry with water caustics",
                 };
                 (&mut programs.camera[camera_slot(shadows)], name)
             }

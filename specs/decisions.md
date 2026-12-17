@@ -1310,3 +1310,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   local radiance edits by the G-8 angular bound reduced residual red wall
   light from 0.069 to 0.00082 after the offscreen panel turned blue.
   Keep G-10 rechecks for longer paths.
+
+- **D-234 — Water caustics (#1111).** Evan Wallace's WebGL Water
+  (`73eda8b`, renderer.js, MIT) estimates compression from projected
+  derivatives on a single plane. At a fold the area vanishes and several
+  triangles can reach one point. Use independent photon scattering
+  (Ray Tracing Gems II, chapter 30, §30.3) with fixed-point area-weighted
+  deposits on horizontal slices. This adds overlapping paths without
+  dividing by projected area, fits core WebGPU and allows a receiver to
+  move in depth without repeating projection. A smooth shoulder deliberately
+  loses flux at extreme peaks. No upstream code was copied. See
+  [Water caustics](sgl3d/surfaces-and-reflections.md#water-caustics).

@@ -194,8 +194,12 @@ settings SGL3D has today.
    functions SGL3D composes into its own programs) are its content, never
    SGL3D's built-in look. The game supplies water, wind and glass shading.
    It can drive an optional GPU water field with timed disturbances and use
-   the resulting surface in its shaders. The game owns collision, buoyancy
-   and interactions. It also owns its HDR effect
+   the resulting surface in its shaders.
+   Water caustics are off by default and independently scalable. Only covered
+   submerged receivers of the participating directional light take them.
+   A flat interface preserves uniform illumination after transmission losses.
+   Without a source, field or visible receiver there is no caustics pass.
+   The game owns collision, buoyancy and interactions. It also owns its HDR effect
    (`Scene::add_hdr_effect`: a WGSL function SGL3D runs over each view's
    resolved HDR frame, an underwater colour shift): the game supplies it
    and its parameters, SGL3D owns its pass, inputs, target and place.

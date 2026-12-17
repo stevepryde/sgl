@@ -239,8 +239,8 @@ impl DepthOfField {
 
 mod lighting;
 pub use lighting::{
-    AmbientOcclusionQuality, ContactShadows, DynamicGiQuality, FogQuality, RayTracedShadowQuality,
-    ShadowQuality, SoftShadows,
+    AmbientOcclusionQuality, CausticsQuality, ContactShadows, DynamicGiQuality, FogQuality,
+    RayTracedShadowQuality, ShadowQuality, SoftShadows,
 };
 
 /// Presentation cadence. Display follows the surface's refresh-paced FIFO;
@@ -345,6 +345,9 @@ pub struct Settings {
     /// and in no preset; it costs nothing until the scene holds a planar
     /// reflector that a view shows.
     pub planar_reflections: PlanarReflections,
+    /// Focus directional light through [crate::Scene::set_water_caustics].
+    /// Off in every preset.
+    pub water_caustics: CausticsQuality,
     /// Hardware ray tracing, off by default and in no preset: a game opts
     /// in by turning it on and requesting the device's feature
     /// (`graphics_device::ray_tracing_features`). Where the device has it, on
@@ -450,6 +453,7 @@ impl Default for Settings {
             reflection_method: ReflectionMethod::default(),
             world_space_reflections: WorldSpaceReflections::Off,
             planar_reflections: PlanarReflections::default(),
+            water_caustics: CausticsQuality::Off,
             hardware_ray_tracing: false,
             ray_traced_shadows: false,
             ray_traced_shadow_quality: RayTracedShadowQuality::default(),

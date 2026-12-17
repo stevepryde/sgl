@@ -150,7 +150,7 @@ impl StatisticsReadback {
                 }
             }
             let pending = self.pending.pop_front().unwrap();
-            let mut completed = Completed::default();
+            let completed = self.latest.get_or_insert_with(Completed::default);
             {
                 let mapped = pending
                     .buffer
@@ -173,7 +173,10 @@ impl StatisticsReadback {
                 completed.stats = opaque.with(&pending.blended);
                 #[cfg(feature = "diagnostics")]
                 {
-                    let mut by_model = pending.models.blended.clone();
+                    // Reuse the high-water mark across completed frames.
+                    let by_model = &mut completed.by_model;
+                    by_model.clear();
+                    by_model.extend(pending.models.blended);
                     let candidates = words[4..].chunks_exact(2);
                     for (model, counts) in pending.models.slots.iter().zip(candidates) {
                         if let Some(model) = model {
@@ -182,12 +185,10 @@ impl StatisticsReadback {
                             total.1 += u64::from(counts[1]);
                         }
                     }
-                    completed.by_model = by_model;
                 }
             }
             pending.buffer.unmap();
             self.spare.push((pending.buffer, pending.ready));
-            self.latest = Some(completed);
         }
     }
 

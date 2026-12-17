@@ -58,6 +58,15 @@ pub(super) struct Fields {
 }
 
 impl Fields {
+    pub(super) fn water_texture(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
+        match self.get(id)? {
+            Field::Texture(Dim::D2, view) => Ok(view),
+            _ => Err(SceneError::InvalidShaderResource(
+                "expected a water field or 2D water surface texture",
+            )),
+        }
+    }
+
     pub(super) fn velocity(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
         match self.get(id)? {
             Field::Texture(Dim::D3, view) => Ok(view),
@@ -94,6 +103,7 @@ impl Scene {
     pub(crate) fn samples_output(
         &self,
         output: &wgpu::Texture,
+        caustics: bool,
         effects: impl Iterator<Item = HdrEffectId>,
     ) -> bool {
         if self.fields.slots.is_empty() {
@@ -106,6 +116,15 @@ impl Scene {
             .ray_emission
             .resources()
             .any(|id| self.fields.emission(id).unwrap().texture() == output)
+        {
+            return true;
+        }
+        if caustics
+            && self.caustics.as_ref().is_some_and(|s| {
+                self.fields
+                    .water_texture(s.config.field)
+                    .is_ok_and(|v| v.texture() == output)
+            })
         {
             return true;
         }
@@ -242,6 +261,13 @@ impl Scene {
         self.fields.get(id)?;
         let water = self.water.iter().position(|f| f.ids[0] == id);
         let ids = water.map_or(std::slice::from_ref(&id), |i| &self.water[i].ids);
+        if self
+            .caustics
+            .as_ref()
+            .is_some_and(|s| ids.contains(&s.config.field))
+        {
+            return Err(SceneError::ShaderResourceInUse);
+        }
         let shaders = self
             .shaders
             .slots
@@ -283,6 +309,9 @@ impl Scene {
                 inputs.evict(resource);
             }
         }
+        if let Some(source) = &mut self.caustics {
+            source.evict(ids);
+        }
         for &resource in ids {
             self.fields.fog.evict(resource);
             self.ray_emission.evict(resource, &mut self.rays);
@@ -303,6 +332,11 @@ impl Scene {
             return Err(SceneError::InvalidShaderResource(
                 "use reset_water to invalidate a water field",
             ));
+        }
+        if let Some(source) = &mut self.caustics
+            && source.config.field == id
+        {
+            source.revision = super::next_generation();
         }
         self.shaders.for_inputs(|inputs| inputs.written(id));
         self.ray_emission.written(id);

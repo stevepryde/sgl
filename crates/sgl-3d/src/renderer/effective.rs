@@ -505,6 +505,7 @@ pub(super) fn resolve(
         hardware_ray_tracing,
         ray_traced_shadows,
         ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(low),
+        water_caustics: settings.water_caustics,
         contact_shadows,
         shadow_maps: ShadowMapDraws::ALL,
         planar_receivers: content.planar_receivers,

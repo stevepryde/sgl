@@ -184,6 +184,11 @@ The single 16-item stage order (`prepare` through `outline`), multi-view rules,
 render textures, and planar-reflection views live in
 [sgl3d/frame-stages.md](sgl3d/frame-stages.md).
 
+Opaque owns optional water caustics between light visibility and camera
+lighting. The scene names the bounded surface and receiver, the view owns
+the light volume, and shading owns the directional radiance lookup. See
+[Water caustics](sgl3d/surfaces-and-reflections.md#water-caustics).
+
 ## Shared contracts
 
 Single-owner layouts, encodings, and cross-stage interfaces (`ViewData`, bind

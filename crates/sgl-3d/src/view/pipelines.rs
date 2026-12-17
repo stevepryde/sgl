@@ -73,12 +73,14 @@ impl PassLayout {
 pub(crate) struct GeometryPipelines {
     /// Group 0 lit, then scene and material.
     lit: PassLayout,
+    scene: wgpu::BindGroupLayout,
     /// `lit`'s, then the blended group 3.
     blended: PassLayout,
     /// `lit`'s, then the shadow mask's group 3.
     shadow_masked: PassLayout,
     /// `lit`'s, then the contact mask's group 3.
     contact_shadowed: PassLayout,
+    water: HashMap<CameraShadows, PassLayout>,
     /// Group 0 shadow, then scene and material.
     shadow: PassLayout,
     /// `shadow`'s, then the caster positions group 3, for the GPU-built
@@ -118,7 +120,42 @@ impl GeometryPipelines {
             CameraShadows::Maps => &self.lit,
             CameraShadows::ShadowMask => &self.shadow_masked,
             CameraShadows::ContactMask => &self.contact_shadowed,
+            wet => &self.water[&wet],
         }
+    }
+
+    /// Create only the receiver layout the camera uses, on its first use.
+    pub fn water_layout(
+        &mut self,
+        device: &wgpu::Device,
+        shadows: CameraShadows,
+    ) -> &wgpu::BindGroupLayout {
+        let base = &self.lit;
+        self.water
+            .entry(shadows)
+            .or_insert_with(|| {
+                let extra = shading::bind::caustics::lighting(device, shadows);
+                let scene = &self.scene;
+                let ordinary = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("water receiver"),
+                    bind_group_layouts: &[
+                        Some(&base.frame),
+                        Some(scene),
+                        Some(&base.material),
+                        Some(&extra),
+                    ],
+                    immediate_size: 0,
+                });
+                PassLayout {
+                    ordinary,
+                    frame: base.frame.clone(),
+                    material: base.material.clone(),
+                    extra: Some(extra),
+                }
+            })
+            .extra
+            .as_ref()
+            .unwrap()
     }
 
     /// Create the shared layouts for this device and leave the cache empty
@@ -176,6 +213,8 @@ impl GeometryPipelines {
         });
         Self {
             lit: layout("lit scene geometry", &[lit, scene, material]),
+            scene: scene.clone(),
+            water: HashMap::new(),
             blended: layout("blended scene geometry", &[lit, scene, material, blended]),
             shadow_masked: layout(
                 "shadow-masked scene lighting",
@@ -394,12 +433,20 @@ impl GeometryPipelines {
             Lighting { shadows, .. } => (
                 Program::Geometry(GeometryForm::Camera { shadows }),
                 self.camera_layout(shadows),
-                "scene lighting",
+                if shadows.has_water() {
+                    "water receiver"
+                } else {
+                    "scene lighting"
+                },
             ),
             Fused { shadows, .. } => (
                 Program::Geometry(GeometryForm::Camera { shadows }),
                 self.camera_layout(shadows),
-                "fused scene geometry and lighting",
+                if shadows.has_water() {
+                    "water receiver"
+                } else {
+                    "fused scene geometry and lighting"
+                },
             ),
             Depth => (
                 Program::Geometry(GeometryForm::Plain),

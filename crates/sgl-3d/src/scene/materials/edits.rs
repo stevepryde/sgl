@@ -143,6 +143,13 @@ impl Scene {
     pub fn remove_material(&mut self, id: MaterialId) -> Result<(), SceneError> {
         self.edited();
         let values = self.materials.get(id)?.values;
+        if self
+            .caustics
+            .as_ref()
+            .is_some_and(|s| s.config.receiver == id)
+        {
+            return Err(SceneError::MaterialInUse);
+        }
         self.materials.remove(&mut self.rays, id)?;
         self.detach_ray_emission(id);
         let shader = values.shader.map(|s| s.shader);
