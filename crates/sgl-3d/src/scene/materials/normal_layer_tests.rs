@@ -265,15 +265,18 @@ fn layers_move_smoothly_across_the_hours() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
-    // 904.68 and -929.52 repeats an hour, before rounding.
+    // 4504.68 and -4529.52 repeats an hour, before rounding: each 60 Hz frame
+    // moves about a third of a texel on the 16-texel ramp, well above a
+    // hardware bilinear sampler's 1/16-texel sub-texel step, while staying
+    // inside the ramp over the four-frame window without wrapping.
     let layers = [
         NormalLayer {
-            velocity: [0.2513, 0.],
+            velocity: [1.2513, 0.],
             scale: 1.,
             strength: 1.,
         },
         NormalLayer {
-            velocity: [0., -0.1291],
+            velocity: [0., -0.6291],
             scale: 2.,
             strength: 0.5,
         },
@@ -301,11 +304,16 @@ fn layers_move_smoothly_across_the_hours() {
         -rise.x * layers[0].velocity[0] * layers[0].scale * layers[0].strength,
         -rise.y * layers[1].velocity[1] * layers[1].scale * layers[1].strength,
     ) / 60.;
+    // Hardware bilinear filtering (native ray-map path) quantizes sub-texel
+    // weights to 1/16 texel (two adjacent samples can differ by one step).
+    let subtexel = Vec2::new(rise.x * layers[0].strength, rise.y * layers[1].strength)
+        / (f32::from(TEXELS) * 16.);
+    let bound = step.abs() * 0.05 + subtexel;
     for (frame, pair) in slopes.windows(2).enumerate() {
         let moved = pair[1] - pair[0];
         assert!(
-            (moved - step).abs().cmple(step.abs() * 0.05).all(),
-            "frame {frame} to the next: the slope moved {moved}, expected {step}"
+            (moved - step).abs().cmple(bound).all(),
+            "frame {frame} to the next: the slope moved {moved}, expected {step} (bound {bound})"
         );
     }
 }

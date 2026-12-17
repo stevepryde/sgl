@@ -168,6 +168,10 @@ fn the_stage_lets_go_of_its_targets_once_it_has_not_run_for_its_idle_frames() {
     };
     let input = input(camera(eye, Vec3::ZERO, size), None);
     let mut renderer = TestRenderer::for_test(&device, &queue, size, &off);
+    // Warm the scene's shared ray-material bind group (created lazily on the
+    // first tracing pass and owned by `Scene`, not by this stage) before
+    // recording the baseline so `never` measures only stage-owned resources.
+    let _ = scene.materials.ray_maps();
     let mut frame = |renderer: &mut TestRenderer, settings: &Settings| {
         advance(gpu, renderer, &mut scene, &input, settings);
         held_with_groups(&instance, &device)
