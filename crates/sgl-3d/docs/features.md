@@ -576,8 +576,12 @@ Environment and probe specular always apply. On top of them:
   With `Moving`, software rays or a blended receiver in view, screen-space
   hits come first and may include camera-only objects. World rays fill
   opaque misses up to 1 km, reaching moving instances (`Moving`) or both
-  static and moving instances (`All`). In either path, `All` resolves
-  escaped rays against the sharp reflection environment. A ray lifts off
+  static and moving instances (`All`). Both paths trace one world ray per
+  2×2 block that needs one. A glossy pixel beside rough grout keeps its
+  reflection as the camera moves. Sloped surfaces keep accumulating as
+  the ray moves within a block. Switching across a crease or roughness
+  boundary discards incompatible history locally. With `All`, escaped rays resolve
+  against the sharp reflection environment. A ray lifts off
   its own opaque triangle (using the ray-source triangle plane prior to
   custom vertex-shader displacement) and bounces off it before tracing if
   directed inward. Glossy hits select

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `WorldSpaceReflections` — flickering → stable half-resolution
+  reflections on glossy pixels beside rough ones. No game-code changes are needed.
 - `sgl-3d` `WorldSpaceReflections`: grazing reflections through opaque
   surfaces → reflections above the surface. No game-code changes are needed.
 - `sgl-3d::CaptureSession` adds offline HDR stills and video from multiple

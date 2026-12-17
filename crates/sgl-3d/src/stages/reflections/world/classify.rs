@@ -43,6 +43,16 @@ pub(crate) struct RayCount {
     tile_groups: [u32; 3],
     upsample_groups: [u32; 3],
 }
+
+/// `WorldTile` in world_reflections_common.wgsl. Two bits per 2×2 block.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct WorldTile {
+    pub entry: u32,
+    pub rays: u32,
+    pub offsets: [u32; (TILE * TILE / 16) as usize],
+}
+
 /// Where the ray count's rays and the indirect arguments of the trace, of
 /// the resolve and temporal pass, and of the upsample lie in it.
 pub(super) const RAYS_OFFSET: wgpu::BufferAddress = std::mem::offset_of!(RayCount, rays) as u64;
@@ -55,12 +65,11 @@ pub(super) const UPSAMPLE_GROUPS_OFFSET: wgpu::BufferAddress =
 /// The classification's outputs for a `full`-pixel frame traced over a
 /// grid of `reduced` pixels: the ray list, a texel a ray, at most one a
 /// tracing pixel; the rays and tiles listed with the indirect arguments;
-/// each tile's flag and its outputs' record, which lasts as they do; and
+/// each tile's ray count, receiver offsets and persistent output record; and
 /// the denoiser's tile list, with a row of workgroups' room past its end.
 pub(super) struct Lists {
     pub rays: wgpu::TextureView,
     pub count: wgpu::Buffer,
-    pub tile_rays: wgpu::Buffer,
     pub tile_state: wgpu::Buffer,
     pub tiles: wgpu::Buffer,
     pub tile_grid: [u32; 2],
@@ -98,12 +107,12 @@ impl Lists {
         );
         let tile_grid = tile_grid(full);
         let tile_count = u64::from(tile_grid[0] * tile_grid[1]);
-        let words = |label, count: u64| {
+        let buffer = |label, size: u64| {
             crate::counters::buffer(
                 device,
                 &wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: count * 4,
+                    size,
                     usage: wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 },
@@ -112,11 +121,10 @@ impl Lists {
         Self {
             rays,
             count,
-            tile_rays: words("world reflection tile rays", tile_count),
-            tile_state: words("world reflection tile record", tile_count),
-            tiles: words(
+            tile_state: buffer("world reflection tile record", tile_count * 4),
+            tiles: buffer(
                 "world reflection denoiser tiles",
-                tile_count + u64::from(GROUP_ROW),
+                (tile_count + u64::from(GROUP_ROW)) * size_of::<WorldTile>() as u64,
             ),
             tile_grid,
         }
@@ -225,7 +233,7 @@ impl Classify {
                 (12, view(length)),
                 (13, view(&lists.rays)),
                 (14, lists.count.as_entire_binding()),
-                (15, lists.tile_rays.as_entire_binding()),
+                (17, lists.tiles.as_entire_binding()),
             ],
         );
         let classify_3 = classify_3.get(
@@ -245,7 +253,6 @@ impl Classify {
             "world reflection denoiser tiles",
             &[
                 (14, lists.count.as_entire_binding()),
-                (15, lists.tile_rays.as_entire_binding()),
                 (16, lists.tile_state.as_entire_binding()),
                 (17, lists.tiles.as_entire_binding()),
             ],
@@ -316,13 +323,21 @@ pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 4] {
     ]
 }
 
-/// `RayCount`'s layout against its WGSL struct.
+/// Storage layouts shared with the classification shader.
 #[cfg(test)]
-pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 1] {
-    [crate::shading::layout_tests::mirror!(
-        "world_reflections_classify",
-        "WorldRayCount",
-        RayCount,
-        [rays, groups, tiles, tile_groups, upsample_groups]
-    )]
+pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
+    [
+        crate::shading::layout_tests::mirror!(
+            "world_reflections_classify",
+            "WorldRayCount",
+            RayCount,
+            [rays, groups, tiles, tile_groups, upsample_groups]
+        ),
+        crate::shading::layout_tests::mirror!(
+            "world_reflections_classify",
+            "WorldTile",
+            WorldTile,
+            [entry, rays, offsets]
+        ),
+    ]
 }

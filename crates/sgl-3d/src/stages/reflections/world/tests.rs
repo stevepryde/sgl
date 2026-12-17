@@ -9,6 +9,7 @@ use crate::{Backdrop, Camera, FrameInput, InstanceState, Mobility, Scene, test_s
 use glam::{Mat4, Vec3};
 
 mod resolve;
+mod striped_floor;
 
 /// Every denoiser tile of a `full`-pixel frame, listed as
 /// world_prepare_tiles lists a frame whose every tile is near a ray, the
@@ -18,9 +19,13 @@ fn every_tile(device: &wgpu::Device, full: [u32; 2], per: u32) -> (wgpu::Buffer,
     use wgpu::util::DeviceExt;
     let [columns, rows] = super::classify::tile_grid(full);
     let row = super::classify::GROUP_ROW;
-    let entries: Vec<u32> = (0..rows)
+    let entries: Vec<_> = (0..rows)
         .flat_map(|y| (0..columns).map(move |x| x | y << 15))
         .chain(std::iter::repeat_n(u32::MAX, row as usize))
+        .map(|entry| super::classify::WorldTile {
+            entry,
+            ..bytemuck::Zeroable::zeroed()
+        })
         .collect();
     let groups = columns * rows * per;
     let list = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1082,7 +1087,7 @@ fn confident_receivers_in_the_roughness_fade_still_trace_world_rays() {
 /// Each tracing pixel's `world_traced_pixel`, x and y, row by row.
 static TRACED_PIXELS: crate::shading::Module = crate::shading::Module {
     name: "world_traced_pixel_test",
-    source: "@group(0) @binding(0) var<storage,read_write> traced:array<vec2<i32>>;\n@compute @workgroup_size(8,8) fn traced_pixels(@builtin(global_invocation_id) id:vec3<u32>) {\n let reduced=vec2<u32>(world.reduced.xy);\n if all(id.xy<reduced) {\n  traced[id.x+id.y*reduced.x]=world_traced_pixel(id.xy);\n }\n}\n",
+    source: "@group(0) @binding(0) var<storage,read_write> traced:array<vec2<i32>>;\n@compute @workgroup_size(8,8) fn traced_pixels(@builtin(global_invocation_id) id:vec3<u32>) {\n let reduced=vec2<u32>(world.reduced.xy);\n if all(id.xy<reduced) {\n  traced[id.x+id.y*reduced.x]=world_traced_pixel(id.xy,0u);\n }\n}\n",
     deps: &[&super::COMMON],
 };
 
@@ -1415,27 +1420,62 @@ struct TemporalFrame {
     jitter: [f32; 2],
 }
 
-/// The production temporal pass's colour output after `frames`, run in
+fn temporal_output(gpu: (&wgpu::Device, &wgpu::Queue), frames: &[TemporalFrame]) -> Vec<[f32; 4]> {
+    temporal_floor(gpu, frames, TemporalFloor::Level).0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TemporalFloor {
+    Level,
+    Slope,
+    Crease,
+    RoughnessStep,
+}
+
+/// Colour and variance after production classification and temporal filtering, run in
 /// order over one history pair with the stage's own parameters
-/// (`Params::new`): a static camera 10 m in front of a lit, traced floor
-/// facing it (the opaque depth), and, where a frame holds a receiver, a
-/// blended receiver 5 m away drawn over a copy of that depth (the surface
-/// depth) and moving right, whose motion the G-buffer's motion holds under
-/// it (the Surface contract).
-fn temporal_output(
+/// (`Params::new`). A static camera faces a lit floor, flat at 10 m or
+/// sloped. Where a frame holds a receiver, a
+/// blended receiver at 5 m moves right over the floor and writes the
+/// surface depth and motion.
+fn temporal_floor(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     frames: &[TemporalFrame],
-) -> Vec<[f32; 4]> {
+    floor: TemporalFloor,
+) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
     use wgpu::util::DeviceExt;
     let size = [TEMPORAL_SIZE; 2];
     let reduced = size.map(|side| side / super::DOWNSCALE);
     let full_texels = (size[0] * size[1]) as usize;
-    let normal = test_support::hdr_texture(device, queue, size, &vec![[0.; 4]; full_texels]);
+    let pixels = || (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| [x, y]));
+    let normal = test_support::hdr_texture(
+        device,
+        queue,
+        size,
+        &pixels()
+            .map(|[x, _]| {
+                if floor == TemporalFloor::Crease && x < UPSAMPLE_EDGE {
+                    [0., 1., 0., 0.]
+                } else {
+                    [0.; 4]
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
     let material = test_support::hdr_texture(
         device,
         queue,
         size,
-        &vec![crate::shading::gbuffer::encode_material(0., 0.2, 0., 1.); full_texels],
+        &pixels()
+            .map(|[x, _]| {
+                let roughness = if floor == TemporalFloor::RoughnessStep && x < UPSAMPLE_EDGE {
+                    0.05
+                } else {
+                    0.2
+                };
+                crate::shading::gbuffer::encode_material(0., roughness, 0., 1.)
+            })
+            .collect::<Vec<_>>(),
     );
     let f0 = test_support::hdr_texture(device, queue, size, &vec![[1.; 4]; full_texels]);
     let traced = |label, format, usage| super::texture(device, label, reduced, format, usage);
@@ -1505,12 +1545,31 @@ fn temporal_output(
             (left..left + RECEIVER_WIDTH).contains(&x) && RECEIVER_ROWS.contains(&y)
         })
     };
-    let (tiles, groups) = every_tile(device, size, 1);
+    // Make screen-space confidence cover alternating corners of adjacent
+    // blocks. Their selected rays no longer form equally spaced rows or columns.
+    let screen_space = test_support::hdr_texture(
+        device,
+        queue,
+        size,
+        &pixels()
+            .map(|[x, y]| {
+                let confident =
+                    floor == TemporalFloor::Slope && ((x / 2 + y / 2) % 2 == 0) && x % 2 == y % 2;
+                [0., 0., 0., f32::from(confident)]
+            })
+            .collect::<Vec<_>>(),
+    );
+    let slope =
+        (floor == TemporalFloor::Slope).then(|| tilted_depth(device, [0.001, 0.064, 0.032]));
+    let targets = super::Targets::new(device, size);
+    let mut classify =
+        super::classify::Classify::new(&crate::view::compile::Creator::now(device)).now();
     let mut written = 0;
     for (index, frame) in frames.iter().enumerate() {
         written = index % 2;
         let previous = 1 - written;
         let texture = wgpu::BindingResource::TextureView;
+        let [dx, _] = super::FrameSequence::new(frame.count).jitter;
         let current = test_support::hdr_texture(
             device,
             queue,
@@ -1519,7 +1578,17 @@ fn temporal_output(
                 .flat_map(|y| (0..reduced[0]).map(move |x| (x, y)))
                 .map(|(x, y)| {
                     let d = super::DOWNSCALE;
-                    resolved(x, y, frame.content, covered(frame.receiver, x * d, y * d))
+                    if matches!(floor, TemporalFloor::Crease | TemporalFloor::RoughnessStep) {
+                        // All pixels are eligible. The wall reflects pure red and the
+                        // floor pure blue, so the colour box admits the other side.
+                        if x * d + dx < UPSAMPLE_EDGE {
+                            [1., 0., 0., 1.]
+                        } else {
+                            [0., 0., 1., 1.]
+                        }
+                    } else {
+                        resolved(x, y, frame.content, covered(frame.receiver, x * d, y * d))
+                    }
                 })
                 .collect::<Vec<_>>(),
         );
@@ -1558,26 +1627,62 @@ fn temporal_output(
                     camera.jittered_projection(),
                 ),
                 &history_frame,
-                [frame.count, 0],
+                [frame.count, written as u32],
                 [size, reduced],
                 [0.49, 0.1],
             )),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        fixture_depth(&mut encoder, &opaque_depth, &receiver_pass, None);
-        fixture_depth(
+        if let Some(slope) = &slope {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &opaque_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(slope);
+            pass.draw(0..4, 0..1);
+        } else {
+            fixture_depth(&mut encoder, &opaque_depth, &receiver_pass, None);
+            fixture_depth(
+                &mut encoder,
+                &surface_depth,
+                &receiver_pass,
+                frame.receiver.map(|left| {
+                    [
+                        left,
+                        RECEIVER_ROWS.start,
+                        RECEIVER_WIDTH,
+                        RECEIVER_ROWS.len() as u32,
+                    ]
+                }),
+            );
+        }
+        let surface = if slope.is_some() {
+            &opaque_depth
+        } else {
+            &surface_depth
+        };
+        classify.encode(
+            device,
             &mut encoder,
-            &surface_depth,
-            &receiver_pass,
-            frame.receiver.map(|left| {
-                [
-                    left,
-                    RECEIVER_ROWS.start,
-                    RECEIVER_WIDTH,
-                    RECEIVER_ROWS.len() as u32,
-                ]
-            }),
+            super::classify::Bindings {
+                targets: [&targets.indirect, &targets.direction_pdf, &targets.length],
+                lists: &targets.lists,
+                depth: &opaque_depth,
+                material: &material,
+                f0: &f0,
+                params: &params,
+                screen_space: &screen_space,
+                surface_depth: surface,
+            },
+            None,
         );
         let inputs = bind(
             0,
@@ -1593,7 +1698,7 @@ fn temporal_output(
                 (40, texture(&colour[written])),
                 (41, texture(&variance[written])),
                 (42, texture(&depth_history[written])),
-                (60, tiles.as_entire_binding()),
+                (60, targets.lists.tiles.as_entire_binding()),
             ],
         );
         let receivers = bind(
@@ -1604,7 +1709,7 @@ fn temporal_output(
                 (2, texture(&material)),
                 (3, texture(&f0)),
                 (4, params.as_entire_binding()),
-                (7, texture(&surface_depth)),
+                (7, texture(surface)),
             ],
         );
         {
@@ -1612,14 +1717,100 @@ fn temporal_output(
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &inputs, &[]);
             pass.set_bind_group(3, &receivers, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], 1);
+            pass.dispatch_workgroups_indirect(
+                &targets.lists.count,
+                super::classify::TILE_GROUPS_OFFSET,
+            );
         }
         queue.submit([encoder.finish()]);
     }
-    test_support::read(device, queue, colour[written].texture(), 8)
-        .chunks_exact(8)
-        .map(|texel| std::array::from_fn(|c| test_support::half(&texel[c * 2..c * 2 + 2])))
-        .collect()
+    let read = |target: &wgpu::TextureView| {
+        test_support::read(device, queue, target.texture(), 8)
+            .chunks_exact(8)
+            .map(|texel| std::array::from_fn(|c| test_support::half(&texel[c * 2..c * 2 + 2])))
+            .collect()
+    };
+    (read(&colour[written]), read(&variance[written]))
+}
+
+fn stationary_frames() -> [TemporalFrame; 8] {
+    std::array::from_fn(|i| TemporalFrame {
+        count: i as u32,
+        content: i as u32,
+        receiver: None,
+        jitter: [0.; 2],
+    })
+}
+
+// The ray moves within a block even with raster jitter off. Near the top
+// left the step exceeds R-21's tolerance. A neighbouring texel's history is
+// just as wrong as losing history: every texel has different incident light.
+#[test]
+fn changing_offsets_keep_a_sloped_planes_history_in_place() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let frames = stationary_frames();
+    for count in [2, frames.len()] {
+        let frames = &frames[..count];
+        let (level, _) = temporal_floor(gpu, frames, TemporalFloor::Level);
+        let (slope, variance) = temporal_floor(gpu, frames, TemporalFloor::Slope);
+        for (i, (&actual, &expected)) in slope.iter().zip(&level).enumerate() {
+            assert_eq!(
+                actual, expected,
+                "frame {count}, texel {i} lost or shifted its history"
+            );
+            assert!(
+                variance[i][0] < 0.015,
+                "frame {count}, texel {i} reset its variance"
+            );
+            assert!(
+                variance[i][1] > 0.,
+                "frame {count}, texel {i} flagged an edge on a plane"
+            );
+        }
+    }
+}
+
+// Repeat the equal-depth crease at column 33 across actual selection
+// phases. A depth-only history test leaves 95% of the opposite colour.
+// Then change only roughness, keeping both lobes glossy enough to trace.
+#[test]
+fn changing_receivers_keep_only_compatible_history() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let frames = stationary_frames();
+    for floor in [TemporalFloor::Crease, TemporalFloor::RoughnessStep] {
+        for count in 2..=4 {
+            let (colors, variance) = temporal_floor((&device, &queue), &frames[..count], floor);
+            let side = TEMPORAL_SIZE / super::DOWNSCALE;
+            let expected = if count == 3 {
+                [1., 0., 0., 1.]
+            } else {
+                [0., 0., 1., 1.]
+            };
+            let boundary = (UPSAMPLE_EDGE / super::DOWNSCALE) as usize;
+            for (row, records) in colors
+                .chunks_exact(side as usize)
+                .zip(variance.chunks_exact(side as usize))
+            {
+                assert_eq!(
+                    row[boundary], expected,
+                    "frame {count} inherited the other lobe"
+                );
+                // Only the straddling block should trigger disocclusion blur.
+                for (x, record) in records.iter().enumerate() {
+                    assert_eq!(
+                        record[0] > 0.015,
+                        x == boundary,
+                        "frame {count}, column {x}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // Plausible defect: under a blended receiver the classification traces no

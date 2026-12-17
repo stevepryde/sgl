@@ -1069,6 +1069,13 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Games must replace authored diffuse data and can no longer supply texel-level indirect lighting. The related shadow history rules S-7 and S-39 are retired.
 - **D-205 — Bound the single-ray reflection path (2026-12-12, #1096).**
   Supersedes the Velvet range in D-154. A mirror ray cannot represent a wide specular lobe on rough walls. For Velvet, follow Diligent's Hydrogent roughness limit of 0.4 and fade over the last 0.1. Keep the world reflection beneath that blend. The moving-wall test keeps a glossy doorway reflection as a positive control. Choose a glossy representative separately from the closest blocker. The additional half-resolution depth field costs about 2 MiB at 1080p. Crystal keeps its rough reflection integration.
+  **World rays (#1136, 2026-12-17).** Apply the same eligible-pixel rule
+  in jitter order so thin glossy strips keep their reflection. Share the
+  chosen offset through denoising. Align continuous depth to a fixed grid
+  and compare lobe histories as FidelityFX does, using Godot's existing
+  edge weights. Accept extra classification reads on blocks without rays
+  and extra denoising work on glossy surfaces to keep one ray per block
+  and the existing history textures.
 - **D-206 — Keep world lighting independent of screen effects and device tier (2026-12-12).**
   Supersedes the tier and bent-normal restrictions in D-31, D-169 and D-178. Both WebGPU binding tiers have room for the probe atlas and sampler. Use the same diffuse transport and receiver normal on each. Apply screen occlusion once to indirect light and keep the bent normal for specular occlusion. Use Bevy’s narrower one-third high-pass cutoff with the natural boost. Dropping three zero-weight mips cuts 15 passes to nine. In an approach to a dark recess, a bright aperture previously lifted even the opposite side of the frame.
 - **D-207 — Keep occlusion under local atlas pressure (2026-12-12).**

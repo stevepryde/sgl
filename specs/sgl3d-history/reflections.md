@@ -462,7 +462,8 @@ rejection repeats (R-16, R-29).
 - **Guard.** `a_camera_dolly_keeps_a_stationary_planes_history`,
   `a_receiver_the_camera_follows_keeps_its_history`, `the_left_edge_fallback_reads_the_edge_texel`,
   `a_changed_near_plane_keeps_history`, `a_sloped_glossy_receiver_keeps_its_history_under_raster_jitter`
-  (`velvet/temporal_tests.rs`).
+  (`velvet/temporal_tests.rs`), `changing_offsets_keep_a_sloped_planes_history_in_place`
+  (`world/tests.rs`).
 - **Status.** Rule.
 
 #### R-22 Shared box clamp and fixed response
@@ -615,8 +616,14 @@ rejection repeats (R-16, R-29).
 
 #### R-28 Texels without rays and under blended receivers
 
-- **Rule.** Texels are judged at their block's first full-resolution pixel, whose depth and
-  motion the temporal pass also reads. Where that pixel's lobe is not traced (depth 0, unlit, or
+- **Rule.** A texel takes its surface, depth and motion from the full-resolution pixel
+  selected for its ray (R-30), or the block's first pixel if unlisted. The history
+  address stays on the reduced grid (R-20). On a continuous plane R-21 compares
+  depth at the block's first pixel in both frames, so moving the ray within the
+  block never moves the radiance lookup. Align each axis only when a third
+  collinear pixel and the reference have positive depth and the absolute
+  second difference in device depth is at most ln(2)/2048. Otherwise keep
+  the selected coordinate there. Where the selected lobe is not traced (depth 0, unlit, or
   roughness at or above the method's cutoff) or a blended receiver covers it, the temporal pass
   writes this frame's value with variance 0 and keeps no history; a covered texel stores depth 0,
   so the surface it uncovers fails disocclusion once and starts from its current rays.
@@ -625,28 +632,47 @@ rejection repeats (R-16, R-29).
 - **Source.** SGL3D's own after Wicked's pass-through where no reflection is needed. Code:
   `world_reflections_denoise.wgsl` (`world_resolve`, `world_temporal`),
   `world_reflections_common.wgsl` (`world_receiver`, `world_under_receiver`).
-- **Guard.** `texels_a_receiver_uncovers_take_their_current_rays_whole` (`sgl-3d/src/stages/reflections/world/tests.rs`).
+- **Guard.** `portable_glossy_columns_keep_their_reflection` and
+  `hardware_glossy_columns_keep_their_reflection` (`world/tests/striped_floor.rs`),
+  `texels_a_receiver_uncovers_take_their_current_rays_whole` (`sgl-3d/src/stages/reflections/world/tests.rs`).
+- **Status.** Rule.
+
+#### R-33 World history across a change of reflecting surface
+
+- **Rule.** After R-21, discard colour and reset variance (R-29) at this texel
+  if a contributing history tap has no rays or its normal and perceptual
+  roughness weight falls below ½ (Godot resolve terms, depth checked by R-21).
+  This is 32 × (1 − clamped normal dot product) + 16 × absolute roughness
+  difference above ln(2).
+- **Raised by.** A ray switching sides of a crease or a material boundary.
+- **Stays triggered while.** The selected lobe changes across that boundary.
+  Accumulation resumes on the first compatible frame.
+- **Source.** FidelityFX reflection reprojection compares previous normals and
+  roughness. World rays apply the existing spatial edge criterion per colour tap
+  in `world_reflections_denoise.wgsl`.
+- **Guard.** `changing_receivers_keep_only_compatible_history` (`world/tests.rs`).
 - **Status.** Rule.
 
 #### R-29 World variance reset holds the upsample blur on
 
-- **Rule.** When R-21 rejects or the history position lies off screen, the world temporal pass
+- **Rule.** When R-21 or R-33 rejects or the history position lies off screen, the world temporal pass
   writes variance 1 with no history response; otherwise it mixes variance at 0.9. The upsample
   blurs with radius up to 2 where variance exceeds 0.015 and runs at all above 0.005. From 1 the
   variance falls below 0.015 in about 40 frames.
-- **Raised by.** Any rejection in the shared reprojection.
+- **Raised by.** A rejected reprojection or a change of reflecting lobe.
 - **Stays triggered while.** A rejection repeats at a texel (edges of moving objects, R-28
   trails): the blur stays on there.
 - **Source.** Wicked `ssr_temporalCS` (`varianceTemporalResponse` 0.9, white variance on
   disocclusion), faithful. Code: `world_reflections_denoise.wgsl` (`world_temporal`, `world_upsample`).
-- **Guard.** None.
+- **Guard.** `changing_receivers_keep_only_compatible_history` (`world/tests.rs`).
 - **Status.** Rule.
 
 #### R-30 Traced texels without a listed ray accumulate what their resolve borrows
 
-- **Rule.** The classification lists a ray only where the screen-space result leaves the
-  fallback a share above 0.001 and no receiver covers the pixel. Direct hardware rays
-  take zero screen confidence except where a planar picture contributes (D-213).
+- **Rule.** Starting at the jittered pixel of each 2×2 block, classification lists one ray
+  at the first traced lobe where the screen-space result leaves the fallback a share
+  above 0.001 and no blended receiver covers the pixel. It skips the block if none qualifies.
+  Direct hardware rays take zero screen confidence except where a planar picture contributes (D-213).
   Finite hits use the actual ray length even beyond 1000 m (R-21). Every texel starts unresolved
   (`a = 0`, length `0`), whereas listed rays that miss every scene triangle keep `a = 0` under
   `Moving` and resolve sharp sky radiance (`a = 1`, length `world.range`) under `All` (D-186).

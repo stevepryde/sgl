@@ -11,7 +11,7 @@
 // ray a tracing pixel (the trace already runs at a reduced resolution), so
 // no samples per quad, no variance-guided tracing and no environment
 // fallback, which composition supplies; a pixel needs a ray where
-// world_trace_ray would trace one (its jittered receiver traced, its
+// world_trace_ray would trace one (its receiver traced, its
 // fallback taking a share of it, as composition gives the fallback what
 // the screen-space method's confidence times the roughness fade leaves,
 // not under a blended receiver); every
@@ -48,21 +48,27 @@ struct WorldRayCount {
 }
 @group(0) @binding(14) var<storage,read_write> world_ray_count:WorldRayCount;
 
-// Whether tracing pixel `tracing` traces a ray this frame.
-fn world_needs_ray(tracing:vec2<u32>)->bool {
- let pixel=world_traced_pixel(tracing);
+// Like Crystal (DFX-58), test the actual full-resolution candidate.
+// Reject rough lobes from material alone before reading any other texture:
+// an all-rough block visits all four candidates (#1136).
+fn world_needs_ray(pixel:vec2<i32>)->bool {
+ let material=gbuffer_material(textureLoad(world_material,pixel,0));
+ let roughness=gbuffer_traced_roughness(material,true);
+ if !specular_traces(roughness,world.traced) {
+  return false;
+ }
  var confidence=0.;
  if all(vec2<u32>(pixel)<textureDimensions(world_screen_space)) {
   confidence=textureLoad(world_screen_space,pixel,0).a;
  }
- if world_fallback_share(pixel,confidence)<=0.001 {
+ let fade=specular_trace_fade(roughness,sqrt(world.traced),world.fade);
+ if specular_fallback_share(confidence,fade)<=0.001 {
   return false;
  }
- return !world_under_receiver(pixel,textureLoad(world_depth,pixel,0));
+ let depth=textureLoad(world_depth,pixel,0);
+ let lit=gbuffer_lit(textureLoad(world_f0,pixel,0));
+ return world_traces(depth,lit,roughness) && !world_under_receiver(pixel,depth);
 }
-// Each tile's flag, 1 where a pixel of it needs a ray, which
-// world_prepare_tiles reads.
-@group(0) @binding(15) var<storage,read_write> world_tile_rays:array<u32>;
 // Each tile's record of what its outputs hold: WORLD_TILE_HALF << h where
 // the temporal pass's half h holds a frame's work, and
 // WORLD_TILE_SINGLE where the resolve's and the upsample's targets do.
@@ -72,35 +78,49 @@ const WORLD_TILE_HALF:u32=1u;
 const WORLD_TILE_SINGLE:u32=4u;
 // The denoiser's tile list (world_pack_tile), WORLD_TILE_NONE past its end
 // to the end of its last row of workgroups.
-@group(0) @binding(17) var<storage,read_write> world_denoise_tiles:array<u32>;
-fn world_tile_index(tile:vec2<u32>)->u32 {
- return tile.y*world_tile_grid().x+tile.x;
-}
+@group(0) @binding(17) var<storage,read_write> world_denoise_tiles:array<WorldTile>;
+var<workgroup> tile_offsets:array<atomic<u32>,WORLD_OFFSET_WORDS>;
 var<workgroup> tile_rays:atomic<u32>;
 var<workgroup> tile_base:u32;
 @compute @workgroup_size(WORLD_TILE,WORLD_TILE)
 fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
  let tracing=id.xy;
+ var pixel=vec2(0u);
  var needs_ray=false;
  if all(tracing<vec2<u32>(world.reduced.xy)) {
   textureStore(classify_indirect,tracing,vec4(0.));
   textureStore(classify_direction_pdf,tracing,vec4(0.));
   textureStore(classify_length,tracing,vec4(0.));
-  needs_ray=world_needs_ray(tracing);
+  // Try at most the four pixels in this block. On exhaustion leave the miss and the
+  // zero offset (the first pixel for unlisted reconstruction, R-30).
+  for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+   let candidate=world_traced_pixel(tracing,i);
+   if world_needs_ray(candidate) {
+    pixel=vec2<u32>(candidate);
+    needs_ray=true;
+    break;
+   }
+  }
  }
  var slot=0u;
  if needs_ray {
   slot=atomicAdd(&tile_rays,1u);
+  let bits=world_block_index(pixel%WORLD_DOWNSCALE);
+  atomicOr(&tile_offsets[lane/WORLD_BLOCKS_PER_WORD],bits<<world_offset_shift(lane));
  }
  workgroupBarrier();
+ let tile=world_tile_index(group.xy);
+ if lane<WORLD_OFFSET_WORDS {
+  world_denoise_tiles[tile].offsets[lane]=atomicLoad(&tile_offsets[lane]);
+ }
  if lane==0u {
   let rays=atomicLoad(&tile_rays);
   tile_base=atomicAdd(&world_ray_count.rays,rays);
-  world_tile_rays[world_tile_index(group.xy)]=select(0u,1u,rays>0u);
+  world_denoise_tiles[tile].rays=rays;
  }
  let base=workgroupUniformLoad(&tile_base);
  if needs_ray {
-  textureStore(classify_rays,world_ray_texel(base+slot),vec4(world_pack_ray(tracing),0u,0u,0u));
+  textureStore(classify_rays,world_ray_texel(base+slot),vec4(world_pack_ray(pixel),0u,0u,0u));
  }
 }
 
@@ -127,7 +147,7 @@ fn world_prepare_tiles(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
   for(var y=-WORLD_TILE_REACH;y<=WORLD_TILE_REACH;y++) {
    for(var x=-WORLD_TILE_REACH;x<=WORLD_TILE_REACH;x++) {
     let near=vec2<i32>(tile)+vec2(x,y);
-    if all(near>=vec2(0)) && all(near<vec2<i32>(grid)) && world_tile_rays[world_tile_index(vec2<u32>(near))]!=0u {
+    if all(near>=vec2(0)) && all(near<vec2<i32>(grid)) && world_denoise_tiles[world_tile_index(vec2<u32>(near))].rays!=0u {
      near_rays=true;
     }
    }
@@ -152,7 +172,7 @@ fn world_prepare_tiles(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
  }
  let base=workgroupUniformLoad(&tiles_base);
  if entry!=WORLD_TILE_NONE {
-  world_denoise_tiles[base+slot]=entry;
+  world_denoise_tiles[base+slot].entry=entry;
  }
 }
 
@@ -175,6 +195,6 @@ fn world_prepare_rays() {
  world_ray_count.upsample_groups=world_rows(tiles*4u);
  let end=min(tiles+WORLD_GROUP_ROW,arrayLength(&world_denoise_tiles));
  for(var entry=tiles;entry<end;entry++) {
-  world_denoise_tiles[entry]=WORLD_TILE_NONE;
+  world_denoise_tiles[entry].entry=WORLD_TILE_NONE;
  }
 }

@@ -412,12 +412,21 @@ AMD FidelityFX SSSR traces its rays (SDK 1.1.4, c6efa6b,
 `ffx_sssr_prepare_indirect_args.h`, dispatched as `ffx_sssr.cpp`
 684–687) and its Hybrid Reflections sample its hardware rays
 (`Intersect.hlsl` 273–300): a classification pass, a workgroup a tile
-of 8 by 8 tracing pixels, writes every tracing pixel's miss, lists those
-whose jittered receiver needs a ray (traced, its fallback taking a share
-of the lobe, 1 − confidence × fade by composition's formula, so a
-confident receiver in the roughness fade still traces, not under a
-blended receiver) in a ray list with one count
-increment a workgroup; a one-thread dispatch in the same pass turns the
+of 8 by 8 tracing pixels, writes every tracing pixel's miss. In each 2×2
+block it starts at the jittered pixel and lists the first opaque pixel
+that needs a ray, as Crystal chooses an eligible pixel (DFX-58, #1136).
+The lobe must be traced, its fallback share (1 − confidence × fade) above
+0.001 and the pixel uncovered by a blended receiver. The ray list holds
+that full-resolution pixel. The tile buffer records its two-bit offset
+for the resolve (including reused rays), temporal depth, motion and edge
+tests, and bilateral upsampling. Unlisted blocks keep the first pixel
+for reconstruction (R-30). History stays on the reduced grid. Continuous
+planes use a fixed depth reference within each block (R-28). A change
+of reflecting lobe rejects incompatible history locally (R-33). The
+slope test interpolates at the selected full-resolution coordinates,
+accounting for both axes when neighbouring offsets differ.
+One count increment per workgroup reserves the listed rays.
+A one-thread dispatch in the same pass turns the
 count into the trace's indirect arguments, in rows of 64 workgroups; and
 the trace, a compute dispatch, traces the listed rays, a ray a thread. Which
 pixels need a ray has one owner, `world_reflections_classify.wgsl`, and

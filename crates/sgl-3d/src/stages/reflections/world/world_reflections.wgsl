@@ -52,9 +52,8 @@ struct WorldRay {
  length:f32,
 }
 // The ray of the tracing pixel `tracing`, which the classification listed.
-fn world_trace_ray(tracing:vec2<u32>)->WorldRay {
+fn world_trace_ray(tracing:vec2<u32>,pixel:vec2<i32>)->WorldRay {
  var output=WorldRay(vec4(0.),vec4(0.),0.);
- let pixel=world_traced_pixel(tracing);
  let receiver=world_traced_receiver(pixel);
  let uv=(vec2<f32>(pixel)+.5)*world.full.zw;
  let p=world_position(uv,receiver.depth);
@@ -132,8 +131,9 @@ fn world_trace_group(group:vec3<u32>,lane:u32) {
  if index>=min(world.rays,u32(world.reduced.x)*u32(world.reduced.y)) {
   return;
  }
- let tracing=world_unpack_ray(textureLoad(world_rays,world_ray_texel(index),0).x);
- let ray=world_trace_ray(tracing);
+ let pixel=world_unpack_ray(textureLoad(world_rays,world_ray_texel(index),0).x);
+ let tracing=pixel/WORLD_DOWNSCALE;
+ let ray=world_trace_ray(tracing,vec2<i32>(pixel));
  textureStore(world_indirect,tracing,ray.indirect);
  textureStore(world_direction_pdf,tracing,ray.direction_pdf);
  textureStore(world_length,tracing,vec4(ray.length));

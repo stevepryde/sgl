@@ -53,7 +53,7 @@
 // as FSR's PrepareRgb clamps its input, so its tone map makes no inf / inf,
 // and keeps its inverse within that range (#464). At a silhouette or a
 // crease the reduced texels on either side are different surfaces, judged
-// at their blocks' first pixels, and Wicked's passes mix them: its resolve
+// at their selected pixels, and Wicked's passes mix them: its resolve
 // reuses any neighbour of depth above 0, and its upsample reads the four
 // texels by the filter alone, so the farther surface's pixels took up to
 // 0.72 of the nearer one's reflection (#815). The resolve now weighs a
@@ -101,9 +101,19 @@ fn world_in_grid(p:vec2<i32>,size:vec4<f32>)->bool {
 // world_prepare_tiles), over which each pass dispatches in rows of
 // WORLD_GROUP_ROW workgroups, `per` workgroups a tile: the entry workgroup
 // `group` takes, which past the list's end is WORLD_TILE_NONE.
-@group(0) @binding(60) var<storage,read> denoise_tiles:array<u32>;
+@group(0) @binding(60) var<storage,read> denoise_tiles:array<WorldTile>;
 fn world_denoise_entry(group:vec2<u32>,per:u32)->u32 {
- return denoise_tiles[(group.y*WORLD_GROUP_ROW+group.x)/per];
+ return denoise_tiles[(group.y*WORLD_GROUP_ROW+group.x)/per].entry;
+}
+// Read classification's choice even for neighbours across tile boundaries.
+fn world_receiver_pixel(p:vec2<i32>)->vec2<i32> {
+ let block=vec2<u32>(p);
+ let tile=world_tile_index(block/WORLD_TILE);
+ let local=block%WORLD_TILE;
+ let lane=local.y*WORLD_TILE+local.x;
+ let word=denoise_tiles[tile].offsets[lane/WORLD_BLOCKS_PER_WORD];
+ let offset=(word>>world_offset_shift(lane))%WORLD_BLOCK_PIXELS;
+ return vec2<i32>(block*WORLD_DOWNSCALE+world_block_offset(offset));
 }
 @group(0) @binding(10) var ray_indirect:texture_2d<f32>;
 @group(0) @binding(11) var ray_direction_pdf:texture_2d<f32>;
@@ -170,14 +180,15 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
   textureStore(reprojection_output,p,vec4(0.));
   return;
  }
- let downscale=i32(WORLD_DOWNSCALE);
- let receiver=world_receiver(p*downscale);
+ let receiver=world_receiver(world_receiver_pixel(p));
  if !receiver.traced {
   textureStore(resolve_output,p,textureLoad(ray_indirect,p,0));
   textureStore(resolve_variance_output,p,vec4(0.));
   textureStore(reprojection_output,p,vec4(0.));
   return;
  }
+ // Reconstruct at the reduced texel centre, where temporal_accumulate
+ // reprojects the virtual point, independent of the ray's sampling jitter.
  let uv=(vec2<f32>(id)+.5)*world.reduced.zw;
  let position=world_position(uv,receiver.depth);
  let v=normalize(world.eye.xyz-position);
@@ -205,7 +216,7 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
   if !world_in_grid(neighbor,world.reduced) {
    continue;
   }
-  let neighbor_depth=textureLoad(world_depth,neighbor*downscale,0);
+  let neighbor_depth=textureLoad(world_depth,world_receiver_pixel(neighbor),0);
   if neighbor_depth<=0. {
    continue;
   }
@@ -252,24 +263,25 @@ fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
 @group(0) @binding(35) var world_motion:texture_2d<f32>;
 @group(0) @binding(36) var temporal_depth_history:texture_2d<f32>;
 @group(0) @binding(40) var temporal_output:texture_storage_2d<rgba16float,write>;
-// x the variance; y 0 where the texel holds no rays, 1 where it holds rays
-// (its opaque surface traces and lies under no blended receiver, where the
-// pass keeps history), 2 where it holds rays at an edge
-// (world_texel_edge), which the upsample reads.
+// x variance, y zero without rays, otherwise 1 + roughness (negative at
+// an edge), zw octahedral world normal. Keep the previous lobe in the
+// existing history pair, with the sign carrying the upsample's edge bit.
 @group(0) @binding(41) var temporal_variance_output:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(42) var temporal_depth_output:texture_storage_2d<r32float,write>;
 const VARIANCE_TEMPORAL_RESPONSE:f32=.9;
 // The temporal pass's tile: its workgroup's texels and the texel beyond
 // each side of them (not the corners, which no texel's neighbours reach), in
-// a square of TEMPORAL_TILE, as their blocks' first pixels judge them: xyz
+// a square of TEMPORAL_TILE, at their selected pixels: xyz
 // the normal, w the roughness; and their depths.
 const TEMPORAL_TILE:u32=10u;
 var<workgroup> temporal_normals:array<vec4<f32>,100>;
 var<workgroup> temporal_depths:array<f32,100>;
-fn world_tile_store(at:vec2<u32>,receiver:WorldReceiver) {
+var<workgroup> temporal_pixels:array<vec2<i32>,100>;
+fn world_tile_store(at:vec2<u32>,pixel:vec2<i32>,receiver:WorldReceiver) {
  let index=at.y*TEMPORAL_TILE+at.x;
  temporal_normals[index]=vec4(receiver.normal,receiver.roughness);
  temporal_depths[index]=receiver.depth;
+ temporal_pixels[index]=pixel;
 }
 fn world_tile(at:vec2<u32>)->WorldSurface {
  let index=at.y*TEMPORAL_TILE+at.x;
@@ -296,16 +308,47 @@ fn world_tile_border(index:u32)->vec2<u32> {
   }
  }
 }
-// Whether texel `p`, at `at` in the tile, meets a neighbour on `axis` at an
-// edge (world_surface_edge), taking its departure from the line through
-// those two neighbours; a neighbour off the grid counts as on the line and
-// is not compared.
+// Move one pixel along a row or column only on continuous depth. Check a
+// third collinear pixel beyond the pair to avoid stepping onto an occluder.
+// At a viewport boundary use the other extension, or keep the selected
+// depth when neither exists. Device depth is affine over a perspective plane.
+fn world_aligned_depth(pixel:vec2<i32>,depth:f32,anchor:vec2<i32>)->f32 {
+ if all(pixel==anchor) {
+  return depth;
+ }
+ let delta=pixel-anchor;
+ let ahead=world_in_grid(pixel+delta,world.full);
+ let extension=select(anchor-delta,pixel+delta,ahead);
+ if !world_in_grid(extension,world.full) {
+  return depth;
+ }
+ let reference=textureLoad(world_depth,anchor,0);
+ let extra=textureLoad(world_depth,extension,0);
+ let departure=extra+select(depth,reference,ahead)-2.*select(reference,depth,ahead);
+ return select(depth,reference,reference>0. && extra>0. && world_depth_exponent(departure)<=WORLD_LN_2);
+}
+// Where the neighbour's selected pixel lies on a different row (column),
+// align its depth to the centre's row (column) before interpolating along
+// the axis. Otherwise even the exact axial distances miss a transverse tilt.
 fn world_axis_edge(p:vec2<i32>,at:vec2<u32>,texel:WorldSurface,axis:vec2<i32>)->bool {
  let before=world_in_grid(p-axis,world.reduced);
  let after=world_in_grid(p+axis,world.reduced);
- let a=world_tile(vec2<u32>(vec2<i32>(at)-axis));
- let b=world_tile(vec2<u32>(vec2<i32>(at)+axis));
- let departure=select(0.,a.depth-2.*texel.depth+b.depth,before && after);
+ let left=vec2<u32>(vec2<i32>(at)-axis);
+ let right=vec2<u32>(vec2<i32>(at)+axis);
+ let a=world_tile(left);
+ let b=world_tile(right);
+ var departure=0.;
+ if before && after {
+  let center=temporal_pixels[at.y*TEMPORAL_TILE+at.x];
+  let prev=temporal_pixels[left.y*TEMPORAL_TILE+left.x];
+  let next=temporal_pixels[right.y*TEMPORAL_TILE+right.x];
+  let l=dot(center-prev,axis);
+  let r=dot(next-center,axis);
+  let za=world_aligned_depth(prev,a.depth,center-l*axis);
+  let zb=world_aligned_depth(next,b.depth,center+r*axis);
+  // Twice the residual preserves the original equal-spacing edge scale.
+  departure=2.*(mix(za,zb,f32(l)/f32(l+r))-texel.depth);
+ }
  return (before && world_surface_edge(departure,texel,a)) || (after && world_surface_edge(departure,texel,b));
 }
 // Whether texel `p`, at `at` in the tile, is at an edge with any of its
@@ -319,6 +362,28 @@ fn world_axis_edge(p:vec2<i32>,at:vec2<u32>,texel:WorldSurface,axis:vec2<i32>)->
 fn world_texel_edge(p:vec2<i32>,at:vec2<u32>)->bool {
  let texel=world_tile(at);
  return world_axis_edge(p,at,texel,vec2(1,0)) || world_axis_edge(p,at,texel,vec2(0,1));
+}
+// FidelityFX reflections (c6efa6b, ffx_denoiser_reflections_reproject.h,
+// PickReprojection) compares previous normals and roughness. Apply our
+// spatial lobe criterion to every contributing colour tap after the depth
+// search, so neither a fallback nor a filtered read can cross a crease.
+fn world_history_matches(uv:vec2<f32>,surface:WorldSurface)->bool {
+ let pos=uv*world.reduced.xy-.5;
+ let base=vec2<i32>(floor(pos));
+ let f=fract(pos);
+ for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+  let offset=world_block_offset(i);
+  if any((offset!=vec2(0u)) & (f==vec2(0.))) {
+   continue;
+  }
+  let q=world_texel_clamped(base+vec2<i32>(offset));
+  let tap=textureLoad(temporal_variance_history,q,0);
+  let previous=WorldSurface(0.,octahedral_decode(tap.zw),abs(tap.y)-1.);
+  if tap.y==0. || world_surface_edge(0.,surface,previous) {
+   return false;
+  }
+ }
+ return true;
 }
 // A workgroup a listed tile; a retiring tile's texels cleared, its depth
 // the sky's, which disocclusion rejects.
@@ -338,27 +403,38 @@ fn world_temporal(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocati
   }
   return;
  }
- let downscale=i32(WORLD_DOWNSCALE);
  let last=vec2<i32>(world.reduced.xy)-vec2(1);
- let receiver=world_receiver(min(p,last)*downscale);
- world_tile_store(local.xy+vec2(1u),receiver);
+ let pixel=world_receiver_pixel(min(p,last));
+ let receiver=world_receiver(pixel);
+ world_tile_store(local.xy+vec2(1u),pixel,receiver);
  let thread=local.y*8u+local.x;
  if thread<32u {
   let at=world_tile_border(thread);
   let t=vec2<i32>(origin+at)-vec2(1);
-  world_tile_store(at,world_receiver(clamp(t,vec2(0),last)*downscale));
+  let border=world_receiver_pixel(clamp(t,vec2(0),last));
+  world_tile_store(at,border,world_receiver(border));
  }
  workgroupBarrier();
  if !world_in_grid(p,world.reduced) {
   return;
  }
- let covered=receiver.traced && world_under_receiver(p*downscale,receiver.depth);
- textureStore(temporal_depth_output,p,vec4(select(receiver.depth,0.,covered)));
+ let covered=receiver.traced && world_under_receiver(pixel,receiver.depth);
+ // R-21 samples a regular depth grid. Keep the ray and its motion at
+ // the chosen pixel but evaluate the plane at the same point every frame.
+ // Align the two axes separately: even a corner block has an extension
+ // on each axis where the diagonal can run off both sides of the screen.
+ let first=p*i32(WORLD_DOWNSCALE);
+ let zx=world_aligned_depth(pixel,receiver.depth,vec2(first.x,pixel.y));
+ let zy=world_aligned_depth(pixel,receiver.depth,vec2(pixel.x,first.y));
+ let aligned=zx+(zy-receiver.depth);
+ let depth=select(receiver.depth,aligned,aligned>0.);
+ textureStore(temporal_depth_output,p,vec4(select(depth,0.,covered)));
  let current=textureLoad(temporal_current,p,0);
  let holds_rays=receiver.traced && !covered;
  var record=vec3(0.);
  if holds_rays {
-  record.x=select(1.,2.,world_texel_edge(p,local.xy+vec2(1u)));
+  let sign=select(1.,-1.,world_texel_edge(p,local.xy+vec2(1u)));
+  record=vec3(sign*(1.+receiver.roughness),octahedral_encode(receiver.normal));
  }
  if world.frame==0u {
   textureStore(temporal_output,p,current);
@@ -371,24 +447,26 @@ fn world_temporal(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocati
   return;
  }
  let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta);
- let motion=textureLoad(world_motion,p*downscale,0);
- let accumulated=temporal_accumulate(view,p,current,motion,textureLoad(temporal_reprojection,p,0).x,receiver.depth);
- var current_variance=textureLoad(temporal_variance_current,p,0).x;
- var response=VARIANCE_TEMPORAL_RESPONSE;
- if accumulated.disocclusion<DISOCCLUSION_THRESHOLD || !temporal_saturated(accumulated.uv) {
+ let motion=textureLoad(world_motion,pixel,0);
+ let accumulated=temporal_accumulate(view,p,current,motion,textureLoad(temporal_reprojection,p,0).x,depth);
+ if accumulated.disocclusion<=DISOCCLUSION_THRESHOLD || !temporal_saturated(accumulated.uv) ||
+    !world_history_matches(accumulated.uv,world_surface(receiver)) {
   // White variance on disocclusion hides temporal artifacts.
-  response=0.;
-  current_variance=1.;
+  textureStore(temporal_output,p,current);
+  textureStore(temporal_variance_output,p,vec4(1.,record));
+  return;
  }
+ let current_variance=textureLoad(temporal_variance_current,p,0).x;
  let previous_variance=textureSampleLevel(temporal_variance_history,linear_sampler,accumulated.uv,0.).x;
+ let variance=mix(current_variance,previous_variance,VARIANCE_TEMPORAL_RESPONSE);
  textureStore(temporal_output,p,max(vec4(0.),accumulated.color));
- textureStore(temporal_variance_output,p,vec4(max(0.,mix(current_variance,previous_variance,response)),record));
+ textureStore(temporal_variance_output,p,vec4(max(0.,variance),record));
 }
 
 // Upsample.
 @group(0) @binding(50) var upsample_temporal:texture_2d<f32>;
 // The temporal pass's variance target: x the variance, y the texel's
-// record (0 without rays, 1 with, 2 with rays at an edge).
+// record (0 without rays, positive with, negative with rays at an edge).
 @group(0) @binding(51) var upsample_variance:texture_2d<f32>;
 @group(0) @binding(52) var upsample_output:texture_storage_2d<rgba16float,write>;
 const UPSAMPLE_DEPTH_THRESHOLD:f32=10000.;
@@ -431,15 +509,15 @@ struct WorldTexel {
  surface:WorldSurface,
 }
 // Reduced texel `t`: whether it holds rays, as the temporal pass records
-// it, and its surface as its block's first pixel judges it, which reads in
+// it, and the selected pixel's surface, which reads in
 // a flagged window load where they take the texel. Loading the window's
 // texels once a workgroup instead costs every workgroup, flagged or not,
 // about a tenth of the denoise passes at 1920x1080 on an Apple M5, though
 // it runs in flagged windows alone.
 fn world_texel(t:vec2<i32>)->WorldTexel {
  let clamped=world_texel_clamped(t);
- let holds_rays=textureLoad(upsample_variance,clamped,0).y>0.;
- return WorldTexel(holds_rays,world_surface(world_receiver(clamped*i32(WORLD_DOWNSCALE))));
+ let holds_rays=textureLoad(upsample_variance,clamped,0).y!=0.;
+ return WorldTexel(holds_rays,world_surface(world_receiver(world_receiver_pixel(clamped))));
 }
 // The weight reduced texel `t` takes in a read for `surface`: 0 where it
 // holds no rays, else how far it is that surface (world_same_surface).
@@ -509,7 +587,7 @@ fn world_upsample(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocati
   return;
  }
  let texel=world_texel_clamped(world_window_first(square)+vec2<i32>(local.xy));
- if textureLoad(upsample_variance,texel,0).y!=1. {
+ if textureLoad(upsample_variance,texel,0).y<=0. {
   atomicOr(&upsample_edge,1u);
  }
  workgroupBarrier();

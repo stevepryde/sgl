@@ -34,7 +34,7 @@ struct WorldParams {
  // depth disocclusion lookup with the previous frame's jittered depth grid.
  jitter_delta:vec2<f32>,
  // The frame's sequence terms (world.rs FrameSequence, world_random): the
- // pixel of each block that traces, then the Sobol points the rays' lobe
+ // preferred pixel of each block, then the Sobol points the rays' lobe
  // and the resolve's scatter take.
  jitter:vec2<u32>,
  ray_sequence:vec2<u32>,
@@ -109,9 +109,8 @@ struct WorldSurface {
 fn world_surface(receiver:WorldReceiver)->WorldSurface {
  return WorldSurface(receiver.depth,receiver.normal,receiver.roughness);
 }
-// How far reduced texel `texel`'s surface, as its block's first pixel
-// judges it (the resolve and the temporal pass judge it there), is the
-// surface `surface` that reads it: 1 where depth, normal and roughness
+// How far reduced texel `texel`'s selected surface is the surface
+// `surface` that reads it: 1 where depth, normal and roughness
 // agree, falling towards 0 across a silhouette or a crease. Godot Engine's
 // half-resolution SSR resolve weight (get_sample in
 // servers/rendering/renderer_rd/shaders/effects/
@@ -149,10 +148,10 @@ fn world_same_depth(texel:f32,depth:f32)->f32 {
 }
 // Whether texel surface `texel` meets its neighbour `neighbor` at an edge,
 // where the texel departs from the line through its two neighbours on that
-// neighbour's axis by `departure` in device depth (z[i-1] - 2 z[i] + z[i+1]):
+// neighbour's axis by half of `departure` in device depth:
 // world_same_surface below one half, with its depth term taken on that
 // departure rather than on the step between the two. Device depth is
-// affine in screen space over a plane and the texels are evenly spaced, so
+// affine in screen space over a plane, so with full pixel coordinates
 // a plane's departure is 0 at any slope and only a silhouette or a crease
 // breaks it. SVGF compensates its depth edge-stopping for slope the same
 // way, dividing the step by the depth gradient (Schied et al. 2017,
@@ -180,22 +179,6 @@ fn world_clamped(p:vec2<i32>)->vec2<i32> {
 // the screen-space method traces, which world-space rays fill.
 fn world_traces(depth:f32,lit:bool,roughness:f32)->bool {
  return depth>0. && lit && specular_traces(roughness,world.traced);
-}
-// The share of a receiver's traced lobe that composition leaves to its
-// fallback, world-space rays included, where the screen-space method's
-// result holds `confidence` (specular_fallback_share, with the fade
-// compose_screen_space takes), 0 where the receiver at `p` has no traced
-// lobe. world_receiver's test alone, without the normal it needs no load
-// of.
-fn world_fallback_share(p:vec2<i32>,confidence:f32)->f32 {
- let q=world_clamped(p);
- let material=gbuffer_material(textureLoad(world_material,q,0));
- let lit=gbuffer_lit(textureLoad(world_f0,q,0));
- let roughness=gbuffer_traced_roughness(material,lit);
- if !world_traces(textureLoad(world_depth,q,0),lit,roughness) {
-  return 0.;
- }
- return specular_fallback_share(confidence,specular_trace_fade(roughness,sqrt(world.traced),world.fade));
 }
 // Low-discrepancy spatio-temporal sampler: a 64x64 Hilbert-curve spatial R2
 // shift (Roberts 2018 plastic constant in 32-bit fixed point) combined
@@ -234,12 +217,19 @@ fn world_random_bits(p:vec2<u32>,sequence:vec2<u32>)->vec2<u32> {
 fn world_random(p:vec2<u32>,sequence:vec2<u32>)->vec2<f32> {
  return vec2<f32>(world_random_bits(p,sequence)>>vec2(8u))*(1./16777216.);
 }
-// The full-resolution pixel tracing pixel `tracing` traces this frame: one
-// jitter a frame (world.jitter) chooses which pixel of each block traces,
-// so that upscaling does not reuse the same pixels; the pixel is clamped to
-// the frame, which a block of a 1-pixel side overhangs.
-fn world_traced_pixel(tracing:vec2<u32>)->vec2<i32> {
- return world_clamped(vec2<i32>(world.jitter+tracing*WORLD_DOWNSCALE));
+// A block's four candidates, starting at the frame's jitter. Clamp for a
+// one-pixel side, whose reduced grid still has one texel.
+const WORLD_BLOCK_PIXELS:u32=WORLD_DOWNSCALE*WORLD_DOWNSCALE;
+fn world_block_index(offset:vec2<u32>)->u32 {
+ return offset.y*WORLD_DOWNSCALE+offset.x;
+}
+fn world_block_offset(index:u32)->vec2<u32> {
+ return vec2(index%WORLD_DOWNSCALE,index/WORLD_DOWNSCALE);
+}
+fn world_traced_pixel(tracing:vec2<u32>,attempt:u32)->vec2<i32> {
+ let preferred=world_block_index(world.jitter);
+ let offset=world_block_offset((preferred+attempt)%WORLD_BLOCK_PIXELS);
+ return world_clamped(vec2<i32>(tracing*WORLD_DOWNSCALE+offset));
 }
 // The denoiser's tiles: squares of WORLD_TILE tracing pixels, the
 // classification's workgroups and the resolve's and temporal pass's, 2 by 2
@@ -248,6 +238,22 @@ fn world_traced_pixel(tracing:vec2<u32>)->vec2<i32> {
 fn world_tile_grid()->vec2<u32> {
  let side=WORLD_TILE*WORLD_DOWNSCALE;
  return (vec2<u32>(world.full.xy)+vec2(side-1u))/side;
+}
+// The compact list indexes entries by dispatch order. The ray count and
+// receiver offsets are indexed by frame tile so neighbours can look them
+// up directly. Each of the 64 blocks needs two bits (x, then y).
+const WORLD_BLOCKS_PER_WORD:u32=16u;
+const WORLD_OFFSET_WORDS:u32=WORLD_TILE*WORLD_TILE/WORLD_BLOCKS_PER_WORD;
+struct WorldTile {
+ entry:u32,
+ rays:u32,
+ offsets:array<u32,WORLD_OFFSET_WORDS>,
+}
+fn world_tile_index(tile:vec2<u32>)->u32 {
+ return tile.y*world_tile_grid().x+tile.x;
+}
+fn world_offset_shift(lane:u32)->u32 {
+ return 2u*(lane%WORLD_BLOCKS_PER_WORD);
 }
 // A denoiser tile list's entry (world_reflections_classify.wgsl,
 // world_prepare_tiles): the tile's coordinates in 15 bits each and
@@ -261,12 +267,12 @@ fn world_pack_tile(tile:vec2<u32>,retires:bool)->u32 {
 fn world_unpack_tile(entry:u32)->vec2<u32> {
  return vec2(entry&0x7fffu,(entry>>15u)&0x7fffu);
 }
-// A listed ray: its tracing pixel's coordinates in 16 bits each, as
+// A listed ray: its full-resolution pixel's coordinates in 16 bits each, as
 // FidelityFX SSSR packs its denoiser tiles' (ffx_sssr_callbacks_hlsl.h
 // 418–421, StoreDenoiserTile), where its ray list's PackRayCoords gives x 15
 // bits and y 14 beside copy flags SGL3D has no use for.
-fn world_pack_ray(tracing:vec2<u32>)->u32 {
- return tracing.x|(tracing.y<<16u);
+fn world_pack_ray(pixel:vec2<u32>)->u32 {
+ return pixel.x|(pixel.y<<16u);
 }
 fn world_unpack_ray(word:u32)->vec2<u32> {
  return vec2(word&0xffffu,word>>16u);
