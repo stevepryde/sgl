@@ -107,6 +107,8 @@ pub(crate) struct LitConstants {
     /// Raster takes them by material (`Variant::occlusion_specular`), so
     /// the geometry pipelines' keys leave this out.
     pub occlusion_specular: bool,
+    /// Only the two hit-shading pipelines take this override.
+    pub ray_hdr: bool,
 }
 
 impl LitConstants {
@@ -121,6 +123,7 @@ impl LitConstants {
             diffuse_transmission: scene.materials.counts.holds_diffuse_transmission(),
             light_cookies: scene.lights.holds_cookie(),
             occlusion_specular: scene.materials.counts.holds_occlusion_specular(),
+            ray_hdr: false,
         }
     }
 
@@ -272,6 +275,7 @@ impl PipelineKey {
             } else {
                 LitConstants {
                     occlusion_specular: false,
+                    ray_hdr: false,
                     ..lit
                 }
             },

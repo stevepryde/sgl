@@ -109,7 +109,7 @@ struct SourceHeader {
 /// An image's record in the source. A bound image has zero levels and
 /// stores the colour/data view indices in place of the chain offsets.
 /// A software image is followed by its level 0 row by row
-/// (RGBA8 texels, or a BC7 image's blocks as stored, which rays decode
+/// (RGBA8 or linear HDR texels, or BC7 blocks, which rays decode
 /// texel by texel) and then by its mip chain below level 0 for each use it
 /// serves: sRGB colour, filtered in linear light, and linear data, filtered
 /// as stored (the architecture's Material mip chains), each level row by
@@ -121,7 +121,7 @@ struct SourceHeader {
 struct ImageHeader {
     width: u32,
     height: u32,
-    /// `IMAGE_RGBA8` or `IMAGE_BC7` for software images. Unused for views.
+    /// `IMAGE_RGBA8`, `IMAGE_BC7` or `IMAGE_HDR`. Unused for views.
     format: u32,
     /// The levels each of its chains holds, level 0 among them: 1 where it
     /// holds level 0 alone, or while its chains wait for the GPU
@@ -138,6 +138,8 @@ struct ImageHeader {
 const IMAGE_RGBA8: u32 = 0;
 /// `ImageHeader::format` of BC7 blocks.
 const IMAGE_BC7: u32 = 1;
+/// Linear RGB stored as two half pairs.
+const IMAGE_HDR: u32 = 2;
 /// The most levels a chain holds, a full chain's of the content limit's
 /// side (`SCENE_IMAGE_MOST_LEVELS`, which caps the walk to a level in
 /// scene_rays.wgsl); a chain keeps its first levels to it.
@@ -151,11 +153,13 @@ fn level_size([width, height]: [u32; 2], level: u32) -> [u32; 2] {
 
 /// The words level `level` of an image `size` texels at level 0 takes in
 /// `format`: a word an RGBA8 texel, four a BC7 block, a level's edge blocks
-/// whole.
+/// whole, two words per HDR texel.
 fn level_words(size: [u32; 2], format: u32, level: u32) -> usize {
     let [width, height] = level_size(size, level);
     if format == IMAGE_BC7 {
         width.div_ceil(4) as usize * height.div_ceil(4) as usize * 4
+    } else if format == IMAGE_HDR {
+        2 * width as usize * height as usize
     } else {
         width as usize * height as usize
     }
@@ -252,7 +256,7 @@ pub(crate) struct SceneRays {
     source: Storage,
     /// Binding 2. Word zero locates the slot-indexed instance entries.
     instances: Option<Storage>,
-    visibility_mask: u32,
+    pub(super) visibility_mask: u32,
 }
 
 /// A chain's levels below the first, each's bytes as stored.
@@ -392,6 +396,37 @@ impl SceneRays {
     /// Writes `values` at `word`.
     pub fn write(&self, queue: &wgpu::Queue, word: u32, values: &[u32]) {
         self.source.write(queue, word, values);
+    }
+
+    /// One software image shared by every hit path. Mip zero and its
+    /// chain are filled in the game encoder, after the producing pass.
+    pub(super) fn add_hdr_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+    ) -> Result<(Range<u32>, u32), SceneError> {
+        let [width, height] = size;
+        let levels = full_levels(size);
+        let first = words::<ImageHeader>();
+        let color = first + level_words(size, IMAGE_HDR, 0);
+        let header = ImageHeader {
+            width,
+            height,
+            format: IMAGE_HDR,
+            levels,
+            color: color as u32,
+            data: 0,
+        };
+        let range = self.allocate(device, queue, color + chain_words(size, IMAGE_HDR, levels))?;
+        self.write(queue, range.start, bytemuck::cast_slice(&[header]));
+        let texels = range.start + first as u32;
+        Ok((range, texels))
+    }
+
+    pub(super) fn write_emission_map(&self, queue: &wgpu::Queue, word: u32, image: u32) {
+        let offset = std::mem::offset_of!(MaterialRecord, textures.emission) / 4;
+        self.write(queue, word + offset as u32, &[image]);
     }
 
     /// A pair of raster views. Neither level zero nor the generated mips

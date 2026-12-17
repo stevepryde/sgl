@@ -233,6 +233,7 @@ impl GeometryPipelines {
             layers,
             LitConstants {
                 occlusion_specular: false,
+                ray_hdr: false,
                 ..LitConstants::of(scene)
             },
             scene.materials.counts.holds_transmissive(),

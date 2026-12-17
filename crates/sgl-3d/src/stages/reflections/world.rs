@@ -516,6 +516,7 @@ impl WorldReflections {
                     lit.constants().as_slice(),
                     &[
                         ("ray_observation_enabled", f64::from(observed)),
+                        ("ray_hdr_enabled", f64::from(lit.ray_hdr)),
                         ("world_reach_all", f64::from(u8::from(all))),
                         ("soft_shadows_enabled", 0.0),
                     ],

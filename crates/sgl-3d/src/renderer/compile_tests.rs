@@ -51,6 +51,7 @@ enum Gpu {
     /// A device that refuses a compute shader with more than one
     /// invocation in a workgroup, which every compute stage's has.
     NoWorkgroups,
+    OneHdrChain,
 }
 
 impl Level {
@@ -74,6 +75,10 @@ impl Level {
                     Gpu::Plain => return wgpu::Features::empty(),
                     Gpu::Fsr => crate::graphics_device::fsr_features(adapter),
                     Gpu::RayTracing => crate::graphics_device::ray_tracing_features(adapter),
+                    Gpu::OneHdrChain => {
+                        limits.max_storage_buffer_binding_size = 4 << 20;
+                        return wgpu::Features::empty();
+                    }
                     Gpu::NoWorkgroups => {
                         limits.max_compute_invocations_per_workgroup = 1;
                         return wgpu::Features::empty();
@@ -1774,6 +1779,174 @@ fn every_stage_compiles_in_jobs_at_the_low_preset_with_two_views() {
 #[test]
 fn every_stage_compiles_in_jobs_with_fsr3() {
     compiles_in_jobs(&fsr(crate::settings::Antialiasing::Fsr3));
+}
+
+// Two 512-square half-float chains cannot coexist in a 4 MiB binding.
+// Compile with neither visible, then B, then A. The very first plan after
+// the swap must already have A resident, even when B was registered last.
+#[test]
+fn ray_emission_visibility_swap_fits_one_chain_on_the_first_plan() {
+    let Some(mut level) = Level::on(Gpu::OneHdrChain, test_support::cube()) else {
+        return;
+    };
+    let mut input = Level::input(0.);
+    let (extra, _) = test_support::add_static(
+        &level.device,
+        &level.queue,
+        &mut level.scene,
+        test_support::cube(),
+    );
+    for (material, group) in [(level.opaque, 1), (extra.materials[0], 2)] {
+        let mut values = level.scene.material(material).unwrap();
+        values.visibility_group = group;
+        level
+            .scene
+            .set_material(&level.queue, material, values)
+            .unwrap();
+        let (field, _) = test_support::emission_field(&level.device, [512; 2], &mut level.scene);
+        level
+            .scene
+            .set_ray_emission(&level.queue, material, Some(field))
+            .unwrap();
+    }
+    level
+        .scene
+        .set_dynamic_gi_volumes(
+            &level.device,
+            &[crate::DynamicGiVolume {
+                origin: Vec3::splat(-2.),
+                spacing: Vec3::ONE,
+                probes: [5; 3],
+            }],
+        )
+        .unwrap();
+    level.settings = deferred_gi().settings;
+    input.visibility_mask = 0;
+    level.compile_all(&input);
+    level.creates_nothing("plain trace", |level| level.render(&input));
+    let plain = level.scene.diagnostic_resources().ray_source_live;
+    input.visibility_mask = 2;
+    level.compile_all(&input);
+    level.creates_nothing("HDR trace", |level| level.render(&input));
+    let resident = level.scene.diagnostic_resources().ray_source_live;
+    assert!(resident > plain);
+    for mask in [1, 2, 1, 0] {
+        input.visibility_mask = mask;
+        let plan = level.compile(&input);
+        assert!(plan.ready(), "{:?}", plan.errors);
+        assert_eq!(
+            level.scene.diagnostic_resources().ray_source_live,
+            if mask == 0 { plain } else { resident }
+        );
+        level.creates_nothing("visibility swap", |level| level.render(&input));
+    }
+}
+
+// A reflection-only field must leave the already compiled GI trace intact.
+#[test]
+fn ray_emission_specialises_only_the_trace_that_can_read_it() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let input = Level::input(0.);
+    level.settings = deferred_gi().settings;
+    level.settings.screen_space_reflections = crate::settings::ScreenSpaceReflections::Full;
+    level.settings.world_space_reflections = crate::settings::WorldSpaceReflections::All;
+    level
+        .scene
+        .set_dynamic_gi_volumes(
+            &level.device,
+            &[crate::DynamicGiVolume {
+                origin: Vec3::splat(-2.),
+                spacing: Vec3::ONE,
+                probes: [5; 3],
+            }],
+        )
+        .unwrap();
+    let mut values = level.scene.material(level.opaque).unwrap();
+    values.emits_into_gi = false;
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, values)
+        .unwrap();
+    level.compile_all(&input);
+    let (field, _) = test_support::emission_field(&level.device, [17, 9], &mut level.scene);
+    level
+        .scene
+        .set_ray_emission(&level.queue, level.opaque, Some(field))
+        .unwrap();
+    let jobs = level.compile_in_jobs("reflection only", &input);
+    eprintln!("reflection-only jobs {jobs:?}");
+    assert!(!jobs.iter().any(|job| job == "dynamic GI rays"), "{jobs:?}");
+    assert!(
+        jobs.iter().any(|job| job == "world-space reflection rays"),
+        "{jobs:?}"
+    );
+    level.creates_nothing("reflection-only", |level| level.render(&input));
+    values.emits_into_gi = true;
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, values)
+        .unwrap();
+    let jobs = level.compile_in_jobs("both", &input);
+    assert!(jobs.iter().any(|job| job == "dynamic GI rays"), "{jobs:?}");
+    level.creates_nothing("both", |level| level.render(&input));
+}
+
+// The off run has the same registered field. Only activating a consumer
+// may allocate the chain or request its compute pipeline.
+#[test]
+fn ray_emission_compiles_only_for_a_consumer_and_releases_its_chain() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let input = Level::input(0.);
+    let (id, _) = test_support::emission_field(&level.device, [17, 9], &mut level.scene);
+    level
+        .scene
+        .set_dynamic_gi_volumes(
+            &level.device,
+            &[crate::DynamicGiVolume {
+                origin: Vec3::splat(-2.),
+                spacing: Vec3::ONE,
+                probes: [5; 3],
+            }],
+        )
+        .unwrap();
+    level.settings = deferred_gi().settings;
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Off;
+    // Warm both history parities before comparing held groups.
+    for _ in 0..3 {
+        level.render(&input);
+    }
+    let baseline = level.scene.diagnostic_resources().ray_source_live;
+    let held = level.held();
+    level
+        .scene
+        .set_ray_emission(&level.queue, level.opaque, Some(id))
+        .unwrap();
+    level.render(&input);
+    assert_eq!(level.held(), held);
+    assert_eq!(level.scene.diagnostic_resources().ray_source_live, baseline);
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Ultra;
+    let jobs = level.compile_in_jobs("emitter", &input);
+    assert!(jobs.iter().any(|j| j == "ray emission mips"), "{jobs:?}");
+    level.creates_nothing("first emitting frame", |level| level.render(&input));
+    let active = level.scene.diagnostic_resources();
+    eprintln!(
+        "emission live bytes {} -> {}, capacity {}",
+        baseline, active.ray_source_live, active.ray_source
+    );
+    assert!(active.ray_source_live > baseline);
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Off;
+    level.render(&input);
+    assert_eq!(level.scene.diagnostic_resources().ray_source_live, baseline);
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Ultra;
+    level.creates_nothing("re-enabled emission", |level| level.render(&input));
+    assert_eq!(
+        level.scene.diagnostic_resources().ray_source_live,
+        active.ray_source_live
+    );
 }
 
 #[test]

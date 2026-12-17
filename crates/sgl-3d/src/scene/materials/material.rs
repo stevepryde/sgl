@@ -49,6 +49,9 @@ pub(crate) struct Material {
     /// Changes when its parameter block does (`Scene::set_shader_parameters`),
     /// so the local-light shadow faces its casters reach redraw.
     pub parameters: u64,
+    /// HDR ray-emission range start currently written into its ray record,
+    /// or None when the record holds its authored emission map.
+    pub(crate) ray_emission_map: Option<u32>,
 }
 
 impl Material {

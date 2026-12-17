@@ -65,6 +65,10 @@ struct Shown {
 }
 
 impl Instance {
+    pub(super) fn portable_ray_candidate(&self) -> bool {
+        self.state.capture_visible && self.deformation.is_none()
+    }
+
     fn new(
         state: InstanceState,
         mobility: Mobility,

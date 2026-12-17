@@ -261,6 +261,7 @@ impl Trace {
                     &[
                         ("soft_shadows_enabled", 0.0),
                         ("ray_observation_enabled", f64::from(observed)),
+                        ("ray_hdr_enabled", f64::from(lit.ray_hdr)),
                     ],
                 ]
                 .concat();

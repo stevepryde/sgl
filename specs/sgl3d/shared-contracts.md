@@ -687,7 +687,7 @@ record, moves only by its normal layers (`Material::record_moves`), which the dy
 volume's pause follows. A render texture a material names is no part of its record or of the
 ray source: raster passes, probe captures among them, sample its picture through group 2,
 and ray hits read the material as authored, its emission factor and its authored emission
-map.
+map unless it supplies [ray emission](scene-content.md#ray-emission).
 
 ## Scene records
 
@@ -805,6 +805,25 @@ probe ray spreads by sqrt(4π / its probe's rays). A world reflection hit takes 
 [receiver lobe's spread](surfaces-and-reflections.md#reflections). Zero width or
 degenerate triangle UVs give level 0. Masked acceptance, including shadow rays,
 always uses level 0.
+
+For [ray emission](scene-content.md#ray-emission), the scene mip stage
+writes one shared chain per changed source in the frame encoder before
+dynamic GI and reflections. It uses the same area weights on linear RGB,
+two packed half pairs per texel, down to 1×1. The existing emission image
+word addresses this software image on both tiers and traversal paths.
+Only traces with reachable HDR emitters specialise for their format, by
+GI contribution and reflection reach. For a rectangular field use the
+longer texel span of the equivalent square UV footprint for mip selection.
+This keeps a one-row field filtered even when the shorter axis collapses.
+There are no additional hit words, ray bindings or raster variants. Coalesce writes
+within each frame. Only a finished attempt consumes a refresh. Keep no
+chain or refresh binding without a contributing material and a consumer.
+An active source alternating between two equally sized inputs reuses one
+range and caches both refresh bindings. Evict a retired binding at unregister.
+Release unused ranges before allocating replacements and return the range
+and bindings on last detach or disable. The shared scene allocator keeps
+its high-water capacity for all scene content. A chain exceeding the
+device's remaining scene storage leaves the authored image in place.
 
 A model owns its [packed vertices](#vertex-encoding), indices, optional portable
 BVH and, for deforming models, influences and morph targets. Each deforming

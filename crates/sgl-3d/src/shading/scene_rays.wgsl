@@ -102,12 +102,18 @@ fn scene_material(at:u32)->SceneMaterial {
 fn scene_image_size(image_word:u32)->vec2<u32> {
  return vec2(scene_source[image_word+SCENE_IMAGE_WIDTH],scene_source[image_word+SCENE_IMAGE_HEIGHT]);
 }
+// Specialised only on traces that can see an HDR emission image.
+override ray_hdr_enabled:bool=false;
 // Texel `(x, y)` (already wrapped to `0..size`) of an image's level whose
-// texels start at `texels` with width `width` and `is_bc7` format flag; a
+// texels start at `texels` with width `width` and format `format`; a
 // BC7 level's row holds its edge's block whole.
-fn scene_texel_wrapped(texels:u32,width:u32,is_bc7:bool,x:u32,y:u32,srgb:bool)->vec4<f32> {
+fn scene_texel_wrapped(texels:u32,width:u32,format:u32,x:u32,y:u32,srgb:bool)->vec4<f32> {
+ if ray_hdr_enabled && format==SCENE_IMAGE_HDR {
+  let at=texels+2u*(y*width+x);
+  return vec4(unpack2x16float(scene_source[at]),unpack2x16float(scene_source[at+1u]));
+ }
  var rgba:vec4<f32>;
- if is_bc7 {
+ if format==SCENE_IMAGE_BC7 {
   let block=texels+((y>>2u)*((width+3u)>>2u)+(x>>2u))*4u;
   let words=vec4(scene_source[block],scene_source[block+1u],scene_source[block+2u],scene_source[block+3u]);
   rgba=bc7_texel(words,((y&3u)<<2u)|(x&3u));
@@ -125,7 +131,7 @@ fn scene_texel(image_word:u32,p:vec2<i32>,state:u32,srgb:bool)->vec4<f32> {
  let size=scene_image_size(image_word);
  let x=u32(sampler_wrap(p.x,i32(size.x),sampler_wrap_mode(state,0u)));
  let y=u32(sampler_wrap(p.y,i32(size.y),sampler_wrap_mode(state,1u)));
- return scene_texel_wrapped(image_word+SCENE_IMAGE_TEXELS,size.x,scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7,x,y,srgb);
+ return scene_texel_wrapped(image_word+SCENE_IMAGE_TEXELS,size.x,scene_source[image_word+SCENE_IMAGE_FORMAT],x,y,srgb);
 }
 // Level `level`'s size of an image `size` texels at level 0: each side
 // halved, at least one texel (scene::rays, level_size).
@@ -133,25 +139,25 @@ fn scene_level_size(size:vec2<u32>,level:u32)->vec2<u32> {
  return max(size>>vec2(level),vec2(1u));
 }
 // The words level `level` of an image `size` texels at level 0 takes: a
-// word an RGBA8 texel, four a BC7 block, its edge blocks whole.
-fn scene_level_words(size:vec2<u32>,is_bc7:bool,level:u32)->u32 {
+// word per RGBA8 texel, two per HDR texel, four per whole BC7 block.
+fn scene_level_words(size:vec2<u32>,format:u32,level:u32)->u32 {
  let at=scene_level_size(size,level);
- if is_bc7 {
+ if format==SCENE_IMAGE_BC7 {
   return ((at.x+3u)>>2u)*((at.y+3u)>>2u)*4u;
  }
- return at.x*at.y;
+ return select(1u,2u,ray_hdr_enabled && format==SCENE_IMAGE_HDR)*at.x*at.y;
 }
 // The word where level `level` of the image at `image_word` starts: level
 // 0 after its header, a level below it in the chain starting `chain` words
 // past the image's first, after the chain's levels above it, at most
 // SCENE_IMAGE_MOST_LEVELS.
-fn scene_level_texels(image_word:u32,size:vec2<u32>,is_bc7:bool,chain:u32,level:u32)->u32 {
+fn scene_level_texels(image_word:u32,size:vec2<u32>,format:u32,chain:u32,level:u32)->u32 {
  if level==0u {
   return image_word+SCENE_IMAGE_TEXELS;
  }
  var at=image_word+chain;
  for (var above=1u;above<min(level,SCENE_IMAGE_MOST_LEVELS);above++) {
-  at+=scene_level_words(size,is_bc7,above);
+  at+=scene_level_words(size,format,above);
  }
  return at;
 }
@@ -159,7 +165,7 @@ fn scene_level_texels(image_word:u32,size:vec2<u32>,is_bc7:bool,chain:u32,level:
 // `uv`, wrapped as sampler state `state` says and filtered bilinearly where
 // `linear`, else by its nearest texel. Colour texels are decoded before
 // filtering, as an sRGB texture's are.
-fn scene_sample_level(texels:u32,size:vec2<u32>,is_bc7:bool,uv:vec2<f32>,state:u32,linear:bool,srgb:bool)->vec4<f32> {
+fn scene_sample_level(texels:u32,size:vec2<u32>,format:u32,uv:vec2<f32>,state:u32,linear:bool,srgb:bool)->vec4<f32> {
  let isize=vec2<i32>(size);
  let wrap_x=sampler_wrap_mode(state,0u);
  let wrap_y=sampler_wrap_mode(state,1u);
@@ -189,7 +195,7 @@ fn scene_sample_level(texels:u32,size:vec2<u32>,is_bc7:bool,uv:vec2<f32>,state:u
  for (var tap=0u;tap<taps;tap++) {
   let x=select(x0,x1,(tap&1u)!=0u);
   let y=select(y0,y1,(tap&2u)!=0u);
-  samples[tap]=scene_texel_wrapped(texels,size.x,is_bc7,x,y,srgb);
+  samples[tap]=scene_texel_wrapped(texels,size.x,format,x,y,srgb);
  }
  if !linear {
   return samples[0];
@@ -220,12 +226,20 @@ fn scene_sample_texture(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,footprin
  let size=scene_image_size(image_word);
  var lod=0.;
  if footprint>0. {
-  lod=.5*log2(footprint*f32(size.x)*f32(size.y));
+  // HDR fields can be a single row. The longer side of the equivalent
+  // square UV footprint sets its mip, as the maximum texel derivative
+  // does in isotropic filtering. Keep authored maps on their area rule.
+  var texels=f32(size.x)*f32(size.y);
+  if ray_hdr_enabled && scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_HDR {
+   let side=f32(max(size.x,size.y));
+   texels=side*side;
+  }
+  lod=.5*log2(footprint*texels);
  }
  return scene_sample_image(image_word,uv,state,srgb,size,lod);
 }
 fn scene_sample_software(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,size:vec2<u32>,lod:f32)->vec4<f32> {
- let is_bc7=scene_source[image_word+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_BC7;
+ let format=scene_source[image_word+SCENE_IMAGE_FORMAT];
  let first=image_word+SCENE_IMAGE_TEXELS;
  var linear=(state&SAMPLER_MAG_LINEAR)!=0u;
  var upper_texels=first;
@@ -240,7 +254,10 @@ fn scene_sample_software(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,size:ve
   if srgb {
    chain=scene_source[image_word+SCENE_IMAGE_COLOR_CHAIN];
   }
-  let mip=sampler_mip_filter(state);
+  var mip=sampler_mip_filter(state);
+  if ray_hdr_enabled && format==SCENE_IMAGE_HDR {
+   mip=SAMPLER_MIP_LINEAR;
+  }
   var last=0u;
   if chain!=0u && mip!=SAMPLER_MIP_NONE {
    last=min(scene_source[image_word+SCENE_IMAGE_LEVELS],SCENE_IMAGE_MOST_LEVELS)-1u;
@@ -249,16 +266,16 @@ fn scene_sample_software(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,size:ve
    let clamped=min(lod,f32(last));
    if mip==SAMPLER_MIP_NEAREST {
     let level=min(u32(max(ceil(clamped+.5)-1.,0.)),last);
-    upper_texels=scene_level_texels(image_word,size,is_bc7,chain,level);
+    upper_texels=scene_level_texels(image_word,size,format,chain,level);
     upper_size=scene_level_size(size,level);
    } else {
     let upper=min(u32(floor(clamped)),last);
     let lower=min(upper+1u,last);
-    upper_texels=scene_level_texels(image_word,size,is_bc7,chain,upper);
+    upper_texels=scene_level_texels(image_word,size,format,chain,upper);
     upper_size=scene_level_size(size,upper);
     if lower!=upper {
      // The level below follows it in the chain; level 1 starts the chain.
-     lower_texels=upper_texels+scene_level_words(size,is_bc7,upper);
+     lower_texels=upper_texels+scene_level_words(size,format,upper);
      if upper==0u {
       lower_texels=image_word+chain;
      }
@@ -274,7 +291,7 @@ fn scene_sample_software(image_word:u32,uv:vec2<f32>,state:u32,srgb:bool,size:ve
  for (var step=0u;step<steps;step++) {
   let texels=select(upper_texels,lower_texels,step!=0u);
   let at=select(upper_size,lower_size,step!=0u);
-  let sample=scene_sample_level(texels,at,is_bc7,uv,state,linear,srgb);
+  let sample=scene_sample_level(texels,at,format,uv,state,linear || (ray_hdr_enabled && format==SCENE_IMAGE_HDR),srgb);
   if step==0u {
    above=sample;
   } else {

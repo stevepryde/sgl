@@ -1269,6 +1269,7 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   basin-wide disturbances at both measured resolutions without a GPU scan
   or feedback delay. See [Prepare](sgl3d/frame-stages.md) and M-8b.
 
+<<<<<<< HEAD
 - **D-231 — Share the planar picture with transmitting receivers (#1109).**
   As in three.js r187 (456a78f, MIT) `Water2.js`, hide the surface from
   its reflection and divide light once at the interface. SGL already refracts
@@ -1297,3 +1298,15 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   fog changed median GPU injection from 1.287 to 1.960 ms over 35 timed
   frames, filtering from 0.181 to 0.180 ms and integration from 0.094
   to 0.095 ms.
+
+- **D-233 — Filter ray-visible game emission once per update (#1114).**
+  Reuse SGL's area filter and software image record on both tiers. Packing
+  two half pairs per texel costs eight bytes per sample across the chain,
+  without an extra ray binding or hit word. A moving 508-radiance vein on
+  a 127-wide repeat retained 99.994% of the supersampled mean. Use the
+  larger texel span for rectangular HDR fields so the single row of a
+  512×1 repeat cannot pull its 64-column footprint down to mip 1.5.
+  All 16 phases retained the full mean with uninterrupted history. Extending
+  local radiance edits by the G-8 angular bound reduced residual red wall
+  light from 0.069 to 0.00082 after the offscreen panel turned blue.
+  Keep G-10 rechecks for longer paths.

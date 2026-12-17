@@ -128,7 +128,7 @@ pub(super) const RAMP_BINS: u32 = 1024;
 pub(super) const STRIDES: u32 = 7;
 /// The fixed directions that classify a probe, all of which it traces on
 /// its second turn (`DDGI_FIXED_RAYS`).
-pub(super) const FIXED_RAYS: u32 = 32;
+pub(super) use crate::shading::dynamic_gi::FIXED_RAYS;
 pub(super) const FIXED_CYCLE: u32 = FIXED_RAYS / crate::shading::dynamic_gi::FIXED_RAYS_PER_FRAME;
 /// A probe traces its other rays in buckets of this many
 /// (`DDGI_RAY_BUCKET_COUNT`).

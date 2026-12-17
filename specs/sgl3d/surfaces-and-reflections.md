@@ -767,6 +767,14 @@ of rays by the map; probe captures hold the capture's instant; and a
 static instance's local-light shadow layers refresh when its shader inputs
 change, while cascades draw every frame.
 
+A material may supply [ray emission](scene-content.md#ray-emission).
+World reflection and dynamic GI hits use the same submitted radiance,
+subject to the existing GI exclusion. It replaces the authored factor and
+map before instance additions. Removing it restores authored emission and
+invalidates affected lighting. Use the emission binding's coordinates and
+wrap, with linear filtering within and between cone-selected levels. This
+does not change raster shading, ray intersection, shadows or screen traces.
+
 ## Material mip chains
 
 A decoded RGBA8 image (`Image::Rgba8`), or one

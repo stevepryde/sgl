@@ -2,10 +2,9 @@
 //! removes (shaders, materials, models, instances, selections, lights,
 //! decals, environments, probes, dynamic GI volumes and transient geometry),
 //! with the GPU buffers that mirror it and the ray-query structures built
-//! from its geometry. Only the hardware path's acceleration structures
-//! depend on a camera or quality setting. When hardware ray tracing is in
-//! effect, a frame asks the scene to build them nearest its camera first
-//! (`rays::acceleration`).
+//! from its geometry. Ray emission chains follow the frame's active
+//! consumers. When hardware ray tracing is in effect the scene builds
+//! acceleration structures nearest its camera first (`rays::acceleration`).
 pub(crate) mod candidates;
 mod decal_atlas;
 pub(crate) mod decals;
@@ -35,6 +34,7 @@ pub(crate) mod probe_grid;
 pub(crate) mod probes;
 pub(crate) mod ranges;
 pub(crate) mod ray_class;
+pub(crate) mod ray_emission;
 pub(crate) mod rays;
 pub(crate) mod render_textures;
 pub(crate) mod selections;
@@ -103,6 +103,7 @@ pub struct Scene {
     ray_data: RayData,
     fields: shader_resources::Fields,
     pub(crate) water: Vec<water::Field>,
+    pub(crate) ray_emission: ray_emission::Emission,
     pub(crate) shaders: shaders::Shaders,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
@@ -234,6 +235,7 @@ impl Scene {
             ray_data: options.ray_data,
             fields: Default::default(),
             water: Vec::new(),
+            ray_emission: Default::default(),
             shaders: shaders::Shaders::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),
             selections: selections::Selections::default(),
@@ -311,6 +313,7 @@ impl Scene {
             self.scene_group = scene_group(device, &self.scene_layout, &buffers);
             self.bound = buffers;
             self.shaders.for_inputs(|i| i.clear_groups());
+            self.ray_emission.forget_groups();
         }
     }
 
@@ -445,7 +448,7 @@ impl Scene {
         // Whether the instance BVHs bound `instance`: what the TLAS does
         // not hold, of a model with triangles that rays do not pass through.
         let bounds = |id: crate::content::identity::InstanceId, instance: &instances::Instance| {
-            if !instance.state.capture_visible || instance.deformation.is_some() {
+            if !instance.portable_ray_candidate() {
                 return None;
             }
             let model = self.drawn_model(instance.state.model);
@@ -637,6 +640,7 @@ impl Scene {
         self.instances.finish_frame(&self.models);
         self.shaders.for_inputs(|i| i.finish());
         self.finish_effect_inputs(attempt);
+        self.ray_emission.finish(attempt);
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();

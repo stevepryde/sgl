@@ -301,6 +301,11 @@ them through unrefracted. A probe captured on an
   shading, including through displaced position or depth, reject local
   history for that frame. Keep view outputs separate from current inputs
   and retained vertex history.
+- **[Ray emission](../README.md#ray-emission)** (`Scene::set_ray_emission`)
+  shares a completed linear HDR texture with world reflections and dynamic
+  GI, including offscreen hits. Report in-place updates before rendering
+  with `Scene::shader_resource_written`. Use `emits_into_gi = false` to keep
+  a proxy-lit fixture visible in reflections. Clear with `None`.
 - **HDR effects** (`Scene::add_hdr_effect`, `FrameInput::hdr_effect`): the
   game's WGSL function at every pixel of a view's resolved HDR frame, with
   its linear colour before exposure, its view depth and distance along the

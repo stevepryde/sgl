@@ -55,6 +55,15 @@ pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Wicked Engine's default `DDGI_RAYCOUNT` (df44c3d wiRenderer.cpp 143)
 /// (`DDGI_MOST_RAYS`).
 pub(crate) const MOST_RAYS: u32 = 512;
+pub(crate) const FIXED_RAYS: u32 = 32;
+
+/// A sphere of radius r at distance d covers at most (r/d)² of a
+/// cosine-weighted hemisphere. Bound the region where it can account
+/// for at least one sample of a full classification set (G-8).
+pub(crate) fn angular_reach(extent: glam::Vec3) -> f32 {
+    0.5 * extent.length() * (FIXED_RAYS as f32).sqrt()
+}
+
 /// The fixed rays each probe traces a frame beside its others, which
 /// classify it and are not blended (`DDGI_FIXED_RAYS_PER_FRAME`).
 pub(crate) const FIXED_RAYS_PER_FRAME: u32 = 4;

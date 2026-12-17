@@ -166,9 +166,31 @@ HDR reads only current inputs, selected with `Scene::set_hdr_effect_resources`.
 
 Clear the material's shader or omit the view's effect to stop drawing it.
 Remove unused programs and call `Scene::remove_shader_resource` when no
-program or pending vertex history needs the handle. See
+program, ray emitter or pending vertex history needs the handle. See
 [wind](../../examples/sgl-3d/examples/support/wind.wgsl) and
 [its setup](../../examples/sgl-3d/examples/shaders.rs).
+
+### Ray emission
+
+Use `scene.set_ray_emission(queue, material, Some(field))?` to share a
+game-generated glow with world reflections and dynamic GI. Raster can read
+the same field through a shader input. Rays read the image directly.
+Supply a registered 2D RGBA16Float or RGBA32Float texture up to 512×512.
+Mip zero holds absolute scene-linear RGB (0 to 65504). Alpha is ignored.
+The image replaces the authored emission map and factor before instance
+additions. It uses the emission map's UVs and wrap. Pass `None` to restore
+the map and factor. Set `emits_into_gi = false` on a fixture lit by a proxy
+to keep its reflection without adding its light twice.
+
+Finish writes before rendering and call `scene.shader_resource_written(field)?`
+after overwriting texels. For a view, copy its last completed image to a
+separate texture. A current frame output cannot feed its own lighting.
+SGL updates a shared filtered chain once per changed input before tracing,
+only while a ray consumer needs it. The timing group is `ray emission mips`.
+If the scene buffer cannot fit the chain, rays keep authored emission.
+
+Run `cargo run -p sgl-3d-examples --release --example dynamic_gi -- --stripe`
+for a moving panel and its reflection. See [the shared texture](../../examples/sgl-3d/examples/support/stripe.rs).
 
 ## Local water
 

@@ -144,6 +144,7 @@ impl Scene {
         self.edited();
         let values = self.materials.get(id)?.values;
         self.materials.remove(&mut self.rays, id)?;
+        self.detach_ray_emission(id);
         let shader = values.shader.map(|s| s.shader);
         self.materials
             .counts

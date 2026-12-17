@@ -170,6 +170,18 @@ shader is. It cannot be removed while a material names it.
 
 - **`set_…` replaces:** Its size: a new texture, black until a view draws into it.
 
+### Ray emission
+
+`Scene::set_ray_emission(queue, material, Some(resource))` selects the
+completed mip zero of a registered `ShaderResource::Texture2d` as absolute
+scene-linear RGB radiance. Use RGBA16Float or RGBA32Float up to 512 texels
+per side, with finite nonnegative RGB in half-float range. Alpha is ignored.
+A material holds the resource until replaced, cleared with `None` or removed.
+Report in-place writes with `Scene::shader_resource_written`. The producer
+must precede render in queue or encoder order. A view producer uses a
+separate copy of the last completed picture. A current output may never
+alias the source, and naming a render texture alone adds no ray dependency.
+
 ### Sprite batch
 
 Textured world-space quads drawn as one instanced draw (`SpriteBatch`): the image it samples

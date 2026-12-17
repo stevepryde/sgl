@@ -1176,6 +1176,31 @@ pub(crate) fn field_buffers(
     })
 }
 
+pub(crate) fn emission_field(
+    device: &wgpu::Device,
+    [width, height]: [u32; 2],
+    scene: &mut crate::Scene,
+) -> (crate::ShaderResourceId, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test HDR emitter"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let id = scene
+        .add_shader_resource(crate::ShaderResource::Texture2d(texture.clone()))
+        .unwrap();
+    (id, texture)
+}
+
 /// A vertex field shared by the compile and warm-frame fixtures. Alternate
 /// registered allocations so both motion parities have to stay cached.
 pub(crate) fn field_shader(

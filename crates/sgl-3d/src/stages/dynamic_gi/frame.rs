@@ -116,8 +116,7 @@ pub(super) fn local_edits(
         // of a cosine-weighted hemisphere. Include possible relocation.
         let center = min * 0.5 + max * 0.5;
         let sky_reach = if geometry {
-            0.5 * ((max - min).length() * (super::buffers::FIXED_RAYS as f32).sqrt()
-                + spacing.length())
+            crate::shading::dynamic_gi::angular_reach(max - min) + 0.5 * spacing.length()
         } else {
             0.
         };

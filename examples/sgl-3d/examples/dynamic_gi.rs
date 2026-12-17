@@ -20,6 +20,8 @@
 //! stride its periods took, its hardware queries and portable BVH visits.
 //! Time it in a separate run, as observing adds work to the
 //! frame.
+//! `--stripe` adds a moving HDR panel and a reflective floor. Both ray
+//! passes read the panel’s raster input. `--still` leaves the field untouched.
 //! `--scroll` walks the camera along the room with a volume half as long
 //! that follows it, installed each frame with its origin moved by whole
 //! spacings, so it scrolls: the probes that stay keep their light, and those
@@ -47,7 +49,11 @@ use sgl_3d::{
 };
 use std::{error::Error, path::PathBuf};
 
+#[path = "support/stripe.rs"]
+mod stripe;
+
 struct Options {
+    stripe: bool,
     output: PathBuf,
     frames: u32,
     quality: DynamicGiQuality,
@@ -75,6 +81,7 @@ impl Options {
             cascades: false,
             edit: None,
             hardware: false,
+            stripe: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -103,6 +110,7 @@ impl Options {
                 }
                 "--timing" => options.timing = true,
                 "--counters" => options.counters = true,
+                "--stripe" => options.stripe = true,
                 "--still" => options.still = true,
                 "--scroll" => options.scroll = true,
                 "--cascades" => options.cascades = true,
@@ -112,7 +120,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high|ultra] [--probes X,Y,Z] [--timing] [--counters] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
+                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high|ultra] [--probes X,Y,Z] [--timing] [--counters] [--stripe] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
                     );
                     std::process::exit(0);
                 }
@@ -291,7 +299,23 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     );
     let size = [480, 320];
     let mut scene = Scene::new(&device, &queue);
-    let room = scene.add_asset(&device, &queue, room())?.model;
+    let mut interior = room();
+    if options.stripe {
+        interior.materials[0].metallic = 1.;
+        interior.materials[0].roughness = 0.065;
+        interior.meshes.push(cuboid(
+            Vec3::new(-3., 0.5, -4.),
+            Vec3::new(3., 3.5, -3.95),
+            4,
+        ));
+        interior.materials.push(material([0.02; 3], 0.8));
+    }
+    let ids = scene.add_asset(&device, &queue, interior)?;
+    let stripe = options
+        .stripe
+        .then(|| stripe::Stripe::new(&device, &queue, &mut scene, ids.materials[4]))
+        .transpose()?;
+    let room = ids.model;
     scene.add_instance(&device, &queue, InstanceState::new(room), Mobility::Static)?;
     let boxes = [[0.8, 0.8, 0.78], [0.15, 0.3, 0.8]].map(|base| {
         let model = scene
@@ -394,6 +418,10 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         hardware_ray_tracing: options.hardware,
         ..Settings::default()
     };
+    if options.stripe {
+        settings.world_space_reflections = sgl_3d::settings::WorldSpaceReflections::All;
+        settings.screen_space_reflections = sgl_3d::settings::ScreenSpaceReflections::Full;
+    }
     settings.diagnostics.dynamic_gi = options.counters;
     let mut renderer = Renderer::new(&device);
     let mut scene_view = View::new(
@@ -442,6 +470,11 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         } else {
             frame_index as f32 / 60. * 0.8
         };
+        if let Some(stripe) = &stripe
+            && (!options.still || frame_index == 0)
+        {
+            stripe.update(&queue, &mut scene, phase * 2.)?;
+        }
         for (index, (state, instance)) in boxes.iter_mut().enumerate() {
             let angle = phase + index as f32 * std::f32::consts::PI;
             state.pose = Mat4::from_translation(Vec3::new(
@@ -503,6 +536,17 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         for _ in 0..8 {
             device.poll(wgpu::PollType::wait_indefinitely())?;
             times.extend(timing.begin_frame(&device, &queue));
+        }
+        if options.stripe {
+            let refreshes = times
+                .iter()
+                .flat_map(|t| &t.passes)
+                .filter(|pass| pass.name == "ray emission mips")
+                .count();
+            println!(
+                "{refreshes} emission refreshes in {} timed frames",
+                times.len()
+            );
         }
         report(&times);
     }

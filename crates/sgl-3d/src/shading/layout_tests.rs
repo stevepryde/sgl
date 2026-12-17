@@ -79,6 +79,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::water::WATER,
         &crate::stages::deform::DEFORM,
         &crate::stages::mip_chains::MIP_CHAIN,
+        &crate::stages::mip_chains::emission::REFRESH,
         &crate::stages::cull::CULL,
         &crate::stages::cull::pyramid::PYRAMID,
         &crate::stages::dynamic_gi::pipelines::ALLOCATE,
@@ -578,6 +579,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (crate::stages::water::WATER.name, vec!["advance", "publish"]),
         (deform::DEFORM.name, vec![deform::DEFORM_ENTRY]),
         (
+            mip_chains::emission::REFRESH.name,
+            vec![mip_chains::emission::REFRESH_ENTRY],
+        ),
+        (
             mip_chains::MIP_CHAIN.name,
             vec![
                 FULLSCREEN_VS_ENTRY,
@@ -865,34 +870,43 @@ fn hardware_programs_write_for_vulkan_and_dx12() {
         {
             constants.insert("world_reach_all".into(), 1.);
         }
+        let hdr = module
+            .overrides
+            .iter()
+            .any(|(_, value)| value.name.as_deref() == Some("ray_hdr_enabled"));
         for (stage, name) in entry_points {
-            let (module, info) = naga::back::pipeline_constants::process_overrides(
-                &module,
-                &info,
-                Some((stage, name)),
-                &constants,
-            )
-            .unwrap_or_else(|error| panic!("{label} {name}: {error}"));
-            naga::back::spv::write_vec(
-                &module,
-                &info,
-                &spv,
-                Some(&naga::back::spv::PipelineOptions {
-                    shader_stage: stage,
-                    entry_point: name.into(),
-                }),
-            )
-            .unwrap_or_else(|error| panic!("{label} {name} as SPIR-V: {error}"));
-            let mut written = String::new();
-            naga::back::hlsl::Writer::new(
-                &mut written,
-                &hlsl,
-                &naga::back::hlsl::PipelineOptions {
-                    entry_point: Some((stage, name.into())),
-                },
-            )
-            .write(&module, &info, None)
-            .unwrap_or_else(|error| panic!("{label} {name} as HLSL: {error}"));
+            for enabled in 0..=u8::from(hdr) {
+                if hdr {
+                    constants.insert("ray_hdr_enabled".into(), f64::from(enabled));
+                }
+                let (module, info) = naga::back::pipeline_constants::process_overrides(
+                    &module,
+                    &info,
+                    Some((stage, name)),
+                    &constants,
+                )
+                .unwrap_or_else(|error| panic!("{label} {name}: {error}"));
+                naga::back::spv::write_vec(
+                    &module,
+                    &info,
+                    &spv,
+                    Some(&naga::back::spv::PipelineOptions {
+                        shader_stage: stage,
+                        entry_point: name.into(),
+                    }),
+                )
+                .unwrap_or_else(|error| panic!("{label} {name} as SPIR-V: {error}"));
+                let mut written = String::new();
+                naga::back::hlsl::Writer::new(
+                    &mut written,
+                    &hlsl,
+                    &naga::back::hlsl::PipelineOptions {
+                        entry_point: Some((stage, name.into())),
+                    },
+                )
+                .write(&module, &info, None)
+                .unwrap_or_else(|error| panic!("{label} {name} as HLSL: {error}"));
+            }
         }
     }
 }

@@ -16,7 +16,9 @@ Games use three objects.
   and the dynamic GI volumes' placements, with stable identities
   ([Scene content](#scene-content)). It holds the CPU state and the GPU buffers
   that mirror it, and nothing that depends on a camera, an output size or a
-  quality setting, with one exception: the hardware path's acceleration
+  quality setting, except for ray resource residency. A [ray emission
+  image](sgl3d/scene-content.md#ray-emission) occupies the shared source only
+  while a ray consumer needs it. The hardware path's acceleration
   structures, which the renderer asks it to build for a frame, follow
   `Settings::hardware_ray_tracing` and the camera's distance orders their
   builds ([Hardware ray tracing](#designs-that-span-stages)).
@@ -24,7 +26,7 @@ Games use three objects.
   group layouts, the mip chain stage, the deform stage, the dynamic GI stage with its
   probes, the probe prefilter's programs, the device's ray-query form, and the frame
   boundary. It reads the `Scene` and does not change its content; the mip chains it builds
-  are the levels the scene's decoded images imply ([Material mip
+  come from decoded images and reported HDR emission writes ([Material mip
   chains](#designs-that-span-stages)).
 -  **`View`** is one camera's frame: its targets and sizes, its stages with their state,
   group 0's bindings, and every history kept in screen space or fit to a camera. A game

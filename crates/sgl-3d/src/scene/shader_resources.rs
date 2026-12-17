@@ -66,6 +66,23 @@ impl Fields {
             )),
         }
     }
+
+    pub(super) fn emission(&self, id: Id) -> Result<&wgpu::TextureView, SceneError> {
+        if let Field::Texture(Dim::D2, view) = self.get(id)? {
+            let t = view.texture();
+            if matches!(
+                t.format(),
+                wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float
+            ) && t.width().max(t.height()) <= 512
+            {
+                return Ok(view);
+            }
+        }
+        Err(SceneError::InvalidShaderResource(
+            "ray emission needs a 2D RGBA16Float or RGBA32Float texture up to 512×512",
+        ))
+    }
+
     fn get(&self, id: Id) -> Result<&Field, SceneError> {
         self.slots.get(id).ok_or(SceneError::UnknownShaderResource)
     }
@@ -85,7 +102,11 @@ impl Scene {
         if self.transient.fog_fields.iter().any(|f| {
             self.fog_texture(f.texture)
                 .is_ok_and(|v| v.texture() == output)
-        }) {
+        }) || self
+            .ray_emission
+            .resources()
+            .any(|id| self.fields.emission(id).unwrap().texture() == output)
+        {
             return true;
         }
         let materials = self
@@ -240,6 +261,7 @@ impl Scene {
                 .fog_fields
                 .iter()
                 .any(|f| ids.contains(&f.texture))
+            || self.ray_emission.resources().any(|r| ids.contains(&r))
             || shaders
                 .chain(effects)
                 .any(|i| ids.iter().any(|&resource| i.uses(resource)))
@@ -263,6 +285,7 @@ impl Scene {
         }
         for &resource in ids {
             self.fields.fog.evict(resource);
+            self.ray_emission.evict(resource, &mut self.rays);
             self.fields.slots.remove(resource);
         }
         if let Some(index) = water {
@@ -282,6 +305,7 @@ impl Scene {
             ));
         }
         self.shaders.for_inputs(|inputs| inputs.written(id));
+        self.ray_emission.written(id);
         Ok(())
     }
 

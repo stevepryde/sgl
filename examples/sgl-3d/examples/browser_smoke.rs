@@ -551,13 +551,49 @@ fn add_content(
     let bc = device
         .features()
         .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-    for asset in [world(), alpha_content(bc)?] {
-        let model = scene
+    for (asset, emitter) in [(world(), Some(1)), (alpha_content(bc)?, None)] {
+        let ids = scene
             .add_asset(device, queue, asset)
-            .map_err(|e| format!("add_asset: {e}"))?
-            .model;
+            .map_err(|e| format!("add_asset: {e}"))?;
+        if let Some(index) = emitter {
+            // Exercise linear HDR mip generation in the low GI configuration.
+            // Keep the stripe on the box narrow beside the shadow control.
+            use wgpu::util::DeviceExt;
+            let mut row = [[0f32; 4]; 63];
+            row[31] = [2., 0., 0., 1.];
+            let image = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("browser ray emission"),
+                    size: wgpu::Extent3d {
+                        width: 63,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    sample_count: 1,
+                    mip_level_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::default(),
+                bytemuck::cast_slice(&row),
+            );
+            let id = scene
+                .add_shader_resource(sgl_3d::ShaderResource::Texture2d(image))
+                .map_err(|e| e.to_string())?;
+            scene
+                .set_ray_emission(queue, ids.materials[index], Some(id))
+                .map_err(|e| e.to_string())?;
+        }
         scene
-            .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
+            .add_instance(
+                device,
+                queue,
+                InstanceState::new(ids.model),
+                Mobility::Static,
+            )
             .map_err(|e| format!("add_instance: {e}"))?;
     }
     // Local lights away from the measured points, on the far side of the box.

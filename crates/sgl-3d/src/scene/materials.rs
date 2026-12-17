@@ -14,7 +14,6 @@ use super::{SceneError, buffer};
 use crate::asset::{Image, Material as AuthoredMaterial};
 use crate::content::identity::{MaterialId, RenderTextureId};
 use crate::content::material::SurfaceMaterial;
-#[cfg(any(test, feature = "diagnostics"))]
 use crate::shading::bind::group2::MaterialMap;
 use crate::shading::map_uvs::{
     MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW, MATERIAL_BINDING_VERTEX_FRAMES, MaterialBindings,
@@ -157,6 +156,15 @@ impl Materials {
     /// The textures whose mip chains the mip chain stage has yet to build.
     pub fn chains(&mut self) -> &mut textures::Chains {
         &mut self.textures.chains
+    }
+
+    pub(super) fn authored_emission(&self, id: MaterialId) -> u32 {
+        self.get(id)
+            .unwrap()
+            .bound
+            .maps
+            .get(MaterialMap::Emission)
+            .map_or(0, |index| self.textures.get(index).ray.start)
     }
 
     /// Group 2 shared by all the scene's tracing passes.
@@ -355,6 +363,7 @@ impl Materials {
             flags,
             parameters: 0,
             params: None,
+            ray_emission_map: None,
         });
         // Its vertex frames follow its meshes from the next frame.
         self.reframe(id);

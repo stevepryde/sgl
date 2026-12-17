@@ -240,6 +240,15 @@ occlusion and XeGTAO.
 
 ## Dynamic diffuse GI
 
+[Ray emission](scene-content.md#ray-emission) uses the ordinary textured
+sphere-hit estimator. Exclude its meshes from constant-panel sampling.
+Both material and instance GI exclusions still apply. A game using a
+proxy light disables GI emission on the fixture. Record changed radiance
+at capture-visible emitting mesh bounds in the local lighting journal,
+including replacement and removal. Extend the region by the same
+projected solid angle bound as a sky blocker (G-8). G-10 still rechecks long paths. Only
+overlapping probes get faster local response.
+
 **Sampling small area emitters (#1090).** A bounded list of up to 32 rigid,
 opaque triangles with constant emission shares the existing volume uniform.
 Target individual triangle and quad fixtures in stable order. The smallest

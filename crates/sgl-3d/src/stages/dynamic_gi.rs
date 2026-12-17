@@ -409,7 +409,10 @@ impl DynamicGi {
         else {
             return;
         };
-        let lit = LitConstants::of(ctx.scene);
+        let lit = LitConstants {
+            ray_hdr: ctx.scene.ray_emission.gi(),
+            ..LitConstants::of(ctx.scene)
+        };
         // Both sets are asked for before a planning pass that lacks one
         // leaves the update out.
         let pipelines = pipelines.get(ctx.compiler, "dynamic GI", || {

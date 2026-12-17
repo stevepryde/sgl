@@ -9,7 +9,7 @@
 //! Apache-2.0, see `LICENSE-filament.txt`). The practice is theirs; the
 //! shader and its footprint weights are SGL3D's own.
 //!
-//! It runs before any view of a frame draws and at the start of a probe
+//! The decoded-image path runs before any view of a frame draws and at the start of a probe
 //! capture, so no draw samples a texture without its chain, and submits
 //! its passes itself through the queue, never in a frame's encoder: an
 //! abandoned frame or a planning pass loses no chain.
@@ -21,15 +21,26 @@
 //! "mip chains", in the frame's (or live probe refresh's) timing, one span
 //! from its first pass's start to its last pass's end, since a scene's
 //! chains can take more passes than a frame times.
+//!
+//! Game-produced ray emission shares the footprint weights. It runs in
+//! the frame encoder after the producer and before any ray consumer.
+//! An abandoned frame leaves the input dirty (see `emission`).
 use crate::scene::rays::SceneRays;
 use crate::scene::textures::Chains;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::targets::attachment;
 
+pub(crate) mod emission;
+static FOOTPRINT: crate::shading::Module = crate::shading::Module {
+    name: "mip_footprint",
+    source: sgl_post_fx::embed_wgsl!("mip_footprint.wgsl"),
+    deps: &[],
+};
+
 pub(crate) static MIP_CHAIN: crate::shading::Module = crate::shading::Module {
     name: "mip_chain",
     source: sgl_post_fx::embed_wgsl!("mip_chains.wgsl"),
-    deps: &[&crate::shading::FULLSCREEN_VS],
+    deps: &[&crate::shading::FULLSCREEN_VS, &FOOTPRINT],
 };
 /// The entry points the stage's pipelines are created with, beside
 /// `shading::FULLSCREEN_VS_ENTRY`: one texture's level, and the levels of
@@ -57,6 +68,8 @@ const FORMATS: [wgpu::TextureFormat; 2] = [
 #[derive(Default)]
 pub(crate) struct MipChains {
     programs: Compiled<Programs>,
+    emission: Compiled<emission::Program>,
+    emission_params: Vec<u32>,
 }
 
 /// The stage's programs: for each of `FORMATS`, a pipeline that draws one

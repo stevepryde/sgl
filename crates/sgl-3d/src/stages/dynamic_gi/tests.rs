@@ -4883,10 +4883,14 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
             ..Default::default()
         };
         let light = scene.add_light(&device, &queue, lamp).unwrap();
-        let model = scene
+        let ids = scene
             .add_asset(&device, &queue, test_support::cube())
-            .unwrap()
-            .model;
+            .unwrap();
+        let model = ids.model;
+        let (emission, texture) = test_support::emission_field(&device, [17, 9], &mut scene);
+        scene
+            .set_ray_emission(&queue, ids.materials[0], Some(emission))
+            .unwrap();
         let mut state = InstanceState {
             pose: Mat4::from_translation(lamp.position),
             visible: false,
@@ -4939,6 +4943,20 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
                 state.pose = Mat4::from_translation(lamp.position + Vec3::Y * t.sin())
                     * Mat4::from_rotation_y(t);
                 scene.set_instance(&queue, prop, state).unwrap();
+                // This luminous prop is outside the sealed room. Vary its
+                // actual half-float radiance between zero and eight.
+                let texel = if frame % 2 == 0 { 0x4800u16 } else { 0 };
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    bytemuck::cast_slice(&[texel; 17 * 9 * 4]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(17 * 8),
+                        rows_per_image: None,
+                    },
+                    texture.size(),
+                );
+                scene.shader_resource_written(emission).unwrap();
                 lamp.intensity += 1.;
                 scene.set_light(&queue, light, lamp).unwrap();
             }

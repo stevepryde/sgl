@@ -689,8 +689,10 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   and the volumes' fades, the bound environment, a procedural sky's sharp capture revision
   (X-5), the ray budget or the local-lights switch, or a restart, reset the window. A scroll
   changes a volume's placement in the frame data and resets it; a fade, which moves with a camera
-  every frame between scrolls, does not. Runtime grid changes reach the
-  convergence check through local radiance edits. Ignore the grid placement
+  every frame between scrolls, does not. Runtime grid changes and reported ray-emission changes reach the
+  convergence check through local radiance edits. A ray field change or removal
+  follows the GI-visible meshes even after a trial frame freed their chain.
+  A masked or untraced mesh emits no edit. Ignore the grid placement
   in the global frame comparison so rebasing alone never changes lighting.
   Rigid mover and light edits outside the
   cascade's reach leave its running window intact. Since probe rays can also meet

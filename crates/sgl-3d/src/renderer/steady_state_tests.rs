@@ -1010,3 +1010,119 @@ fn water_dispatches_only_for_steps_and_releases_its_storage() {
     drop((water, scene, compiler, queue, device, instance));
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+// Isolate residency, revision tracking and the mip pass from other scene
+// uploads. A warm write must reuse its binding, a clean frame must issue
+// no pass, and multiple notifications must coalesce into one refresh.
+#[test]
+fn in_place_ray_emission_and_alternating_inputs_reuse_the_chain() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-emission-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let ids = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let ids2 = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    for model in [ids.model, ids2.model] {
+        scene
+            .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
+            .unwrap();
+    }
+    let (id, _) = test_support::emission_field(&device, [17, 9], &mut scene);
+    let (b, _) = test_support::emission_field(&device, [17, 9], &mut scene);
+    let held = || {
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [
+            hub.bind_groups.num_allocated,
+            hub.buffers.num_allocated,
+            hub.textures.num_allocated,
+            hub.texture_views.num_allocated,
+        ]
+    };
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let mut mips = crate::stages::mip_chains::MipChains::default();
+    let mut frame = |scene: &mut Scene, materials: &[crate::MaterialId], id, writes: usize| {
+        let attempt = scene.begin_frame(&device, &queue);
+        let mut dirty = false;
+        let allocations = test_support::allocations(|| {
+            for &m in materials {
+                scene.set_ray_emission(&queue, m, Some(id)).unwrap();
+            }
+            for _ in 0..writes {
+                scene.shader_resource_written(id).unwrap();
+            }
+            dirty =
+                scene.prepare_emission(&device, &queue, true, settings::WorldSpaceReflections::Off);
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if dirty {
+            mips.refresh_emission(&compiler, &device, &mut encoder, scene, None);
+        }
+        queue.submit([encoder.finish()]);
+        scene.finish_frame(attempt);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        allocations
+    };
+    let single = [ids.materials[0]];
+    let pair = [ids.materials[0], ids2.materials[0]];
+    // Warm both single-material and shared two-material A/B alternations.
+    frame(&mut scene, &single, id, 0);
+    frame(&mut scene, &single, b, 0);
+    frame(&mut scene, &single, id, 0);
+    frame(&mut scene, &pair, id, 0);
+    frame(&mut scene, &pair, b, 0);
+    frame(&mut scene, &pair, id, 0);
+    let warm = trace().len();
+    assert_eq!(frame(&mut scene, &pair, id, 2), 0);
+    let updated = trace();
+    assert_eq!(count(&updated[warm..], "RunComputePass"), 1);
+    assert_eq!(frame(&mut scene, &pair, id, 0), 0);
+    let idle = trace();
+    assert_eq!(count(&idle[updated.len()..], "RunComputePass"), 0);
+    for next in [b, id, b, id, b, id, b, id] {
+        assert_eq!(frame(&mut scene, &pair, next, 0), 0);
+    }
+    let swapped = trace();
+    assert_eq!(count(&swapped[idle.len()..], "RunComputePass"), 8);
+    for action in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(
+            count(&swapped[warm..], action),
+            0,
+            "steady frames recorded {action}"
+        );
+    }
+    let both = held();
+    scene.remove_shader_resource(b).unwrap();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let one = held();
+    assert_eq!(one, [both[0] - 1, both[1], both[2] - 1, both[3] - 1]);
+    // The current texture remains registered, but the pass must drop
+    // its reference and its uniform buffer as soon as it is disabled.
+    assert!(!scene.prepare_emission(&device, &queue, false, settings::WorldSpaceReflections::Off));
+    let off = held();
+    assert_eq!(off, [one[0] - 1, one[1] - 1, one[2], one[3]]);
+    for m in pair {
+        scene.set_ray_emission(&queue, m, None).unwrap();
+    }
+    scene.remove_shader_resource(id).unwrap();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let gone = held();
+    eprintln!("held groups/buffers/textures/views: {both:?} -> {one:?} -> {off:?} -> {gone:?}");
+    assert_eq!(gone, [off[0], off[1], off[2] - 1, off[3] - 1]);
+    drop((mips, compiler, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(&directory);
+}

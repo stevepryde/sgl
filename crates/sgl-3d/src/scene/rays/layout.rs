@@ -3,8 +3,8 @@
 use super::instances::{InstanceEntry, InstanceLeaf};
 use super::model::{MeshRecord, SectionRecord};
 use super::{
-    IMAGE_BC7, IMAGE_MOST_LEVELS, IMAGE_RGBA8, ImageHeader, MaterialRecord, MaterialTextures,
-    SourceHeader, bvh,
+    IMAGE_BC7, IMAGE_HDR, IMAGE_MOST_LEVELS, IMAGE_RGBA8, ImageHeader, MaterialRecord,
+    MaterialTextures, SourceHeader, bvh,
 };
 use crate::shading::map_uvs::MapUv;
 use crate::shading::material::{MaterialUniform, NormalLayerUniform};
@@ -351,6 +351,7 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             [
                 ("geometry", "SCENE_IMAGE_RGBA8", IMAGE_RGBA8),
                 ("geometry", "SCENE_IMAGE_BC7", IMAGE_BC7),
+                ("geometry", "SCENE_IMAGE_HDR", IMAGE_HDR),
                 ("geometry", "SCENE_IMAGE_MOST_LEVELS", IMAGE_MOST_LEVELS),
                 ("cull", "SCENE_SECTION_PAIRED", super::model::SECTION_PAIRED),
                 (

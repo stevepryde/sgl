@@ -15,8 +15,8 @@ const SCENE_HEADER_MOVING_ROOT:u32=2u;
 // level 0 among them (1: level 0 alone); the words past its first where
 // its colour chain's (sRGB, averaged in linear light) and its data chain's
 // (averaged as stored) level 1 start, 0 for a use it has no chain for;
-// then its level 0 row by row: RGBA8 texels, or BC7's 4x4 blocks as stored,
-// four words each. A chain's levels follow one another the same way, each
+// then level 0 row by row. RGBA8 uses one word per texel, linear HDR
+// two half pairs per texel and BC7 four words per 4×4 block. A chain's levels follow one another the same way, each
 // half the one above's size, at least 1 texel a side.
 const SCENE_IMAGE_WIDTH:u32=0u;
 const SCENE_IMAGE_HEIGHT:u32=1u;
@@ -28,6 +28,7 @@ const SCENE_IMAGE_TEXELS:u32=6u;
 // An image's formats.
 const SCENE_IMAGE_RGBA8:u32=0u;
 const SCENE_IMAGE_BC7:u32=1u;
+const SCENE_IMAGE_HDR:u32=2u;
 // The most levels an image's chain holds: a 16384-texel side's
 // (`content::load_budget::MAX_IMAGE_SIDE`).
 const SCENE_IMAGE_MOST_LEVELS:u32=15u;

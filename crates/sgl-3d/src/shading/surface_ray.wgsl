@@ -206,8 +206,16 @@ fn ray_coat_normal(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> 
 fn ray_base_color(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec4<f32> {
  return scene_base_color(material,hit.uv,hit.uv1,hit.color,ray_map_footprint(hit,material,MATERIAL_SLOT_BASE,cone))*object_override_tint(hit.instance_id);
 }
+// HDR images supply absolute radiance, ordinary images modulate the factor.
+fn ray_mapped_emission(material:SceneMaterial,texel:vec3<f32>)->vec3<f32> {
+ let image=material.textures[SCENE_TEXTURE_EMISSION];
+ if ray_hdr_enabled && image!=0u && scene_source[image+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_HDR {
+  return texel;
+ }
+ return material.values.emission*texel;
+}
 fn ray_emission(hit:SceneHit,material:SceneMaterial,cone:RayCone)->vec3<f32> {
- var emission=material.values.emission*scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true,ray_map_footprint(hit,material,MATERIAL_SLOT_EMISSION,cone)).rgb+object_override_emission(hit.instance_id);
+ var emission=ray_mapped_emission(material,scene_sample_map(material.values.map_samplers,material.textures[SCENE_TEXTURE_EMISSION],MATERIAL_SLOT_EMISSION,ray_map_uv(hit,material,MATERIAL_SLOT_EMISSION),true,ray_map_footprint(hit,material,MATERIAL_SLOT_EMISSION,cone)).rgb)+object_override_emission(hit.instance_id);
  // A hit's flags are its object record's, so a hit is moving exactly where
  // raster's object.flags say so.
  if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
@@ -913,7 +921,7 @@ fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_sp
  let base=material.values.base*hit.color*fetched.base*object_override_tint(hit.instance_id);
  var emission=vec3(0.);
  if own_light {
-  emission=(material.values.emission*fetched.emission+object_override_emission(hit.instance_id))*emission_weight;
+  emission=(ray_mapped_emission(material,fetched.emission)+object_override_emission(hit.instance_id))*emission_weight;
   if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
    emission=vec3(0.);
   }
@@ -968,7 +976,7 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  let base=material.values.base*hit.color*fetched.base*object_override_tint(hit.instance_id);
  var emission=vec3(0.);
  if own_light {
-  emission=material.values.emission*fetched.emission+object_override_emission(hit.instance_id);
+  emission=ray_mapped_emission(material,fetched.emission)+object_override_emission(hit.instance_id);
   if !instance_emission_enabled && (hit.instance_flags&OBJECT_STATIC)==0u {
    emission=vec3(0.);
   }

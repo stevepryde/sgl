@@ -322,13 +322,15 @@ fn frame(
             frame.view.post.hold_smaa_tables(tables);
         }
     }
-    let mut effectives = begun
+    let effectives = begun
         .iter()
         .flatten()
         .chain(reflections.iter().flatten().map(|(_, begun)| begun))
         .map(|(_, effective)| effective);
     // Update ray instances when any view of the frame traces.
-    let traced = effectives.any(|effective| Prepare::traces(scene, effective));
+    let traced = effectives
+        .clone()
+        .any(|effective| Prepare::traces(scene, effective));
     shared.run_scene(
         (device, queue),
         scene,
@@ -337,6 +339,25 @@ fn frame(
         // A planning pass's commands are never submitted.
         (traced, views[0].timing.filter(|_| !planning)),
     );
+    if !scene.ray_emission.is_empty() {
+        // All ray consumers share the scene visibility mask installed by run_scene.
+        use crate::settings::WorldSpaceReflections::{All, Moving, Off};
+        let scope = effectives.fold(Off, |scope, e| match e.world_space {
+            All => All,
+            Moving if scope == Off => Moving,
+            _ => scope,
+        });
+        let gi = primary_effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some();
+        if scene.prepare_emission(device, queue, gi, scope) {
+            shared.mip_chains.refresh_emission(
+                &shared.compiler,
+                device,
+                encoder,
+                scene,
+                views[0].timing.filter(|_| !planning),
+            );
+        }
+    }
     // The render textures the frame's views draw into, whose pictures
     // change with it.
     if order.is_some() {

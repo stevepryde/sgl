@@ -351,13 +351,17 @@ impl Reflections {
             self.velvet.clear();
         }
         let reach = ctx.effective.world_space;
+        let lit = (reach != WorldSpaceReflections::Off).then(|| LitConstants {
+            ray_hdr: ctx.scene.ray_emission.reflects(reach),
+            ..LitConstants::of(ctx.scene)
+        });
         if reach == WorldSpaceReflections::Off {
             self.world = None;
         }
         let (traced, fade) = traced(ctx);
         // World-space rays are asked for before the screen-space method,
         // which a planning pass may end while Velvet's programs compile.
-        if reach != WorldSpaceReflections::Off {
+        if let Some(lit) = lit {
             let world = self.world.get_or_insert_with(|| {
                 world::WorldReflections::new(
                     ctx.device,
@@ -371,12 +375,7 @@ impl Reflections {
                 ctx.effective.ray_observation,
                 ctx.effective.ray_observation && ctx.ray_frames.ready(ctx.compiler),
             );
-            world.programs(
-                (ctx.device, ctx.compiler),
-                LitConstants::of(ctx.scene),
-                ctx.hardware_rays,
-                reach,
-            );
+            world.programs((ctx.device, ctx.compiler), lit, ctx.hardware_rays, reach);
         }
         let t = ctx.targets;
         let surface = ctx.surface;
@@ -452,7 +451,7 @@ impl Reflections {
         }
         // Direct rays have no screen contribution outside planar pictures.
         let screen = reflected.as_ref().unwrap_or(&self.source.empty).clone();
-        let world_space = if reach != WorldSpaceReflections::Off {
+        let world_space = if let Some(lit) = lit {
             let world = self.world.as_mut().expect("asked for its programs above");
             world.encode(
                 #[cfg(feature = "diagnostics")]
@@ -462,7 +461,7 @@ impl Reflections {
                 ctx.queue,
                 [ctx.bindings.ray_hit_lit(), &ctx.scene.scene_group],
                 ctx.scene.materials.ray_maps(),
-                LitConstants::of(ctx.scene),
+                lit,
                 ctx.hardware_rays,
                 reach,
                 ctx.history,

@@ -86,6 +86,7 @@ fn gather(scene: &Scene, mask: u32) -> Emitters {
                 || m.shader.is_some()
                 || m.emission_render_texture.is_some()
                 || material.has_emission_map()
+                || scene.ray_emission.uses(mesh.material)
             {
                 continue;
             }
