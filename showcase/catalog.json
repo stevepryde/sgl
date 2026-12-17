@@ -4,11 +4,11 @@
       "id": "thalassa",
       "name": "Thalassa Sanctum",
       "subtitle": "4K film & alien fjord",
-      "kind": "Interactive Showcase · SGL 0.20",
+      "kind": "Interactive Showcase · SGL 0.21 Pre-Release",
       "hero": "/renders/thalassa/2026-12-18/hero.png",
       "thumbnail": "/renders/thalassa/2026-12-18/thumb.webp",
       "info": "3840 × 2160 still · 48 s 4K YouTube showcase with spatial audio",
-      "description": "An alien volcanic basalt fjord built in Rust with SGL 0.20. Features hardware ray tracing, High dynamic GI, world-space & planar reflections, traced shadows, FSR3 Quality, GPU wave simulation, shallow water caustics, a continuous underwater waterline, Phillips-spectrum ocean swells, volumetric fog fields, HDR subframe CaptureSession, and spatial SGL Audio.",
+      "description": "An alien volcanic basalt fjord built in Rust on a pre-release build of SGL 0.21.0 (main). Features hardware ray tracing, High dynamic GI, world-space & planar reflections, traced shadows, FSR3 Quality, GPU wave simulation, shallow water caustics, a continuous underwater waterline, Phillips-spectrum ocean swells, volumetric fog fields, HDR subframe CaptureSession, and spatial SGL Audio.",
       "overviewLabel": "Hero trail & 4K film",
       "overviewDescription": "Wet hexagonal basalt stepping stones with mirror rain puddles, backlit alien flora, god rays, and the 48-second showcase video.",
       "video": {
@@ -16,7 +16,7 @@
         "url": "https://youtu.be/mk3B0wGcJmk",
         "label": "Play 4K showcase (0:48)"
       },
-      "credits": "Original procedural Blender 5.2 assets, WGSL shaders, and synthesized 48 kHz soundtrack in github.com/stevepryde/sgl-tech. Rendered natively in SGL3D on Apple Silicon (Metal).",
+      "credits": "Original procedural Blender 5.2 assets, WGSL shaders, and synthesized 48 kHz soundtrack. Rendered natively in SGL3D on Apple Silicon (Metal).",
       "license": "/credits/thalassa.html",
       "features": [
         {
