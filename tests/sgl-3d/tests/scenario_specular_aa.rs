@@ -277,8 +277,9 @@ fn run_minified_glossy_stationary_case(gpu: &Gpu, method: Antialiasing) {
         ..Default::default()
     });
 
-    // Settle for 12 frames, then record 16 stationary jitter phases.
-    const SETTLE: u32 = 12;
+    // Settle through the 64-frame stationary accumulation ramp (four 16-phase
+    // Sobol cycles), then record 16 stationary jitter phases.
+    const SETTLE: u32 = 64;
     const PHASES: usize = 16;
     let mut centre_frames: Vec<Vec<f32>> = Vec::with_capacity(PHASES);
 
