@@ -19,6 +19,7 @@ fn half_resolution_color_matches_metadata_at_odd_even_and_minimum_sizes() {
         label: Some("production Godot resolve"),
         source: wgpu::ShaderSource::Wgsl(
             concat!(
+                "alias lpfloat = f32;\n",
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_cutoff.wgsl"),
                 "\n",
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"),

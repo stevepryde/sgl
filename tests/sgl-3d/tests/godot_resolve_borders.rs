@@ -20,6 +20,7 @@ fn resolve_borders_match_hardware_filtering_and_clamp_metadata() {
         label: Some("production Godot resolve"),
         source: wgpu::ShaderSource::Wgsl(
             [
+                "alias lpfloat = f32;",
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_cutoff.wgsl"),
                 "\n",
                 include_str!("../../../crates/sgl-3d/src/stages/reflections/velvet/godot_reflections_tone_map.wgsl"),
@@ -280,13 +281,21 @@ fn hardware_reference(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(output_color, vec2<i32>(id.xy), ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, 0.0)));
 }
 @compute @workgroup_size(8, 8, 1)
-fn edge_metadata(@builtin(global_invocation_id) id: vec3<u32>) {
+fn edge_metadata(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    let half_origin = vec2<i32>(-1, -1);
+    load_half_tile_texel(half_origin, local_idx);
+    workgroupBarrier();
     if (id.x >= 8u || id.y != 0u) { return; }
     let positions = array<vec2<i32>, 8>(vec2<i32>(-1, 1), vec2<i32>(4, 1), vec2<i32>(1, -1), vec2<i32>(1, 4), vec2<i32>(-1, -1), vec2<i32>(4, -1), vec2<i32>(-1, 4), vec2<i32>(4, 4));
+    let local = vec2<u32>(positions[id.x] - half_origin);
+    let idx = local.y * HALF_TILE_DIM + local.x;
     var color: vec4<f32>;
     var weight: f32;
     let depths = array<f32, 8>(0.25, 0.34375, 0.15625, 0.53125, 0.125, 0.21875, 0.5, 0.59375);
-    get_sample(depths[id.x], vec3<f32>(0.0, 0.0, 1.0), 0.0, positions[id.x], &color, &weight);
+    eval_cached_sample(depths[id.x], vec3<f32>(0.0, 0.0, 1.0), 0.0, idx, &color, &weight);
     textureStore(output_color, vec2<i32>(id.xy), color * weight);
 }
 "#;

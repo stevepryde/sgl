@@ -39,6 +39,34 @@ var<workgroup> tile_color: array<vec4<f32>, HALF_TILE_TEXELS>;
 var<workgroup> tile_normal_rough: array<vec4<lpfloat>, HALF_TILE_TEXELS>;
 var<workgroup> tile_depth: array<f32, HALF_TILE_TEXELS>;
 
+fn load_half_tile_texel(half_origin: vec2<i32>, local_idx: u32) {
+	if (local_idx >= HALF_TILE_TEXELS) {
+		return;
+	}
+	let half_size = vec2<i32>(textureDimensions(source_color));
+	let tx = i32(local_idx % HALF_TILE_DIM);
+	let ty = i32(local_idx / HALF_TILE_DIM);
+	let sample_pos = clamp(half_origin + vec2<i32>(tx, ty), vec2<i32>(0), half_size - 1);
+	let sample_depth = textureLoad(source_depth_half, sample_pos, 0).x;
+	let sample_normal_roughness = textureLoad(source_normal_roughness_half, sample_pos, 0);
+	let sample_roughness = sample_normal_roughness.w;
+	// Untraced blocks are absent support. A traced miss, in contrast,
+	// must contribute its zero confidence to the weighted average.
+	if (sample_depth == 0.0 || sample_roughness >= ROUGHNESS_CUTOFF) {
+		tile_depth[local_idx] = -1.0;
+		tile_color[local_idx] = vec4<f32>(0.0);
+		tile_normal_rough[local_idx] = vec4<lpfloat>(0.0);
+	} else {
+		let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
+		let uv = (vec2<f32>(sample_pos) + 0.5) / vec2<f32>(half_size);
+		let mip_level = textureLoad(source_mip_level, sample_pos, 0).x * 14.0;
+		tile_depth[local_idx] = sample_depth;
+		tile_normal_rough[local_idx] = vec4<lpfloat>(vec4<f32>(sample_normal, sample_roughness));
+		// Invert the tone mapping we applied in the main trace pass.
+		tile_color[local_idx] = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
+	}
+}
+
 fn eval_cached_sample(
 	depth: f32,
 	normal: vec3<f32>,
@@ -121,30 +149,7 @@ fn resolve_half(
 
 	// Cooperatively fetch and inverse-tone-map the 6x6 half-res support once per tile.
 	let half_origin = vec2<i32>(workgroup_id.xy) * 4 - 1;
-	if (local_idx < HALF_TILE_TEXELS) {
-		let half_size = vec2<i32>(textureDimensions(source_color));
-		let tx = i32(local_idx % HALF_TILE_DIM);
-		let ty = i32(local_idx / HALF_TILE_DIM);
-		let sample_pos = clamp(half_origin + vec2<i32>(tx, ty), vec2<i32>(0), half_size - 1);
-		let sample_depth = textureLoad(source_depth_half, sample_pos, 0).x;
-		let sample_normal_roughness = textureLoad(source_normal_roughness_half, sample_pos, 0);
-		let sample_roughness = sample_normal_roughness.w;
-		// Untraced blocks are absent support. A traced miss, in contrast,
-		// must contribute its zero confidence to the weighted average.
-		if (sample_depth == 0.0 || sample_roughness >= ROUGHNESS_CUTOFF) {
-			tile_depth[local_idx] = -1.0;
-			tile_color[local_idx] = vec4<f32>(0.0);
-			tile_normal_rough[local_idx] = vec4<lpfloat>(0.0);
-		} else {
-			let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
-			let uv = (vec2<f32>(sample_pos) + 0.5) / vec2<f32>(half_size);
-			let mip_level = textureLoad(source_mip_level, sample_pos, 0).x * 14.0;
-			tile_depth[local_idx] = sample_depth;
-			tile_normal_rough[local_idx] = vec4<lpfloat>(vec4<f32>(sample_normal, sample_roughness));
-			// Invert the tone mapping we applied in the main trace pass.
-			tile_color[local_idx] = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
-		}
-	}
+	load_half_tile_texel(half_origin, local_idx);
 	workgroupBarrier();
 
 	if (!is_active) {
