@@ -197,7 +197,7 @@ impl Scene {
                 },
             });
         }
-        self.dynamic_gi = installed;
+        *self.dynamic_gi = installed;
         Ok(())
     }
 

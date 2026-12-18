@@ -319,7 +319,7 @@ impl DynamicGi {
             self.rendered = Some(Rendered::Off);
             return;
         };
-        let installed = scene.dynamic_gi;
+        let installed = *scene.dynamic_gi;
         let fresh = match &mut self.committed {
             Some(stack) if stack.key == key => {
                 for volume in stack.volumes.iter_mut().flatten() {

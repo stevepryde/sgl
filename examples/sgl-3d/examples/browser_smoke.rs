@@ -3301,14 +3301,18 @@ pub async fn images() -> String {
 pub async fn run() -> String {
     console_error_panic_hook::set_once();
     let mut report = String::new();
-    match smoke(&mut report).await {
-        Ok(()) => {}
-        Err(error) => {
-            let _ = writeln!(report, "FAIL setup: {error}");
-        }
+    // Run each device separately so FSR shader validation on the second
+    // device doesn't sit under the first device's stack frame. Box the
+    // device futures so wasm-bindgen doesn't copy their state onto the
+    // debug stack. Each case still holds its scenes and views by value (#893).
+    let result = match Box::pin(smoke(&mut report)).await {
+        Ok(()) => Box::pin(core_set(&mut report)).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        let _ = writeln!(report, "FAIL setup: {error}");
     }
-    // Each on a device of its own, requested through sgl-2d. Boxed, so their
-    // state stays out of `run`'s future.
+    // Each on a device of its own, requested through sgl-2d.
     let _ = match Box::pin(canvas_device_request()).await {
         Ok(detail) => writeln!(report, "ok 2D canvas device request: {detail}"),
         Err(error) => writeln!(report, "FAIL 2D canvas device request: {error}"),
@@ -3603,7 +3607,7 @@ async fn smoke(report: &mut String) -> Result<(), String> {
             }
         }
     }
-    core_set(report).await
+    Ok(())
 }
 
 /// FSR on the port's core resource set, which a browser without

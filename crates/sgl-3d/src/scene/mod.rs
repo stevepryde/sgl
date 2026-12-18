@@ -141,7 +141,7 @@ pub struct Scene {
     /// The hardware path's acceleration structures, while hardware ray
     /// tracing is in effect on a device that has it; none until a frame
     /// builds them and after one runs with the setting off.
-    acceleration: Option<rays::acceleration::AccelerationStructures>,
+    acceleration: Option<Box<rays::acceleration::AccelerationStructures>>,
     /// Group 1: the object records and the ray buffers.
     pub(crate) scene_group: wgpu::BindGroup,
     /// The buffers `scene_group` binds: objects, ray source, ray instances.
@@ -154,7 +154,7 @@ pub struct Scene {
     pub(crate) light_grid: Box<light_grid::GridTexture>,
     /// The dynamic GI volumes' placements, finest first
     /// (`Scene::set_dynamic_gi_volumes`).
-    pub(crate) dynamic_gi: crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>,
+    pub(crate) dynamic_gi: Box<crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>>,
     /// This scene among every scene created: a renderer given another scene
     /// restarts its history.
     pub(crate) id: u64,
@@ -282,7 +282,7 @@ impl Scene {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            dynamic_gi: [None; crate::DYNAMIC_GI_MAX_CASCADES],
+            dynamic_gi: Box::default(),
             id: next_generation(),
             resources: next_generation(),
             edits: 0,
@@ -561,7 +561,8 @@ impl Scene {
             return None;
         }
         if self.acceleration.is_none() {
-            self.acceleration = rays::acceleration::AccelerationStructures::new(device);
+            self.acceleration =
+                rays::acceleration::AccelerationStructures::new(device).map(Box::new);
         }
         let acceleration = self.acceleration.as_mut()?;
         let stats = acceleration.prepare(
@@ -611,7 +612,7 @@ impl Scene {
     pub(crate) fn acceleration_structures(
         &self,
     ) -> Option<&rays::acceleration::AccelerationStructures> {
-        self.acceleration.as_ref()
+        self.acceleration.as_deref()
     }
 
     /// Upload caller-generated additive geometry, growing the retained buffer when necessary.
