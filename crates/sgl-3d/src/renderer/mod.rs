@@ -163,13 +163,21 @@ impl Renderer {
         } else if let Some(refresh) = &mut self.refresh {
             // A secondary view may still use the current quality. Keep
             // its atlas until no view requests that size.
-            if !views
-                .iter()
-                .any(|frame| frame.settings.shadow_quality.atlas_size() == refresh.shadows.size())
-            {
-                refresh
-                    .shadows
-                    .resize(views[0].settings.shadow_quality.atlas_size());
+            if !views.iter().any(|frame| {
+                frame
+                    .settings
+                    .shadow_quality
+                    .resolve(frame.settings.preset)
+                    .atlas_size()
+                    == refresh.shadows.size()
+            }) {
+                refresh.shadows.resize(
+                    views[0]
+                        .settings
+                        .shadow_quality
+                        .resolve(views[0].settings.preset)
+                        .atlas_size(),
+                );
             }
         }
         // This render supersedes the last one's frame attempt.
@@ -380,7 +388,8 @@ impl Renderer {
         effective::world_space(
             settings,
             scene.ray_data(),
-            settings.screen_space_reflections != crate::settings::ScreenSpaceReflections::Off,
+            settings.screen_space_reflections.resolve(settings.preset)
+                != crate::settings::ScreenSpaceReflections::Off,
         )
     }
 

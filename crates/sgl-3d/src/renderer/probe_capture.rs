@@ -113,7 +113,7 @@ impl Renderer {
         }
         validate_face_size(face_size, &device.limits())?;
         validate_readback_size(face_size, &device.limits())?;
-        self.ready_capture(device, queue, scene, view, (settings, None));
+        self.ready_capture(device, queue, scene, view, (settings, None), false);
         let prefilter = ProbePrefilter::new(
             device,
             self.prefilter_programs(),
@@ -187,6 +187,7 @@ impl Renderer {
         scene: &mut Scene,
         view: &mut View,
         (settings, timing): (&Settings, Option<&crate::timing::GpuTiming>),
+        live_refresh: bool,
     ) {
         // Decals added since the last frame take their atlas first, and
         // decoded images their mip chains; materials take the frames their
@@ -196,12 +197,19 @@ impl Renderer {
         scene.instances.objects.upload(queue);
         scene.materials.sync_frames(queue, &scene.rays);
         self.shared.build_mip_chains((device, queue), scene, timing);
-        // Materials sample as the settings filter them, as a frame does.
-        scene.materials.set_anisotropy(
-            device,
-            &scene.render_textures,
-            settings.anisotropic_filtering.clamp(),
-        );
+        // Live refreshes preserve the primary frame's scene-wide anisotropy so
+        // refreshing with a lower-preset secondary view does not churn material
+        // groups; offline bakes (or a first refresh before any frame) take the
+        // capture settings' own anisotropy.
+        let anisotropy = live_refresh
+            .then_some(self.shared.primary_scene_anisotropy)
+            .flatten()
+            .filter(|&(scene_id, _)| scene_id == scene.id)
+            .map(|(_, aniso)| aniso)
+            .unwrap_or_else(|| settings.anisotropic_filtering.clamp(settings.preset));
+        scene
+            .materials
+            .set_anisotropy(device, &scene.render_textures, anisotropy);
         self.shared.pipelines.specialise_for(
             LayerConstants::new(&settings.diagnostics_in_effect().disable),
             scene,
@@ -212,7 +220,8 @@ impl Renderer {
         // Planning passes keep existing shadow targets intact so committed
         // cascade layers are never discarded by discarded discovery draws.
         if !self.shared.compiler.planning() {
-            view.shadows.resize(device, settings.shadow_quality);
+            view.shadows
+                .resize(device, settings.shadow_quality.resolve(settings.preset));
         }
     }
 
@@ -273,7 +282,10 @@ impl Renderer {
                 Capture::Bake => (faces, false, 0),
                 Capture::Refresh { hidden, .. } => (faces, true, *hidden),
             },
-            settings.shadow_quality.cascade_size(),
+            settings
+                .shadow_quality
+                .resolve(settings.preset)
+                .cascade_size(),
             &dynamic_gi.map_or(Default::default(), |(cascades, _)| cascades),
             views,
         );
@@ -304,7 +316,10 @@ impl Renderer {
                     (center, &views.frame),
                     frame,
                     local_lights,
-                    settings.shadow_quality.atlas_size(),
+                    settings
+                        .shadow_quality
+                        .resolve(settings.preset)
+                        .atlas_size(),
                 );
                 Shadows::Live(shadows)
             }

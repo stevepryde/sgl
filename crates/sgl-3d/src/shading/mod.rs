@@ -95,6 +95,31 @@ pub(crate) struct Module {
     pub deps: &'static [&'static Module],
 }
 
+/// Default FP32 low-precision alias module. Programs that specialize bounded
+/// workgroup storage or local arithmetic for `SHADER_F16` depend on this
+/// module; [`compose_precision`] swaps it for `enable f16; alias lpfloat = f16;`
+/// when the device enables `SHADER_F16`.
+pub(crate) static PRECISION_F32: Module = Module {
+    name: "precision_f32",
+    source: "alias lpfloat = f32;\n",
+    deps: &[],
+};
+
+/// Composes `roots`, specializing [`PRECISION_F32`] to `f16` when `f16` is
+/// true (`device.features().contains(wgpu::Features::SHADER_F16)`).
+pub(crate) fn compose_precision(roots: &[&'static Module], f16: bool) -> String {
+    if !f16 {
+        return compose(roots);
+    }
+    compose_with(roots, |module| {
+        if std::ptr::eq(module, &PRECISION_F32) {
+            "enable f16;\nalias lpfloat = f16;\n"
+        } else {
+            module.source
+        }
+    })
+}
+
 /// The dependency-first concatenation of `roots` and everything they use,
 /// each module once, with every `enable` directive a module declares
 /// hoisted to the program's head, once, where naga alone accepts it.

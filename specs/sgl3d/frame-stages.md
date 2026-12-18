@@ -346,7 +346,12 @@ retires the view's projection. Removing a field evicts its input groups.
    (sky, unsupported reconstruction or degenerate slice sum). When evaluating one pixel
    per horizontal pair, prefer a surface over sky and an isolated receiver over one
    with neighbours. Alternate equal candidates. Reconstruct skipped pixels only along
-   connected edges, leaving unsupported pixels open. Completion
+   connected edges, leaving unsupported pixels open. At Low, for render dimensions
+   of at least 16 on both axes, AO evaluates one visible receiver per 2×2 block,
+   including partial border blocks. Depth- and normal-aware bilateral reconstruction
+   supplies render-size visibility and bent directions before temporal accumulation.
+   Unsupported receivers remain open. Medium through Ultra retain horizontal-pair
+   evaluation. Smaller targets evaluate every pixel. Completion
    reads it from the half of the history the frame wrote, for cone-based specular occlusion
    and scalar diffuse occlusion after the GI lookup, so no target repeats it
    ([D-110](../decisions.md), [D-178](../decisions.md), [D-186](../decisions.md)). Jitter is

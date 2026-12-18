@@ -128,7 +128,7 @@ pub(super) fn temporal_masks(effective: Effective, composite: CompositeDraws) ->
 }
 
 fn bloom(settings: &Settings) -> bool {
-    settings.bloom.enabled(settings.low()) && !settings.diagnostics_in_effect().disable.bloom
+    settings.bloom.enabled(settings.preset) && !settings.diagnostics_in_effect().disable.bloom
 }
 
 /// The size-affecting choices of `settings`.
@@ -136,9 +136,9 @@ pub(super) fn sizing(settings: &Settings) -> Sizing {
     Sizing {
         fsr: settings
             .antialiasing
-            .resolve(settings.low())
+            .resolve(settings.preset)
             .is_fsr()
-            .then_some(settings.fsr_quality),
+            .then_some(settings.fsr_quality.resolve(settings.preset)),
         bloom_targets: bloom(settings),
     }
 }
@@ -153,10 +153,10 @@ pub(super) fn scene_size(
 ) -> [u32; 2] {
     let scale = match resolution {
         SceneResolution::Preset => {
-            let cap = if preset == RenderPreset::Low {
-                1.
-            } else {
-                1.75
+            let cap = match preset {
+                RenderPreset::Low => 1.,
+                RenderPreset::Medium => 1.5,
+                RenderPreset::High => 1.75,
             };
             (cap / device_scale.max(1.)).min(1.)
         }
@@ -177,7 +177,7 @@ pub(super) fn scene_size(
 /// preset, with TAA where FSR is chosen but not `fsr_running`. The saved
 /// choice is unchanged.
 pub(super) fn antialiasing(settings: &Settings, fsr_running: bool) -> Antialiasing {
-    match settings.antialiasing.resolve(settings.low()) {
+    match settings.antialiasing.resolve(settings.preset) {
         Antialiasing::Fsr3 if !fsr_running => Antialiasing::Taa,
         other => other,
     }
@@ -216,7 +216,8 @@ fn fog(
     let reach = fog_reach(fog.length, input.camera.projection);
     let medium = (fog.density > 0. && fog.effective_start() < reach) || fog_volumes;
     let volume = fog.length.is_finite() && fog.length > 0.;
-    (atmosphere(settings, input) && medium && volume && perspective).then_some(settings.fog_quality)
+    (atmosphere(settings, input) && medium && volume && perspective)
+        .then_some(settings.fog_quality.resolve(settings.preset))
 }
 
 /// Whether the air's aerial perspective is in effect: under a procedural
@@ -240,14 +241,16 @@ fn motion_blur(settings: &Settings, input: &FrameInput) -> Option<f32> {
 
 /// Post's sharpness while the setting sharpens a frame of `antialiasing`,
 /// the antialiasing in effect: within AMD's 0..=1, NaN as the least.
-/// `Preset` sharpens at High, and at Low only where FSR is the
+/// `Preset` sharpens at Medium and High, and at Low only where FSR is the
 /// antialiasing in effect or `Settings::upscaling` is on.
 fn sharpness(settings: &Settings, antialiasing: Antialiasing) -> Option<f32> {
     let sharpening = match settings.sharpening {
         Sharpening::Off => false,
         Sharpening::On => true,
         Sharpening::Preset => {
-            !settings.low() || antialiasing.is_fsr() || settings.upscaling == Upscaling::On
+            settings.preset != RenderPreset::Low
+                || antialiasing.is_fsr()
+                || settings.upscaling == Upscaling::On
         }
     };
     let sharpness = settings.sharpness;
@@ -323,7 +326,7 @@ pub(super) struct Device {
 pub(super) fn dynamic_gi(settings: &Settings, ray_data: RayData) -> DynamicGiQuality {
     match ray_data {
         RayData::Disabled => DynamicGiQuality::Off,
-        RayData::Enabled => settings.dynamic_gi,
+        RayData::Enabled => settings.dynamic_gi.resolve(settings.preset),
     }
 }
 
@@ -407,20 +410,21 @@ pub(super) fn resolve(
         ray_queries,
         tier,
     } = device;
-    let low = settings.low();
+    let preset = settings.preset;
     let diagnostics = settings.diagnostics_in_effect();
     let disable = diagnostics.disable;
     let p = input.camera.projection.to_cols_array_2d();
     let perspective = crate::frame_input::is_perspective(input.camera.projection);
+    let ao_quality = settings.ambient_occlusion.resolve(preset);
     // Capture bakes a subpixel and lens shift into the reversed-Z
     // perspective projection. XeGTAO removes both in its ray reconstruction.
-    let ambient_occlusion = (settings.ambient_occlusion != AmbientOcclusionQuality::Off
+    let ambient_occlusion = (ao_quality != AmbientOcclusionQuality::Off
         && perspective
         && (content.capture || (p[2][0] == 0. && p[2][1] == 0.))
         && p[2][2] >= 0.
         && p[3][2] > 0.)
         .then_some(AmbientOcclusion {
-            quality: settings.ambient_occlusion,
+            quality: ao_quality,
             radius: input.ambient_occlusion_radius,
         });
     // DiligentFX's and FSR's camera inputs are for `perspective`'s
@@ -431,11 +435,12 @@ pub(super) fn resolve(
     let antialiasing = antialiasing(settings, fsr_running);
     let taa = antialiasing == Antialiasing::Taa && !disable.taa && post_fx_camera;
     let fsr = antialiasing.is_fsr() && !disable.fsr && post_fx_camera;
-    let screen_space = match settings.screen_space_reflections {
+    let screen_space = match settings.screen_space_reflections.resolve(preset) {
         _ if !post_fx_camera => None,
         ScreenSpaceReflections::Off => None,
         ScreenSpaceReflections::Half => Some(true),
         ScreenSpaceReflections::Full => Some(false),
+        ScreenSpaceReflections::Preset => unreachable!("resolved above"),
     }
     .map(|half_resolution| ScreenSpace {
         method: settings.reflection_method,
@@ -449,13 +454,15 @@ pub(super) fn resolve(
     });
     // DiligentFX's SSR shares TAA's post-effect context.
     let crystal = screen_space.is_some_and(|ssr| ssr.method == ReflectionMethod::Crystal);
+    let shadow_quality = settings.shadow_quality.resolve(preset);
     // The camera's shadow filter: Godot's hard tap at Low; at High, the
     // frame-independent soft (PCSS) filter with soft shadows, else Castaño's
     // Gaussian, regardless of antialiasing mode.
-    let shadow_filter = match settings.shadow_quality {
+    let shadow_filter = match shadow_quality {
         ShadowQuality::Low => ShadowFilter::Hardware,
-        ShadowQuality::High if settings.soft_shadows.enabled(low) => ShadowFilter::Soft,
+        ShadowQuality::High if settings.soft_shadows.enabled(preset) => ShadowFilter::Soft,
         ShadowQuality::High => ShadowFilter::Gaussian,
+        ShadowQuality::Preset => unreachable!("resolved above"),
     };
     let motion_blur = motion_blur(settings, input).filter(|_| post_fx_camera);
     // Depth of field linearises `perspective`'s depth.
@@ -507,7 +514,7 @@ pub(super) fn resolve(
         temporal_masks: false,
         sharpness: sharpness(settings, antialiasing),
         post_fx: taa || crystal,
-        shadow_quality: settings.shadow_quality,
+        shadow_quality,
         shadow_filter,
         ambient_occlusion,
         screen_space,
@@ -515,7 +522,7 @@ pub(super) fn resolve(
         world_space,
         hardware_ray_tracing,
         ray_traced_shadows,
-        ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(low),
+        ray_traced_shadow_quality: settings.ray_traced_shadow_quality.resolve(preset),
         water_caustics: settings.water_caustics,
         contact_shadows,
         shadow_maps: ShadowMapDraws::ALL,
@@ -558,7 +565,7 @@ pub(super) fn resolve(
         smaa_quality: settings.smaa_quality,
         tone_mapping: settings.tone_mapping,
         upscaling: settings.upscaling,
-        anisotropy: settings.anisotropic_filtering.clamp(),
+        anisotropy: settings.anisotropic_filtering.clamp(preset),
         layers: LayerConstants::new(&disable),
         source_environment: !disable.source_environment,
         #[cfg(feature = "diagnostics")]
@@ -921,36 +928,215 @@ mod sharpening_tests {
         }
     }
 
-    // Plausible defects: `Antialiasing::Preset` on High stays on TAA instead of
-    // selecting FSR3 Quality, fails to fall back to TAA when FSR is not running,
-    // leaks FSR onto Low (which must stay SMAA), or overrides an explicit TAA
-    // choice when FSR is available.
+    // Plausible defects: `Antialiasing::Preset` fails to select FSR3 across
+    // all three tiers, selects the wrong `FsrQuality` tier (inverting Low vs
+    // High pixel budgets), fails to fall back to TAA when FSR is unavailable,
+    // leaks preset defaults over explicit overrides, or breaks partial RON
+    // deserialization.
     #[wasm_bindgen_test(unsupported = test)]
-    fn antialiasing_preset_selects_fsr3_on_high_and_smaa_on_low() {
+    fn three_tier_presets_resolve_monotonically_and_preserve_overrides() {
+        use crate::settings::{
+            AmbientOcclusionQuality as Ao, AnisotropicFiltering as Aniso, DynamicGiQuality as Gi,
+            FogQuality as Fog, FsrQuality as Fsr, RayTracedShadowQuality as RtShadow,
+            ScreenSpaceReflections as Ssr, ShadowQuality as Shadow,
+        };
         let high = Settings::default();
-        assert_eq!(high.antialiasing.resolve(false), A::Fsr3);
-        assert_eq!(high.antialiasing.resolve(true), A::Smaa);
-        assert_eq!(
-            sizing(&high).fsr,
-            Some(crate::settings::FsrQuality::Quality)
-        );
-        assert_eq!(antialiasing(&high, true), A::Fsr3);
-        assert_eq!(antialiasing(&high, false), A::Taa);
-
+        assert_eq!(high.preset, RenderPreset::High);
+        let medium = Settings {
+            preset: RenderPreset::Medium,
+            ..Settings::default()
+        };
         let low = Settings {
             preset: RenderPreset::Low,
             ..Settings::default()
         };
-        assert_eq!(sizing(&low).fsr, None);
-        assert_eq!(antialiasing(&low, true), A::Smaa);
-        assert_eq!(antialiasing(&low, false), A::Smaa);
 
-        let explicit_taa = Settings {
+        // Antialiasing + FSR quality tier scaling (never inverting pixel counts).
+        for (settings, expected_fsr) in [
+            (&low, Fsr::Performance),
+            (&medium, Fsr::Balanced),
+            (&high, Fsr::Quality),
+        ] {
+            assert_eq!(settings.antialiasing.resolve(settings.preset), A::Fsr3);
+            assert_eq!(sizing(settings).fsr, Some(expected_fsr));
+            assert_eq!(antialiasing(settings, true), A::Fsr3);
+            assert_eq!(antialiasing(settings, false), A::Taa);
+        }
+
+        // Monotonic scene and FSR render dimensions across Low <= Medium <= High
+        // at device scales 1.0, 1.5, and 2.0 (including odd output dimensions).
+        for output in [[1920, 1080], [2560, 1440], [1281, 721]] {
+            for scale in [1.0f32, 1.5, 2.0] {
+                let sizes: Vec<[u32; 2]> =
+                    [RenderPreset::Low, RenderPreset::Medium, RenderPreset::High]
+                        .into_iter()
+                        .map(|preset| scene_size(output, preset, SceneResolution::Preset, scale))
+                        .collect();
+                assert!(sizes[0][0] <= sizes[1][0] && sizes[1][0] <= sizes[2][0]);
+                assert!(sizes[0][1] <= sizes[1][1] && sizes[1][1] <= sizes[2][1]);
+                let fsr_renders: Vec<[u32; 2]> = [
+                    (sizes[0], Fsr::Performance),
+                    (sizes[1], Fsr::Balanced),
+                    (sizes[2], Fsr::Quality),
+                ]
+                .into_iter()
+                .map(|(scene, q)| crate::stages::antialiasing::fsr::render_size(scene, q))
+                .collect();
+                assert!(
+                    fsr_renders[0][0] <= fsr_renders[1][0]
+                        && fsr_renders[1][0] <= fsr_renders[2][0]
+                );
+                assert!(
+                    fsr_renders[0][1] <= fsr_renders[1][1]
+                        && fsr_renders[1][1] <= fsr_renders[2][1]
+                );
+            }
+        }
+
+        // Full tier resolution table (including opt-in Preset for AO and SSR).
+        let camera = crate::Camera {
+            view: glam::Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye: glam::Vec3::ZERO,
+        };
+        let mut input = FrameInput::new(camera);
+        input.atmosphere = true;
+        input.fog.density = 0.05;
+        let device = Device {
+            fsr_running: true,
+            fused_supported: true,
+            occlusion_supported: true,
+            ray_queries: None,
+            tier: BindingTier::Extended,
+        };
+        let content = SceneContent {
+            ray_data: RayData::Enabled,
+            dynamic_gi_volume: true,
+            ..SceneContent::default()
+        };
+        for (
+            preset,
+            exp_bloom,
+            exp_shadow,
+            exp_filter,
+            exp_rt,
+            exp_ao,
+            exp_ssr,
+            exp_fog,
+            exp_gi,
+            exp_aniso,
+        ) in [
+            (
+                RenderPreset::Low,
+                false,
+                Shadow::Low,
+                ShadowFilter::Hardware,
+                RtShadow::Low,
+                Some(Ao::Low),
+                None,
+                Some(Fog::Low),
+                Some(128),
+                2u16,
+            ),
+            (
+                RenderPreset::Medium,
+                true,
+                Shadow::High,
+                ShadowFilter::Gaussian,
+                RtShadow::Low,
+                Some(Ao::Medium),
+                Some(true),
+                Some(Fog::Low),
+                Some(128),
+                4u16,
+            ),
+            (
+                RenderPreset::High,
+                true,
+                Shadow::High,
+                ShadowFilter::Soft,
+                RtShadow::High,
+                Some(Ao::High),
+                Some(false),
+                Some(Fog::High),
+                Some(256),
+                8u16,
+            ),
+        ] {
+            let opt_in = Settings {
+                preset,
+                ambient_occlusion: Ao::Preset,
+                screen_space_reflections: Ssr::Preset,
+                ..Settings::default()
+            };
+            let eff = resolve(&opt_in, &input, content, device);
+            assert_eq!(eff.bloom, exp_bloom, "{preset:?} bloom");
+            assert_eq!(eff.shadow_quality, exp_shadow, "{preset:?} shadow");
+            assert_eq!(eff.shadow_filter, exp_filter, "{preset:?} shadow_filter");
+            assert_eq!(
+                eff.ray_traced_shadow_quality, exp_rt,
+                "{preset:?} rt_shadow"
+            );
+            assert_eq!(
+                eff.ambient_occlusion.map(|a| a.quality),
+                exp_ao,
+                "{preset:?} ao"
+            );
+            assert_eq!(
+                eff.screen_space.map(|s| s.half_resolution),
+                exp_ssr,
+                "{preset:?} ssr"
+            );
+            assert_eq!(eff.fog, exp_fog, "{preset:?} fog");
+            assert_eq!(eff.dynamic_gi, exp_gi, "{preset:?} gi");
+            assert_eq!(eff.anisotropy, exp_aniso, "{preset:?} aniso");
+            assert!(
+                eff.sharpness.is_some(),
+                "{preset:?} sharpens with FSR running"
+            );
+        }
+
+        // Default AO and SSR remain Off on every tier until opted in.
+        for preset in [RenderPreset::Low, RenderPreset::Medium, RenderPreset::High] {
+            let defaults = Settings {
+                preset,
+                ..Settings::default()
+            };
+            let eff = resolve(&defaults, &input, content, device);
+            assert_eq!(eff.ambient_occlusion, None, "{preset:?} default AO off");
+            assert_eq!(eff.screen_space, None, "{preset:?} default SSR off");
+        }
+
+        // Explicit overrides survive tier changes, and partial RON keeps them.
+        let explicit = Settings {
+            preset: RenderPreset::Low,
             antialiasing: A::Taa,
+            shadow_quality: Shadow::High,
+            anisotropic_filtering: Aniso::X16,
+            dynamic_gi: Gi::Ultra,
             ..Settings::default()
         };
-        assert_eq!(sizing(&explicit_taa).fsr, None);
-        assert_eq!(antialiasing(&explicit_taa, true), A::Taa);
+        assert_eq!(sizing(&explicit).fsr, None);
+        assert_eq!(antialiasing(&explicit, true), A::Taa);
+        let eff = resolve(&explicit, &input, content, device);
+        assert_eq!(eff.shadow_quality, Shadow::High);
+        assert_eq!(eff.anisotropy, 16);
+        assert_eq!(eff.dynamic_gi, Some(crate::shading::dynamic_gi::MOST_RAYS));
+        assert!(
+            eff.sharpness.is_none(),
+            "Low + TAA without upscaling does not sharpen"
+        );
+
+        let parsed: Settings = serde_json::from_str(
+            r#"{"preset":"Medium","ambient_occlusion":"Preset","screen_space_reflections":"Preset","shadow_quality":"Low"}"#,
+        )
+        .expect("partial Settings deserializes");
+        assert_eq!(parsed.preset, RenderPreset::Medium);
+        assert_eq!(parsed.ambient_occlusion, Ao::Preset);
+        assert_eq!(parsed.screen_space_reflections, Ssr::Preset);
+        assert_eq!(parsed.shadow_quality, Shadow::Low);
+        assert_eq!(parsed.fsr_quality, Fsr::Preset);
+        assert_eq!(parsed.dynamic_gi, Gi::Preset);
     }
 }
 

@@ -208,7 +208,7 @@ fn bloom_switch_removes_halos_and_preserves_low_override() {
             );
             let mut off_before = None;
             for bloom in [Bloom::Off, Bloom::On, Bloom::Off] {
-                let enabled = bloom.enabled(preset == RenderPreset::Low);
+                let enabled = bloom.enabled(preset);
                 let mut encoder = device.create_command_encoder(&Default::default());
                 let presentation = Presentation {
                     bloom: enabled,

@@ -153,6 +153,7 @@ pub(crate) fn render_size(display: [u32; 2], quality: FsrQuality) -> [u32; 2] {
         FsrQuality::Balanced => FfxFsr3UpscalerQualityMode::Balanced,
         FsrQuality::Performance => FfxFsr3UpscalerQualityMode::Performance,
         FsrQuality::UltraPerformance => FfxFsr3UpscalerQualityMode::UltraPerformance,
+        FsrQuality::Preset => unreachable!("FsrQuality::Preset must be resolved before sizing"),
     };
     let (width, height) =
         ffx_fsr3_upscaler_get_render_resolution_from_quality_mode(display[0], display[1], mode)

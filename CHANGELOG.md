@@ -15,6 +15,11 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::settings::RenderPreset` expands from two tiers to three (`Low`, `Medium`, `High` default), adds `Preset` variants (default where quality already scaled with preset, opt-in beside `Off` default for `AmbientOcclusionQuality` and `ScreenSpaceReflections`), resolves `Antialiasing::Preset` to `Fsr3` on all three tiers (with `Taa` fallback), and changes `Antialiasing::resolve`, `Bloom::enabled`, `SoftShadows::enabled`, and `RayTracedShadowQuality::resolve` to take `RenderPreset`. Pass `settings.preset` to those helpers and update exhaustive matches on `RenderPreset` and quality enums.
+- `sgl-3d::settings::AmbientOcclusionQuality::Low` now evaluates at half resolution (one full-resolution receiver per 2×2 block, 18 B/px) with depth/normal bilateral upsampling and temporal accumulation on targets ≥16×16. No game-code changes are needed.
+- `sgl-3d` non-reflected outer directional shadow cascades (`index >= 2`) under fixed filtering now reserve their sampling margin and snap to a coarser whole-texel grid so `S-37` skips static outer cascade redraws during smooth camera motion. No game-code changes are needed.
+- `sgl-3d::graphics_device::features` now requests `wgpu::Features::SHADER_F16` where the adapter supports it (native and WebGPU `shader-f16`) to narrow bounded workgroup tiles with an automatic FP32 fallback. No game-code changes are needed.
+
 - `sgl-3d::Settings::occlusion_culling` now runs on WebGPU's four-storage-texture floor (using three 4-level depth-pyramid passes where devices offer fewer than six storage textures per stage). No game-code changes are needed.
 
 - `sgl-3d::WaterMedium` supports local waves inside a larger ocean, shore damping, wet-lens crossings and scattering on refraction misses. Add `field_origin: None, ocean: None` to existing literals. Mask edits add the `water shore` timing.

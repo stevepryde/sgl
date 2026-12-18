@@ -22,11 +22,17 @@ const MOST_STEPS: u32 = 3u;
 // allowing branch-free hardware point/clamp sampling; false falls back to bounded
 // integer mip loads for tiny (< 16px) targets.
 override USE_SAMPLER: bool = true;
-// True for Medium/High/Ultra (2+, 3+, 9+ slices): lockstep half-width
-// alternating-parity checkerboard evaluation with full-resolution depth edges
-// and bilateral reconstruction in denoise/temporal. False for Low (1 slice)
-// and tiny (< 16px) targets so Low keeps 1 full slice per pixel.
+// True for Medium/High/Ultra (2+, 3+, 9+ slices) at >= 16x16: lockstep
+// half-width alternating-parity checkerboard evaluation with full-resolution
+// depth edges and bilateral reconstruction in denoise/temporal.
 override CHECKERBOARD: bool = false;
+// True for Low (1 slice) at >= 16x16: evaluates one visible receiver per 2x2
+// block (alternating nearest/farthest linear depth by block parity, excluding
+// sky; adapted from DiligentFX SSAO_ComputeDownsampledDepth.fx, Apache-2.0)
+// into ceil(W/2) x ceil(H/2) working and bent targets for depth/normal-aware
+// bilateral reconstruction in temporal.wgsl. Tiny (< 16px) targets stay
+// full-rate with both flags false.
+override HALF_RES: bool = false;
 // XeGTAO's "move center pixel slightly towards camera" (XeGTAO.hlsli
 // 279-284), for the working depth's format: 0.99999 over R32Float, 0.9992
 // over R16Float, whose step is up to 2^-10 of the depth.
@@ -152,10 +158,16 @@ fn prefilter_depth4(@builtin(global_invocation_id) id:vec3<u32>) {
     textureStore(output_depth4,id.xy,vec4(filter_depth(d),0.0,0.0,0.0));
 }
 fn noise(q: vec2<u32>) -> vec2<f32> {
-    // Under checkerboard evaluation, index the Hilbert LUT by half-width pair
-    // coordinates so alternating parity frames see the full R2 sequence without
-    // even/odd bias (a 2D Hilbert curve is bipartite: (x+y)&1 == hilbert&1).
-    let cell = select(q, vec2(q.x >> 1u, q.y), CHECKERBOARD);
+    // Under half-resolution evaluation, index by 2x2 block coordinate. Under
+    // checkerboard evaluation, index by half-width pair coordinate so
+    // alternating parity frames see the full R2 sequence without even/odd
+    // bias (a 2D Hilbert curve is bipartite: (x+y)&1 == hilbert&1).
+    var cell = q;
+    if HALF_RES {
+        cell = q >> vec2(1u);
+    } else if CHECKERBOARD {
+        cell = vec2(q.x >> 1u, q.y);
+    }
     return xegtao_noise(textureLoad(hilbert_lut, cell % vec2(HILBERT_WIDTH), 0).x, p.noise_index);
 }
 // Minimax approximation of F(c) = acos(c) - c * sqrt(1 - c^2) over [-1, 1],
@@ -371,12 +383,60 @@ fn pair_edges(index: u32, z: f32) -> u32 {
         main_depth_tile[index - 18u], main_depth_tile[index + 18u],
     )));
 }
+// 2x2 half-resolution representative block candidate count (AR-12).
+const HALF_BLOCK_CANDIDATES: u32 = 4u;
+
 @compute @workgroup_size(8, 8)
 fn main_pass(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
+    if HALF_RES {
+        let half_size = (p.size + vec2(1u)) >> vec2(1u);
+        if any(id.xy >= half_size) { return; }
+        let base = id.xy * 2u;
+        let want_far = ((id.x + id.y) & 1u) != 0u;
+        var has_surface = false;
+        var best_z = 0.0;
+        var best_offset = 0u;
+        var best_coord = base;
+        // Fixed 2x2 block scan in raster order (0,0), (1,0), (0,1), (1,1) (AR-12):
+        // alternating nearest/farthest non-sky receiver by fixed block parity.
+        for (var idx = 0u; idx < HALF_BLOCK_CANDIDATES; idx++) {
+            let dx = idx & 1u;
+            let dy = idx >> 1u;
+            let c = base + vec2(dx, dy);
+            if all(c < p.size) {
+                let z = textureLoad(input_depth, vec2<i32>(c), 0).x;
+                if z < SKY_VIEW_DEPTH {
+                    let nearer = z < best_z;
+                    let farther = z > best_z;
+                    let better = !has_surface || select(nearer, farther, want_far);
+                    if better {
+                        has_surface = true;
+                        best_z = z;
+                        best_offset = idx;
+                        best_coord = c;
+                    }
+                }
+            }
+        }
+        let q_half = vec2<i32>(id.xy);
+        if !has_surface {
+            textureStore(
+                output_ao,
+                q_half,
+                vec4(pack_half_working(working_visibility(1.0), 0u) | WORKING_SKY, 0u, 0u, 0u),
+            );
+            textureStore(output_bent, q_half, vec4(0u));
+            return;
+        }
+        let evaluated = evaluate_ao(best_coord, best_z, best_offset);
+        textureStore(output_ao, q_half, vec4(evaluated.word, 0u, 0u, 0u));
+        textureStore(output_bent, q_half, vec4(evaluated.bent, 0u, 0u, 0u));
+        return;
+    }
     let tid = lid.y * 8u + lid.x;
     if CHECKERBOARD {
         let max_xy = vec2<i32>(p.size) - 1;

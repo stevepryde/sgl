@@ -1186,6 +1186,12 @@ and features with supported FSR and texture compression features. It requests
 supported ray queries only with an enabled experimental token supplied by the
 game. The game still selects hardware tracing in settings.
 
+A stage may specialize bounded local arithmetic and workgroup storage to
+enabled `SHADER_F16` support where measured. Both precisions share one shader
+algorithm, resource interfaces and history representation. Geometry, depth,
+reprojection and unbounded radiance retain FP32 precision. A device without
+the feature runs the FP32 program.
+
 ## Offline sample and resolve
 
 `CaptureRequest` names an output frame, a nonzero sample count, a game time
@@ -1301,8 +1307,14 @@ the same halves when a frame is rendered again.
 ## Settings
 
 The renderer resolves requested settings into one effective configuration per frame. Stages
-read only that, and report why a choice could not run. `Settings::dynamic_gi`
-(`DynamicGiQuality`: `Off`, `Low`, `High`, `Ultra`, `High` by default) is the dynamic GI volume's
+read only that, and report why a choice could not run. `RenderPreset` has `Low`, `Medium` and
+`High` tiers, `High` by default. Each `Preset` choice follows its field's tier mapping before
+capability and content resolution; explicit choices survive tier changes, scene-wide choices
+(`dynamic_gi`, `anisotropic_filtering`) resolve against the primary view's tier, and at a
+common output, device scale and FSR capability, inherited render dimensions never decrease as
+the tier rises. `Settings::dynamic_gi`
+(`DynamicGiQuality`: `Preset`, `Off`, `Low`, `High`, `Ultra`, `Preset` by default: `Low` on
+`Low` and `Medium`, `High` on `High`) is the dynamic GI volume's
 quality tier: the most rays a probe traces a frame, Wicked's 256 at High; the volume's
 placement is content, and everything else about it is SGL3D's (S3D-6); it resolves to `Off`
 when the scene has ray data disabled, reported by `Renderer::dynamic_gi_in_effect`
@@ -1315,7 +1327,7 @@ where it has ray queries, else through the portable BVHs; `Settings::ray_traced_
 ray tracing is in effect, reported by `Renderer::ray_traced_shadows_in_effect` , the maps
 shadowing them without it ([D-30](../decisions.md)), and `Settings::ray_traced_shadow_quality`
 (`RayTracedShadowQuality`: `Preset` , `Low` , `High` ; `Preset` by default, Low on
-`RenderPreset::Low` and High on `RenderPreset::High` , the two tiers) is how far the
+`RenderPreset::Low` and `RenderPreset::Medium`, High on `RenderPreset::High`) is how far the
 denoiser filters them while they run, and nothing else, the owner's decision
 ([D-29](../decisions.md)): every slot's light in three filter steps at High and two at Low
 ([D-101](../decisions.md)); `Settings::world_space_reflections` (`WorldSpaceReflections`: `Off`

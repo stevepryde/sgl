@@ -1980,3 +1980,116 @@ fn resizing_refresh_shadows_releases_the_absent_views_bindings() {
         "a new scene retained the previous scene's bindings"
     );
 }
+
+/// Live probe refreshes with a lower-preset secondary view preserve the
+/// primary view's scene-wide anisotropy so warmed frames + refreshes rebuild
+/// zero material groups and advance caster revision zero times.
+#[test]
+fn secondary_low_preset_live_refresh_preserves_primary_anisotropy_without_rebuilding_materials() {
+    let Some(mut f) = Fixture::new() else {
+        return;
+    };
+    let primary_settings = Settings {
+        preset: crate::settings::RenderPreset::High,
+        ..f.settings
+    };
+    let secondary_settings = Settings {
+        preset: crate::settings::RenderPreset::Low,
+        ..f.settings
+    };
+    let mut secondary = crate::View::new(
+        &f.renderer.renderer,
+        &f.device,
+        &f.queue,
+        crate::shading::gbuffer::COLOR,
+        [64, 64],
+        1.,
+        &secondary_settings,
+    )
+    .unwrap();
+    let target = f.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("primary render target"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::shading::gbuffer::COLOR,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let run_primary = |f: &mut Fixture| {
+        let mut encoder = f.device.create_command_encoder(&Default::default());
+        let output = crate::ViewOutput::Texture(&target_view);
+        let frame = crate::ViewFrame {
+            view: &mut f.renderer.view,
+            input: &f.input,
+            output,
+            settings: &primary_settings,
+            timing: None,
+        };
+        f.renderer.renderer.render(
+            &f.device,
+            &f.queue,
+            &mut encoder,
+            &mut f.scene,
+            &mut [frame],
+        );
+        f.queue.submit([encoder.finish()]);
+        f.renderer.renderer.finish_frame(&mut f.scene);
+    };
+    // Warm both the primary frame and the secondary view's live probe refresh.
+    run_primary(&mut f);
+    assert_eq!(
+        f.renderer
+            .renderer
+            .refresh_specular_probe(
+                &f.device,
+                &f.queue,
+                &mut f.scene,
+                &mut secondary,
+                &f.input,
+                &secondary_settings,
+                None,
+                f.probe,
+                ProbeRefreshPace::Whole,
+            )
+            .unwrap(),
+        ProbeRefresh::Published
+    );
+    run_primary(&mut f);
+
+    let rev_before = f.scene.materials.casters;
+    let before = crate::counters::snapshot();
+    assert_eq!(
+        f.renderer
+            .renderer
+            .refresh_specular_probe(
+                &f.device,
+                &f.queue,
+                &mut f.scene,
+                &mut secondary,
+                &f.input,
+                &secondary_settings,
+                None,
+                f.probe,
+                ProbeRefreshPace::Whole,
+            )
+            .unwrap(),
+        ProbeRefresh::Published
+    );
+    run_primary(&mut f);
+    let delta = crate::counters::snapshot().since(&before);
+    assert_eq!(
+        f.scene.materials.casters, rev_before,
+        "secondary Low refresh changed primary scene anisotropy and invalidated casters"
+    );
+    assert_eq!(
+        delta.buffers_created, 0,
+        "warmed primary + Low secondary refresh created buffers: {delta:?}"
+    );
+}

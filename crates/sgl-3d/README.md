@@ -60,8 +60,8 @@ per camera image (targets, stages, and screen-space histories), and
    and upload changed boxes with `Scene::write_light_cells`. It works on both
    tiers with or without dynamic GI.
    For dynamic GI, install one to four `DynamicGiVolume`s with
-   `Scene::set_dynamic_gi_volumes` (finest first). Both tiers default to High
-   with scene ray data. Pass unsnapped origins for camera-following volumes;
+   `Scene::set_dynamic_gi_volumes` (finest first). Defaults to `Preset` (`High`
+   on `RenderPreset::High`, `Low` on `Low` and `Medium`) with scene ray data. Pass unsnapped origins for camera-following volumes;
    repeated positions keep the same probes even at half-spacing ties.
    Fit a box with `DynamicGiVolume::covering` and check placement with
    `Scene::dynamic_gi_coverage`. See the [lighting suite](../../examples/sgl-3d/LIGHTING.md)

@@ -43,6 +43,7 @@ fn a_light_wholly_below_the_horizon_is_off_and_casts_no_shadow() {
         crate::view::effective::ShadowFilter::default(),
         0,
         glam::DVec3::ZERO,
+        true,
     );
     assert_eq!(shadow.light, None);
     let mapped = input(FrameEnvironment::None, eye, -1f32.to_radians());

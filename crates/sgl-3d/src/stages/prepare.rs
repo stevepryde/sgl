@@ -316,6 +316,7 @@ impl Prepare {
             effective.shadow_filter,
             history.noise(history.frames),
             scene.origin(),
+            views.reflected.is_none(),
         );
         let cascades = match effective.dynamic_gi {
             Some(_) => scene.dynamic_gi_placements(),

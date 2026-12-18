@@ -112,7 +112,8 @@ impl Groups {
             layout: crate::shading::bind::material(device, tier),
             fallback: textures::upload(device, queue, &white, false),
             zero_params: super::params::zero_block(device),
-            anisotropy: crate::settings::AnisotropicFiltering::default().clamp(),
+            anisotropy: crate::settings::AnisotropicFiltering::default()
+                .clamp(crate::settings::RenderPreset::default()),
             samplers: HashMap::new(),
         }
     }

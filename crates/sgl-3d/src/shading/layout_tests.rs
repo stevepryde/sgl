@@ -918,6 +918,61 @@ fn every_program_composes_and_validates() {
             "{label} holds other entry points than its pipelines are created with"
         );
     }
+    // Validate both FP32 (portable floor) and FP16 (SHADER_F16) variants of
+    // every precision-specialized shader program and verify Naga's parsed
+    // workgroup storage types actually narrow to 16-bit floats under FP16.
+    let f16_roots: [&super::Module; 2] = [
+        &crate::stages::opaque::ambient_occlusion::TEMPORAL_MODULE,
+        crate::stages::reflections::velvet::PROGRAMS[6].0,
+    ];
+    let has_workgroup_f16 = |module: &naga::Module| {
+        fn contains_f16(
+            types: &naga::UniqueArena<naga::Type>,
+            ty: naga::Handle<naga::Type>,
+        ) -> bool {
+            match types[ty].inner {
+                naga::TypeInner::Scalar(s) => s.kind == naga::ScalarKind::Float && s.width == 2,
+                naga::TypeInner::Vector { scalar, .. } => {
+                    scalar.kind == naga::ScalarKind::Float && scalar.width == 2
+                }
+                naga::TypeInner::Array { base, .. } => contains_f16(types, base),
+                naga::TypeInner::Struct { ref members, .. } => {
+                    members.iter().any(|m| contains_f16(types, m.ty))
+                }
+                _ => false,
+            }
+        }
+        module.global_variables.iter().any(|(_, var)| {
+            var.space == naga::AddressSpace::WorkGroup && contains_f16(&module.types, var.ty)
+        })
+    };
+    for root in f16_roots {
+        for (f16, caps) in [
+            (
+                false,
+                naga::valid::Capabilities::all() - naga::valid::Capabilities::SHADER_FLOAT16,
+            ),
+            (true, naga::valid::Capabilities::all()),
+        ] {
+            let source = super::compose_precision(&[root], f16);
+            let module = parse(root.name, &source);
+            assert_eq!(
+                has_workgroup_f16(&module),
+                f16,
+                "{}: unexpected f16 workgroup scalar specialization for f16={f16}",
+                root.name
+            );
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+                .validate(&module)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{} (f16={f16}): {}",
+                        root.name,
+                        error.emit_to_string(&source)
+                    )
+                });
+        }
+    }
 }
 
 // The hardware path's programs of both forms through naga 30's SPIR-V and

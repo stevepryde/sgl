@@ -36,7 +36,7 @@ const HALF_TILE_TEXELS: u32 = HALF_TILE_DIM * HALF_TILE_DIM;
 var<workgroup> tile_any_active: atomic<u32>;
 var<workgroup> tile_active_uniform: u32;
 var<workgroup> tile_color: array<vec4<f32>, HALF_TILE_TEXELS>;
-var<workgroup> tile_normal_rough: array<vec4<f32>, HALF_TILE_TEXELS>;
+var<workgroup> tile_normal_rough: array<vec4<lpfloat>, HALF_TILE_TEXELS>;
 var<workgroup> tile_depth: array<f32, HALF_TILE_TEXELS>;
 
 fn eval_cached_sample(
@@ -53,7 +53,7 @@ fn eval_cached_sample(
 		*weight = 0.0;
 		return;
 	}
-	let nr = tile_normal_rough[idx];
+	let nr = vec4<f32>(tile_normal_rough[idx]);
 	*color = tile_color[idx];
 
 	const DEPTH_FACTOR = 2048.0;
@@ -134,13 +134,13 @@ fn resolve_half(
 		if (sample_depth == 0.0 || sample_roughness >= ROUGHNESS_CUTOFF) {
 			tile_depth[local_idx] = -1.0;
 			tile_color[local_idx] = vec4<f32>(0.0);
-			tile_normal_rough[local_idx] = vec4<f32>(0.0);
+			tile_normal_rough[local_idx] = vec4<lpfloat>(0.0);
 		} else {
 			let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
 			let uv = (vec2<f32>(sample_pos) + 0.5) / vec2<f32>(half_size);
 			let mip_level = textureLoad(source_mip_level, sample_pos, 0).x * 14.0;
 			tile_depth[local_idx] = sample_depth;
-			tile_normal_rough[local_idx] = vec4<f32>(sample_normal, sample_roughness);
+			tile_normal_rough[local_idx] = vec4<lpfloat>(vec4<f32>(sample_normal, sample_roughness));
 			// Invert the tone mapping we applied in the main trace pass.
 			tile_color[local_idx] = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
 		}

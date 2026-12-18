@@ -5,6 +5,8 @@ use crate::{
     settings::AmbientOcclusionQuality, shading::uniforms::ViewUniform,
     view::cached_group::CachedGroup,
 };
+#[cfg(test)]
+pub(crate) use temporal::TEMPORAL_MODULE;
 
 /// XeGTAO's pure kernels, which ambient occlusion and screen-space
 /// indirect light both take.
@@ -33,18 +35,51 @@ pub(crate) const MAIN_PASS_ENTRY: &str = "main_pass";
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DENOISE_ENTRY: &str = "denoise";
 
-/// Whether `main_pass` and fused `temporal::resolve_from_working` use lockstep
-/// half-width alternating-parity checkerboard evaluation with packed pairs.
-/// `Low` (1 slice) and tiny (< 16px) targets stay full-rate.
-fn use_checkerboard(size: [u32; 2], quality: AmbientOcclusionQuality) -> bool {
-    size[0] >= 16
-        && size[1] >= 16
-        && matches!(
-            quality,
-            AmbientOcclusionQuality::Medium
-                | AmbientOcclusionQuality::High
-                | AmbientOcclusionQuality::Ultra
-        )
+/// Evaluation layout for `main_pass` and fused `temporal::resolve_from_working`:
+/// one owner shared by target allocation, pipeline specialization, dispatch,
+/// and temporal reconstruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Evaluation {
+    /// Low quality at >= 16x16: one visible receiver per 2x2 block in
+    /// `ceil(W/2) x ceil(H/2)` targets, reconstructed bilaterally in `temporal`.
+    Half = 0,
+    /// Medium/High/Ultra at >= 16x16: lockstep half-width alternating-parity
+    /// checkerboard pairs in `ceil(W/2) x H` targets.
+    Checkerboard = 1,
+    /// Tiny (< 16px on either axis): full-rate with bounded integer mip loads.
+    Tiny = 2,
+}
+
+impl Evaluation {
+    fn of(size: [u32; 2], quality: AmbientOcclusionQuality) -> Self {
+        if size[0] < 16 || size[1] < 16 {
+            Self::Tiny
+        } else if quality == AmbientOcclusionQuality::Low {
+            Self::Half
+        } else {
+            Self::Checkerboard
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn working_size(self, size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Self::Half => [size[0].div_ceil(2), size[1].div_ceil(2)],
+            Self::Checkerboard => [size[0].div_ceil(2), size[1]],
+            Self::Tiny => size,
+        }
+    }
+
+    fn workgroups(self, size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Self::Half => [size[0].div_ceil(16), size[1].div_ceil(16)],
+            Self::Checkerboard => [size[0].div_ceil(16), size[1].div_ceil(8)],
+            Self::Tiny => [size[0].div_ceil(8), size[1].div_ceil(8)],
+        }
+    }
 }
 
 /// The least search radius in metres: the low end of XeGTAO's expected
@@ -124,9 +159,8 @@ struct Pyramid {
 /// Ambient occlusion's own targets.
 struct Targets {
     size: [u32; 2],
-    /// Whether `working` and `bent` hold a checkerboard pair a texel, at
-    /// half the width.
-    checkerboard: bool,
+    /// The evaluation layout (`working` and `bent` dimensions).
+    evaluation: Evaluation,
     working: wgpu::TextureView,
     /// `main_pass`'s world-space bent normals beside `working`
     /// (`pack_bent` in working.wgsl).
@@ -146,8 +180,8 @@ pub(crate) struct AmbientOcclusion {
     depth_format: wgpu::TextureFormat,
     main_pipeline_layout: wgpu::PipelineLayout,
     /// Specialized `main_pass` pipelines sharing `groups[2]`'s explicit
-    /// layout:
-    /// `[0]` full-rate with hardware sampler (Low, >= 16px),
+    /// layout, indexed by `Evaluation`:
+    /// `[0]` half-resolution 2x2 blocks with hardware sampler (Low, >= 16px),
     /// `[1]` lockstep checkerboard with packed pairs (Medium/High/Ultra, >= 16px),
     /// `[2]` full-rate with bounded integer mip loads (tiny < 16px targets).
     /// Unused variants compile lazily on first use.
@@ -187,8 +221,8 @@ impl AmbientOcclusion {
         self.temporal.release_targets();
     }
 
-    /// The denoise and accumulation of the visibility `encode_visibility`
-    /// left, into the frame's `pass`.
+    /// The denoise (or half-res bilateral reconstruction) and accumulation of
+    /// the visibility `encode_visibility` left, into the frame's `pass`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &mut self,
@@ -197,6 +231,7 @@ impl AmbientOcclusion {
         compiler: &Compiler,
         pass: &mut wgpu::ComputePass<'_>,
         depth: &wgpu::TextureView,
+        normals: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         history: crate::view::history::HistoryFrame,
         quality: AmbientOcclusionQuality,
@@ -211,6 +246,7 @@ impl AmbientOcclusion {
             &targets.working,
             &targets.bent,
             depth,
+            normals,
             motion,
             history,
             quality,
@@ -250,30 +286,21 @@ impl AmbientOcclusion {
         self.pyramid.as_ref().map(|p| p.depth.texture())
     }
 
-    fn main_index(size: [u32; 2], quality: AmbientOcclusionQuality) -> usize {
-        if size[0] < 16 || size[1] < 16 {
-            2
-        } else if use_checkerboard(size, quality) {
-            1
-        } else {
-            0
-        }
-    }
-
     fn make_main(
         creator: &Creator<'_>,
         module: &wgpu::ShaderModule,
         layout: &wgpu::PipelineLayout,
         depth_format: wgpu::TextureFormat,
-        index: usize,
+        evaluation: Evaluation,
     ) -> Creation<wgpu::ComputePipeline> {
-        let (label, use_sampler, checkerboard) = match index {
-            0 => ("main_pass (full)", true, false),
-            1 => ("main_pass (checkerboard)", true, true),
-            _ => ("main_pass (tiny)", false, false),
+        let (label, use_sampler, half_res, checkerboard) = match evaluation {
+            Evaluation::Half => ("main_pass (half)", true, true, false),
+            Evaluation::Checkerboard => ("main_pass (checkerboard)", true, false, true),
+            Evaluation::Tiny => ("main_pass (tiny)", false, false, false),
         };
         let constants = [
             ("USE_SAMPLER", f64::from(u8::from(use_sampler))),
+            ("HALF_RES", f64::from(u8::from(half_res))),
             ("CHECKERBOARD", f64::from(u8::from(checkerboard))),
             ("DEPTH_BIAS", depth_bias(depth_format)),
         ];
@@ -406,32 +433,53 @@ impl AmbientOcclusion {
         };
         let pipelines =
             Creation::array([pipeline(PREFILTER_ENTRY), pipeline(PREFILTER_MIP4_ENTRY)]);
-        let main_pipelines: Creation<[Compiled<wgpu::ComputePipeline>; 3]> = match initial {
-            Some((size, quality)) => {
-                let idx = Self::main_index(size, quality);
-                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, idx).map(
-                    move |pipe| {
-                        let mut slots = [
-                            Compiled::default(),
-                            Compiled::default(),
-                            Compiled::default(),
-                        ];
-                        slots[idx] = Compiled::from(pipe);
-                        slots
-                    },
+        let initial_evaluation = initial.map(|(size, quality)| Evaluation::of(size, quality));
+        let main_pipelines: Creation<[Compiled<wgpu::ComputePipeline>; 3]> =
+            match initial_evaluation {
+                Some(evaluation) => Self::make_main(
+                    creator,
+                    &module,
+                    &main_pipeline_layout,
+                    depth_format,
+                    evaluation,
                 )
-            }
-            None => Creation::array([
-                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 0),
-                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 1),
-                Self::make_main(creator, &module, &main_pipeline_layout, depth_format, 2),
-            ])
-            .map(|[a, b, c]| [Compiled::from(a), Compiled::from(b), Compiled::from(c)]),
-        };
-        let initial_checkerboard = initial.map(|(size, quality)| use_checkerboard(size, quality));
+                .map(move |pipe| {
+                    let mut slots = [
+                        Compiled::default(),
+                        Compiled::default(),
+                        Compiled::default(),
+                    ];
+                    slots[evaluation.index()] = Compiled::from(pipe);
+                    slots
+                }),
+                None => Creation::array([
+                    Self::make_main(
+                        creator,
+                        &module,
+                        &main_pipeline_layout,
+                        depth_format,
+                        Evaluation::Half,
+                    ),
+                    Self::make_main(
+                        creator,
+                        &module,
+                        &main_pipeline_layout,
+                        depth_format,
+                        Evaluation::Checkerboard,
+                    ),
+                    Self::make_main(
+                        creator,
+                        &module,
+                        &main_pipeline_layout,
+                        depth_format,
+                        Evaluation::Tiny,
+                    ),
+                ])
+                .map(|[a, b, c]| [Compiled::from(a), Compiled::from(b), Compiled::from(c)]),
+            };
         let point_sampler = point_sampler(device);
         let temporal =
-            temporal::Temporal::new_for(creator, point_sampler.clone(), initial_checkerboard);
+            temporal::Temporal::new_for(creator, point_sampler.clone(), initial_evaluation);
         let pyramid_params = params_buffer(device, "XeGTAO depth prefilter constants");
         let params = params_buffer(device, "XeGTAO constants");
         let hilbert_lut = hilbert_lut(device, queue);
@@ -596,21 +644,23 @@ impl AmbientOcclusion {
             noise_index,
         );
         let targets = self.targets.as_ref().unwrap();
-        let denoise = if use_checkerboard(targets.size, quality) {
-            &self.denoise_checker
-        } else {
-            &self.denoise
-        };
-        encode_denoise(
-            denoise,
-            &self.params,
-            &mut self.groups[3],
-            device,
-            &mut pass,
-            &targets.working,
-            &targets.output,
-            targets.size,
-        );
+        if targets.evaluation != Evaluation::Half {
+            let denoise = if targets.evaluation == Evaluation::Checkerboard {
+                &self.denoise_checker
+            } else {
+                &self.denoise
+            };
+            encode_denoise(
+                denoise,
+                &self.params,
+                &mut self.groups[3],
+                device,
+                &mut pass,
+                &targets.working,
+                &targets.output,
+                targets.size,
+            );
+        }
         &targets.output
     }
 
@@ -690,13 +740,13 @@ impl AmbientOcclusion {
             .as_ref()
             .expect("the frame built the depth pyramid");
         let size = pyramid.size;
-        let checkerboard = use_checkerboard(size, quality);
+        let evaluation = Evaluation::of(size, quality);
         if self
             .targets
             .as_ref()
-            .is_none_or(|targets| (targets.size, targets.checkerboard) != (size, checkerboard))
+            .is_none_or(|targets| (targets.size, targets.evaluation) != (size, evaluation))
         {
-            self.targets = Some(Targets::new(device, size, checkerboard));
+            self.targets = Some(Targets::new(device, size, evaluation));
         }
         let targets = self.targets.as_ref().unwrap();
         let params = params(size, view, quality, radius, noise_index);
@@ -714,30 +764,26 @@ impl AmbientOcclusion {
                 texture_entry(13, &targets.bent),
             ],
         );
-        let main_index = Self::main_index(size, quality);
         let pipeline = if let Some(compiler) = compiler {
             let module = self.module.clone();
             let layout = self.main_pipeline_layout.clone();
             let depth_format = self.depth_format;
-            let Some(pipeline) = self.main[main_index].get(compiler, "ambient occlusion", || {
-                move |creator: &Creator<'_>| {
-                    Self::make_main(creator, &module, &layout, depth_format, main_index)
-                }
-            }) else {
+            let Some(pipeline) =
+                self.main[evaluation.index()].get(compiler, "ambient occlusion", || {
+                    move |creator: &Creator<'_>| {
+                        Self::make_main(creator, &module, &layout, depth_format, evaluation)
+                    }
+                })
+            else {
                 return &targets.working;
             };
             &*pipeline
         } else {
-            self.main[main_index]
+            self.main[evaluation.index()]
                 .ready()
                 .expect("test main_pass pipeline compiled")
         };
-        let workgroups = if checkerboard {
-            [size[0].div_ceil(16), size[1].div_ceil(8)]
-        } else {
-            [size[0].div_ceil(8), size[1].div_ceil(8)]
-        };
-        dispatch(pass, pipeline, group, workgroups);
+        dispatch(pass, pipeline, group, evaluation.workgroups(size));
         &targets.working
     }
 }
@@ -767,6 +813,26 @@ fn params_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
         },
     )
 }
+/// View-ray reconstruction constants `(ndc_mul, ndc_add)` undoing `jitter` and
+/// lens shift from `projection` (shared by `main_pass` and half-res temporal
+/// plane-distance bilateral weights, `AR-2`).
+pub(super) fn ray_reconstruction(
+    projection: [[f32; 4]; 4],
+    jitter: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    let tan_half = [1.0 / projection[0][0], 1.0 / projection[1][1]];
+    let ndc_mul = [2.0 * tan_half[0], -2.0 * tan_half[1]];
+    // Depth and normals rasterize with the view's subpixel offset.
+    // Undo that offset before reconstructing their view-space rays,
+    // as a full inverse projection does (also post-fx's DFX-15).
+    // ViewUniform::jitter stores half the NDC translation.
+    let ndc_add = [
+        -tan_half[0] * (1.0 + 2.0 * jitter[0] - projection[2][0]),
+        tan_half[1] * (1.0 - 2.0 * jitter[1] + projection[2][1]),
+    ];
+    (ndc_mul, ndc_add)
+}
+
 /// The passes' parameters for a frame of `size` seen by `view`, at
 /// `quality`, with a search radius of `radius` metres, clamped to the radii
 /// XeGTAO takes.
@@ -782,6 +848,9 @@ fn params(
         AmbientOcclusionQuality::Medium => (2, 2),
         AmbientOcclusionQuality::High => (3, 3),
         AmbientOcclusionQuality::Ultra => (MOST_SLICES, MOST_STEPS),
+        AmbientOcclusionQuality::Preset => {
+            unreachable!("AmbientOcclusionQuality::Preset must be resolved before dispatch")
+        }
     };
     let projection = view.projection;
     let mul = -projection[3][2];
@@ -789,21 +858,14 @@ fn params(
     if mul * add < 0.0 {
         add = -add;
     }
-    let tan_half = [1.0 / projection[0][0], 1.0 / projection[1][1]];
+    let (ndc_mul, ndc_add) = ray_reconstruction(projection, view.jitter);
     Params {
         view: view.view,
         size,
         pixel_size: [1.0 / size[0] as f32, 1.0 / size[1] as f32],
         depth_unpack: [mul, add],
-        ndc_mul: [2.0 * tan_half[0], -2.0 * tan_half[1]],
-        // Depth and normals rasterize with the view's subpixel offset.
-        // Undo that offset before reconstructing their view-space rays,
-        // as a full inverse projection does (also post-fx's DFX-15).
-        // ViewUniform::jitter stores half the NDC translation.
-        ndc_add: [
-            -tan_half[0] * (1.0 + 2.0 * view.jitter[0] - projection[2][0]),
-            tan_half[1] * (1.0 - 2.0 * view.jitter[1] + projection[2][1]),
-        ],
+        ndc_mul,
+        ndc_add,
         radius: effective_radius(radius),
         slices,
         steps,
@@ -964,21 +1026,18 @@ impl Pyramid {
     }
 }
 impl Targets {
-    /// The targets of a frame of `size`: `working` and `bent` a pair a texel
-    /// under the `checkerboard`, which writes `0..width.div_ceil(2)`.
-    fn new(device: &wgpu::Device, size: [u32; 2], checkerboard: bool) -> Self {
+    /// The targets of a frame of `size`, sized for `evaluation`:
+    /// `ceil(W/2) x ceil(H/2)` for `Half`, `ceil(W/2) x H` for `Checkerboard`,
+    /// and full `size` for `Tiny`.
+    fn new(device: &wgpu::Device, size: [u32; 2], evaluation: Evaluation) -> Self {
         let make = |label, extent| {
             make_texture(device, label, extent, wgpu::TextureFormat::R32Uint, 1)
                 .create_view(&Default::default())
         };
-        let working = if checkerboard {
-            [size[0].div_ceil(2), size[1]]
-        } else {
-            size
-        };
+        let working = evaluation.working_size(size);
         Self {
             size,
-            checkerboard,
+            evaluation,
             working: make("XeGTAO packed working visibility", working),
             bent: make("XeGTAO working bent normals", working),
             #[cfg(all(test, not(target_arch = "wasm32")))]

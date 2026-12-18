@@ -313,7 +313,13 @@ settings SGL3D has today.
    fields. A game need not set any control: a setting defaults as
    `Settings::default()` sets it (the High tier where it follows the tier),
    and any other to the ported engine's as RD-2 or a recorded decision
-   adjusted it, or to SGL3D's own where nothing was ported. Each type that
+   adjusted it, or to SGL3D's own where nothing was ported. `RenderPreset` has
+   `Low`, `Medium` and `High` tiers, `High` by default. Each `Preset` choice
+   follows its field's tier mapping before capability and content resolution.
+   Explicit choices survive tier changes. Scene-wide choices resolve against
+   the primary view's tier. At a common output, device scale and FSR
+   capability, inherited render dimensions never decrease as the tier rises.
+   Each type that
    holds them has `Default`, or a constructor from its required inputs as
    `FrameInput::new` takes the camera, and is not `#[non_exhaustive]`, so code
    that builds one with `..` from that default keeps compiling when a control

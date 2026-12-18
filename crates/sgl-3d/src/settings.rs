@@ -6,14 +6,16 @@ use serde::{Deserialize, Serialize};
 /// The quality tier `Preset` choices resolve against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenderPreset {
+    Low,
+    Medium,
     #[default]
     High,
-    Low,
 }
 
-/// Preset is FSR3 (`FsrQuality::Quality`) on High and SMAA on Low. `Fsr3` is
-/// AMD FSR3.1 temporal upscaling, using the [`FsrQuality`] render size; `Taa`
-/// replaces it where the device cannot run it
+/// Preset is FSR3 on all three tiers (`FsrQuality::Preset` chooses
+/// `Performance` on Low, `Balanced` on Medium, and `Quality` on High). `Fsr3`
+/// is AMD FSR3.1 temporal upscaling, using the resolved [`FsrQuality`] render
+/// size; `Taa` replaces it where the device cannot run it
 /// ([`View::antialiasing_in_effect`](crate::View::antialiasing_in_effect)).
 /// `Taa` is SGL's native temporal anti-aliasing: the frame renders with
 /// sub-pixel jitter and resolves into a history before bloom and tone mapping.
@@ -33,27 +35,40 @@ impl Antialiasing {
     }
 
     /// The chosen method: Taa, Smaa, Off or Fsr3.
-    pub fn resolve(self, low: bool) -> Self {
+    pub fn resolve(self, _preset: RenderPreset) -> Self {
         match self {
-            Self::Preset if low => Self::Smaa,
             Self::Preset => Self::Fsr3,
             other => other,
         }
     }
 }
 
-/// FSR's render size relative to the scene (its output): Native AA renders
-/// every scene pixel, the others are the SDK's FSR3 quality modes,
-/// 1.5×, 1.7×, 2× and 3× per dimension. The default is AMD's FSR sample's
-/// (`m_ScalePreset`).
+/// FSR's render size relative to the scene (its output): `Preset` selects
+/// `Performance` on `RenderPreset::Low`, `Balanced` on `Medium`, and `Quality`
+/// on `High`. Native AA renders every scene pixel; the others are the SDK's
+/// FSR3 quality modes, 1.5×, 1.7×, 2× and 3× per dimension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FsrQuality {
-    NativeAa,
     #[default]
+    Preset,
+    NativeAa,
     Quality,
     Balanced,
     Performance,
     UltraPerformance,
+}
+impl FsrQuality {
+    /// The chosen FSR3 quality mode (never `Preset`).
+    pub fn resolve(self, preset: RenderPreset) -> Self {
+        match self {
+            Self::Preset => match preset {
+                RenderPreset::Low => Self::Performance,
+                RenderPreset::Medium => Self::Balanced,
+                RenderPreset::High => Self::Quality,
+            },
+            other => other,
+        }
+    }
 }
 
 /// SMAA's quality presets (SMAA 2.8's `SMAA_PRESET_*`): Low and Medium
@@ -70,41 +85,71 @@ pub enum SmaaQuality {
 }
 
 /// The most anisotropic filtering material textures sample with, as
-/// Godot's `anisotropic_filtering_level`: Off filters trilinearly, the
-/// others take up to 2, 4, 8 or 16 samples along a surface seen at a
-/// grazing angle, sharper there at more texture bandwidth.
+/// Godot's `anisotropic_filtering_level`: `Preset` selects `X2` on Low,
+/// `X4` on Medium and `X8` on High; `Off` filters trilinearly, the others
+/// take up to 2, 4, 8 or 16 samples along a surface seen at a grazing angle,
+/// sharper there at more texture bandwidth.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnisotropicFiltering {
+    #[default]
+    Preset,
     Off,
     X2,
     X4,
-    #[default]
     X8,
     X16,
 }
 impl AnisotropicFiltering {
-    /// The sampler's `anisotropy_clamp`.
-    pub(crate) fn clamp(self) -> u16 {
+    /// The chosen filtering level (never `Preset`).
+    pub fn resolve(self, preset: RenderPreset) -> Self {
         match self {
+            Self::Preset => match preset {
+                RenderPreset::Low => Self::X2,
+                RenderPreset::Medium => Self::X4,
+                RenderPreset::High => Self::X8,
+            },
+            other => other,
+        }
+    }
+
+    /// The sampler's `anisotropy_clamp` for a resolved filtering level.
+    pub(crate) fn clamp(self, preset: RenderPreset) -> u16 {
+        match self.resolve(preset) {
             Self::Off => 1,
             Self::X2 => 2,
             Self::X4 => 4,
             Self::X8 => 8,
             Self::X16 => 16,
+            Self::Preset => unreachable!("resolved above"),
         }
     }
 }
 
 /// Screen-space reflections, traced by the `ReflectionMethod` and composited
-/// over each receiver's probe and sky specular. Off reflects environment and
-/// probe specular only.
+/// over each receiver's probe and sky specular. Off by default; `Preset` opts
+/// into tier scaling (`Off` on Low, `Half` on Medium, `Full` on High).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenSpaceReflections {
+    /// Scales with `Settings::preset`: `Off` on Low, `Half` on Medium, `Full` on High.
+    Preset,
     #[default]
     Off,
     /// Rays traced at half resolution.
     Half,
     Full,
+}
+impl ScreenSpaceReflections {
+    /// The chosen reflection level (never `Preset`).
+    pub fn resolve(self, preset: RenderPreset) -> Self {
+        match self {
+            Self::Preset => match preset {
+                RenderPreset::Low => Self::Off,
+                RenderPreset::Medium => Self::Half,
+                RenderPreset::High => Self::Full,
+            },
+            other => other,
+        }
+    }
 }
 
 /// How reflections are traced and filtered. Each method returns the same
@@ -180,9 +225,9 @@ pub enum Bloom {
     On,
 }
 impl Bloom {
-    pub fn enabled(self, low: bool) -> bool {
+    pub fn enabled(self, preset: RenderPreset) -> bool {
         match self {
-            Self::Preset => !low,
+            Self::Preset => preset != RenderPreset::Low,
             Self::Off => false,
             Self::On => true,
         }
@@ -270,7 +315,7 @@ impl FrameRate {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SceneResolution {
-    /// At most 1.75 (High) or 1 (Low) scene pixels per logical pixel.
+    /// At most 1.75 (High), 1.5 (Medium), or 1 (Low) scene pixels per logical pixel.
     #[default]
     Preset,
     /// Fit within 1280×720 without upscaling.
@@ -296,8 +341,8 @@ pub enum Upscaling {
 
 /// AMD's robust contrast-adaptive sharpening (RCAS) of the displayed image,
 /// once, after tone mapping, whichever antialiasing completed the frame.
-/// Preset is on at High; at Low, only where FSR is the antialiasing in
-/// effect or `Settings::upscaling` is on.
+/// Preset is on at Medium and High; at Low, only where FSR is the
+/// antialiasing in effect or `Settings::upscaling` is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sharpening {
     #[default]
@@ -488,10 +533,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub(crate) fn low(&self) -> bool {
-        self.preset == RenderPreset::Low
-    }
-
     /// The diagnostics configuration in effect: every layer on and no
     /// observation without the `diagnostics` feature.
     pub(crate) fn diagnostics_in_effect(&self) -> Diagnostics {

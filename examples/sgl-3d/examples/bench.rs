@@ -667,10 +667,28 @@ mod bench {
     // -------------------------------------------------------------------------
     // Cases 1 & 2: opaque-overdraw & opaque-occlusion
 
+    fn opaque_hall_settings(occlusion: bool, hardware_rt: bool) -> Settings {
+        Settings {
+            preset: RenderPreset::High,
+            scene_resolution: SceneResolution::Full,
+            antialiasing: Antialiasing::Taa,
+            ambient_occlusion: AmbientOcclusionQuality::High,
+            screen_space_reflections: ScreenSpaceReflections::Full,
+            reflection_method: ReflectionMethod::Crystal,
+            contact_shadows: ContactShadows::Medium,
+            occlusion_culling: occlusion,
+            shadow_quality: ShadowQuality::High,
+            soft_shadows: SoftShadows::On,
+            atmosphere: false,
+            hardware_ray_tracing: hardware_rt,
+            ..Settings::default()
+        }
+    }
+
     fn run_opaque_hall(
         ctx: &mut Context,
         name: &'static str,
-        occlusion: bool,
+        settings: Settings,
         warmup: usize,
         frames: usize,
     ) -> Result<CaseResult, Box<dyn Error>> {
@@ -780,7 +798,7 @@ mod bench {
         }
 
         // For opaque-occlusion, add dense hidden rooms sealed behind the opaque hall walls.
-        if occlusion {
+        if settings.occlusion_culling {
             let prop_asset = empty_asset(
                 vec![
                     cuboid_subdiv(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.4, 2.0, 1.4), 3, 0),
@@ -829,22 +847,6 @@ mod bench {
                 }
             }
         }
-
-        let settings = Settings {
-            preset: RenderPreset::High,
-            scene_resolution: SceneResolution::Full,
-            antialiasing: Antialiasing::Taa,
-            ambient_occlusion: AmbientOcclusionQuality::High,
-            screen_space_reflections: ScreenSpaceReflections::Full,
-            reflection_method: ReflectionMethod::Crystal,
-            contact_shadows: ContactShadows::Medium,
-            occlusion_culling: occlusion,
-            shadow_quality: ShadowQuality::High,
-            soft_shadows: SoftShadows::On,
-            atmosphere: false,
-            hardware_ray_tracing: ctx.hardware_rt,
-            ..Settings::default()
-        };
 
         let mut view = View::new(
             &ctx.renderer,
@@ -1130,6 +1132,9 @@ mod bench {
 
     fn run_shadow_cascades_instanced(
         ctx: &mut Context,
+        name: &'static str,
+        static_only: bool,
+        soft_shadows: SoftShadows,
         warmup: usize,
         frames: usize,
     ) -> Result<CaseResult, Box<dyn Error>> {
@@ -1206,7 +1211,16 @@ mod bench {
                 pose: Mat4::from_translation(base_pos),
                 ..InstanceState::new(prop_models[i % prop_models.len()])
             };
-            let id = scene.add_instance(&ctx.device, &ctx.queue, state, Mobility::Moving)?;
+            let id = scene.add_instance(
+                &ctx.device,
+                &ctx.queue,
+                state,
+                if static_only {
+                    Mobility::Static
+                } else {
+                    Mobility::Moving
+                },
+            )?;
             moving_props.push((id, base_pos, state));
         }
 
@@ -1215,7 +1229,7 @@ mod bench {
             scene_resolution: SceneResolution::Full,
             antialiasing: Antialiasing::Taa,
             shadow_quality: ShadowQuality::High,
-            soft_shadows: SoftShadows::On,
+            soft_shadows,
             ambient_occlusion: AmbientOcclusionQuality::Off,
             screen_space_reflections: ScreenSpaceReflections::Off,
             atmosphere: false,
@@ -1236,7 +1250,7 @@ mod bench {
         let size = ctx.size;
         measure_case(
             ctx,
-            "shadow-cascades-instanced",
+            name,
             &mut scene,
             &mut view,
             &settings,
@@ -1245,14 +1259,16 @@ mod bench {
             true,
             |frame_index, scene, device, queue| {
                 let t = frame_index as f32 / 60.0;
-                for (idx, (id, base_pos, state)) in moving_props.iter_mut().enumerate() {
-                    let angle = t * 1.6 + idx as f32 * 0.25;
-                    state.pose = Mat4::from_translation(
-                        *base_pos + Vec3::new(0.4 * angle.cos(), 0.0, 0.4 * angle.sin()),
-                    ) * Mat4::from_rotation_y(angle);
-                    scene.set_instance(queue, *id, *state)?;
+                if !static_only {
+                    for (idx, (id, base_pos, state)) in moving_props.iter_mut().enumerate() {
+                        let angle = t * 1.6 + idx as f32 * 0.25;
+                        state.pose = Mat4::from_translation(
+                            *base_pos + Vec3::new(0.4 * angle.cos(), 0.0, 0.4 * angle.sin()),
+                        ) * Mat4::from_rotation_y(angle);
+                        scene.set_instance(queue, *id, *state)?;
+                    }
                 }
-                let churn = frame_index >= 2 && frame_index % 2 == 0;
+                let churn = !static_only && frame_index >= 2 && frame_index % 2 == 0;
                 if churn {
                     for _ in 0..32 {
                         if let Some((id, state)) = still_props.pop_front() {
@@ -2729,19 +2745,21 @@ mod bench {
 
         let mut results = Vec::new();
         if opts.matches("opaque-overdraw") {
+            let settings = opaque_hall_settings(false, ctx.hardware_rt);
             results.push(run_opaque_hall(
                 &mut ctx,
                 "opaque-overdraw",
-                false,
+                settings,
                 opts.warmup,
                 opts.frames,
             )?);
         }
         if opts.matches("opaque-occlusion") {
+            let settings = opaque_hall_settings(true, ctx.hardware_rt);
             results.push(run_opaque_hall(
                 &mut ctx,
                 "opaque-occlusion",
-                true,
+                settings,
                 opts.warmup,
                 opts.frames,
             )?);
@@ -2752,6 +2770,9 @@ mod bench {
         if opts.matches("shadow-cascades-instanced") {
             results.push(run_shadow_cascades_instanced(
                 &mut ctx,
+                "shadow-cascades-instanced",
+                false,
+                SoftShadows::On,
                 opts.warmup,
                 opts.frames,
             )?);
@@ -2842,6 +2863,62 @@ mod bench {
         ] {
             if !opts.cases.is_empty() && opts.matches(name) {
                 results.push(displaced(&mut ctx, &opts, name, strips, edits, trace)?);
+            }
+        }
+        // Opt-in Phase 3 measurement cases (AO tiers, 3-tier presets, static outer cascades).
+        for (name, quality) in [
+            ("ao-low", AmbientOcclusionQuality::Low),
+            ("ao-medium", AmbientOcclusionQuality::Medium),
+            ("ao-high", AmbientOcclusionQuality::High),
+        ] {
+            if !opts.cases.is_empty() && opts.matches(name) {
+                let mut settings = opaque_hall_settings(true, ctx.hardware_rt);
+                settings.ambient_occlusion = quality;
+                results.push(run_opaque_hall(
+                    &mut ctx,
+                    name,
+                    settings,
+                    opts.warmup,
+                    opts.frames,
+                )?);
+            }
+        }
+        for (name, preset) in [
+            ("preset-low", RenderPreset::Low),
+            ("preset-medium", RenderPreset::Medium),
+            ("preset-high", RenderPreset::High),
+        ] {
+            if !opts.cases.is_empty() && opts.matches(name) {
+                let settings = Settings {
+                    preset,
+                    ambient_occlusion: AmbientOcclusionQuality::Preset,
+                    screen_space_reflections: ScreenSpaceReflections::Preset,
+                    atmosphere: false,
+                    hardware_ray_tracing: ctx.hardware_rt,
+                    ..Settings::default()
+                };
+                results.push(run_opaque_hall(
+                    &mut ctx,
+                    name,
+                    settings,
+                    opts.warmup,
+                    opts.frames,
+                )?);
+            }
+        }
+        for (name, soft) in [
+            ("shadow-cascades-static", SoftShadows::Off),
+            ("shadow-cascades-static-soft", SoftShadows::On),
+        ] {
+            if !opts.cases.is_empty() && opts.matches(name) {
+                results.push(run_shadow_cascades_instanced(
+                    &mut ctx,
+                    name,
+                    true,
+                    soft,
+                    opts.warmup,
+                    opts.frames,
+                )?);
             }
         }
         let wall_ms = suite_start.elapsed().as_secs_f64() * 1000.0;

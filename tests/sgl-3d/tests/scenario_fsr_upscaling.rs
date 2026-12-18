@@ -83,6 +83,7 @@ fn ratio(quality: FsrQuality) -> f32 {
         FsrQuality::Balanced => 1.7,
         FsrQuality::Performance => 2.,
         FsrQuality::UltraPerformance => 3.,
+        FsrQuality::Preset => unreachable!("tests pass explicit FSR quality modes"),
     }
 }
 

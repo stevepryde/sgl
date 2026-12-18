@@ -72,7 +72,7 @@ static FILTER: Module = Module {
 static RESOLVE: Module = Module {
     name: "godot_reflections_resolve",
     source: sgl_post_fx::embed_wgsl!("velvet/godot_reflections_resolve.wgsl"),
-    deps: &[&TONE_MAP, &CUTOFF],
+    deps: &[&crate::shading::PRECISION_F32, &TONE_MAP, &CUTOFF],
 };
 /// The entry points the programs' pipelines are created with: each one's
 /// `main`, and the inputs' and the resolve's at half and at full size.
@@ -269,10 +269,13 @@ impl Velvet {
 
     pub fn new(creator: &Creator<'_>) -> Creation<Self> {
         let device = creator.device();
+        let f16 = device.features().contains(wgpu::Features::SHADER_F16);
         let pipeline = |label, program: &'static Module, entry_point| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[program]).into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    crate::shading::compose_precision(&[program], f16).into(),
+                ),
             });
             creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),

@@ -200,6 +200,7 @@ impl Opaque {
             ctx.compiler,
             &mut pass,
             &targets.depth,
+            &targets.normal,
             &targets.motion,
             ctx.history,
             settings.quality,

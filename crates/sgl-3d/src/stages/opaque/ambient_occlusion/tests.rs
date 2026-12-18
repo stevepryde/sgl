@@ -1729,6 +1729,7 @@ fn the_accumulation_keeps_its_visibility_once() {
             &crate::view::compile::Compiler::new(&device),
             &mut super::pass(&mut encoder, None),
             &depth,
+            &normals,
             &motion,
             history,
             quality,
@@ -1740,7 +1741,9 @@ fn the_accumulation_keeps_its_visibility_once() {
         let output = ao.output().expect("it resolved a frame");
         frames.push((output.clone(), visibility_values(&device, &queue, output)));
     }
-    assert_eq!(ao.bytes_per_pixel(), Some(24.));
+    let half_expected = 16.
+        + 8. * f64::from(size[0].div_ceil(2) * size[1].div_ceil(2)) / f64::from(size[0] * size[1]);
+    assert_eq!(ao.bytes_per_pixel(), Some(half_expected));
     let [(first_view, first), (second_view, second)] = &frames[..] else {
         unreachable!()
     };
@@ -1969,39 +1972,76 @@ fn a_still_scenes_own_noise_keeps_its_history() {
     let quality = crate::settings::AmbientOcclusionQuality::Low;
     let mut ao =
         super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
+    let mut single_ao =
+        super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue).now();
     let mut cameras = crate::view::history::CameraHistory::default();
+    let mut single_cameras = crate::view::history::CameraHistory::default();
     let camera = crate::view::history::CameraFrame {
         view: glam::Mat4::IDENTITY,
         projection,
         jitter: [0.; 2],
-    };
-    let words = |texture: &wgpu::Texture| -> Vec<u32> {
-        crate::test_support::read(&device, &queue, texture, 4)
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
     };
     let mut sums = vec![0u32; (size[0] * size[1]) as usize];
     let mut changed = vec![false; sums.len()];
     let mut first = Vec::new();
     for frame in 0..16 {
         let mut encoder = device.create_command_encoder(&Default::default());
-        let denoised = ao
-            .encode(
-                &device,
-                &queue,
-                &mut encoder,
-                &depth,
-                &normals,
-                &view,
-                quality,
-                1.0,
-                frame,
-                None,
-            )
-            .clone();
+        single_ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            quality,
+            1.0,
+            frame,
+            None,
+        );
+        let single_history = single_cameras.begin(camera, true, glam::DVec3::ZERO, 0.0, 0);
+        single_ao.resolve(
+            &device,
+            &queue,
+            &crate::view::compile::Compiler::new(&device),
+            &mut super::pass(&mut encoder, None),
+            &depth,
+            &normals,
+            &motion,
+            single_history,
+            quality,
+            1.0,
+        );
+        ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            quality,
+            1.0,
+            frame,
+            None,
+        );
+        let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+        ao.resolve(
+            &device,
+            &queue,
+            &crate::view::compile::Compiler::new(&device),
+            &mut super::pass(&mut encoder, None),
+            &depth,
+            &normals,
+            &motion,
+            history,
+            quality,
+            1.0,
+        );
         queue.submit([encoder.finish()]);
-        let given = words(denoised.texture());
+        single_cameras.finish(single_history);
+        single_ao.settle(true);
+        cameras.finish(history);
+        ao.settle(true);
+        let given = visibility_steps(&device, &queue, single_ao.output().unwrap());
         if frame == 0 {
             first = given.clone();
         }
@@ -2009,22 +2049,6 @@ fn a_still_scenes_own_noise_keeps_its_history() {
             sums[pixel] += value;
             changed[pixel] |= value != first[pixel];
         }
-        let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        ao.resolve(
-            &device,
-            &queue,
-            &crate::view::compile::Compiler::new(&device),
-            &mut super::pass(&mut encoder, None),
-            &depth,
-            &motion,
-            history,
-            quality,
-            1.0,
-        );
-        queue.submit([encoder.finish()]);
-        cameras.finish(history);
-        ao.settle(true);
     }
     // The fixture must be noisy, or it could not show the defect.
     let noisy = changed.iter().filter(|&&c| c).count();
@@ -2110,6 +2134,7 @@ fn stationary_ao_has_low_temporal_variance_and_fast_departure() {
             &crate::view::compile::Compiler::new(&device),
             &mut super::pass(&mut encoder, None),
             &depth,
+            &normals,
             &motion,
             history,
             quality,
@@ -2355,6 +2380,7 @@ fn checkerboard_tiers_keep_history_and_low_temporal_variance() {
                 &crate::view::compile::Compiler::new(&device),
                 &mut super::pass(&mut encoder, None),
                 &depth,
+                &normals,
                 &motion,
                 history,
                 quality,
@@ -2725,6 +2751,7 @@ fn bent_normals_lean_to_the_open_directions() {
                 &crate::view::compile::Compiler::new(&device),
                 &mut super::pass(&mut encoder, None),
                 depth,
+                normals,
                 &motion,
                 history,
                 quality,
@@ -2864,5 +2891,869 @@ fn bent_normals_lean_to_the_open_directions() {
                 assert_eq!(*texel, [1., 0., 0., 0.], "{quality:?}: sky texel {i}");
             }
         }
+    }
+}
+
+// Half-resolution Low AO must isolate depth cliffs, opposing normals at equal
+// depth, lone sky-ringed pixels, odd borders, tiny full-rate targets, and
+// reset temporal history on Low <-> Medium switches without leaking.
+#[test]
+fn half_res_low_ao_respects_cliffs_normals_sky_tiny_and_mode_switches() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    use crate::settings::AmbientOcclusionQuality as Quality;
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let make_motion = |size: [u32; 2]| {
+        let motion = crate::view::targets::target(
+            &device,
+            "half-res AO test motion",
+            size,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        queue.write_texture(
+            motion.texture().as_image_copy(),
+            bytemuck::cast_slice(&vec![[0u16, 0, 0, 0x3c00]; (size[0] * size[1]) as usize]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * 8),
+                rows_per_image: None,
+            },
+            motion.texture().size(),
+        );
+        motion
+    };
+
+    // 1. Depth cliff on odd 129x113: foreground plate at 1 m must receive zero
+    // bleed from the dark floor-wall junction >= 1.6 m behind it (beyond the
+    // 1.457 m search reach), matching an identical plate with no wall behind it
+    // bit-for-bit on every silhouette row.
+    {
+        let size = [129, 113];
+        let plate = 50..65;
+        let projection =
+            crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+        let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+        view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+        view.projection = projection.to_cols_array_2d();
+        let motion = make_motion(size);
+        let run_plate = |wall: bool| {
+            let (depth, normals) = analytic_geometry(
+                &device,
+                &queue,
+                size,
+                projection,
+                wall,
+                false,
+                Some(plate.clone()),
+            );
+            let mut ao =
+                super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                    .now();
+            let mut cameras = crate::view::history::CameraHistory::default();
+            let camera = crate::view::history::CameraFrame {
+                view: glam::Mat4::IDENTITY,
+                projection,
+                jitter: [0.; 2],
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ao.encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &depth,
+                &normals,
+                &view,
+                Quality::Low,
+                1.0,
+                0,
+                None,
+            );
+            let history = cameras.begin(camera, true, glam::DVec3::ZERO, 0.0, 0);
+            ao.resolve(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut encoder, None),
+                &depth,
+                &normals,
+                &motion,
+                history,
+                Quality::Low,
+                1.0,
+            );
+            queue.submit([encoder.finish()]);
+            cameras.finish(history);
+            ao.settle(true);
+            visibility_steps(&device, &queue, ao.output().unwrap())
+        };
+        let with_wall = run_plate(true);
+        let without_wall = run_plate(false);
+        let at = |values: &[u32], x: u32, y: u32| values[(y * size[0] + x) as usize];
+        let columns: Vec<u32> = (0..size[0])
+            .filter(|&x| {
+                let ray_x = ((x as f32 + 0.5) / size[0] as f32 * 2.0 - 1.0) / projection.x_axis.x;
+                let behind = if ray_x > 0.0 {
+                    (0.6 / ray_x).min(3.0)
+                } else {
+                    3.0
+                };
+                behind - 1.0 >= 1.6
+            })
+            .collect();
+        let beside = columns
+            .iter()
+            .flat_map(|&x| {
+                [
+                    at(&with_wall, x, plate.start - 2),
+                    at(&with_wall, x, plate.end + 1),
+                ]
+            })
+            .min()
+            .unwrap();
+        assert!(
+            beside < 200,
+            "junction beside plate not dark at Low: {beside}"
+        );
+        for y in plate {
+            for &x in &columns {
+                assert_eq!(
+                    at(&with_wall, x, y),
+                    at(&without_wall, x, y),
+                    "Low half-res plate pixel ({x}, {y}) bled across depth cliff"
+                );
+            }
+        }
+    }
+
+    // 2. Synthetic half-res bilateral upsample: equal-depth opposing normals
+    // must not bleed visibility or bent normals across the seam, while smooth
+    // pixels interpolate known working visibility and unsupported pixels stay open.
+    {
+        let size = [32, 32];
+        let half = [16, 16];
+        let projection = crate::perspective(60f32.to_radians(), 1.0, 0.1);
+        let fragment = format!(
+            "let right=pixel.x>=16.; \
+             let n=select(vec3(0.,0.,1.),vec3(0.,0.,-1.),right); \
+             var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth={near}/2.; return o;",
+            near = projection.w_axis.z,
+        );
+        let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+        let motion = make_motion(size);
+        let working = crate::view::targets::target(
+            &device,
+            "synthetic half working",
+            half,
+            wgpu::TextureFormat::R32Uint,
+        );
+        let bent = crate::view::targets::target(
+            &device,
+            "synthetic half bent",
+            half,
+            wgpu::TextureFormat::R32Uint,
+        );
+        // Left half: working visibility 0.3 / 1.5 -> 51, bent (+Z);
+        // Right half: working visibility 0.9 / 1.5 -> 153, bent (-Z).
+        let pack_snorm = |v: [f32; 3]| -> u32 {
+            let b = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+            u32::from_le_bytes([b(v[0]), b(v[1]), b(v[2]), 0])
+        };
+        let mut work_words = vec![0u32; (half[0] * half[1]) as usize];
+        let mut bent_words = vec![0u32; (half[0] * half[1]) as usize];
+        for hy in 0..half[1] {
+            for hx in 0..half[0] {
+                let idx = (hy * half[0] + hx) as usize;
+                if hx < 8 {
+                    work_words[idx] = 51; // rep offset (0,0), visibility ~0.3
+                    bent_words[idx] = pack_snorm([0.0, 0.0, 1.0]);
+                } else {
+                    work_words[idx] = 153; // rep offset (0,0), visibility ~0.9
+                    bent_words[idx] = pack_snorm([0.0, 0.0, -1.0]);
+                }
+            }
+        }
+        for (view, data) in [(&working, &work_words), (&bent, &bent_words)] {
+            queue.write_texture(
+                view.texture().as_image_copy(),
+                bytemuck::cast_slice(data),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(half[0] * 4),
+                    rows_per_image: None,
+                },
+                view.texture().size(),
+            );
+        }
+        let mut temporal =
+            super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
+        let cameras = crate::view::history::CameraHistory::default();
+        let camera = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection,
+            jitter: [0.; 2],
+        };
+        let history = cameras.begin(camera, true, glam::DVec3::ZERO, 0.0, 0);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        temporal.encode_from_working(
+            &device,
+            &queue,
+            &compiler,
+            &mut super::pass(&mut encoder, None),
+            &working,
+            &bent,
+            &depth,
+            &normals,
+            &motion,
+            history,
+            Quality::Low,
+            1.0,
+        );
+        queue.submit([encoder.finish()]);
+        let texels = visibility_texels(&device, &queue, temporal.output().unwrap().texture());
+        // Seam pixels at x=15 (left, +Z normal) and x=16 (right, -Z normal):
+        // zero bleeding across equal-depth opposing normals.
+        for y in 4..28 {
+            let left = texels[(y * size[0] + 15) as usize];
+            let right = texels[(y * size[0] + 16) as usize];
+            assert!(
+                (left[0] - 0.3).abs() <= 0.01 && left[3] > 0.99,
+                "left seam ({y}) bled from opposing normal: {left:?}"
+            );
+            assert!(
+                (right[0] - 0.9).abs() <= 0.01 && right[3] < -0.99,
+                "right seam ({y}) bled from opposing normal: {right:?}"
+            );
+        }
+    }
+
+    // 3. Isolated 1-pixel surface in sky on odd 33x29 + Low <-> Medium switch
+    // resets history + even 32x32 byte count (18 B/px vs 20 B/px) + tiny 12x7 (24 B/px).
+    {
+        let size = [33, 29];
+        let lone = [8, 14];
+        let projection =
+            crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+        let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+        view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+        view.projection = projection.to_cols_array_2d();
+        let fragment = format!(
+            "let x=u32(pixel.x); let y=u32(pixel.y); \
+             let surface=(x=={lx}u&&y=={ly}u); \
+             let n=vec3(0.,0.,1.); \
+             var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth=select(0.,{near},surface); return o;",
+            lx = lone[0],
+            ly = lone[1],
+            near = projection.w_axis.z,
+        );
+        let (depth, normals) = rasterize(&device, &queue, size, &fragment);
+        let motion = make_motion(size);
+        let mut ao =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                .now();
+        let mut cameras = crate::view::history::CameraHistory::default();
+        let camera = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection,
+            jitter: [0.; 2],
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        ao.encode(
+            &device,
+            &queue,
+            &mut encoder,
+            &depth,
+            &normals,
+            &view,
+            Quality::Low,
+            1.0,
+            0,
+            None,
+        );
+        let history = cameras.begin(camera, true, glam::DVec3::ZERO, 0.0, 0);
+        ao.resolve(
+            &device,
+            &queue,
+            &compiler,
+            &mut super::pass(&mut encoder, None),
+            &depth,
+            &normals,
+            &motion,
+            history,
+            Quality::Low,
+            1.0,
+        );
+        queue.submit([encoder.finish()]);
+        cameras.finish(history);
+        ao.settle(true);
+        let texels = visibility_texels(&device, &queue, ao.output().unwrap().texture());
+        let lone_texel = texels[(lone[1] * size[0] + lone[0]) as usize];
+        assert!(
+            lone_texel[0] >= 240. / 255.,
+            "isolated 1px receiver in sky lost at Low: {lone_texel:?}"
+        );
+        assert_eq!(texels[0], [1., 0., 0., 0.], "sky pixel must remain open");
+
+        // Even 32x32: Low = 18 B/px, Medium = 20 B/px, Low again = 18 B/px;
+        // Tiny 12x7: Low = 24 B/px.
+        for (test_size, quality, expected_bpp) in [
+            ([32, 32], Quality::Low, 18.0),
+            ([32, 32], Quality::Medium, 20.0),
+            ([32, 32], Quality::Low, 18.0),
+            ([12, 7], Quality::Low, 24.0),
+        ] {
+            let proj = crate::perspective(
+                60f32.to_radians(),
+                test_size[0] as f32 / test_size[1] as f32,
+                0.1,
+            );
+            view.projection = proj.to_cols_array_2d();
+            let (d, n) = analytic_geometry(&device, &queue, test_size, proj, false, false, None);
+            let m = make_motion(test_size);
+            let mut enc = device.create_command_encoder(&Default::default());
+            ao.encode(
+                &device, &queue, &mut enc, &d, &n, &view, quality, 1.0, 0, None,
+            );
+            let hist = cameras.begin(
+                crate::view::history::CameraFrame {
+                    view: glam::Mat4::IDENTITY,
+                    projection: proj,
+                    jitter: [0.; 2],
+                },
+                false,
+                glam::DVec3::ZERO,
+                0.0,
+                0,
+            );
+            ao.resolve(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut enc, None),
+                &d,
+                &n,
+                &m,
+                hist,
+                quality,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+            cameras.finish(hist);
+            ao.settle(true);
+            assert_eq!(
+                ao.bytes_per_pixel(),
+                Some(expected_bpp),
+                "{test_size:?} {quality:?}"
+            );
+        }
+    }
+    // 4. Low <-> Medium mode-switch history reset parity + settle(false) commit
+    // safety: switched frames must equal a fresh accumulation with identical
+    // inputs, and an abandoned switched frame must leave committed history intact.
+    {
+        let size = [48, 48];
+        let proj = crate::perspective(60f32.to_radians(), 1.0, 0.1);
+        let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+        view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+        view.projection = proj.to_cols_array_2d();
+        let (d, n) = analytic_geometry(&device, &queue, size, proj, true, false, None);
+        let m = make_motion(size);
+        let cam = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection: proj,
+            jitter: [0.; 2],
+        };
+        let step = |ao: &mut super::AmbientOcclusion,
+                    cams: &mut crate::view::history::CameraHistory,
+                    quality: Quality,
+                    frame: u32,
+                    cut: bool,
+                    commit: bool| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            ao.encode(
+                &device, &queue, &mut enc, &d, &n, &view, quality, 1.0, frame, None,
+            );
+            let hist = cams.begin(cam, cut, glam::DVec3::ZERO, 0.0, 0);
+            ao.resolve(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut enc, None),
+                &d,
+                &n,
+                &m,
+                hist,
+                quality,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+            if commit {
+                cams.finish(hist);
+            }
+            ao.settle(commit);
+            visibility_texels(&device, &queue, ao.output().unwrap().texture())
+        };
+        let mut ao =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                .now();
+        let mut cams = crate::view::history::CameraHistory::default();
+        for f in 0..4u32 {
+            step(&mut ao, &mut cams, Quality::Low, f, f == 0, true);
+        }
+        // Switch Low -> Medium without a camera cut: must reset and match a fresh Medium frame.
+        let switched_med = step(&mut ao, &mut cams, Quality::Medium, 4, false, true);
+        let mut fresh_med =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(&device), &queue)
+                .now();
+        let mut fresh_cams = crate::view::history::CameraHistory::default();
+        let expected_med = step(
+            &mut fresh_med,
+            &mut fresh_cams,
+            Quality::Medium,
+            4,
+            true,
+            true,
+        );
+        assert_eq!(
+            switched_med, expected_med,
+            "Low -> Medium switch did not reset history identically to a fresh accumulation"
+        );
+        // Abandon a Medium -> Low switch with settle(false), then resume Medium:
+        // must match uninterrupted Medium accumulation bit-for-bit.
+        let _abandoned = step(&mut ao, &mut cams, Quality::Low, 5, false, false);
+        let resumed = step(&mut ao, &mut cams, Quality::Medium, 6, false, true);
+        let uninterrupted = step(
+            &mut fresh_med,
+            &mut fresh_cams,
+            Quality::Medium,
+            6,
+            false,
+            true,
+        );
+        assert_eq!(
+            resumed, uninterrupted,
+            "abandoned Medium -> Low switch corrupted committed Medium history"
+        );
+    }
+
+    // 5. Unsupported Low receiver rejects stale 32-frame occluded history & bent
+    // normal immediately instead of retaining prior occlusion, and jittered
+    // grazing planes stay bilaterally coherent under half-NDC jitter.
+    {
+        let size = [32, 32];
+        let half = [16, 16];
+        let proj = crate::perspective(60f32.to_radians(), 1.0, 0.1);
+        let fragment_front = format!(
+            "let n=vec3(0.,0.,1.); var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth={z}; return o;",
+            z = proj.w_axis.z / 3.0,
+        );
+        let (depth, normals) = rasterize(&device, &queue, size, &fragment_front);
+        // Opposing normal on the exact same depth: breaks bilateral support cleanly.
+        let fragment_opp = format!(
+            "let n=vec3(0.,0.,-1.); var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth={z}; return o;",
+            z = proj.w_axis.z / 3.0,
+        );
+        let (_, opp_normals) = rasterize(&device, &queue, size, &fragment_opp);
+        let motion = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let valid_motion =
+            vec![[0u16, 0, 0, crate::test_support::to_half(1.0)]; (size[0] * size[1]) as usize];
+        queue.write_texture(
+            motion.texture().as_image_copy(),
+            bytemuck::cast_slice(&valid_motion),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * 8),
+                rows_per_image: Some(size[1]),
+            },
+            motion.texture().size(),
+        );
+        let mut temporal =
+            super::temporal::Temporal::new(&crate::view::compile::Creator::now(&device)).now();
+        let mut cameras = crate::view::history::CameraHistory::default();
+        let cam = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection: proj,
+            jitter: [0.; 2],
+        };
+        let pack_bent_cpu = |v: glam::Vec3| -> u32 {
+            let b = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+            u32::from_le_bytes([b(v.x), b(v.y), b(v.z), 0])
+        };
+        let pack_word = |vis: f32, off: u32| -> u32 {
+            ((vis / 1.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u32 | ((off & 3) << 8)
+        };
+        let make_half = |words: &[u32], bents: &[u32]| {
+            let mk = |data: &[u32]| {
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: half[0],
+                        height: half[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Uint,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    t.as_image_copy(),
+                    bytemuck::cast_slice(data),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(half[0] * 4),
+                        rows_per_image: Some(half[1]),
+                    },
+                    t.size(),
+                );
+                t.create_view(&Default::default())
+            };
+            (mk(words), mk(bents))
+        };
+        let n_bent = pack_bent_cpu(glam::Vec3::Z);
+        let (occ_w, occ_b) = make_half(
+            &vec![pack_word(0.3, 0); (half[0] * half[1]) as usize],
+            &vec![n_bent; (half[0] * half[1]) as usize],
+        );
+        // Accumulate 2 frames (strictly below ANTILAG_MIN_FRAMES = 3 so ordinary
+        // anti-lag is inactive) of occluded visibility (0.3) and +Z bent normal.
+        for frame in 0..2u32 {
+            let hist = cameras.begin(cam, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+            let mut enc = device.create_command_encoder(&Default::default());
+            temporal.encode_from_working(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut enc, None),
+                &occ_w,
+                &occ_b,
+                &depth,
+                &normals,
+                &motion,
+                hist,
+                Quality::Low,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+            cameras.finish(hist);
+            temporal.settle(true);
+        }
+        // On frame 2 (count = 2 < ANTILAG_MIN_FRAMES), mark every half-res tap
+        // sky (no bilateral support for any surface pixel) while keeping
+        // stationary depth & valid motion: explicit `supported == false`
+        // rejection must reset immediately to open visibility (1.0) and zero bent.
+        let (sky_w, sky_b) = make_half(
+            &vec![(1u32 << 16) | 170u32; (half[0] * half[1]) as usize],
+            &vec![0u32; (half[0] * half[1]) as usize],
+        );
+        let hist = cameras.begin(cam, false, glam::DVec3::ZERO, 0.0, 0);
+        let mut enc = device.create_command_encoder(&Default::default());
+        temporal.encode_from_working(
+            &device,
+            &queue,
+            &compiler,
+            &mut super::pass(&mut enc, None),
+            &sky_w,
+            &sky_b,
+            &depth,
+            &opp_normals,
+            &motion,
+            hist,
+            Quality::Low,
+            1.0,
+        );
+        queue.submit([enc.finish()]);
+        cameras.finish(hist);
+        temporal.settle(true);
+        let texels = visibility_texels(&device, &queue, temporal.output().unwrap().texture());
+        let center = texels[(16 * size[0] + 16) as usize];
+        assert!(
+            (center[0] - 1.0).abs() <= 1e-3
+                && center[1].abs() <= 1e-3
+                && center[2].abs() <= 1e-3
+                && center[3].abs() <= 1e-3,
+            "unsupported Low receiver retained stale occluded history or bent normal: {center:?}"
+        );
+
+        // 6. Jittered steep grazing plane (78° tilt under full-NDC TAA jitter)
+        // with distinguishable neighboring half-res values (0.25 vs 0.85) read
+        // at a non-representative pixel (17, 17): exact half-NDC jitter matches
+        // `ray_reconstruction` so bilateral plane distances stay zero.
+        let tilt = 78f32.to_radians();
+        let gn = glam::Vec3::new(tilt.sin(), 0.0, tilt.cos()).normalize();
+        let jx_ndc = 0.75 / 16.0;
+        // Plane with RH normal `(nx, 0, nz)` (positive-depth normal `(nx, 0, -nz)`)
+        // passing through `(0, 0, -3)` satisfies `nx * rx * z - nz * z = -3 * nz`.
+        let frag_grazing = format!(
+            "let uv = (pixel.xy) / vec2(32.0, 32.0); \
+             let ndc_x = uv.x * 2.0 - 1.0 - {jx}; \
+             let rx = ndc_x / {px}; \
+             let z = 3.0 * {nz} / ({nz} - {nx} * rx); \
+             let n = vec3({nx}, 0.0, {nz}); \
+             var o:Output; o.normal=gbuffer_encode_normals(n,n); o.depth={near}/z; return o;",
+            jx = jx_ndc,
+            px = proj.x_axis.x,
+            nx = gn.x,
+            nz = gn.z,
+            near = proj.w_axis.z,
+        );
+        let (g_depth, g_norm) = rasterize(&device, &queue, size, &frag_grazing);
+        let g_cam = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection: proj,
+            jitter: [jx_ndc, 0.0],
+        };
+        let mut g_words = vec![0u32; (half[0] * half[1]) as usize];
+        for hy in 0..half[1] {
+            for hx in 0..half[0] {
+                // Distinct left/right visibility around x=17 (between hx=8 and hx=9),
+                // with rep offset (0, 0) so (17, 17) is a non-representative receiver.
+                let v = if hx <= 8 { 0.25 } else { 0.85 };
+                g_words[(hy * half[0] + hx) as usize] = pack_word(v, 0);
+            }
+        }
+        let (g_w, g_b) = make_half(
+            &g_words,
+            &vec![pack_bent_cpu(gn); (half[0] * half[1]) as usize],
+        );
+        let hist = cameras.begin(g_cam, true, glam::DVec3::ZERO, 0.0, 0);
+        let mut enc = device.create_command_encoder(&Default::default());
+        temporal.encode_from_working(
+            &device,
+            &queue,
+            &compiler,
+            &mut super::pass(&mut enc, None),
+            &g_w,
+            &g_b,
+            &g_depth,
+            &g_norm,
+            &motion,
+            hist,
+            Quality::Low,
+            1.0,
+        );
+        queue.submit([enc.finish()]);
+        cameras.finish(hist);
+        temporal.settle(true);
+        let g_texels = visibility_texels(&device, &queue, temporal.output().unwrap().texture());
+        let g_non_rep = g_texels[(17 * size[0] + 17) as usize];
+        // At (17, 17), f.x = 0.25 between 3x3-filtered hx=8 (~0.417) and hx=9
+        // (~0.683), so exact plane-distance reconstruction yields ~0.483.
+        assert!(
+            (g_non_rep[0] - 0.4833).abs() <= 0.015,
+            "jittered grazing plane non-representative pixel (17,17) corrupted under TAA jitter: {g_non_rep:?}"
+        );
+
+        // 7. Linear visibility gradient across alternating irregular representative
+        // x-offsets (0, 3, 1, 2): both the affine-invariant contrast and the
+        // receiver-centered 3x3 stencil give zero spurious variance, so even a
+        // modest +0.08 departure at fractional offset f.x = 0.25 (x = 17) rejects
+        // promptly within 3 frames.
+        let grad_words = |offset_bias: f32| -> Vec<u32> {
+            let mut out = Vec::with_capacity((half[0] * half[1]) as usize);
+            for hy in 0..half[1] {
+                for hx in 0..half[0] {
+                    let off = (hx + hy) & 1;
+                    let rep_x = (hx * 2 + off) as f32;
+                    let vis = (0.2 + 0.015 * rep_x + offset_bias).clamp(0.05, 0.95);
+                    out.push(pack_word(vis, off));
+                }
+            }
+            out
+        };
+        let (grad_w, grad_b) = make_half(
+            &grad_words(0.0),
+            &vec![n_bent; (half[0] * half[1]) as usize],
+        );
+        for frame in 0..16u32 {
+            let hist = cameras.begin(cam, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+            let mut enc = device.create_command_encoder(&Default::default());
+            temporal.encode_from_working(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut enc, None),
+                &grad_w,
+                &grad_b,
+                &depth,
+                &normals,
+                &motion,
+                hist,
+                Quality::Low,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+            cameras.finish(hist);
+            temporal.settle(true);
+        }
+        let before_jump = visibility_texels(&device, &queue, temporal.output().unwrap().texture());
+        let base_at_17 = before_jump[(16 * size[0] + 17) as usize][0];
+        // Modest +0.08 visibility jump on the steep linear ramp at x=17 (f.x=0.25):
+        // without receiver-centered statistics, slope variance would mask this.
+        let (jump_w, jump_b) = make_half(
+            &grad_words(0.08),
+            &vec![n_bent; (half[0] * half[1]) as usize],
+        );
+        for _ in 0..3u32 {
+            let hist = cameras.begin(cam, false, glam::DVec3::ZERO, 0.0, 0);
+            let mut enc = device.create_command_encoder(&Default::default());
+            temporal.encode_from_working(
+                &device,
+                &queue,
+                &compiler,
+                &mut super::pass(&mut enc, None),
+                &jump_w,
+                &jump_b,
+                &depth,
+                &normals,
+                &motion,
+                hist,
+                Quality::Low,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+            cameras.finish(hist);
+            temporal.settle(true);
+        }
+        let after_jump = visibility_texels(&device, &queue, temporal.output().unwrap().texture());
+        let expected_after = base_at_17 + 0.08;
+        let measured_after = after_jump[(16 * size[0] + 17) as usize][0];
+        assert!(
+            (measured_after - expected_after).abs() <= 0.025,
+            "linear gradient at fractional offset delayed Low anti-lag rejection: got {measured_after}, expected ~{expected_after}"
+        );
+    }
+}
+
+#[test]
+fn shader_f16_matches_fp32_fallback() {
+    let Some((f16_device, f16_queue)) = crate::test_support::device() else {
+        return;
+    };
+    if !f16_device.features().contains(wgpu::Features::SHADER_F16) {
+        return;
+    }
+    let Some((f32_device, f32_queue)) =
+        crate::test_support::device_without(wgpu::Features::SHADER_F16)
+    else {
+        return;
+    };
+    assert!(
+        !f32_device.features().contains(wgpu::Features::SHADER_F16),
+        "fallback device must not enable SHADER_F16"
+    );
+    let size = [96, 80];
+    let projection = crate::perspective(60f32.to_radians(), size[0] as f32 / size[1] as f32, 0.1);
+    let mut view: crate::shading::uniforms::ViewUniform = bytemuck::Zeroable::zeroed();
+    view.view = glam::Mat4::IDENTITY.to_cols_array_2d();
+    view.projection = projection.to_cols_array_2d();
+
+    let run = |device: &wgpu::Device,
+               queue: &wgpu::Queue,
+               quality: crate::settings::AmbientOcclusionQuality| {
+        let mut ao =
+            super::AmbientOcclusion::new(&crate::view::compile::Creator::now(device), queue).now();
+        let compiler = crate::view::compile::Compiler::new(device);
+        let (depth, normals) =
+            analytic_geometry(device, queue, size, projection, true, false, None);
+        let motion = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut cameras = crate::view::history::CameraHistory::default();
+        let camera = crate::view::history::CameraFrame {
+            view: glam::Mat4::IDENTITY,
+            projection,
+            jitter: [0.; 2],
+        };
+        for frame in 0..4u32 {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ao.encode(
+                device,
+                queue,
+                &mut encoder,
+                &depth,
+                &normals,
+                &view,
+                quality,
+                1.0,
+                frame,
+                None,
+            );
+            let history = cameras.begin(camera, frame == 0, glam::DVec3::ZERO, 0.0, 0);
+            ao.resolve(
+                device,
+                queue,
+                &compiler,
+                &mut super::pass(&mut encoder, None),
+                &depth,
+                &normals,
+                &motion,
+                history,
+                quality,
+                1.0,
+            );
+            queue.submit([encoder.finish()]);
+            cameras.finish(history);
+            ao.settle(true);
+        }
+        visibility_texels(device, queue, ao.output().unwrap().texture())
+    };
+
+    for quality in [
+        crate::settings::AmbientOcclusionQuality::Low,
+        crate::settings::AmbientOcclusionQuality::Medium,
+    ] {
+        let a = run(&f16_device, &f16_queue, quality);
+        let b = run(&f32_device, &f32_queue, quality);
+        let mut max_vis_diff = 0.0f32;
+        let mut sum_vis_diff = 0.0f64;
+        let mut max_bent_diff = 0.0f32;
+        for (pa, pb) in a.iter().zip(&b) {
+            let dv = (pa[0] - pb[0]).abs();
+            max_vis_diff = max_vis_diff.max(dv);
+            sum_vis_diff += f64::from(dv);
+            for c in 1..4 {
+                max_bent_diff = max_bent_diff.max((pa[c] - pb[c]).abs());
+            }
+        }
+        let mean_vis_diff = sum_vis_diff / a.len() as f64;
+        assert!(
+            max_vis_diff <= 2.0 / 255.0 && mean_vis_diff <= 1e-3,
+            "{quality:?} f16 vs f32 visibility drift: max={max_vis_diff} mean={mean_vis_diff}"
+        );
+        assert!(
+            max_bent_diff <= 0.02,
+            "{quality:?} f16 vs f32 bent-normal drift: {max_bent_diff}"
+        );
     }
 }

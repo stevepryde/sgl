@@ -32,8 +32,8 @@ use std::sync::atomic::AtomicBool;
 fn scene_wide(settings: &Settings, primary: &Settings) -> Settings {
     Settings {
         hardware_ray_tracing: primary.hardware_ray_tracing,
-        dynamic_gi: primary.dynamic_gi,
-        anisotropic_filtering: primary.anisotropic_filtering,
+        dynamic_gi: primary.dynamic_gi.resolve(primary.preset),
+        anisotropic_filtering: primary.anisotropic_filtering.resolve(primary.preset),
         ..*settings
     }
 }

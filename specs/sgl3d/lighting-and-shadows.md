@@ -110,7 +110,13 @@ fits from the camera: Godot's default splits, fixed shares of the range
 from the camera's near plane to the shadow's distance, and Bevy's
 constant-diameter, texel-snapped fit with its near plane Godot's 20 m
 pancake toward the light beyond the slice; both are SGL3D's, not the
-game's. Every cascade map size is a power of two, so the texel size, a
+game's. Camera cascades from index two (excluding planar reflections) using fixed filtering
+reserve their sampling and rounding margin in the integer cascade diameter and snap
+their centres to a coarser whole-texel grid where the slice and its sampling margin
+fit, falling back to nearest-texel snapping otherwise. Their depth interval rounds
+outward, retaining at least the directional pancake. The selected projection is shared
+by caster culling, rasterization and every receiver. Inner cascades, soft
+filtering, planar reflections and probe captures retain their existing fit. Every cascade map size is a power of two, so the texel size, a
 whole-metre diameter over it, is exact. Each cascade is a view with its own draw list in one layer of a depth array,
 drawing both sides of every caster (`Cull::None` on `DirectionalShadow`,
 `PairedShadow`, and `CaptureShadow`, matching DDGI and ray-traced directional

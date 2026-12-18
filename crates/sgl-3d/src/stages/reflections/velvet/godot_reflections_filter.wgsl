@@ -21,14 +21,15 @@ struct Params {
 @group(0) @binding(3) var source_sampler: sampler;
 
 // 8x8 output tile + 3-texel radius on each side = 14x14 input support (196 texels)
-// and 8x14 horizontal intermediate support (112 texels).
+// and 8x14 horizontal intermediate support (112 texels). Full FP32 storage preserves
+// bilinearly interpolated HDR tone-map confidence (D-120); reusing `cache` in-place
+// for the horizontal output keeps workgroup memory at 3,136 B (< 4 KB).
 const TILE_IN_DIM: u32 = 14u;
 const TILE_IN_TEXELS: u32 = TILE_IN_DIM * TILE_IN_DIM;
 // Four passes of 64 invocations cover 196 <= 256 input texels (AR-12).
 const TILE_LOAD_PASSES: u32 = 4u;
 
 var<workgroup> cache: array<vec4<f32>, TILE_IN_TEXELS>;
-var<workgroup> temp_cache: array<vec4<f32>, 112>;
 
 // Godot's symmetric separable seven-tap Gaussian kernel.
 const W0: f32 = 0.07130343198685299;
@@ -65,13 +66,13 @@ fn apply_gaus_horz(lx: u32, row: u32, min_w: f32) -> vec4<f32> {
 
 fn apply_gaus_vert(lx: u32, ly: u32, min_w: f32) -> vec4<f32> {
 	let base = ly * 8u + lx;
-	let c0 = temp_cache[base + 0u];
-	let c1 = temp_cache[base + 8u];
-	let c2 = temp_cache[base + 16u];
-	let c3 = temp_cache[base + 24u];
-	let c4 = temp_cache[base + 32u];
-	let c5 = temp_cache[base + 40u];
-	let c6 = temp_cache[base + 48u];
+	let c0 = cache[base + 0u];
+	let c1 = cache[base + 8u];
+	let c2 = cache[base + 16u];
+	let c3 = cache[base + 24u];
+	let c4 = cache[base + 32u];
+	let c5 = cache[base + 40u];
+	let c6 = cache[base + 48u];
 
 	let w0 = W0 * tap_weight(c0, min_w);
 	let w1 = W1 * tap_weight(c1, min_w);
@@ -115,10 +116,17 @@ fn main(
 
 	let lx = local_id.x;
 	let ly = local_id.y;
-	temp_cache[ly * 8u + lx] = apply_gaus_horz(lx, ly, min_w);
+	let h0 = apply_gaus_horz(lx, ly, min_w);
+	var h1 = vec4<f32>(0.0);
 	if (ly < 6u) {
-		let row = ly + 8u;
-		temp_cache[row * 8u + lx] = apply_gaus_horz(lx, row, min_w);
+		h1 = apply_gaus_horz(lx, ly + 8u, min_w);
+	}
+
+	workgroupBarrier();
+
+	cache[ly * 8u + lx] = h0;
+	if (ly < 6u) {
+		cache[(ly + 8u) * 8u + lx] = h1;
 	}
 
 	workgroupBarrier();

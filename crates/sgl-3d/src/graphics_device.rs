@@ -71,7 +71,9 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 /// share raster maps with rays even when traversal uses software.
 /// Hardware ray tracing's feature is apart (`ray_tracing_features`).
 pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let mut wanted = wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    let mut wanted = wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+        | wgpu::Features::SHADER_F16;
     if [
         wgpu::TextureFormat::R16Float,
         wgpu::TextureFormat::Rg8Unorm,

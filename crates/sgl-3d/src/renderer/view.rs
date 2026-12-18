@@ -269,7 +269,8 @@ impl View {
         };
         let layouts = &shared.layouts;
         let views = boxed(|| FrameViews::new(device));
-        let shadows = boxed(|| Shadows::new(device, settings.shadow_quality));
+        let shadows =
+            boxed(|| Shadows::new(device, settings.shadow_quality.resolve(settings.preset)));
         let fog = boxed(|| VolumetricFog::new(device));
         let bindings = boxed(|| {
             FrameBindings::new(

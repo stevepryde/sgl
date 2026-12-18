@@ -151,9 +151,11 @@ The antialiasing stage owns one FSR adapter and one active FSR3 SDK context per
 view, selected by `Antialiasing::Fsr3`; it is mutually exclusive with TAA, SMAA
 and Off. `FsrQuality` and `fsr_quality` select its render size. FSR3 does not
 sharpen: post sharpens an FSR frame as it does any other (Frame item 15).
-`Antialiasing::Preset` resolves to FSR3 (`FsrQuality::Quality`) on
-`RenderPreset::High`—falling back to TAA where the device cannot run FSR3—and
-to SMAA on `RenderPreset::Low` ([D-225](decisions.md)). The adapter owns FSR3 dispatch
+`Antialiasing::Preset` resolves to FSR3 on all three tiers (`Low`, `Medium`,
+`High`)—falling back to TAA where the device cannot run FSR3—while
+`FsrQuality::Preset` selects `Performance`, `Balanced`, and `Quality`
+respectively so inherited render pixel budgets stay monotonically ordered
+across tiers (superseding [D-225](decisions.md)'s Low selection). The adapter owns FSR3 dispatch
 and its three shared scratch textures; the renderer only orders the existing
 stage. Masks, exposure, jitter, history, completion and fallback have one owner
 and one path. A failure is remembered for the view's life.

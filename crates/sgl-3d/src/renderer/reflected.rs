@@ -126,7 +126,10 @@ impl Shown {
 /// froxels across do not shrink with the picture.
 pub(super) fn settings(settings: &Settings) -> Settings {
     let (shadow_quality, fog_quality) = match settings.planar_reflections {
-        PlanarReflections::Full => (settings.shadow_quality, settings.fog_quality),
+        PlanarReflections::Full => (
+            settings.shadow_quality.resolve(settings.preset),
+            settings.fog_quality.resolve(settings.preset),
+        ),
         _ => (ShadowQuality::Low, FogQuality::Low),
     };
     Settings {

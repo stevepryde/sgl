@@ -1,5 +1,7 @@
-// DiligentFX SSAO_ComputeTemporalAccumulation.fx, f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b.
-// Apache-2.0; see LICENSE-diligent.txt and ambient_occlusion/README.md.
+// DiligentFX SSAO_ComputeTemporalAccumulation.fx & SSAO_ComputeBilateralUpsampling.fx,
+// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b (Apache-2.0; see LICENSE-diligent.txt),
+// and Wicked Engine ssr_upsampleCS.hlsl, 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b
+// (MIT; normal bilateral factor); see ambient_occlusion/README.md.
 // Modified: the ReBLUR-style fast-history anti-lag below is SGL3D's own
 // (AO-11, D-106, simplified to packed R32Uint in D-156), and the history is
 // two targets a half, its visibility the stage's output (D-110). The bent
@@ -8,9 +10,12 @@
 // visibility and bent normal share one R32Uint word
 // (shading/ambient_visibility.wgsl, D-178, D-186).
 struct Params {
+    view: mat4x4<f32>,
     size: vec2<u32>,
     jitter_delta: vec2<f32>,
     depth_unpack: vec2<f32>,
+    ndc_mul: vec2<f32>,
+    ndc_add: vec2<f32>,
     reset: u32,
     padding: u32,
 }
@@ -32,10 +37,20 @@ struct Params {
 @group(0) @binding(8) var current_bent: texture_2d<u32>;
 // Point/clamp, for `textureGather` over the history's bilinear footprint.
 @group(0) @binding(9) var point_sampler: sampler;
+// G-buffer world normals for half-resolution Low bilateral reconstruction.
+@group(0) @binding(10) var normals: texture_2d<f32>;
 
-// Specialized per quality tier: true for Medium/High/Ultra >= 16x16 (packed
-// checkerboard pairs in `current_ao`), false for Low and tiny targets.
+// Specialized per evaluation mode for `resolve_from_working`: true for
+// Medium/High/Ultra >= 16x16 (packed checkerboard pairs), false for tiny
+// full-rate targets. Half-resolution Low runs its own `resolve_from_half`
+// entry point so neither path reserves the other's workgroup memory.
 override CHECKERBOARD: bool = false;
+
+// DiligentFX SSAO_ComputeBilateralUpsampling.fx relative depth sigma (0.0075),
+// pre-multiplied by log2(e) so `exp2` matches `exp(-r^2 / (2*sigma^2))` directly.
+const HALF_DEPTH_EXP2_SCALE: f32 = -1.4426950408889634 / (2.0 * 0.0075 * 0.0075);
+// Minimum bilateral support matching AO-6's minimum-support convention.
+const HALF_MIN_SUPPORT: f32 = 0.01;
 
 const MAX_HISTORY: f32 = 32.0;
 const DEPTH_THRESHOLD: f32 = 0.01;
@@ -129,14 +144,27 @@ fn bent_side(pair: u32, bent: u32, side: u32) -> u32 {
 
 // 10x10 tile of current-frame visibility for standalone `resolve` (8x8 wg, 400 B).
 var<workgroup> current_tile: array<f32, 100>;
-// 20x12 packed working-word tile (960 B) + 18x10 denoised tile (720 B) for
-// fused `resolve_from_working` (16x8 workgroup = 4 SIMD groups, 3,360 B LDS
-// with the bent normal tiles below).
+// 20x12 packed working-word tile (960 B) + 18x10 denoised tile (360 B f16 /
+// 720 B f32) for fused `resolve_from_working` (16x8 workgroup = 4 SIMD groups;
+// bent normal tiles add 960 B + 720 B). `resolve_from_half` lives in a
+// separate entry point so checkerboard pipelines do not reserve the half-res
+// bilateral tiles below.
 var<workgroup> work_tile: array<u32, 240>;
-var<workgroup> fused_tile: array<f32, 180>;
+var<workgroup> fused_tile: array<lpfloat, 180>;
 // The same tiles' bent normals (`pack_bent`): 960 B + 720 B.
 var<workgroup> bent_tile: array<u32, 240>;
 var<workgroup> fused_bent: array<u32, 180>;
+// 12x8 raw half-resolution neighborhood tile (96 taps) and 10x6 bilaterally
+// denoised half-resolution tile (60 taps) for Low reconstruction (3,240 B LDS
+// with f16). `half_pos` stores positive-depth view position (`z <= 0` marks
+// sky/invalid); `half_normal` stores `(view_normal, rep_offset_code)` in 8-byte
+// aligned vec4<lpfloat>.
+var<workgroup> half_vis: array<lpfloat, 96>;
+var<workgroup> half_pos: array<vec3<f32>, 96>;
+var<workgroup> half_normal: array<vec4<lpfloat>, 96>;
+var<workgroup> half_bent: array<u32, 96>;
+var<workgroup> half_flt_vis: array<lpfloat, 60>;
+var<workgroup> half_flt_bent: array<u32, 60>;
 
 // A denoised pixel: its visibility and its bent normals' sum under the same
 // weights (XeGTAO_AddSample over `AOTermType`), not yet normalized.
@@ -182,19 +210,89 @@ fn denoise_skip_at(c: u32) -> Denoised {
         + w_card.z * tile_bent(c - 20u) + w_card.w * tile_bent(c + 20u);
     return Denoised(f32(q8) * VISIBILITY_STEP, bent);
 }
+fn view_pos_at(q: vec2<i32>, z: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(p.size);
+    return vec3((p.ndc_mul * uv + p.ndc_add) * z, z);
+}
+fn view_normal_at(q: vec2<i32>) -> vec3<f32> {
+    let world_n = gbuffer_base_normal(textureLoad(normals, q, 0));
+    let rh_n = (p.view * vec4(world_n, 0.0)).xyz;
+    return vec3(rh_n.xy, -rh_n.z);
+}
+fn half_rep_offset(idx: u32) -> vec2<f32> {
+    let code = u32(f32(half_normal[idx].w) + 0.5);
+    return vec2<f32>(f32(code & 1u), f32((code >> 1u) & 1u));
+}
+// Symmetric view-space plane-distance bilateral weight: reduces to DiligentFX's
+// relative depth Gaussian (`sigma = 0.0075`) on face-on surfaces while staying
+// unity across smooth tilted/grazing planes and rejecting depth cliffs,
+// parallel grazing steps, and normal corners.
+fn half_tap_weight(idx: u32, spatial: f32, pos: vec3<f32>, inv_z: f32, n: vec3<f32>) -> f32 {
+    let pi = half_pos[idx];
+    if pi.z <= 0.0 {
+        return 0.0;
+    }
+    let ni = vec3<f32>(half_normal[idx].xyz);
+    let nd = max(0.0, dot(n, ni));
+    if nd <= 0.0 {
+        return 0.0;
+    }
+    let delta = pi - pos;
+    let plane_dist = max(abs(dot(n, delta)), abs(dot(ni, delta)));
+    let rel = plane_dist * inv_z;
+    let w_depth = exp2(rel * rel * HALF_DEPTH_EXP2_SCALE);
+    let nd2 = nd * nd;
+    return spatial * w_depth * (nd2 * nd2);
+}
+fn denoise_half_tap(ox: u32, oy: u32) {
+    let out_idx = oy * 10u + ox;
+    let c = (oy + 1u) * 12u + (ox + 1u);
+    let pos = half_pos[c];
+    if pos.z <= 0.0 {
+        half_flt_vis[out_idx] = half_vis[c];
+        half_flt_bent[out_idx] = 0u;
+        return;
+    }
+    let inv_z = 1.0 / pos.z;
+    let n = vec3<f32>(half_normal[c].xyz);
+    let w_c = 1.2;
+    let w_l = half_tap_weight(c - 1u, 1.0, pos, inv_z, n);
+    let w_r = half_tap_weight(c + 1u, 1.0, pos, inv_z, n);
+    let w_t = half_tap_weight(c - 12u, 1.0, pos, inv_z, n);
+    let w_b = half_tap_weight(c + 12u, 1.0, pos, inv_z, n);
+    let w_tl = half_tap_weight(c - 13u, 0.5, pos, inv_z, n);
+    let w_tr = half_tap_weight(c - 11u, 0.5, pos, inv_z, n);
+    let w_bl = half_tap_weight(c + 11u, 0.5, pos, inv_z, n);
+    let w_br = half_tap_weight(c + 13u, 0.5, pos, inv_z, n);
+    let w_sum = w_c + w_l + w_r + w_t + w_b + w_tl + w_tr + w_bl + w_br;
+    let v_sum = w_c * f32(half_vis[c])
+        + w_l * f32(half_vis[c - 1u]) + w_r * f32(half_vis[c + 1u])
+        + w_t * f32(half_vis[c - 12u]) + w_b * f32(half_vis[c + 12u])
+        + w_tl * f32(half_vis[c - 13u]) + w_tr * f32(half_vis[c - 11u])
+        + w_bl * f32(half_vis[c + 11u]) + w_br * f32(half_vis[c + 13u]);
+    let bent_sum = w_c * unpack_bent(half_bent[c])
+        + w_l * unpack_bent(half_bent[c - 1u]) + w_r * unpack_bent(half_bent[c + 1u])
+        + w_t * unpack_bent(half_bent[c - 12u]) + w_b * unpack_bent(half_bent[c + 12u])
+        + w_tl * unpack_bent(half_bent[c - 13u]) + w_tr * unpack_bent(half_bent[c - 11u])
+        + w_bl * unpack_bent(half_bent[c + 11u]) + w_br * unpack_bent(half_bent[c + 13u]);
+    half_flt_vis[out_idx] = lpfloat(v_sum / w_sum);
+    half_flt_bent[out_idx] = pack_bent(unit_or_zero(bent_sum));
+}
 
 fn resolve_samples(
     id: vec3<u32>,
+    d: f32,
     curr: f32,
     curr_bent: vec3<f32>,
     s00: f32, s10: f32, s20: f32,
     s01: f32,           s21: f32,
     s02: f32, s12: f32, s22: f32,
     checker_mode: u32,
+    extra_variance: f32,
+    supported: bool,
 ) {
     if any(id.xy >= p.size) { return; }
     let q = vec2<i32>(id.xy);
-    let d = textureLoad(depth, q, 0);
     if d <= 0.0 {
         // The sky keeps nothing (AO-2).
         keep(q, Kept(curr, vec3(0.0), 1.0, 0.0, 0.0, 0.0));
@@ -241,7 +339,7 @@ fn resolve_samples(
     var accumulated = vec2(0.0);
     var accumulated_bent = vec3(0.0);
     var state = vec2(0.0); // (fast, variance)
-    if p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 {
+    if supported && p.reset == 0u && velocity.w > 0.0 && expected_depth > 0.0 {
         let size_i = vec2<i32>(p.size);
         if f.x == 0.0 && f.y == 0.0 {
             if all(base >= vec2(0)) && all(base < size_i) {
@@ -355,7 +453,7 @@ fn resolve_samples(
         stands = (count - 1.0) / kept_frames;
     }
     let reference = mix(about_x, accumulated.x, stands);
-    let scatter = max(max(0.0, about_base - 2.0 * about_x * reference + reference * reference), s4);
+    let scatter = max(max(0.0, about_base - 2.0 * about_x * reference + reference * reference), max(s4, extra_variance));
     let variance = mix(state.y, scatter, 1.0 / count);
     keep(q, Kept(value, unit_or_zero(bent), count, linear_depth, fast, sqrt(variance)));
 }
@@ -376,25 +474,30 @@ fn resolve(
         current_tile[idx2] = current_at(tile_origin + t1);
     }
     workgroupBarrier();
+    if any(id.xy >= p.size) { return; }
+    let d = textureLoad(depth, vec2<i32>(id.xy), 0);
     let row0 = lid.y * 10u + lid.x;
     let row1 = row0 + 10u;
     let row2 = row1 + 10u;
     resolve_samples(
         id,
+        d,
         current_tile[row1 + 1u],
         vec3(0.0),
         current_tile[row0], current_tile[row0 + 1u], current_tile[row0 + 2u],
         current_tile[row1],                          current_tile[row1 + 2u],
         current_tile[row2], current_tile[row2 + 1u], current_tile[row2 + 2u],
         0u,
+        0.0,
+        true,
     );
 }
 
 // Fused XeGTAO spatial denoise + DiligentFX/ReBLUR temporal accumulation:
 // 16x8 workgroup (4 SIMD groups) loads a 20x12 tile of packed working words
-// (960 B) into LDS, runs bilateral denoise over the inner 18x10 tile (720 B),
-// then runs temporal accumulation without writing or re-reading an intermediate
-// denoised texture.
+// into LDS, runs bilateral denoise over the inner 18x10 tile, then runs
+// temporal accumulation without writing or re-reading an intermediate denoised
+// texture. Keeps `half_*` workgroup arrays unreferenced for full occupancy.
 @compute @workgroup_size(16, 8)
 fn resolve_from_working(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -459,8 +562,8 @@ fn resolve_from_working(
                 v_other = denoise_eval_at(c_other);
             }
             let out_idx = py * 18u + px * 2u;
-            fused_tile[out_idx] = select(v_eval.visibility, v_other.visibility, p0_unset);
-            fused_tile[out_idx + 1u] = select(v_other.visibility, v_eval.visibility, p0_unset);
+            fused_tile[out_idx] = lpfloat(select(v_eval.visibility, v_other.visibility, p0_unset));
+            fused_tile[out_idx + 1u] = lpfloat(select(v_other.visibility, v_eval.visibility, p0_unset));
             let bent_eval = pack_bent(unit_or_zero(v_eval.bent));
             let bent_other = pack_bent(unit_or_zero(v_other.bent));
             fused_bent[out_idx] = select(bent_eval, bent_other, p0_unset);
@@ -485,13 +588,15 @@ fn resolve_from_working(
             let out_idx = py * 18u + px * 2u;
             let first = denoise_eval_at(c0);
             let second = denoise_eval_at(c0 + 1u);
-            fused_tile[out_idx] = first.visibility;
-            fused_tile[out_idx + 1u] = second.visibility;
+            fused_tile[out_idx] = lpfloat(first.visibility);
+            fused_tile[out_idx + 1u] = lpfloat(second.visibility);
             fused_bent[out_idx] = pack_bent(unit_or_zero(first.bent));
             fused_bent[out_idx + 1u] = pack_bent(unit_or_zero(second.bent));
         }
     }
     workgroupBarrier();
+    if any(id.xy >= p.size) { return; }
+    let d = textureLoad(depth, vec2<i32>(id.xy), 0);
     let row0 = lid.y * 18u + lid.x;
     let row1 = row0 + 18u;
     let row2 = row1 + 18u;
@@ -502,11 +607,157 @@ fn resolve_from_working(
     }
     resolve_samples(
         id,
-        fused_tile[row1 + 1u],
+        d,
+        f32(fused_tile[row1 + 1u]),
         unpack_bent(fused_bent[row1 + 1u]),
-        fused_tile[row0], fused_tile[row0 + 1u], fused_tile[row0 + 2u],
-        fused_tile[row1],                        fused_tile[row1 + 2u],
-        fused_tile[row2], fused_tile[row2 + 1u], fused_tile[row2 + 2u],
+        f32(fused_tile[row0]), f32(fused_tile[row0 + 1u]), f32(fused_tile[row0 + 2u]),
+        f32(fused_tile[row1]),                             f32(fused_tile[row1 + 2u]),
+        f32(fused_tile[row2]), f32(fused_tile[row2 + 1u]), f32(fused_tile[row2 + 2u]),
         checker_mode,
+        0.0,
+        true,
+    );
+}
+
+// Fused half-resolution Low bilateral pre-filter + 4-tap bilateral upsample +
+// temporal accumulation. Dedicated entry point so it allocates neither
+// `work_tile`, `bent_tile`, `fused_tile`, nor `fused_bent`, and
+// `resolve_from_working` allocates none of the `half_*` tiles.
+@compute @workgroup_size(16, 8)
+fn resolve_from_half(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.y * 16u + lid.x;
+    let half_size = vec2<i32>((p.size + vec2(1u)) >> vec2(1u));
+    let half_origin = vec2<i32>(i32(wid.x * 8u) - 1, i32(wid.y * 4u) - 1);
+    let half_origin_pad = half_origin - vec2(1, 1);
+    if tid < 96u {
+        let lx = tid % 12u;
+        let ly = tid / 12u;
+        let h = clamp(half_origin_pad + vec2<i32>(i32(lx), i32(ly)), vec2(0), half_size - 1);
+        let word = textureLoad(current_ao, h, 0).x;
+        let bent = textureLoad(current_bent, h, 0).x;
+        var tap_pos = vec3(0.0);
+        var tap_normal = vec3(0.0);
+        let rep_code = (word >> 8u) & 3u;
+        if (word & WORKING_SKY) == 0u {
+            let rep = min(h * 2 + vec2<i32>(unpack_half_offset(word)), vec2<i32>(p.size) - 1);
+            let d_rep = textureLoad(depth, rep, 0);
+            if d_rep > 0.0 {
+                let z_rep = p.depth_unpack.x / (d_rep + p.depth_unpack.y);
+                tap_pos = view_pos_at(rep, z_rep);
+                tap_normal = view_normal_at(rep);
+            }
+        }
+        half_vis[tid] = lpfloat(f32(word & 255u) / 255.0);
+        half_pos[tid] = tap_pos;
+        half_normal[tid] = vec4<lpfloat>(vec3<lpfloat>(tap_normal), lpfloat(f32(rep_code)));
+        half_bent[tid] = bent;
+    }
+    workgroupBarrier();
+    if tid < 60u {
+        denoise_half_tap(tid % 10u, tid / 10u);
+    }
+    workgroupBarrier();
+    if any(id.xy >= p.size) { return; }
+    let q = vec2<i32>(id.xy);
+    let d = textureLoad(depth, q, 0);
+    if d <= 0.0 {
+        keep(q, Kept(1.0, vec3(0.0), 1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    let z = p.depth_unpack.x / (d + p.depth_unpack.y);
+    let pos = view_pos_at(q, z);
+    let n = view_normal_at(q);
+    let u = (vec2<f32>(q) - 0.5) * 0.5;
+    let base = vec2<i32>(floor(u));
+    let f = u - vec2<f32>(base);
+    let b = vec4(
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y,
+    );
+    let local = vec2<u32>(base - half_origin);
+    let f00 = local.y * 10u + local.x;
+    let f10 = f00 + 1u;
+    let f01 = f00 + 10u;
+    let f11 = f01 + 1u;
+    let r00 = (local.y + 1u) * 12u + (local.x + 1u);
+    let r10 = r00 + 1u;
+    let r01 = r00 + 12u;
+    let r11 = r01 + 1u;
+    let inv_z = 1.0 / z;
+    let w00 = half_tap_weight(r00, b.x, pos, inv_z, n);
+    let w10 = half_tap_weight(r10, b.y, pos, inv_z, n);
+    let w01 = half_tap_weight(r01, b.z, pos, inv_z, n);
+    let w11 = half_tap_weight(r11, b.w, pos, inv_z, n);
+    let w_sum = w00 + w10 + w01 + w11;
+    if w_sum <= HALF_MIN_SUPPORT {
+        // Unsupported receiver: write open visibility, no bent normal, and
+        // reject temporal history so stale occlusion cannot linger.
+        resolve_samples(id, d, 1.0, vec3(0.0), 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0u, 0.0, false);
+        return;
+    }
+    let fv00 = f32(half_flt_vis[f00]);
+    let fv10 = f32(half_flt_vis[f10]);
+    let fv01 = f32(half_flt_vis[f01]);
+    let fv11 = f32(half_flt_vis[f11]);
+    let curr = f32(half_visibility_q8((w00 * fv00 + w10 * fv10 + w01 * fv01 + w11 * fv11) / w_sum)) * VISIBILITY_STEP;
+    let curr_bent = unit_or_zero(
+        w00 * unpack_bent(half_flt_bent[f00])
+        + w10 * unpack_bent(half_flt_bent[f10])
+        + w01 * unpack_bent(half_flt_bent[f01])
+        + w11 * unpack_bent(half_flt_bent[f11]),
+    );
+    // Seam-free bilateral neighborhood centered on the reconstructed receiver
+    // `curr`: incompatible taps fall back to `curr` so cliffs never widen
+    // variance, and centering the 3x3 linear stencil on `curr` (with the local
+    // per-pixel gradient `(dx, dy)` of the four half-res taps) keeps
+    // `about_x == curr` and zero slope scatter on noiseless ramps at any
+    // interpolation fraction `f` (AO-11).
+    let v00 = select(curr, f32(half_visibility_q8(fv00)) * VISIBILITY_STEP, w00 > HALF_MIN_SUPPORT * b.x);
+    let v10 = select(curr, f32(half_visibility_q8(fv10)) * VISIBILITY_STEP, w10 > HALF_MIN_SUPPORT * b.y);
+    let v01 = select(curr, f32(half_visibility_q8(fv01)) * VISIBILITY_STEP, w01 > HALF_MIN_SUPPORT * b.z);
+    let v11 = select(curr, f32(half_visibility_q8(fv11)) * VISIBILITY_STEP, w11 > HALF_MIN_SUPPORT * b.w);
+    let dx = 0.25 * ((v10 - v00) + (v11 - v01));
+    let dy = 0.25 * ((v01 - v00) + (v11 - v10));
+    // Affine-invariant 4-point noise contrast over the exact representative
+    // pixel positions (vanishes identically on any linear gradient v = a+bx+cy
+    // regardless of irregular nearest/farthest representative offsets), reusing
+    // the bilateral weights already computed above.
+    var extra_variance = 0.0;
+    if w00 > 0.5 * b.x && w10 > 0.5 * b.y && w01 > 0.5 * b.z && w11 > 0.5 * b.w {
+        let p0 = half_rep_offset(r00);
+        let p1 = vec2(2.0, 0.0) + half_rep_offset(r10);
+        let p2 = vec2(0.0, 2.0) + half_rep_offset(r01);
+        let p3 = vec2(2.0, 2.0) + half_rep_offset(r11);
+        let d0 = p0 - p3;
+        let d1 = p1 - p3;
+        let d2 = p2 - p3;
+        let c0 = d1.x * d2.y - d1.y * d2.x;
+        let c1 = d2.x * d0.y - d2.y * d0.x;
+        let c2 = d0.x * d1.y - d0.y * d1.x;
+        let c3 = -(c0 + c1 + c2);
+        let c_norm = c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3;
+        if c_norm > 1e-4 {
+            let contrast = (c0 * f32(half_vis[r00]) + c1 * f32(half_vis[r10])
+                + c2 * f32(half_vis[r01]) + c3 * f32(half_vis[r11])) * 1.5;
+            extra_variance = (contrast * contrast / c_norm) * 0.125;
+        }
+    }
+    resolve_samples(
+        id,
+        d,
+        curr,
+        curr_bent,
+        curr - dx - dy, curr - dy, curr + dx - dy,
+        curr - dx,                 curr + dx,
+        curr - dx + dy, curr + dy, curr + dx + dy,
+        0u,
+        extra_variance,
+        true,
     );
 }

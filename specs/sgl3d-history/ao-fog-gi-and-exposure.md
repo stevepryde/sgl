@@ -9,7 +9,9 @@ normal in one `R32Uint` word (16-bit visibility, octahedral bent normal in 8 bit
 `shading/ambient_visibility.wgsl`; the normal taking the visibility's taps and weights, a blend
 of at least 1/8 (AO-12), then normalized; [D-178](../decisions.md), [D-186](../decisions.md)), a sample count of at most 32, the receiver's linear depth and two anti-lag statistics of the pixels about it
 (`fast` and `deviation`, packed with the depth and `count` into one `R32Uint`, AO-11, #1077),
-after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result.
+after DiligentFX's SSAO temporal accumulation over XeGTAO's spatially denoised result (or, at `Low`
+with render dimensions of at least 16 on both axes, over the depth- and normal-aware bilateral
+reconstruction of its 2×2-block half-resolution evaluation).
 It reprojects with the G-buffer's motion and tests depth with the receiver's depth motion, so a
 surface the camera follows keeps its history. In a continuously running game the motion-scaled
 variance gate (AO-8) keeps the count low on streaming scenery, silhouette cliffs reject disoccluded taps
@@ -136,7 +138,9 @@ goes beside it (AO-11).
 #### AO-9 Noise follows the history count
 
 - **Rule.** XeGTAO's spatio-temporal noise index is the frames since history restarted, so its
-  noise pattern restarts with history; it drops no history.
+  noise pattern restarts with history; it drops no history. At `Low` (2×2 half-resolution blocks),
+  the Hilbert LUT is indexed by half-resolution block coordinates; under checkerboard evaluation,
+  by horizontal-pair coordinates.
 - **Raised by.** Every frame.
 - **Stays triggered while.** Always.
 - **Source.** XeGTAO (`288 · (NoiseIndex % 64)`), faithful. Code: `src/stages/opaque/mod.rs`
@@ -199,8 +203,8 @@ goes beside it (AO-11).
   `a_still_scenes_own_noise_keeps_its_history`,
   `stationary_ao_has_low_temporal_variance_and_fast_departure`,
   `sloped_occlusion_gradient_keeps_history_and_resets_without_slow_channel`,
-  `the_accumulation_keeps_its_visibility_once` (24 B/px at full rate, 20 under the
-  checkerboard), `the_history_s_depth_and_statistics_survive_their_packing` and, for a history under three frames,
+  `the_accumulation_keeps_its_visibility_once` (18 B/px at half-resolution Low on even extents,
+  20 under the checkerboard, 24 on tiny full-rate targets), `the_history_s_depth_and_statistics_survive_their_packing` and, for a history under three frames,
   `temporal_visibility_accumulates_and_rejects_invalid_history`
   (`src/stages/opaque/ambient_occlusion/tests.rs`);
   `a_still_floor_follows_a_box_that_came_or_went`

@@ -626,6 +626,9 @@ These rules redraw a cached face exactly; they cost time, not history.
   new key only on `finish_frame` (F-4); a real probe capture (`encode_capture`) or allocation
   replacement (`resize`/`release`) invalidates immediately; a disabled frame retires committed
   state only on `finish_frame`; planning passes leave committed state untouched.
+  Camera motion alone does not invalidate a layer whose selected finite
+  projection remains bit-identical. Every intersecting caster change still
+  requires current-frame depth. No cascade has an age allowance or update cadence.
 - **Raised by.** Camera or light motion changing cascade projection bits, static edits,
   moving/deforming casters reaching a cascade, render-origin moves, visibility-mask or
   material-caster edits, skipped views, probe captures, quality resizes.

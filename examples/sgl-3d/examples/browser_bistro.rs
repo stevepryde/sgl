@@ -403,15 +403,12 @@ async fn measured(descriptor: &str, options: &str) -> Result<Value, String> {
             "adapter does not support requested compression: {compression_feature:?}"
         ));
     }
-    let fsr_features = if settings
-        .antialiasing
-        .resolve(settings.preset == sgl_3d::settings::RenderPreset::Low)
-        == sgl_3d::settings::Antialiasing::Fsr3
-    {
-        sgl_3d::graphics_device::fsr_features(&adapter)
-    } else {
-        wgpu::Features::empty()
-    };
+    let fsr_features =
+        if settings.antialiasing.resolve(settings.preset) == sgl_3d::settings::Antialiasing::Fsr3 {
+            sgl_3d::graphics_device::fsr_features(&adapter)
+        } else {
+            wgpu::Features::empty()
+        };
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("Bistro WebGPU benchmark"),

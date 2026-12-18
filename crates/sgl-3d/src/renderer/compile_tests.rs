@@ -1205,6 +1205,7 @@ fn low() -> Stages {
         settings: Settings {
             preset: RenderPreset::Low,
             antialiasing: Antialiasing::Off,
+            ambient_occlusion: AmbientOcclusionQuality::Preset,
             screen_space_reflections: ScreenSpaceReflections::Off,
             world_space_reflections: WorldSpaceReflections::Off,
             motion_blur: MotionBlur::Off,
@@ -1216,6 +1217,7 @@ fn low() -> Stages {
         extras: false,
         reaches: &[
             "aerial perspective",
+            "ambient occlusion",
             "dynamic GI",
             "dynamic GI rays",
             "heat distortion",

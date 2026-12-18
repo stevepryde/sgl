@@ -236,8 +236,10 @@ impl FrameShadow {
         filter: ShadowFilter,
         frame_count: u32,
         origin: glam::DVec3,
+        allow_outer_stabilization: bool,
     ) -> Self {
         let camera = input.camera;
+        let stabilize_outer = allow_outer_stabilization && filter != ShadowFilter::Soft;
         let (light, cascades) = Self::fit(input, camera.eye, |direction, shadow| {
             Cascades::camera(
                 camera.view,
@@ -246,6 +248,7 @@ impl FrameShadow {
                 shadow,
                 map_size,
                 origin,
+                stabilize_outer,
             )
         })
         .map_or((None, Cascades::default()), |(light, cascades)| {

@@ -602,3 +602,220 @@ fn half_resolution_retains_a_glossy_strip_beside_a_rough_occluder() {
         output[5]
     );
 }
+
+#[test]
+fn shader_f16_filter_and_resolve_match_fp32_fallback() {
+    let Some((f16_device, f16_queue)) = crate::test_support::device() else {
+        return;
+    };
+    if !f16_device.features().contains(wgpu::Features::SHADER_F16) {
+        return;
+    }
+    let Some((f32_device, f32_queue)) =
+        crate::test_support::device_without(wgpu::Features::SHADER_F16)
+    else {
+        return;
+    };
+    assert!(
+        !f32_device.features().contains(wgpu::Features::SHADER_F16),
+        "fallback device must not enable SHADER_F16"
+    );
+
+    let encode_hit = |rgb: [f32; 3], conf: f32| -> [u16; 4] {
+        let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let inv = 1.0 / (1.0 + lum);
+        [rgb[0] * inv, rgb[1] * inv, rgb[2] * inv, conf * inv].map(crate::test_support::to_half)
+    };
+
+    let run = |device: &wgpu::Device, queue: &wgpu::Queue| {
+        let velvet = Velvet::new(&crate::view::compile::Creator::now(device)).now();
+        let full = [64, 64];
+        let half = [32, 32];
+        let levels = 4u32;
+        let target = targets::Targets::new(device, full, true);
+        let depth = crate::test_support::depth_texture(
+            device,
+            queue,
+            full,
+            &vec![0.25_f32; (full[0] * full[1]) as usize],
+        );
+        let rgba = |size: [u32; 2], data: &[[f32; 4]]| {
+            let tex = texture(device, size, wgpu::TextureFormat::Rgba16Float, 1);
+            let bits: Vec<_> = data
+                .iter()
+                .copied()
+                .map(|c| c.map(crate::test_support::to_half))
+                .collect();
+            upload(queue, &tex, bytemuck::cast_slice(&bits), 8);
+            tex.create_view(&Default::default())
+        };
+        // Oblique unit normals and varying roughness across the frame.
+        let n_left = glam::Vec3::new(0.32, 0.68, 0.66).normalize() * 0.5 + glam::Vec3::splat(0.5);
+        let n_right = glam::Vec3::new(-0.45, 0.55, 0.70).normalize() * 0.5 + glam::Vec3::splat(0.5);
+        let normals_data: Vec<[f32; 4]> = (0..full[0] * full[1])
+            .map(|i| {
+                let x = i % full[0];
+                if x < full[0] / 2 {
+                    [n_left.x, n_left.y, n_left.z, 0.08]
+                } else {
+                    [n_right.x, n_right.y, n_right.z, 0.32]
+                }
+            })
+            .collect();
+        let normals = rgba(full, &normals_data);
+        let motion = rgba(full, &vec![[0.; 4]; (full[0] * full[1]) as usize]);
+        let selected = target.receiver_depth_half.as_ref().unwrap();
+        let normal_half = target.normal_roughness_half.as_ref().unwrap();
+
+        let ssr = texture(device, half, wgpu::TextureFormat::Rgba16Float, levels);
+        let ssr_views = targets::mip_views(&ssr, levels);
+        // Alternating mixed-colour HDR hits (10240 / 14336) in the upper half and
+        // mid-range hits in the lower half so both HDR confidence preservation and
+        // normal roughness filtering are verified.
+        let mut hits = Vec::with_capacity((half[0] * half[1]) as usize);
+        for y in 0..half[1] {
+            for x in 0..half[0] {
+                if y < half[1] / 2 {
+                    let rgb = if (x & 1) == 0 {
+                        [10240.0, 10240.0, 10240.0]
+                    } else {
+                        [14336.0, 14336.0, 10240.0]
+                    };
+                    hits.push(encode_hit(rgb, 1.0));
+                } else {
+                    let stripe = ((x + y) & 1) as f32;
+                    let r = 0.25 + 0.65 * stripe;
+                    let g = 0.15 + 0.5 * (x as f32 / half[0] as f32);
+                    let b = 0.1 + 0.4 * (y as f32 / half[1] as f32);
+                    hits.push(encode_hit([r, g, b], 0.9));
+                }
+            }
+        }
+        queue.write_texture(
+            ssr.as_image_copy(),
+            bytemuck::cast_slice(&hits),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(half[0] * 8),
+                rows_per_image: Some(half[1]),
+            },
+            wgpu::Extent3d {
+                width: half[0],
+                height: half[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        // Real normalized mip levels (0.0..=1.0; shader multiplies by 14.0).
+        let mip_data: Vec<f32> = (0..half[0] * half[1])
+            .map(|i| {
+                if (i % half[0]) < half[0] / 2 {
+                    0.08
+                } else {
+                    0.16
+                }
+            })
+            .collect();
+        let mip = texture(device, half, wgpu::TextureFormat::R32Float, 1);
+        upload(queue, &mip, bytemuck::cast_slice(&mip_data), 4);
+
+        let view = wgpu::BindingResource::TextureView;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        dispatch(
+            device,
+            &mut encoder,
+            &velvet.downsample,
+            &[
+                (0, view(&depth)),
+                (1, view(&normals)),
+                (2, view(&target.hiz_mips[0])),
+                (3, view(normal_half)),
+                (4, view(&motion)),
+                (5, view(target.motion_half.as_ref().unwrap())),
+                (6, view(selected)),
+            ],
+            half,
+        );
+        for level in 1..levels {
+            let mip_size = [half[0] >> level, half[1] >> level];
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&FilterParams {
+                    screen_size: [mip_size[0] as i32, mip_size[1] as i32],
+                    mip_level: level,
+                    pad: 0,
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            dispatch(
+                device,
+                &mut encoder,
+                &velvet.filter,
+                &[
+                    (0, view(&ssr_views[(level - 1) as usize])),
+                    (1, view(&ssr_views[level as usize])),
+                    (2, params.as_entire_binding()),
+                    (3, wgpu::BindingResource::Sampler(&velvet.linear)),
+                ],
+                mip_size,
+            );
+        }
+        let ssr_all = ssr.create_view(&Default::default());
+        dispatch(
+            device,
+            &mut encoder,
+            &velvet.resolve_half,
+            &[
+                (0, view(&depth)),
+                (1, view(&normals)),
+                (2, view(selected)),
+                (3, view(normal_half)),
+                (4, view(&ssr_all)),
+                (5, view(&mip.create_view(&Default::default()))),
+                (6, view(&target.output)),
+                (7, wgpu::BindingResource::Sampler(&velvet.linear)),
+            ],
+            full,
+        );
+        queue.submit([encoder.finish()]);
+        let out = read(device, queue, &target.output, full);
+        let mip1 = read(device, queue, &ssr_views[1], [half[0] >> 1, half[1] >> 1]);
+        (out, mip1)
+    };
+
+    let (a, mip1_a) = run(&f16_device, &f16_queue);
+    let (b, mip1_b) = run(&f32_device, &f32_queue);
+    let mut max_rel_diff = 0.0f32;
+    for (pa, pb) in a.iter().zip(&b) {
+        for c in 0..4 {
+            assert!(pa[c].is_finite() && pb[c].is_finite());
+            let scale = pa[c].abs().max(pb[c].abs()).max(1.0);
+            max_rel_diff = max_rel_diff.max((pa[c] - pb[c]).abs() / scale);
+        }
+    }
+    assert!(
+        max_rel_diff <= 2e-3,
+        "velvet f16 vs f32 filter+resolve relative drift too high: {max_rel_diff}"
+    );
+    // Filter stays full FP32 (in-place `cache`), so `mip1` must be bit-identical
+    // across `SHADER_F16` and FP32 devices and match the exact FP32 Gaussian
+    // filter (mixed-colour HDR hits 10240/14336 beside misses must not have their
+    // filter weights degraded by intermediate f16 LDS quantization).
+    assert_eq!(
+        mip1_a, mip1_b,
+        "FP32 in-place filter output differed between SHADER_F16 and FP32 devices"
+    );
+    // Verify interior mixed-colour HDR texels preserve their full encoded
+    // alpha (no confidence collapse from f16 cache narrowing during filtering).
+    let expected_a = 0.5
+        * (1.0 / (1.0 + 10240.0) + 1.0 / (1.0 + (0.2126 + 0.7152) * 14336.0 + 0.0722 * 10240.0));
+    for y in 2..5 {
+        for x in 2..14 {
+            let idx = (y * 16 + x) as usize;
+            let got = mip1_a[idx];
+            assert!(
+                (got[3] - expected_a).abs() <= 5e-6 && got[0] > 0.99 && got[1] > 0.99,
+                "mixed HDR mip1 ({x},{y}) drifted from exact FP32 average: got={got:?}, expected_a={expected_a}"
+            );
+        }
+    }
+}

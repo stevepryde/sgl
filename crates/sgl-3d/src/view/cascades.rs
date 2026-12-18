@@ -64,6 +64,17 @@ const MIN_RANGE: f32 = 0.001;
 /// bounds it by the camera's far plane, which `perspective` puts at
 /// infinity.
 const MAX_DISTANCE: f32 = 8192.;
+/// The first camera cascade index eligible for coarse whole-texel XY and
+/// outward Z stabilization under fixed shadow filtering (`S-37`).
+const OUTER_STABILIZE_START: usize = 2;
+/// Coarse snapping step divisor relative to `cascade_diameter`: 1/32 of the
+/// cascade diameter (32 whole texels at Low 1024, 64 whole texels at High 2048).
+const OUTER_COARSE_DIVISOR: u32 = 32;
+/// Receiver normal-bias (~2.55 texels) + fixed filter footprint (~3 texels)
+/// margin reserved inside the cascade bounds before accepting a coarse XY snap.
+const OUTER_XY_MARGIN_TEXELS: f32 = 8.0;
+/// Normal-bias margin reserved on the far depth side before flooring outer Z.
+const OUTER_Z_MARGIN_TEXELS: f32 = 3.0;
 
 /// One cascade's shadow view.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -100,7 +111,11 @@ impl Cascades {
 
     /// `shadow`'s cascades of a light shining along `direction`, seen by a
     /// camera with `view` and `projection`, in maps of `map_size` texels,
-    /// in the render frame of the scene's `origin`.
+    /// in the render frame of the scene's `origin`. When `stabilize_outer` is
+    /// true (fixed shadow filtering, not PCSS), cascades from index 2 snap
+    /// their centres to a coarser origin-anchored whole-texel grid when the
+    /// slice and sampling margin fit, and round their depth interval outward
+    /// so `clip_from_world` stays bit-identical across small camera moves.
     pub fn camera(
         view: Mat4,
         projection: Mat4,
@@ -108,6 +123,7 @@ impl Cascades {
         shadow: &DirectionalShadow,
         map_size: u32,
         origin: DVec3,
+        stabilize_outer: bool,
     ) -> Self {
         let near = camera_near(projection);
         let bounds = cascade_bounds(shadow, near);
@@ -128,6 +144,7 @@ impl Cascades {
                 light_from_camera,
                 far_bound,
                 origin,
+                stabilize_outer && index >= OUTER_STABILIZE_START,
             )
         })
     }
@@ -166,6 +183,7 @@ impl Cascades {
                 light_from_capture,
                 far_bound,
                 origin,
+                false,
             )
         })
     }
@@ -279,6 +297,7 @@ fn calculate_cascade(
     light_from_camera: Mat4,
     far_bound: f32,
     light_origin: DVec3,
+    stabilize_outer: bool,
 ) -> Cascade {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
@@ -295,30 +314,88 @@ fn calculate_cascade(
     //       as even though the lengths using corner_light_view above should be the same, precision can
     //       introduce small but significant differences.
     // NOTE: The size remains the same unless the view frustum or cascade configuration is modified.
-    let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
-    let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
-    let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+    let raw_diameter = if stabilize_outer {
+        // Check all corner pairs so off-centre / lens-shifted perspective
+        // frustums bound their longest diagonal before reserving the margin.
+        let mut max_sq = 0.0f32;
+        for i in 0..8 {
+            for j in (i + 1)..8 {
+                max_sq = max_sq.max((frustum_corners[i] - frustum_corners[j]).length_squared());
+            }
+        }
+        max_sq.sqrt()
+    } else {
+        let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
+        let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
+        body_diagonal.max(far_plane_diagonal).sqrt()
+    };
+    // Reserve the 8-texel XY margin on both sides plus 0.5-texel rounding slack
+    // per side inside the integer cascade diameter for stabilized outer cascades
+    // so neither coarse snapping nor nearest-texel fallback can clip a biased
+    // receiver even when a frustum diagonal aligns with a light axis.
+    let reserve = (2.0 * OUTER_XY_MARGIN_TEXELS + 1.0) / cascade_texture_size;
+    let cascade_diameter = if stabilize_outer && reserve < 0.5 {
+        (raw_diameter / (1.0 - reserve)).ceil()
+    } else {
+        raw_diameter.ceil()
+    };
 
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
     //       exactly represented in a floating point value.
     let cascade_texel_size = cascade_diameter / cascade_texture_size;
     // SGL3D: the near plane, moved toward the light by Godot's pancake.
-    let near_plane = max.z + SHADOW_PANCAKE_SIZE;
+    let raw_near = max.z + SHADOW_PANCAKE_SIZE;
     // NOTE: For shadow stability it is very important that the near_plane_center is at integer
     //       multiples of the texel size to be exactly representable in a floating point value.
     // SGL3D: integer multiples in the frame the scene was created in, whose
     //        light-space origin lies `light_origin` from the render frame's:
     //        the grid's offset is the origin reduced modulo the texel size,
     //        zero while the origin never moved.
-    let offset = |origin: f64| origin.rem_euclid(f64::from(cascade_texel_size)) as f32;
-    let snap = |center: f32, offset: f32| {
-        ((center + offset) / cascade_texel_size).floor() * cascade_texel_size - offset
+    let offset = |origin: f64, step: f32| origin.rem_euclid(f64::from(step)) as f32;
+    let snap_fine = |center: f32, origin: f64| {
+        let off = offset(origin, cascade_texel_size);
+        ((center + off) / cascade_texel_size).floor() * cascade_texel_size - off
+    };
+    let (center_x, center_y, near_plane, far_plane) = if stabilize_outer {
+        let coarse_texels = ((cascade_texture_size as u32) / OUTER_COARSE_DIVISOR).max(1);
+        let coarse_step = coarse_texels as f32 * cascade_texel_size;
+        let half = 0.5 * cascade_diameter;
+        let margin = OUTER_XY_MARGIN_TEXELS * cascade_texel_size;
+        let snap_axis = |lo: f32, hi: f32, origin: f64| {
+            let center = 0.5 * (lo + hi);
+            let off = offset(origin, coarse_step);
+            let coarse = ((center + off) / coarse_step).round() * coarse_step - off;
+            if coarse - half + margin <= lo && hi <= coarse + half - margin {
+                coarse
+            } else {
+                let fine_off = offset(origin, cascade_texel_size);
+                ((center + fine_off) / cascade_texel_size).round() * cascade_texel_size - fine_off
+            }
+        };
+        let cx = snap_axis(min.x, max.x, light_origin.x);
+        let cy = snap_axis(min.y, max.y, light_origin.y);
+        let z_off = offset(light_origin.z, coarse_step);
+        let mut near = ((raw_near + z_off) / coarse_step).ceil() * coarse_step - z_off;
+        if near < raw_near {
+            near += coarse_step;
+        }
+        let raw_far = min.z - OUTER_Z_MARGIN_TEXELS * cascade_texel_size;
+        let mut far = ((raw_far + z_off) / coarse_step).floor() * coarse_step - z_off;
+        if far > raw_far {
+            far -= coarse_step;
+        }
+        (cx, cy, near, far)
+    } else {
+        (
+            snap_fine(0.5 * (min.x + max.x), light_origin.x),
+            snap_fine(0.5 * (min.y + max.y), light_origin.y),
+            raw_near,
+            min.z,
+        )
     };
     let near_plane_center = Vec3::new(
-        snap(0.5 * (min.x + max.x), offset(light_origin.x)),
-        snap(0.5 * (min.y + max.y), offset(light_origin.y)),
-        // NOTE: max.z is the near plane for right-handed y-up
+        center_x, center_y, // NOTE: max.z is the near plane for right-handed y-up
         near_plane,
     );
 
@@ -335,7 +412,7 @@ fn calculate_cascade(
 
     // Right-handed orthographic projection, centered at `near_plane_center`.
     // NOTE: This is different from the reference material, as we use reverse Z.
-    let r = (near_plane - min.z).recip();
+    let r = (near_plane - far_plane).recip();
     let clip_from_cascade = Mat4::from_cols(
         Vec4::new(2.0 / cascade_diameter, 0.0, 0.0, 0.0),
         Vec4::new(0.0, 2.0 / cascade_diameter, 0.0, 0.0),

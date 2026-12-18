@@ -82,15 +82,45 @@ The default small-radius fade, projected-normal 0.05 adjustment, pixel minimum
   packing both pixels of each horizontal pair into a single `R32Uint` word at
   `(x >> 1, y)`. A surface takes priority over sky, and a receiver with no
   connected edge takes priority over one that can be reconstructed. Ties
-  alternate. `Low` (1 slice) and tiny (<16 px) targets stay full-rate.
-- In production, spatial denoising and temporal accumulation fuse into a single
-  16×8 compute pass (`resolve_from_working`) sharing the single-owner working
-  word layout and bilateral denoise kernel in `working.wgsl`: it unpacks the
-  tile into workgroup memory (120 packed-pair loads vs 240 under checkerboard),
-  runs paired `eval`/`skip` bilateral denoising into an 18×10 LDS tile, and
-  immediately runs temporal accumulation with no intermediate denoised texture
-  roundtrip. The standalone `denoise` entry point (also LDS-tiled over 18×10)
-  is retained for single-pass unit tests.
+  alternate.
+- On `Low` at ≥16×16 (`HALF_RES`), `main_pass` evaluates one visible receiver
+  per 2×2 block (including partial odd-border blocks) into `ceil(W/2) × ceil(H/2)`
+  `working` and `bent` targets, ignoring sky and selecting alternating
+  nearest/farthest linear depth by fixed block parity `(h.x + h.y) & 1` with
+  raster-order ties (following DiligentFX
+  [`SSAO_ComputeDownsampledDepth.fx` at f26cfe5](https://github.com/DiligentGraphics/DiligentFX/blob/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b/Shaders/PostProcess/ScreenSpaceAmbientOcclusion/private/SSAO_ComputeDownsampledDepth.fx),
+  Apache-2.0, adapted to keep a real full-resolution receiver and exclude sky).
+  The representative's 2-bit block offset is packed into bits 8–9 of the working
+  word (`working.wgsl`), and XeGTAO evaluates at that exact full-resolution pixel,
+  depth, and G-buffer normal with Hilbert noise indexed by `h`. Tiny (<16 px)
+  targets stay full-rate.
+- In production, spatial denoising (or half-resolution bilateral upsampling) and
+  temporal accumulation fuse into a single 16×8 compute pass sharing the
+  single-owner working word layout in `working.wgsl`: under `CHECKERBOARD` /
+  tiny full-rate (`resolve_from_working`) it unpacks the tile into workgroup
+  memory (120 packed-pair loads vs 240 full-rate) and runs XeGTAO bilateral
+  denoising into an 18×10 LDS tile; under `HALF_RES` (a separate
+  `resolve_from_half` entry point so checkerboard pipelines do not reserve the
+  half-resolution LDS tiles and half-res pipelines do not reserve `fused_tile`
+  or `fused_bent`) it cooperatively caches a 12×8 half-resolution neighborhood
+  (96 taps, loading each representative's view-space position, normal, and
+  2-bit block offset), runs an in-LDS 3×3 bilateral pre-filter in the
+  unclamped 0..1.5 working range into a 10×6 tile (avoiding 1-slice clamping
+  bias and reducing variance without extra global reads), and reconstructs each
+  of the 128 owned full-resolution pixels directly via a 4-tap bilateral
+  upsample. Both bilateral stages use symmetric view-space plane-distance
+  weighting (`max(|n·(P_i-P)|, |n_i·(P-P_i)|) / z` with DiligentFX
+  [`SSAO_ComputeBilateralUpsampling.fx` at f26cfe5](https://github.com/DiligentGraphics/DiligentFX/blob/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b/Shaders/PostProcess/ScreenSpaceAmbientOcclusion/private/SSAO_ComputeBilateralUpsampling.fx)
+  Gaussian σ = 0.0075, reducing identically to `|z_i - z| / z` on face-on
+  surfaces while remaining continuous across smooth grazing planes) and Wicked
+  Engine [`ssr_upsampleCS.hlsl` at 2ff1d9e](https://github.com/turanszkij/WickedEngine/blob/2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b/WickedEngine/shaders/ssr_upsampleCS.hlsl#L73-L77)
+  (MIT) `max(0, n · n_i)^4` normal weighting; receivers with support ≤ 0.01
+  reject temporal history and remain open with no bent normal. Both paths feed
+  directly into temporal accumulation (with an affine-invariant 4-point raw
+  half-res contrast floor over the exact representative coordinates under
+  `HALF_RES` so linear gradients never inflate variance and spatial correlation
+  does not cause AO-11 false resets) with no intermediate texture roundtrip. The standalone `denoise` entry point (also
+  LDS-tiled over 18×10) is retained for single-pass unit tests.
 - One R32Uint working word holds the same 8-bit packed working visibility
   (bits 0–7) and the same packed R8 UNORM edge value (its 8-bit integer, bits
   8–15) that upstream writes to two R8 targets, so the main pass makes one
@@ -161,10 +191,12 @@ visibility value unchanged. Not taken:
 - One prefilter dispatch for all five mips where the adapter offers five
   storage textures per stage (an AR-3 specialisation): the mip-4 dispatch
   costs next to nothing.
-- Half-precision math (`XE_GTAO_USE_HALF_FLOAT_PRECISION`): upstream has no
-  half path with FP32 depths, and Apple GPUs run f16 FMA at the f32 rate, so
-  the gain would be registers alone, for `SHADER_F16` and a specialised
-  pipeline.
+- Half-precision horizon integration (`XE_GTAO_USE_HALF_FLOAT_PRECISION`):
+  horizon search stays FP32 (upstream has no half path with FP32 depths, and
+  Apple GPUs run f16 FMA at the f32 rate). When the device enables
+  `SHADER_F16`, `temporal.wgsl` narrows its bounded `[0, 1.5]` visibility and
+  unit-normal workgroup tiles (`lpfloat`) to `f16` while keeping view-space
+  positions and temporal statistics in FP32.
 - Shared-memory tiling of `main_pass` edges, fused `resolve_from_working`
   (20×12 + 18×10 LDS, 1,680 B before bent normals' 3,360 B), packed-pair checkerboard on Medium/High/Ultra,
   algebraic horizon integration, hardware point-clamp sampling, batched
@@ -280,9 +312,11 @@ The visibility keeps 16 bits: at 14, a `1 / 32` blend of the last half of
 an 8-bit step rounds to no change, and the history lags its input by a
 frame or more (`a_still_receiver_follows_one_step_of_visibility_at_the_accumulations_rate`).
 In production, fusing denoise into `resolve_from_working` drops the intermediate
-4 B/px denoised target, and AO's own targets take 20 B/px under the
-checkerboard (Medium, High, Ultra: 2 B/px each of working word and bent
-normal, 16 of history) and 24 at full rate (Low); tests that also allocate the standalone `denoise` output add 4. Stationary pixels
+4 B/px denoised target, and AO's own targets take 18 B/px at half-resolution `Low`
+on even extents (1 B/px each of working word and bent normal, 16 of history),
+20 B/px under the checkerboard (`Medium`, `High`, `Ultra`: 2 B/px each of working
+word and bent normal, 16 of history), and 24 on tiny (<16 px) full-rate targets;
+tests that also allocate the standalone `denoise` output add 4. Stationary pixels
 (`f == (0, 0)`) take a single-tap reprojection fast path. Any other pixel
 reads its bilinear footprint's two history words with one `textureGather`
 each, at the corner the four texels share, through the stage's point/clamp

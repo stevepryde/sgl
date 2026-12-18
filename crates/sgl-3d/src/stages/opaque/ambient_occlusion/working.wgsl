@@ -4,7 +4,9 @@
 //
 // Word layout (R32Uint):
 // - bits 0..7:  XeGTAO R8 working visibility (0..1.5 mapped to 0..255)
-// - bits 8..15: XeGTAO R8 packed edges (left, right, top, bottom; 2 bits each)
+// - bits 8..15: XeGTAO R8 packed edges (left, right, top, bottom; 2 bits each),
+//               or in half-resolution Low mode, bits 8..9 hold the 2x2 block
+//               representative offset (`dx | (dy << 1)`).
 // - bit 16:     sky flag (SGL3D's own; keeps sky and surfaces from blending)
 // - bit 17:     checkerboard-unset flag (reconstructed bilaterally from
 //               evaluated cardinal neighbors)
@@ -19,6 +21,16 @@ fn working_visibility(visibility: f32) -> u32 {
 }
 fn pack_working(visibility: u32, packed_edges: u32) -> u32 {
     return visibility | (packed_edges << WORKING_EDGES_SHIFT);
+}
+fn pack_half_working(visibility: u32, rep_offset: u32) -> u32 {
+    return visibility | ((rep_offset & 3u) << WORKING_EDGES_SHIFT);
+}
+fn unpack_half_offset(word: u32) -> vec2<u32> {
+    let bits = (word >> WORKING_EDGES_SHIFT) & 3u;
+    return vec2(bits & 1u, (bits >> 1u) & 1u);
+}
+fn half_visibility_q8(weighted_work_vis: f32) -> u32 {
+    return min(255u, u32(weighted_work_vis * 1.5 * 255.0 + 0.5));
 }
 // Packed checkerboard pair word stored at `(x >> 1, y)` in `working`:
 // - bits 0..7:   active pixel R8 working visibility (0..255)

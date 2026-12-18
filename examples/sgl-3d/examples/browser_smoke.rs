@@ -965,9 +965,7 @@ async fn configuration(
     }
     // FSR runs on a device requested with its features, and otherwise
     // reports why not: a fallback there, or a silent one anywhere, fails.
-    let chosen = settings
-        .antialiasing
-        .resolve(settings.preset == RenderPreset::Low);
+    let chosen = settings.antialiasing.resolve(settings.preset);
     if chosen == Antialiasing::Fsr3
         && ((rendered.antialiasing == chosen) == rendered.fsr_error.is_some()
             || (fsr_requested && rendered.antialiasing != chosen))

@@ -1434,3 +1434,56 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   (`0.054 → 0.062 ms` on odd 240×135 mip 2), 5-output AO prefilter + bent-normal
   branching (`+0.5–2%` + R16Float rounding delta), LDS fog volume bitmask
   (`+4%`), and `R8Unorm` DoF presort (`0%` + unsafe adapter feature assumption).
+
+- **D-244 — Three-tier presets, half-resolution Low AO, stabilized outer shadow
+  cascades, and selective FP16/LDS specialization (S3D-6, AR-3, D-48, D-52,
+  RD-6, 2026-12-18).** Measured on Apple M5 Metal at 1920×1080:
+  (1) **Three-tier `RenderPreset` (`Low`, `Medium`, `High` default):** replaces
+  the two-tier `Settings::low()` helper with unified `Preset` inheritance across
+  `FsrQuality`, `ShadowQuality`, `AnisotropicFiltering`, `FogQuality`,
+  `DynamicGiQuality`, `AmbientOcclusionQuality` (opt-in `Off` default), and
+  `ScreenSpaceReflections` (opt-in `Off` default); `Antialiasing::Preset`
+  resolves to `Fsr3` across all three tiers (with `Taa` fallback where
+  unsupported), scaling `FsrQuality` (`Performance`/`Balanced`/`Quality`) and
+  `SceneResolution::Preset` caps (`1.0`/`1.5`/`1.75`). Measured monotonic GPU
+  scaling on `opaque-hall` (TAA fallback): `Low` **3.836 ms** → `Medium`
+  **5.273 ms** → `High` **6.835 ms**. Live probe refreshes preserve the primary
+  frame's scene-wide anisotropy so secondary lower-preset views never churn
+  material bind groups.
+  (2) **Half-resolution bilateral-upsampled `AmbientOcclusionQuality::Low`:**
+  evaluates one visible full-resolution receiver per 2×2 block (alternating
+  nearest/farthest by fixed block parity, excluding sky) into `ceil(W/2) ×
+  ceil(H/2)` targets (18 B/px vs 24 B/px full-rate), fused in a dedicated
+  `resolve_from_half` entry point (12×8 raw tile → 3×3 bilateral pre-filter in
+  unclamped 0..1.5 range → direct 128-thread 4-tap symmetric view-space
+  plane-distance + `max(0, n·n_i)^4` bilateral upsample + affine-invariant
+  4-point AO-11 contrast floor + explicit unsupported-receiver history
+  rejection). Separating `resolve_from_half` from `resolve_from_working`
+  prevents Metal from reserving unused half-res LDS on checkerboard pipelines
+  (recovering `+0.25 ms` regression). Measured `preset-low` AO **1.165 ms** vs
+  `preset-medium` **1.272 ms** and `preset-high` **1.477 ms** (and stationary
+  temporal RMS `0.00229`, matching `High`).
+  (3) **Stateless stabilized outer directional shadow cascades (`S-37`):**
+  non-reflected camera cascades `index >= 2` under fixed filtering
+  (`ShadowFilter::Hardware | ShadowFilter::Gaussian`) reserve their 17-texel
+  sampling/rounding margin in the integer cascade diameter, snap X/Y
+  independently to an origin-anchored `diameter / 32` whole-texel grid (falling
+  back to nearest-texel snapping), and round Z outward on the coarse grid.
+  Feeds directly into `S-37` with zero temporal staleness; temporal cascade
+  staggering rejected for violating `S-37`. Measured on `shadow-cascades-static`
+  (3,200 static casters, moving camera): **5.923 ms** / **25 draws** vs
+  `shadow-cascades-static-soft`: **8.944 ms** / **45 draws** (`-44%` draws).
+  (4) **Optional `SHADER_F16` (`D-48`) & FP32 in-place Velvet filter:**
+  `graphics_device::features` negotiates `SHADER_F16` where supported (matching
+  `sgl-webgpu`'s bidirectional `shader-f16` mapping) and `shading::compose_precision`
+  narrows bounded workgroup storage (`lpfloat`) in AO `temporal.wgsl` (`-0.8%`
+  to `-2.7%` across all scenes) and Velvet `resolve`. Narrowing Velvet
+  `filter.wgsl`'s input cache to `f16` was rejected in AR-10 review because
+  double-quantizing bilinear HDR samples before `ssr_confidence` degrades
+  mixed-colour HDR confidence (`1.0 → 0.14`); replacing `temp_cache` with
+  in-place FP32 reuse of `cache` dropped LDS from `4,928 B → 3,136 B` (< 4 KB)
+  and achieved **0.465 → 0.313 ms (`-32.7%`)** with bit-exact FP32 precision.
+  Rejected/deferred: `MULTI_DRAW_INDIRECT_COUNT` (No-go: draws are already
+  batched to ~5–10 indirect commands per cascade and unsupported on Metal/WebGPU,
+  `D-180`) and `SUBGROUP` (Defer: `naga 30.0.1` marks `enable subgroups;`
+  unimplemented and `sgl-webgpu` omits subgroup mapping).

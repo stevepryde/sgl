@@ -153,7 +153,13 @@ impl Renderer {
                         face_size,
                     ),
                     views: CaptureViews::new(device),
-                    shadows: RefreshShadows::new(device, settings.shadow_quality.atlas_size()),
+                    shadows: RefreshShadows::new(
+                        device,
+                        settings
+                            .shadow_quality
+                            .resolve(settings.preset)
+                            .atlas_size(),
+                    ),
                     flight: None,
                 })
             });
@@ -170,7 +176,7 @@ impl Renderer {
             }
         }
         view.settle(false);
-        self.ready_capture(device, queue, scene, view, (settings, timing));
+        self.ready_capture(device, queue, scene, view, (settings, timing), true);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("refresh live specular probe"),
         });
@@ -261,10 +267,16 @@ impl Renderer {
         self.shared.probe_prefilter.get(&self.shared.compiler);
         // A refresh settles `view` first (`View::settle(false)`), which does
         // nothing after this pass's own frame, a render not finished.
-        self.ready_capture(device, queue, scene, view, (settings, None));
+        self.ready_capture(device, queue, scene, view, (settings, None), true);
         let face = planning_face(device, face_size);
         let mut views = CaptureViews::new(device);
-        let mut shadows = RefreshShadows::new(device, settings.shadow_quality.atlas_size());
+        let mut shadows = RefreshShadows::new(
+            device,
+            settings
+                .shadow_quality
+                .resolve(settings.preset)
+                .atlas_size(),
+        );
         let sky = view.sky.views().map(|views| views.map(Clone::clone));
         for probe in probes {
             self.encode_capture(

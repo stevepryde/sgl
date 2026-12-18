@@ -47,6 +47,10 @@ pub(super) struct Shared {
     /// The probe prefilter's programs, which every capture shares: a bake,
     /// a live refresh and `Renderer::compile`'s planning capture.
     pub probe_prefilter: PrefilterPrograms,
+    /// The last primary frame's scene-wide material anisotropy (`(scene_id, aniso)`),
+    /// preserved across live probe refreshes so a lower-tier secondary view does
+    /// not rebuild every scene material bind group twice per frame.
+    pub primary_scene_anisotropy: Option<(u64, u16)>,
 }
 
 impl Shared {
@@ -92,6 +96,7 @@ impl Shared {
             smaa_tables: None,
             frame: Default::default(),
             probe_prefilter: PrefilterPrograms::default(),
+            primary_scene_anisotropy: None,
         }
     }
 
@@ -128,6 +133,7 @@ impl Shared {
         scene
             .materials
             .set_anisotropy(device, &scene.render_textures, effective.anisotropy);
+        self.primary_scene_anisotropy = Some((scene.id, effective.anisotropy));
         self.build_mip_chains((device, queue), scene, timing);
         self.prepare
             .run_scene(device, queue, scene, effective, input, traced);

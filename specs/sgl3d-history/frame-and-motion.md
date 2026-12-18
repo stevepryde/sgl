@@ -86,7 +86,7 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
 -  **Rule.** When `View::resize` recreates or drops the view's FSR context (FSR selected
   with no context, a context of another display size, render size or version, or FSR
   deselected while one exists), or when the view's render, scene or output size changes, or
-  bloom's target size changes (`RenderPreset::High` against `Low` ), the view recreates its
+  bloom's target size changes (`RenderPreset::Low` against `Medium` or `High` ), the view recreates its
   shared targets and raises a pending reset (F-1) for every one of its stages; other views
   are untouched. The pending reset clears only when a frame rendered with the current
   targets is finished.
