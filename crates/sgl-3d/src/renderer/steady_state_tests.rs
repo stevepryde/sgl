@@ -2222,3 +2222,127 @@ fn ray_producers_reuse_warm_geometry_and_groups() {
     drop((stage, mips, scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+// The trace catches create-and-drop churn that live counts cannot see.
+// Counts after disable also catch layer programs retained by the backdrop.
+#[test]
+fn sky_layer_reuses_warm_bindings_and_releases_on_disable() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-sky-layer-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let held = || {
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [
+            hub.buffers.num_allocated,
+            hub.bind_groups.num_allocated,
+            hub.render_pipelines.num_allocated,
+            hub.compute_pipelines.num_allocated,
+            hub.shader_modules.num_allocated,
+        ]
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let shader = "struct SkyLayerParams { gain:f32 }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            return base+vec3f(c.phase*p.gain);
+        }";
+    let id = scene.add_sky_layer(shader).unwrap();
+    let settings = Settings {
+        antialiasing: settings::Antialiasing::Off,
+        ..Default::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output =
+        crate::view::targets::target(&device, "sky layer", SIZE, crate::shading::gbuffer::COLOR);
+    let mut input = FrameInput::new(Camera {
+        eye: Vec3::ZERO,
+        view: Mat4::IDENTITY,
+        projection: crate::perspective(1., 1., 0.1),
+    });
+    input.backdrop = crate::Backdrop::Environment {
+        yaw: 0.,
+        brightness: 1.,
+    };
+    let mut frame = |renderer: &mut TestRenderer, scene: &mut Scene, layer| {
+        input.elapsed_seconds += 0.25;
+        input.environment = crate::FrameEnvironment::Sky(crate::Sky {
+            layer,
+            aerial_perspective: 0.,
+            ..Default::default()
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    for _ in 0..3 {
+        frame(&mut renderer, &mut scene, None);
+    }
+    let baseline = held();
+    let layer = scene.sky_layer(id, &1f32.to_le_bytes()).unwrap();
+    frame(&mut renderer, &mut scene, Some(layer));
+    assert!(held()[2] > baseline[2] && held()[3] > baseline[3]);
+    let start = trace().len();
+    for index in 1..=16 {
+        let layer = scene.sky_layer(id, &(index as f32).to_le_bytes()).unwrap();
+        frame(&mut renderer, &mut scene, Some(layer));
+    }
+    renderer.view.sky_environment_pending();
+    let mut next = FrameInput::new(Camera {
+        eye: Vec3::ZERO,
+        view: Mat4::IDENTITY,
+        projection: crate::perspective(1., 1., 0.1),
+    });
+    let allocations = test_support::allocations(|| {
+        next.environment = crate::FrameEnvironment::Sky(crate::Sky {
+            layer: Some(scene.sky_layer(id, &22f32.to_le_bytes()).unwrap()),
+            aerial_perspective: 0.,
+            ..Default::default()
+        });
+        let view = &mut renderer.view;
+        view.sky.prepare(
+            (&device, &renderer.renderer.shared.compiler),
+            &next,
+            next.camera.eye,
+            false,
+            scene.applied_sky_layer(&next),
+        );
+        view.opaque.backdrop.set_layer(view.sky.layer_bindings());
+    });
+    assert_eq!(allocations, 0, "warm layer selection and sky planning");
+    let warm = trace();
+    for op in [
+        "CreateBuffer",
+        "CreateBindGroup",
+        "CreateTexture",
+        "CreateTextureView",
+        "CreateRenderPipeline",
+        "CreateComputePipeline",
+        "CreateShaderModule",
+    ] {
+        assert_eq!(count(&warm[start..], op), 0, "{op}");
+    }
+    frame(&mut renderer, &mut scene, None);
+    assert_eq!(held(), baseline);
+    frame(&mut renderer, &mut scene, Some(layer));
+    scene.remove_sky_layer(id).unwrap();
+    frame(&mut renderer, &mut scene, Some(layer));
+    assert_eq!(held(), baseline);
+    drop((renderer, scene, output, device, queue, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

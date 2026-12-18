@@ -13,7 +13,7 @@ pub(crate) mod resources;
 mod tokens;
 mod validate;
 pub(crate) use contracts::emission_program;
-pub(crate) use validate::{validate, validate_emission};
+pub(crate) use validate::{validate, validate_emission, validate_sky_layer};
 
 /// The structs a game's module takes and returns.
 pub(crate) static SHADER_TYPES: Module = Module {
@@ -74,6 +74,8 @@ pub(crate) const CONTRACT_NAMES: [&str; 3] =
 
 #[cfg(test)]
 mod hdr_effect_tests;
+#[cfg(test)]
+mod sky_layer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod strip_tests;
 #[cfg(test)]

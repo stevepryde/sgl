@@ -211,10 +211,14 @@ pub enum SceneError {
     /// material whose shader's `ShaderParams` takes `expected`, 0 for a
     /// material without a shader.
     ShaderParameters { expected: u32, given: u32 },
-    /// `Scene::add_shader` or `Scene::add_hdr_effect` refused the module.
+    /// A game shader, sky layer or HDR effect failed validation.
     Shader(crate::shader::ShaderError),
     /// The HDR effect was removed, or another scene issued its identity.
     UnknownHdrEffect,
+    /// A removed or foreign procedural sky layer.
+    UnknownSkyLayer,
+    /// The byte count differs from the registered SkyLayerParams layout.
+    SkyLayerParameters { expected: u32, given: u32 },
     /// The selection was removed, or another scene issued its identity.
     UnknownSelection,
     /// `Scene::hdr_effect` was given `given` bytes for an effect whose
@@ -372,6 +376,13 @@ impl std::fmt::Display for SceneError {
                 );
             }
             Self::Shader(error) => return error.fmt(f),
+            Self::UnknownSkyLayer => "the sky layer is not in this scene",
+            Self::SkyLayerParameters { expected, given } => {
+                return write!(
+                    f,
+                    "the sky layer takes {expected} parameter bytes, received {given}"
+                );
+            }
             Self::UnknownHdrEffect => "the HDR effect is not in this scene",
             Self::UnknownSelection => "the selection is not in this scene",
             Self::HdrEffectParameters { expected, given } => {

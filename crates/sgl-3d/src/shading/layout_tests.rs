@@ -282,6 +282,9 @@ fn programs() -> Vec<(&'static str, String)> {
     programs.extend([
         ("ray_vertices", super::shader::displacement_program(Some(super::shader::SHADER_DEFAULT.source))),
         ("ray_leaves", super::shader::displacement_program(None)),
+        ("layer_capture", super::sky_layer::program(
+            &super::sky_layer::SKY_ENVIRONMENT, super::sky_layer::IDENTITY,
+        )),
         ("ray_bake", super::shader::emission_program("struct RayEmissionParams { value:f32 }
             fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f { return vec3f(uv,c.time) * p.value; }")),
     ]);
@@ -759,6 +762,13 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
     entries.extend([
         ("ray_vertices", vec!["sgl_displace"]),
         ("ray_leaves", vec!["sgl_leaves"]),
+        (
+            "layer_capture",
+            vec![
+                sky::environment::CAPTURE_ENTRY,
+                sky::environment::FILTER_ENTRY,
+            ],
+        ),
         ("ray_bake", vec!["sgl_bake"]),
     ]);
     entries.extend(
@@ -1274,6 +1284,12 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(super::shadow_mask::mirrors())
     .chain(crate::stages::shadows::traced::mirrors())
     .chain(crate::stages::shadows::contact::mirrors())
+    .chain([mirror!(
+        "layer_capture",
+        "SkyLayerFrame",
+        super::sky_layer::SkyLayerFrame,
+        [sun_dir, time, phase]
+    )])
     .chain(super::sky::mirrors())
     .chain(crate::stages::sky::mirrors())
     .chain(crate::stages::sky::environment::mirrors())

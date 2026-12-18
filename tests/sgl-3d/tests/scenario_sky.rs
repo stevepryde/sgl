@@ -892,3 +892,260 @@ fn half(bits: u16) -> f32 {
         -magnitude
     }
 }
+
+// The capture and backdrop programs must leave WGSL's step callable.
+#[test]
+fn sky_layer_step_builtin() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [33, 33],
+        fov_y: 1.,
+        near: 0.1,
+    };
+    let mut rig = sky_rig(&gpu, lens);
+    let id = rig
+        .scene
+        .add_sky_layer(
+            "
+        struct SkyLayerParams { gain:f32 }
+        fn sky_layer(base:vec3f,ctx:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            return vec3f(p.gain * step(0.99, dot(ctx.ray_dir, ctx.sun_dir)));
+        }",
+        )
+        .unwrap();
+    let input = &mut rig.views[0].input;
+    input.directional_lights = [None; 2];
+    input.camera = looking(&lens, Vec3::Y, Vec3::Y);
+    input.environment = FrameEnvironment::Sky(Sky {
+        layer: Some(rig.scene.sky_layer(id, &2f32.to_le_bytes()).unwrap()),
+        aerial_perspective: 0.,
+        ..Default::default()
+    });
+    rig.render(0);
+    let image = rig.read(DiagnosticTarget::Composite);
+    assert_eq!(&image.at([16, 16])[..3], &[2.; 3]);
+    assert_eq!(&image.at([4, 16])[..3], &[0.; 3]);
+}
+
+// An off-axis patch has to land on the specular ray, with darkness on
+// either side. Disable IBL in the planar case so a missing reflected view
+// cannot pass by falling back to the same moon in the environment.
+#[test]
+fn sky_layer_moon_in_camera_planar_glossy_environment_and_world_miss() {
+    use sgl_3d::{PlanarReflector, SurfaceMaterial, glam::Vec2, settings::PlanarReflections};
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [97, 97],
+        fov_y: 0.6,
+        near: 0.1,
+    };
+    let mut rig = sky_rig(&gpu, lens);
+    let id = rig
+        .scene
+        .add_sky_layer(
+            "
+        struct SkyLayerParams { intensity:f32 }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            let moon=normalize(vec3f(0.23,0.16,1.));
+            return select(base,vec3f(p.intensity,1.,0.),dot(c.ray_dir,moon)>0.998);
+        }",
+        )
+        .unwrap();
+    let layer = rig.scene.sky_layer(id, &8f32.to_le_bytes()).unwrap();
+    let input = &mut rig.views[0].input;
+    input.directional_lights = [None; 2];
+    input.environment = FrameEnvironment::Sky(Sky {
+        layer: Some(layer),
+        aerial_perspective: 0.,
+        ..Sky::default()
+    });
+    let eye = Vec3::new(0., 2., 0.);
+    let moon = Vec3::new(0.23, 0.16, 1.).normalize();
+    input.camera = looking(&lens, eye, moon);
+    let check = |rig: &mut Rig, frame| {
+        rig.render(frame);
+        let image = rig.read(DiagnosticTarget::Composite);
+        let [r, g, b, _] = image.at([48, 48]);
+        assert!(
+            r > 7. && (0.85..1.1).contains(&g) && b < 0.01,
+            "frame {frame}: {r} {g} {b}"
+        );
+        for x in [24, 72] {
+            assert!(
+                image.at([x, 48])[0] < 0.01,
+                "moon outside its angular extent in frame {frame}"
+            );
+        }
+    };
+    check(&mut rig, 0);
+    let centre = eye - Vec3::Z * 4.;
+    let (_, material) = rig.add_emissive(Vec2::splat(10.), [0.; 3], Pose::at(centre));
+    let metal = SurfaceMaterial {
+        base: [1.; 4],
+        metallic: 1.,
+        roughness: 0.,
+        double_sided: false,
+        unlit: false,
+        ..rig.scene.material(material).unwrap()
+    };
+    rig.scene.set_material(&gpu.queue, material, metal).unwrap();
+    rig.views[0].input.camera = looking(&lens, eye, moon.reflect(Vec3::Z));
+    check(&mut rig, 1);
+
+    // Only one flat mirror, so the reflected ray leaves the scene.
+    // Remove ordinary IBL and confirm screen tracing alone sees black.
+    use sgl_3d::settings::{ScreenSpaceReflections, WorldSpaceReflections};
+    let saved = rig.views[0].settings;
+    let settings = &mut rig.views[0].settings;
+    settings.diagnostics.disable.source_environment = true;
+    settings.screen_space_reflections = ScreenSpaceReflections::Full;
+    rig.render(2);
+    assert!(rig.read(DiagnosticTarget::Composite).at([48, 48])[0] < 0.01);
+    rig.views[0].settings.world_space_reflections = WorldSpaceReflections::All;
+    check(&mut rig, 3);
+    rig.views[0].settings = saved;
+
+    let plane = rig
+        .scene
+        .add_planar_reflector(PlanarReflector::new(centre, Vec3::Z))
+        .unwrap();
+    rig.scene
+        .set_material(
+            &gpu.queue,
+            material,
+            SurfaceMaterial {
+                planar_reflector: Some(plane),
+                ..metal
+            },
+        )
+        .unwrap();
+    rig.views[0].settings.planar_reflections = PlanarReflections::Full;
+    rig.views[0].input.reflection_environment.intensity = 0.;
+    check(&mut rig, 4);
+}
+
+// A clock-only jump, then a parameter edit at fixed time. TAA's pure
+// sky must adopt the new sample immediately. FSR owns its convergence.
+#[test]
+fn sky_layer_temporal() {
+    use scenario::rig::fsr_gpu;
+    for aa in [Antialiasing::Taa, Antialiasing::Fsr3] {
+        let Some(gpu) = (if aa == Antialiasing::Fsr3 {
+            fsr_gpu()
+        } else {
+            gpu()
+        }) else {
+            continue;
+        };
+        let lens = View {
+            size: [96, 96],
+            fov_y: 1.,
+            near: 0.1,
+        };
+        let mut rig = Rig::new(&gpu, lens, aa, 0.);
+        let id = rig
+            .scene
+            .add_sky_layer(
+                "
+            struct SkyLayerParams { gain:f32 }
+            fn layer_time(c:SkyLayerContext)->f32 {return c.time;}
+            fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+                return vec3f(p.gain+select(0.,1.,layer_time(c)>0.5)+c.ray_dir.x);
+            }",
+            )
+            .unwrap();
+        rig.views[0].input.backdrop = Backdrop::Environment {
+            yaw: 0.,
+            brightness: 1.,
+        };
+        rig.views[0].input.directional_lights = [None; 2];
+        for (time, gain) in [(0u32, 1f32), (60, 1.), (60, 3.)] {
+            let layer = rig.scene.sky_layer(id, &gain.to_le_bytes()).unwrap();
+            rig.views[0].input.environment = FrameEnvironment::Sky(Sky {
+                layer: Some(layer),
+                aerial_perspective: 0.,
+                ..Default::default()
+            });
+            for step in 0..8 {
+                rig.render(time);
+                if step == 0 && aa == Antialiasing::Taa && time != 0 {
+                    let current = rig.read(DiagnosticTarget::Composite);
+                    let out = rig.read(DiagnosticTarget::Antialiased);
+                    for x in 20..76 {
+                        assert_eq!(out.at([x, 48])[..3], current.at([x, 48])[..3]);
+                    }
+                }
+            }
+            let centre = rig.read(DiagnosticTarget::Antialiased).at([48, 48])[0];
+            let expected = gain + if time == 0 { 0. } else { 1. };
+            assert!(
+                (centre - expected).abs() < 0.1,
+                "{aa:?} expected {expected}, got {centre}"
+            );
+        }
+    }
+}
+
+// A four-pixel-radius moon moves about five pixels per frame. Two frames
+// later its old centre and neighbours are clear of the jittered edge.
+#[test]
+fn sky_layer_temporal_moving_moon_leaves_no_bright_trail() {
+    for aa in [Antialiasing::Taa, Antialiasing::Fsr3] {
+        let Some(gpu) = (if aa == Antialiasing::Fsr3 {
+            scenario::rig::fsr_gpu()
+        } else {
+            gpu()
+        }) else {
+            continue;
+        };
+        let lens = View {
+            size: [97, 97],
+            fov_y: 1.,
+            near: 0.1,
+        };
+        let mut rig = Rig::new(&gpu, lens, aa, 0.);
+        let id = rig
+            .scene
+            .add_sky_layer(
+                "
+            struct SkyLayerParams { gain:f32 }
+            fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+                let moon=normalize(vec3f(-0.225+3.375*c.time,0.,-1.));
+                return vec3f(p.gain*step(0.999,dot(moon,c.ray_dir)));
+            }",
+            )
+            .unwrap();
+        let input = &mut rig.views[0].input;
+        input.backdrop = Backdrop::Environment {
+            yaw: 0.,
+            brightness: 1.,
+        };
+        input.directional_lights = [None; 2];
+        input.environment = FrameEnvironment::Sky(Sky {
+            layer: Some(rig.scene.sky_layer(id, &4f32.to_le_bytes()).unwrap()),
+            aerial_perspective: 0.,
+            ..Default::default()
+        });
+        for _ in 0..8 {
+            rig.render(0);
+        }
+        for frame in 0..=8 {
+            rig.render(frame);
+            let image = rig.read(DiagnosticTarget::Antialiased);
+            let x = 28 + 5 * frame;
+            let peak = image.at([x, 48])[0];
+            assert!(peak > 3., "{aa:?} frame {frame} moon {peak}");
+            if aa == Antialiasing::Taa && frame > 0 {
+                // Two pixels inside the previous disc, clear of the new
+                // edge. Pure sky history must be rejected immediately.
+                assert_eq!(image.at([x - 7, 48])[0], 0., "TAA frame {frame}");
+            }
+            if frame >= 2 {
+                let residual = (x - 11..=x - 9)
+                    .map(|old| image.at([old, 48])[0])
+                    .fold(0f32, f32::max);
+                assert!(residual < 0.04, "{aa:?} frame {frame} trail {residual}");
+            }
+        }
+    }
+}

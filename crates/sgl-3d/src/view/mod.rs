@@ -41,6 +41,7 @@ pub(crate) mod ray_observation;
 pub(crate) mod reflected_camera;
 pub(crate) mod reflection_camera;
 pub(crate) mod sequence;
+pub(crate) mod sky_layer;
 pub(crate) mod sprites;
 pub(crate) mod targets;
 pub(crate) mod trace_paths;

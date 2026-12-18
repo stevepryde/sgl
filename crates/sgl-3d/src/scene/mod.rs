@@ -44,6 +44,7 @@ pub(crate) mod selections;
 pub(crate) mod shader_resources;
 pub(crate) mod shaders;
 pub(crate) mod shadow_clusters;
+pub(crate) mod sky_layers;
 mod slots;
 pub(crate) mod sprites;
 pub(crate) mod static_edits;
@@ -112,6 +113,7 @@ pub struct Scene {
     pub(crate) ray_emission: ray_emission::Emission,
     water_medium: Option<water_medium::WaterMedium>,
     pub(crate) shaders: shaders::Shaders,
+    sky_layers: slots::Slots<crate::SkyLayerId, sky_layers::Module>,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
     pub(crate) selections: selections::Selections,
@@ -247,6 +249,7 @@ impl Scene {
             ray_emission: Default::default(),
             water_medium: None,
             shaders: shaders::Shaders::default(),
+            sky_layers: Default::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),
             selections: selections::Selections::default(),
             materials: Box::new(materials::Materials::new(device, queue)),

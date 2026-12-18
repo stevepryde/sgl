@@ -1382,3 +1382,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   itself for rigid meshes without external shader fields. Conservative
   expanded QBVH4 nodes avoid per-level GPU refits at the cost of more
   overlap for large bounds. Only private leaf positions change per frame.
+
+- **D-241 — Procedural sky layers (#1145).** Evaluate the same game
+  function in the backdrop and sharp environment capture, following the
+  sky and radiance uses of Godot sky shaders. Keep Bevy's atmosphere
+  lookup and separate discs. This pays for the function at render
+  resolution to preserve small features and retains the bounded D-62
+  update schedule for lighting. Layer edits leave atmosphere tables intact.

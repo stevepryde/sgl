@@ -27,14 +27,14 @@ pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
     DecalId, DecalImageId, EnvironmentId, HdrEffectId, InstanceId, LightId, LiveSpecularProbeId,
     MaterialId, ModelId, ParticlePoolId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId,
-    ShaderResourceId, SpriteBatchId, SpriteImageId,
+    ShaderResourceId, SkyLayerId, SpriteBatchId, SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
 pub use content::light::{Light, LightCookie, LightShape};
 pub use content::light_grid::{LightCell, LightGrid};
 pub use content::lighting::{
     AmbientFloor, Backdrop, DirectionalLight, DirectionalShadow, EnvironmentLight,
-    FrameEnvironment, HemisphereLight, Mist, Sky,
+    FrameEnvironment, HemisphereLight, Mist, Sky, SkyLayer,
 };
 pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRefreshPace};
 pub use content::material::{
@@ -98,14 +98,13 @@ pub mod sprite {
 pub mod effects {
     pub use crate::content::transient::{Glow, GlowKind, GlowProfile};
 }
-/// A game's material shaders (`Scene::add_shader`) and HDR effects
-/// (`Scene::add_hdr_effect`): their source, what a material names, the
-/// parameter block's layout, why a module is refused, and the contracts'
-/// limits.
+/// Shader source, parameter layouts, validation errors and limits for
+/// game shaders, sky layers and HDR effects.
 pub mod shader {
     pub use crate::content::shader::{
         ForbiddenItem, HDR_EFFECT_PARAMS_MAX_BYTES, MaterialShader, SHADER_LOOP_BUDGET,
-        SHADER_PARAMS_MAX_BYTES, ShaderError, ShaderParamField, ShaderParamsLayout, ShaderSource,
+        SHADER_PARAMS_MAX_BYTES, SKY_LAYER_PARAMS_MAX_BYTES, ShaderError, ShaderParamField,
+        ShaderParamsLayout, ShaderSource,
     };
 }
 /// Caller-authored heat shimmer geometry.

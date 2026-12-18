@@ -408,7 +408,7 @@ GPU timing covers the final sample, including `capture resolve`.
 | --- | --- |
 | Units, axes, glam version, poses, history | [Conventions](../README.md#dependencies-and-data-conventions), [3D development](../../../docs/3d-development.md) |
 | Frame lifecycle in detail | [Retained scene and frame lifecycle](../README.md#retained-scene-and-frame-lifecycle) |
-| Scene lights, shadows, dynamic GI, reflection probes and sky | [Lighting and shadows](features.md#lighting-and-shadows) |
+| Scene lights, shadows, dynamic GI, reflection probes and programmable sky layers | [Lighting and shadows](features.md#lighting-and-shadows) |
 | A look over the whole lit scene before the tone map (underwater, a tint by distance) | [HDR effects](../README.md#hdr-effects) |
 | Highlight a targeted block, entity or interactable, through walls too | [Outlines](../README.md#outlines) |
 | Asset, KTX2 compression, and platform limits | [Features](features.md), [package README](../README.md#asset-and-environment-limits) |

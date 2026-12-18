@@ -14,18 +14,7 @@ use crate::shading::{self, gbuffer};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::pipelines::{GeometryPass, targets};
 
-pub(crate) static BACKDROP: shading::Module = shading::Module {
-    name: "backdrop",
-    source: sgl_post_fx::embed_wgsl!("backdrop.wgsl"),
-    deps: &[
-        &shading::BIND_UNLIT,
-        &shading::ENVIRONMENT,
-        &shading::FULLSCREEN,
-        &shading::GBUFFER,
-        &shading::SCENE_COLOR,
-        &shading::sky::SKY,
-    ],
-};
+pub(crate) use crate::shading::sky_layer::BACKDROP;
 /// The entry points the backdrop's pipelines are created with: the vertex,
 /// and the fragment of each pass it is drawn in (`BackdropPass`).
 pub(crate) const BACKDROP_VS_ENTRY: &str = "backdrop_vs";
@@ -87,7 +76,18 @@ impl BackdropPass {
     }
 }
 
+struct LayerDraw {
+    bindings: crate::view::sky_layer::LayerBindings,
+    pipelines: [Compiled<wgpu::RenderPipeline>; BackdropPass::COUNT],
+}
+
+pub(super) struct Draw {
+    pipeline: wgpu::RenderPipeline,
+    layer: Option<wgpu::BindGroup>,
+}
+
 pub(crate) struct BackdropDraw {
+    layer: Option<Box<LayerDraw>>,
     /// Shared backdrop shader module across all target-layout variants.
     module: SharedModule,
     /// By `BackdropPass::slot`.
@@ -99,42 +99,74 @@ pub(crate) struct BackdropDraw {
 impl BackdropDraw {
     pub fn new(unlit: &wgpu::BindGroupLayout) -> Self {
         Self {
+            layer: None,
             module: SharedModule::new("backdrop", || shading::compose(&[&BACKDROP])),
             pipelines: Default::default(),
             unlit: unlit.clone(),
         }
     }
 
+    pub fn set_layer(&mut self, layer: Option<&crate::view::sky_layer::LayerBindings>) {
+        let Some(bindings) = layer else {
+            self.layer = None;
+            return;
+        };
+        if self
+            .layer
+            .as_ref()
+            .is_none_or(|l| l.bindings.group != bindings.group)
+        {
+            self.layer = Some(Box::new(LayerDraw {
+                bindings: bindings.clone(),
+                pipelines: Default::default(),
+            }));
+        }
+    }
+
     /// The backdrop's pipeline for `pass`, made where a frame or capture
     /// first draws it or by its compile job; none in a planning pass while
     /// it is missing, where the caller leaves the draw out.
-    pub fn pipeline(
-        &mut self,
-        compiler: &Compiler,
-        pass: BackdropPass,
-    ) -> Option<wgpu::RenderPipeline> {
-        let unlit = &self.unlit;
-        let module = &self.module;
-        self.pipelines[pass.slot()]
-            .get(compiler, "backdrop", || {
-                let unlit = unlit.clone();
-                let module = module.clone();
-                move |creator: &Creator<'_>| Self::create(creator, &module, &unlit, pass)
-            })
-            .map(|pipeline| pipeline.clone())
+    pub(super) fn pipeline(&mut self, compiler: &Compiler, pass: BackdropPass) -> Option<Draw> {
+        // Probe faces already sample the layered atlas.
+        let layer = self
+            .layer
+            .as_mut()
+            .filter(|_| pass != BackdropPass::Capture);
+        let (label, slots, module, bindings) = match layer {
+            Some(layer) => (
+                "sky layer backdrop",
+                &mut layer.pipelines,
+                &layer.bindings.backdrop,
+                Some(&layer.bindings),
+            ),
+            None => ("backdrop", &mut self.pipelines, &self.module, None),
+        };
+        let pipeline = slots[pass.slot()].get(compiler, label, || {
+            let unlit = self.unlit.clone();
+            let module = module.clone();
+            let layout = bindings.map(|b| b.layout.clone());
+            move |creator: &Creator<'_>| {
+                Self::create(creator, &module, &unlit, layout.as_ref(), pass)
+            }
+        })?;
+        Some(Draw {
+            pipeline: pipeline.clone(),
+            layer: bindings.map(|b| b.group.clone()),
+        })
     }
 
     fn create(
         creator: &Creator<'_>,
         module: &SharedModule,
         unlit: &wgpu::BindGroupLayout,
+        layer: Option<&wgpu::BindGroupLayout>,
         pass: BackdropPass,
     ) -> Creation<wgpu::RenderPipeline> {
         let device = creator.device();
         let shader = module.get(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(unlit)],
+            bind_group_layouts: &[Some(unlit), layer][..if layer.is_some() { 2 } else { 1 }],
             immediate_size: 0,
         });
         // The pass's every target, written at lit colour and motion alone.
@@ -190,12 +222,11 @@ impl BackdropDraw {
 
     /// Draws the backdrop with its `pipeline` into the pass's colour and
     /// motion targets, under `unlit` group 0, after the pass's surfaces.
-    pub fn draw(
-        pipeline: &wgpu::RenderPipeline,
-        pass: &mut wgpu::RenderPass<'_>,
-        unlit: &wgpu::BindGroup,
-    ) {
-        pass.set_pipeline(pipeline);
+    pub(super) fn draw(draw: &Draw, pass: &mut wgpu::RenderPass<'_>, unlit: &wgpu::BindGroup) {
+        pass.set_pipeline(&draw.pipeline);
+        if let Some(group) = &draw.layer {
+            pass.set_bind_group(1, group, &[]);
+        }
         pass.set_bind_group(0, unlit, &[]);
         pass.draw(0..3, 0..1);
     }

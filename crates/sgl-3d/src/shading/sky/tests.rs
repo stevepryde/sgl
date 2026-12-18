@@ -53,6 +53,7 @@ fn the_rust_twin_agrees_with_the_transmittance_table() {
         &input,
         input.camera.eye,
         false,
+        None,
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     stage.encode_planned((&queue, &mut encoder), None);

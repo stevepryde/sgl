@@ -311,6 +311,9 @@ retires the view's projection. Removing a field evicts its input groups.
    shadows or camera pass; and, while aerial perspective is in effect, the
    view's aerial volume; then one step of its environment atlas while that
    is stale.
+   Sky prepares the optional layer bindings for sharp atlas capture and
+   the opaque backdrop. The backdrop evaluates it at render resolution.
+   Probe face draws sample the atlas once without applying the layer again.
 3. **Dynamic GI**: in the frame's primary view, the update of the scene's dynamic GI volumes, while it holds one
    and the setting runs it: its probes' ray allocation, their rays through
    the scene's ray source, each hit shaded with one light and one visibility

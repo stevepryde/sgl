@@ -18,8 +18,8 @@
 //!
 //! Then its environment atlas (`environment`): Three r185's PMREM atlas in
 //! the format a map supplies, refreshed in place one step a frame over a
-//! 16-step cycle that starts when the sky-view table has been computed since
-//! the last cycle's capture, and whole on a new atlas or where the game
+//! 16-step cycle that starts when the sky-view table or the resolved layer
+//! has changed since capture, and whole on a new atlas or where the game
 //! cuts the camera to a sky the atlas does not hold (X-5).
 //!
 //! The pipelines are compiled and the tables and atlas made on the first
@@ -45,23 +45,24 @@
 //! the aerial volume, computed whole each frame it is in effect.
 pub(crate) mod aerial;
 pub(crate) mod environment;
+mod layer;
+mod tables;
 
 use crate::FrameInput;
 use crate::content::lighting::{DirectionalLight, FrameEnvironment, Sky as SkyLook};
+use crate::scene::sky_layers::{Key, Module};
 use crate::shading::sky::SkyAtmosphereUniform;
-use crate::view::compile::{Compiled, Compiler, Creation, Creator};
+use crate::view::compile::{Compiled, Compiler};
 use crate::view::frame::FrameContext;
 use aerial::{AerialPipeline, AerialVolume, SkyAerialUniform};
-use environment::{AtlasCycle, EnvironmentAtlas, EnvironmentPipelines};
+use environment::AtlasCycle;
 use glam::Vec3;
+use layer::Layer;
 use std::ops::Range;
+use tables::{Pipelines, Tables};
 
 /// The stage's bindings and shared marches.
-pub(crate) static SKY_COMMON: crate::shading::Module = crate::shading::Module {
-    name: "sky_common",
-    source: sgl_post_fx::embed_wgsl!("sky/common.wgsl"),
-    deps: &[&crate::shading::sky::SKY, &crate::shading::UNIFORMS],
-};
+pub(crate) use crate::shading::sky_layer::SKY_COMMON;
 /// The transmittance table's pass.
 pub(crate) static TRANSMITTANCE: crate::shading::Module = crate::shading::Module {
     name: "sky_transmittance",
@@ -93,7 +94,7 @@ pub(crate) const SKY_VIEW_SIZE: [u32; 2] = [400, 200];
 const WORKGROUP: u32 = 16;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// `SkyLight` in `sky/common.wgsl`.
+/// `SkyLight` in `shading/sky/common.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct SkyLightUniform {
@@ -105,7 +106,7 @@ pub(crate) struct SkyLightUniform {
     pub padding_color: f32,
 }
 
-/// `SkyUniform` in `sky/common.wgsl`: everything the tables are computed
+/// `SkyUniform` in `shading/sky/common.wgsl`: everything the tables are computed
 /// from.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -156,234 +157,6 @@ pub(crate) struct Computed {
     pub transmittance: bool,
     pub multiscattering: bool,
     pub sky_view: bool,
-}
-
-struct Pipelines {
-    transmittance: wgpu::ComputePipeline,
-    multiscattering: wgpu::ComputePipeline,
-    sky_view: wgpu::ComputePipeline,
-    /// The passes' layouts, in that order.
-    layouts: [wgpu::BindGroupLayout; 3],
-    /// Linear and clamped (Bevy's `AtmosphereSampler`).
-    sampler: wgpu::Sampler,
-    /// The environment atlas's capture and filter.
-    environment: EnvironmentPipelines,
-}
-
-impl Pipelines {
-    fn new(creator: &Creator<'_>) -> Creation<Self> {
-        let device = creator.device();
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let uniform = entry(
-            0,
-            wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(size_of::<SkyUniform>() as u64),
-            },
-        );
-        let table = |binding| {
-            entry(
-                binding,
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-            )
-        };
-        let sampler = entry(
-            3,
-            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        );
-        let output = entry(
-            4,
-            wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: FORMAT,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-        );
-        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries,
-            })
-        };
-        // At most two sampled tables and one storage table a pass.
-        let layouts = [
-            layout("sky transmittance", &[uniform, output]),
-            layout("sky multiscattering", &[uniform, table(1), sampler, output]),
-            layout("sky view", &[uniform, table(1), table(2), sampler, output]),
-        ];
-        let pipeline = |module: &'static crate::shading::Module, entry, layout| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(module.name),
-                source: wgpu::ShaderSource::Wgsl(crate::shading::compose(&[module]).into()),
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(module.name),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(module.name),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let transmittance = pipeline(&TRANSMITTANCE, TRANSMITTANCE_ENTRY, &layouts[0]);
-        let multiscattering = pipeline(&MULTISCATTERING, MULTISCATTERING_ENTRY, &layouts[1]);
-        let sky_view = pipeline(&SKY_VIEW, SKY_VIEW_ENTRY, &layouts[2]);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sky tables"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let environment = EnvironmentPipelines::new(creator);
-        transmittance
-            .zip(multiscattering)
-            .zip(sky_view)
-            .zip(environment)
-            .map(
-                move |(((transmittance, multiscattering), sky_view), environment)| Self {
-                    transmittance,
-                    multiscattering,
-                    sky_view,
-                    sampler,
-                    layouts,
-                    environment,
-                },
-            )
-    }
-}
-
-/// The tables, their uniform and the passes' groups.
-struct Tables {
-    uniform: wgpu::Buffer,
-    /// The tables, which tests read back.
-    #[cfg_attr(not(all(test, not(target_arch = "wasm32"))), allow(dead_code))]
-    transmittance: wgpu::Texture,
-    #[cfg_attr(not(all(test, not(target_arch = "wasm32"))), allow(dead_code))]
-    multiscattering: wgpu::Texture,
-    #[cfg_attr(not(all(test, not(target_arch = "wasm32"))), allow(dead_code))]
-    sky_view: wgpu::Texture,
-    sky_view_view: wgpu::TextureView,
-    /// The transmittance and multiple-scattering tables as the aerial
-    /// volume's march samples them.
-    table_views: [wgpu::TextureView; 2],
-    groups: [wgpu::BindGroup; 3],
-    /// The environment atlas, which the capture fills from the sky view.
-    environment: EnvironmentAtlas,
-}
-
-impl Tables {
-    fn new(device: &wgpu::Device, pipelines: &Pipelines) -> Self {
-        let table = |label, [width, height]: [u32; 2]| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            })
-        };
-        let transmittance = table("sky transmittance table", TRANSMITTANCE_SIZE);
-        let multiscattering = table("sky multiscattering table", [MULTISCATTERING_SIZE; 2]);
-        let sky_view = table("sky view table", SKY_VIEW_SIZE);
-        let uniform = crate::counters::buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("sky"),
-                size: size_of::<SkyUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        );
-        let views = [&transmittance, &multiscattering, &sky_view]
-            .map(|texture| texture.create_view(&Default::default()));
-        let view = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        };
-        let uniform_entry = wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform.as_entire_binding(),
-        };
-        let sampler = wgpu::BindGroupEntry {
-            binding: 3,
-            resource: wgpu::BindingResource::Sampler(&pipelines.sampler),
-        };
-        let group = |label, layout, entries: &[wgpu::BindGroupEntry]| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries,
-            })
-        };
-        let [transmittance_view, multiscattering_view, sky_view_view] = views;
-        let groups = [
-            group(
-                "sky transmittance",
-                &pipelines.layouts[0],
-                &[uniform_entry.clone(), view(4, &transmittance_view)],
-            ),
-            group(
-                "sky multiscattering",
-                &pipelines.layouts[1],
-                &[
-                    uniform_entry.clone(),
-                    view(1, &transmittance_view),
-                    sampler.clone(),
-                    view(4, &multiscattering_view),
-                ],
-            ),
-            group(
-                "sky view",
-                &pipelines.layouts[2],
-                &[
-                    uniform_entry,
-                    view(1, &transmittance_view),
-                    view(2, &multiscattering_view),
-                    sampler,
-                    view(4, &sky_view_view),
-                ],
-            ),
-        ];
-        let environment = EnvironmentAtlas::new(
-            device,
-            &pipelines.environment,
-            (&uniform, &sky_view_view, &pipelines.sampler),
-        );
-        Self {
-            uniform,
-            transmittance,
-            multiscattering,
-            sky_view,
-            sky_view_view,
-            table_views: [transmittance_view, multiscattering_view],
-            groups,
-            environment,
-        }
-    }
 }
 
 /// What the tables hold, as the last finished frame left them, and what the
@@ -445,6 +218,7 @@ impl Held {
 #[derive(Clone)]
 struct Plan {
     inputs: SkyUniform,
+    layer: Option<Key>,
     computed: Computed,
     steps: Range<usize>,
     aerial: Option<SkyAerialUniform>,
@@ -455,6 +229,10 @@ struct Plan {
 pub(crate) struct Sky {
     pipelines: Compiled<Pipelines>,
     tables: Option<Tables>,
+    layer: Option<Box<Layer>>,
+    committed_layer: Option<Key>,
+    /// An abandoned capture may have overwritten the single sharp level.
+    retry_capture: bool,
     /// What the tables hold.
     held: Held,
     /// The environment atlas's cycle.
@@ -471,6 +249,10 @@ pub(crate) struct Sky {
 }
 
 impl Sky {
+    pub fn layer_bindings(&self) -> Option<&crate::view::sky_layer::LayerBindings> {
+        self.layer.as_ref().map(|l| &l.bindings)
+    }
+
     pub fn environment_pending(&self) -> bool {
         self.waiting_for_sky || (self.tables.is_some() && self.cycle.pending())
     }
@@ -491,9 +273,13 @@ impl Sky {
         input: &FrameInput,
         eye: Vec3,
         aerial: bool,
+        layer: Option<(Key, &Module)>,
     ) {
         self.plan = None;
         let FrameEnvironment::Sky(sky) = &input.environment else {
+            self.layer = None;
+            self.committed_layer = None;
+            self.retry_capture = false;
             self.waiting_for_sky = false;
             self.aerial = None;
             if self.tables.take().is_some() {
@@ -502,8 +288,8 @@ impl Sky {
             }
             return;
         };
-        // Both sets are asked for before a planning pass that lacks one
-        // leaves the frame's sky unplanned.
+        // Opaque plans its backdrop even when Sky still needs jobs.
+        Layer::select(&mut self.layer, device, layer);
         self.waiting_for_sky = true;
         let pipelines = self.pipelines.get(compiler, "sky", || Pipelines::new);
         let aerial_pipeline = match aerial {
@@ -521,6 +307,12 @@ impl Sky {
         let Some(pipelines) = pipelines else {
             return;
         };
+        if let (Some(active), Some((_, module))) = (&mut self.layer, layer)
+            && !active.prepare_capture(compiler, &pipelines.environment.capture_layout, module)
+        {
+            return;
+        }
+        let layer = layer.map(|(key, _)| key);
         if self.tables.is_none() {
             self.tables = Some(Tables::new(device, pipelines));
             self.held = Held::default();
@@ -553,11 +345,13 @@ impl Sky {
         }
         let inputs = SkyUniform::of(sky, input, eye);
         let computed = self.held.computes(&inputs);
-        self.waiting_for_sky = computed.sky_view;
+        self.waiting_for_sky =
+            computed.sky_view || layer != self.committed_layer || self.retry_capture;
         self.held.leave(inputs, computed);
-        let steps = self.cycle.plan(computed.sky_view, input.camera_cut);
+        let steps = self.cycle.plan(self.waiting_for_sky, input.camera_cut);
         self.plan = Some(Plan {
             inputs,
+            layer,
             computed,
             steps,
             aerial,
@@ -605,10 +399,14 @@ impl Sky {
         };
         let Plan {
             inputs,
+            layer,
             computed,
             steps,
             aerial,
         } = plan;
+        if let (Some(layer), Some(key)) = (&mut self.layer, layer) {
+            layer.upload(queue, key, inputs.lights[0].direction_to_light);
+        }
         if computed != Computed::default() {
             crate::counters::write_buffer(queue, &tables.uniform, 0, bytemuck::bytes_of(&inputs));
         }
@@ -652,9 +450,13 @@ impl Sky {
         {
             volume.encode(pipeline, (queue, encoder), &uniform, timing);
         }
-        tables
-            .environment
-            .encode(&pipelines.environment, encoder, steps, timing);
+        tables.environment.encode(
+            &pipelines.environment,
+            encoder,
+            steps,
+            self.layer.as_deref(),
+            timing,
+        );
     }
 
     /// Settles the last render (`Held::settle`, `AtlasCycle::settle`): a
@@ -664,8 +466,14 @@ impl Sky {
     pub fn settle(&mut self, finished: bool) {
         self.held.settle(finished);
         self.cycle.settle(finished);
-        if finished && self.plan.is_some() {
-            self.waiting_for_sky = false;
+        if let Some(plan) = &self.plan {
+            if finished {
+                self.committed_layer = plan.layer;
+                self.retry_capture = false;
+                self.waiting_for_sky = false;
+            } else if plan.steps.contains(&0) {
+                self.retry_capture = true;
+            }
         }
     }
 

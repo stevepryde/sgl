@@ -38,10 +38,11 @@ fn sample_sun_radiance(ray_dir_ws:vec3<f32>)->vec3<f32> {
 // The procedural sky (FRAME_BACKDROP_SKY) toward direction: the sky stage's
 // sky-view table, which backdrop_map holds, from the camera's radius, plus
 // the lights' discs (Bevy's render_sky.wesl, its sky branch). No yaw turns
-// it; scene colour is scene-referred, so Bevy's view.exposure factor goes.
+// it. Evaluate the optional layer at this pixel before the discs.
+// Scene colour is scene-referred, so Bevy's view.exposure factor goes.
 fn sky_backdrop(direction:vec3<f32>)->vec3<f32> {
  let inscattering=sample_sky_view_lut(backdrop_map,environment_sampler,frame.sky_camera_radius,direction);
- return inscattering+sample_sun_radiance(direction);
+ return sky_radiance(inscattering,direction)+sample_sun_radiance(direction);
 }
 fn backdrop_color(i:Backdrop)->vec4<f32> {
  let world=view.inverse_view_projection*vec4(i.uv*2.-vec2(1.),1.,1.);

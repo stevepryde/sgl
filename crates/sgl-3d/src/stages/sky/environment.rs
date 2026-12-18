@@ -10,7 +10,7 @@
 //! `specs/sgl3d-history.md`): the capture; level 1 a face a step; level 2
 //! three faces a step; levels 3 to 9 a step each. A step filters at most
 //! 4,096 texels (a level-1 face), 1.05 million samples. A cycle starts when
-//! the sky-view table has been computed since the last cycle's capture, so
+//! the sky-view table or layer has changed since the last capture, so
 //! a still sky costs nothing once its cycle ends; the whole cycle runs in one
 //! frame on a new atlas and where the game cuts the camera to a sky the atlas
 //! does not hold. The atlas is the world's sky, not the view's picture: a
@@ -20,16 +20,13 @@
 //! rendered again runs the same step. Bevy refilters its whole cube every
 //! frame; Three filters once; Godot's `Sky.PROCESS_MODE_INCREMENTAL` updates
 //! its radiance map a roughness layer a frame, as this does (D-62).
-use crate::shading::pmrem_filter::{Atlas, PMREM_FILTER};
+use crate::shading::pmrem_filter::Atlas;
 use crate::view::compile::{Creation, Creator};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The capture and the filter.
-pub(crate) static SKY_ENVIRONMENT: crate::shading::Module = crate::shading::Module {
-    name: "sky_environment",
-    source: sgl_post_fx::embed_wgsl!("environment.wgsl"),
-    deps: &[&super::SKY_COMMON, &PMREM_FILTER],
-};
+pub(crate) use crate::shading::sky_layer::SKY_ENVIRONMENT;
 /// The entry points the atlas's pipelines are created with.
 pub(crate) const CAPTURE_ENTRY: &str = "sky_environment_capture";
 pub(crate) const FILTER_ENTRY: &str = "sky_environment_filter";
@@ -94,8 +91,7 @@ pub(crate) fn steps() -> [Step; STEPS] {
 }
 
 /// The atlas's cycle as a frame leaves it: the next step of a cycle under
-/// way, if one is, and whether the sky-view table has been computed since the
-/// last cycle's capture.
+/// way, if one is, and whether the sky or layer changed since capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cycle {
     pub next: Option<u8>,
@@ -128,18 +124,18 @@ impl AtlasCycle {
     /// The steps a frame runs and leaves as its own: all of them where the
     /// atlas holds nothing a finished frame completed, or where the game
     /// cuts the camera (`cut`) and the atlas is behind the sky, a cycle
-    /// under way or the sky-view table computed since the last capture;
+    /// under way or the sky-view table or layer changed since the last capture;
     /// else the next of a cycle under way, or the capture where the
-    /// sky-view table has been computed since the last capture
-    /// (`view_computed`: in this frame, before its step), or none. A cut
+    /// sky-view table or layer has changed since the last capture
+    /// (`capture_changed`: in this frame, before its step), or none. A cut
     /// under a sky the atlas holds runs nothing: the atlas is right already.
-    pub fn plan(&mut self, view_computed: bool, cut: bool) -> Range<usize> {
+    pub fn plan(&mut self, capture_changed: bool, cut: bool) -> Range<usize> {
         let cut = cut || self.cut_owed;
-        let behind = |cycle: &Cycle| cycle.next.is_some() || cycle.stale || view_computed;
+        let behind = |cycle: &Cycle| cycle.next.is_some() || cycle.stale || capture_changed;
         let (steps, cycle) = match self.committed.filter(|cycle| !(cut && behind(cycle))) {
             None => (0..STEPS, Cycle::default()),
             Some(cycle) => {
-                let stale = cycle.stale || view_computed;
+                let stale = cycle.stale || capture_changed;
                 match cycle.next.map(usize::from) {
                     Some(step) => {
                         let next = (step + 1 < STEPS).then(|| (step + 1) as u8);
@@ -156,9 +152,14 @@ impl AtlasCycle {
                 }
             }
         };
-        // Dynamic GI misses sample level zero. The following fifteen
-        // roughness passes affect specular filtering only.
-        let revision = self.revision + u64::from(steps.contains(&0));
+        // GI is shared across views. Each sharp capture, including a
+        // retry, must be distinguishable from every other view's atlas.
+        static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+        let revision = if steps.contains(&0) {
+            NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.revision
+        };
         self.rendered = Some((cycle, revision, cut));
         steps
     }
@@ -230,7 +231,7 @@ impl SkyEnvironmentStepUniform {
 pub(super) struct EnvironmentPipelines {
     capture: wgpu::ComputePipeline,
     filter: wgpu::ComputePipeline,
-    capture_layout: wgpu::BindGroupLayout,
+    pub(super) capture_layout: wgpu::BindGroupLayout,
     filter_layout: wgpu::BindGroupLayout,
 }
 
@@ -463,6 +464,7 @@ impl EnvironmentAtlas {
         pipelines: &EnvironmentPipelines,
         encoder: &mut wgpu::CommandEncoder,
         steps_run: Range<usize>,
+        layer: Option<&super::layer::Layer>,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
         let all = steps();
@@ -476,7 +478,13 @@ impl EnvironmentAtlas {
                         .and_then(|timing| timing.compute_pass("sky environment")),
                 });
                 let (pipeline, group) = if step.level == 0 {
-                    (&pipelines.capture, &self.capture)
+                    let capture = if let Some(layer) = layer {
+                        pass.set_bind_group(1, &layer.bindings.group, &[]);
+                        layer.capture.ready().expect("prepared sky layer")
+                    } else {
+                        &pipelines.capture
+                    };
+                    (capture, &self.capture)
                 } else {
                     (&pipelines.filter, &self.filter)
                 };

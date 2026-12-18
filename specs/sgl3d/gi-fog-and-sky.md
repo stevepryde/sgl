@@ -163,13 +163,13 @@ binds wherever a map's atlas is bound, so surfaces' diffuse and specular
 environment light, the dynamic GI volume's misses, the fog's ambient share,
 probe captures' sky, ray hits and source completion's sky read a procedural
 sky through the one sampler (`pmrem_sample`) with no branch. Its sharp level
-is the sky-view table without the lights' discs, whose reflection is each
+samples the sky-view table and optional layer without the lights' discs, whose reflection is each
 light's own highlight; the rest is Three r185's GGX filter. The atlas is
 refreshed in place over a 16-step cycle, one step a frame, started when the
-sky-view table has changed since the cycle's capture, and whole on a new
+sky-view table or layer has changed since the cycle's capture, and whole on a new
 atlas and in a frame where the game cuts the camera
 (`FrameInput::camera_cut`) to a sky the atlas does not hold (a cycle
-under way, or the sky-view table computed in that frame). The atlas is
+under way, or the sky-view table or layer changed in that frame). The atlas is
 the world's sky, not the view's picture: a resize or any other restart
 of the view's history leaves its cycle as it is, and so does a cut under
 the sky it holds ([D-179](../decisions.md)). The
@@ -182,6 +182,15 @@ distance, joins the frame's one fog volume ([Fog](../sgl3d-architecture.md#desig
 left sky filtering unfinished or a newer sky queued behind the current
 cycle. Live reflection captures that borrow the filtered sky can refresh
 when that work finishes. A view without procedural sky has no pending work.
+
+Apply the optional [sky layer](shared-contracts.md#sky-layer-contract)
+to the sampled atmosphere at each backdrop pixel (also in planar views)
+before adding light discs, and at each sharp atlas texel before filtering.
+Keep X-4 independent. X-5 follows changes to the resolved layer and its
+clock as well as the sky-view table. All environment readers retain their
+existing angular resolution and refresh cadence. Live probes borrow the
+view's atlas and bakes capture their own. With the layer disabled the
+ordinary programs require no additional bindings or jobs.
 
 ## Temporal
 

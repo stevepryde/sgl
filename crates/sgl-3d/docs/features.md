@@ -504,6 +504,14 @@ them through unrefracted. A probe captured on an
   `FrameInput::atmosphere` is on; not in probe captures or ray hits.
   `Sky` scales the air's densities, sets the ground's height and albedo and
   the discs.
+- **Sky layers**. Register a [WGSL layer](../README.md#sky-layers) once.
+  Set `Sky::layer` with `scene.sky_layer(id, bytes)?` to add clouds,
+  a moon or stars to the atmosphere. Camera and planar views evaluate it
+  at render resolution. Reflections, probes and GI use the same function
+  at environment resolution and follow the refresh schedule above.
+  A moving layer can keep `sky_environment_pending()` true continuously.
+  Use a cut for an abrupt sky change. Leave the layer unset to skip its
+  programs, bindings and uploads.
 - **Runtime light grid** (both tiers, independent of ray data). Games that
   propagate light during play install one `LightGrid` with `Scene::set_light_grid`.
   Prepare changed boxes with `PreparedLightRegion::new(corner, cells, values)`

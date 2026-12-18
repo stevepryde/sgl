@@ -7,6 +7,8 @@ use super::identity::ShaderId;
 
 /// The most bytes a shader's `ShaderParams` may take.
 pub const SHADER_PARAMS_MAX_BYTES: u32 = 4096;
+/// Maximum size of a sky layer's inline parameter block.
+pub const SKY_LAYER_PARAMS_MAX_BYTES: u32 = 96;
 /// The most bytes an HDR effect's `EffectParams` may take
 /// (`Scene::add_hdr_effect`): `FrameInput::hdr_effect` carries them by
 /// value.
@@ -43,8 +45,8 @@ pub struct MaterialShader {
     pub displacement_bound: f32,
 }
 
-/// The uniform layout naga gives a shader's `ShaderParams`
-/// (`Scene::shader_parameters_layout`): its size in bytes and each member's
+/// The uniform layout of a registered parameter block, including
+/// `SkyLayerParams`. Gives its size in bytes and each member's
 /// name, offset and size, in declaration order. A game mirrors the block in
 /// Rust and checks its mirror against it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +55,7 @@ pub struct ShaderParamsLayout {
     pub fields: Vec<ShaderParamField>,
 }
 
-/// One member of `ShaderParams`.
+/// One member of a shader parameter block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderParamField {
     pub name: String,
@@ -76,7 +78,7 @@ pub enum ForbiddenItem {
     Directive,
 }
 
-/// Why `Scene::add_shader` or `Scene::add_hdr_effect` refused a module.
+/// Why a game shader, sky layer or HDR effect failed validation.
 /// Nothing is added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShaderError {
@@ -101,9 +103,7 @@ pub enum ShaderError {
     /// derivative reached from `material_vertex`, or `ShaderParams` breaking
     /// the uniform layout's rules.
     Validate { message: String },
-    /// A function or the parameter block the contract has the module
-    /// define is missing: `material_vertex`, `material_surface` or
-    /// `ShaderParams`; `hdr_effect` or `EffectParams`.
+    /// A required function or parameter block is missing.
     MissingFunction { name: &'static str },
     /// `name` is declared, but not as `expected`.
     Signature {
@@ -142,7 +142,7 @@ pub enum ShaderError {
     /// function, which it would replace in SGL3D's calls.
     NameTaken { name: String },
     /// The parameter block takes more than its contract's limit
-    /// (`SHADER_PARAMS_MAX_BYTES`, `HDR_EFFECT_PARAMS_MAX_BYTES`).
+    /// (`SHADER_PARAMS_MAX_BYTES`, `HDR_EFFECT_PARAMS_MAX_BYTES` or `SKY_LAYER_PARAMS_MAX_BYTES`).
     ParamsTooLarge { size: u32, max: u32 },
 }
 

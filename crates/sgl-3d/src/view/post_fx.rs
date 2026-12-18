@@ -91,6 +91,10 @@ pub(crate) struct Responsive<'a> {
 /// Appearance inputs without the panorama yaw (already in the motion
 /// vectors) or changes to a light's shadows and fog (neither lights the sky).
 #[derive(Clone, Copy, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep exact layer bytes inline in Copy history without per-frame allocations (AR-14)"
+)]
 enum Background {
     Color([f32; 3]),
     Panorama {
@@ -100,6 +104,7 @@ enum Background {
     Sky {
         brightness: f32,
         sky: Sky,
+        layer_clock: Option<u64>,
         radius: f32,
         lights: [Option<SkyLight>; 2],
     },
@@ -123,21 +128,26 @@ impl<'a> Responsive<'a> {
                 FrameEnvironment::Map(map) if ctx.scene.environments.slots.get(map).is_some() => {
                     Background::Panorama { map, brightness }
                 }
-                FrameEnvironment::Sky(sky) => Background::Sky {
-                    brightness,
-                    sky: sky.resolved(),
-                    radius: frame.sky_camera_radius,
-                    lights: std::array::from_fn(|i| {
-                        input.directional_lights[i]
-                            .filter(DirectionalLight::is_on)
-                            .map(|light| SkyLight {
-                                direction: light.direction,
-                                color: light.color,
-                                illuminance: light.illuminance,
-                                disc: frame.sky_discs[i],
-                            })
-                    }),
-                },
+                FrameEnvironment::Sky(mut sky) => {
+                    let layer = ctx.scene.applied_sky_layer(input).map(|(key, _)| key);
+                    sky.layer = layer.map(|key| key.layer);
+                    Background::Sky {
+                        layer_clock: layer.and_then(|key| key.clock),
+                        brightness,
+                        sky: sky.resolved(),
+                        radius: frame.sky_camera_radius,
+                        lights: std::array::from_fn(|i| {
+                            input.directional_lights[i]
+                                .filter(DirectionalLight::is_on)
+                                .map(|light| SkyLight {
+                                    direction: light.direction,
+                                    color: light.color,
+                                    illuminance: light.illuminance,
+                                    disc: frame.sky_discs[i],
+                                })
+                        }),
+                    }
+                }
                 _ => Background::Color([0.; 3]),
             },
         };

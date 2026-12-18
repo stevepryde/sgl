@@ -577,3 +577,48 @@ pub(crate) fn validate_emission(source: &str) -> Result<(ShaderParamsLayout, boo
     )?;
     Ok((layout, animated))
 }
+
+pub(crate) fn validate_sky_layer(source: &str) -> Result<(ShaderParamsLayout, bool), ShaderError> {
+    let contract = &super::contracts::SKY_LAYER;
+    let parsed = parse_checked(contract, source, "")?;
+    // Entry-point validation only sees reachable helpers. The layer
+    // contract applies to the entire isolated module.
+    if parsed.module.types.iter().any(|(_, ty)| {
+        matches!(
+            ty.inner,
+            naga::TypeInner::Image { .. } | naga::TypeInner::Sampler { .. }
+        )
+    }) {
+        return Err(ShaderError::Validate {
+            message: "sky layers cannot use textures or samplers".into(),
+        });
+    }
+    for (_, function) in parsed.module.functions.iter() {
+        if function
+            .expressions
+            .iter()
+            .any(|(_, expr)| matches!(expr, naga::Expression::Derivative { .. }))
+        {
+            return Err(ShaderError::Validate {
+                message: format!(
+                    "sky layers cannot take derivatives in {}",
+                    function.name.as_deref().unwrap_or_default()
+                ),
+            });
+        }
+    }
+    let animated = reads_context(
+        &parsed.module,
+        &parsed.info,
+        Some("sky_layer"),
+        |context, member| context == "SkyLayerContext" && matches!(member, "time" | "phase"),
+    );
+    let layout = finish(
+        contract,
+        source,
+        BindingTier::Basic,
+        &parsed.module,
+        parsed.params,
+    )?;
+    Ok((layout, animated))
+}

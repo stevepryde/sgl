@@ -63,6 +63,7 @@ pub(crate) use scene_rays::SCENE_RAY_COSTS;
 pub(crate) use scene_rays::{SCENE_RAY_REDUCE, SCREEN_RAY_REDUCE};
 pub(crate) mod shader;
 pub(crate) mod sky;
+pub(crate) mod sky_layer;
 #[cfg(test)]
 pub(crate) use scene_rays::SCENE_RAYS_PORTABLE;
 pub(crate) use scene_rays::{

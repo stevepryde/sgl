@@ -90,6 +90,11 @@ impl Inputs {
         for cascade in &mut frame.dynamic_gi_cascades {
             cascade.fade = [0.; 3];
         }
+        // Layer changes reach misses only on a new sharp atlas capture.
+        let mut environment = ctx.input.environment;
+        if let crate::FrameEnvironment::Sky(sky) = &mut environment {
+            sky.layer = None;
+        }
         Self {
             edits: ctx.scene.edits,
             sources,
@@ -101,7 +106,7 @@ impl Inputs {
                 )
             }),
             frame,
-            environment: (ctx.input.environment, ctx.environment_revision),
+            environment: (environment, ctx.environment_revision),
             max_rays,
             local_lights: ctx.effective.local_lights,
             edit_frames: 0,

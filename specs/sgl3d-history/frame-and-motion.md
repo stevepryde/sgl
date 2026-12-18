@@ -585,7 +585,7 @@ M-17a–c).
 - **Raised by.** Points behind the previous camera, the sky.
 - **Stays triggered while.** On the sky, every frame, by design.
 -  **Source.** NRD's 2.5D motion convention. Code: `shading/gbuffer.wgsl`
-  (`gbuffer_encode_velocity`), `stages/opaque/backdrop.wgsl` (`sky_motion`, `backdrop_fs` ,
+  (`gbuffer_encode_velocity`), `shading/sky/backdrop.wgsl` (`sky_motion`, `backdrop_fs` ,
   `backdrop_lighting_fs` , `backdrop_fused_fs` ).
 - **Guard.** `temporal_visibility_accumulates_and_rejects_invalid_history` (`stages/opaque/ambient_occlusion/tests.rs`).
 - **Status.** Rule.
@@ -878,7 +878,7 @@ deformation and skips exchanging position slots.
   (`background_motion_vectors.wesl`) for the camera's rotation; neither turns its
   environment (Diligent's `g_EnvironmentRotation` , Bevy's `Skybox::rotation` ) in the
   motion, which is SGL3D's own (2026-11-18 history audit, O-11). Code:
-  `stages/opaque/backdrop.wgsl` (`sky_motion`); `view/history.rs`
+  `shading/sky/backdrop.wgsl` (`sky_motion`); `view/history.rs`
   (`CameraHistory::set_backdrop`); `renderer/view.rs` (`View::begin_history`), with
   `view::backdrop_yaw` , which takes a procedural sky as yaw 0.
 -  **Guard.** `a_turn_past_the_view_moves_every_pixel_off_screen_along_the_turn` ,
@@ -895,14 +895,16 @@ deformation and skips exchanging position slots.
 - **Rule.** TAA compares the visible backdrop with the previous finished
   frame. Colour, map identity (including a map ending), brightness, the
   atmosphere, eye altitude and the lights above the atmosphere affect the
-  sky independently of its motion. Reset pure-sky pixels (`f.near == sky`)
+  sky independently of its motion. Include the resolved layer and its
+  animation clock as in X-5, immediately, without waiting for the atlas.
+  Layer animation has no motion of its own (guard: `sky_layer_temporal`). Reset pure-sky pixels (`f.near == sky`)
   immediately (T-2) without disturbing opaque silhouettes against the sky.
   Turning a panorama alone is motion (M-10). FSR uses
   its own luminance and shading change detection.
 - **Raised by.** A game editing, fading or swapping the backdrop, or
   moving a sun.
 - **Stays triggered while.** A visible source changes between frames.
-- **Source.** `view::post_fx`, `stages/opaque/backdrop.wgsl` and the
+- **Source.** `view::post_fx`, `shading/sky/backdrop.wgsl` and the
   sky-view inputs. Neither sky motion nor the two masks describe these edits.
 - **Guard.** `a_backdrop_edit_is_visible_on_its_first_frame` and
   `a_moving_sun_updates_sky_without_resetting_opaque_detail` in

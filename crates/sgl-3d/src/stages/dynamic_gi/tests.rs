@@ -4416,6 +4416,79 @@ fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
     assert_eq!(changes, expected);
 }
 
+// Each view has captured exactly one static sky. With no geometry,
+// switching the primary view must wake the shared volume and change its colour.
+#[test]
+fn sky_layer_primary_view_switch() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let id = scene
+        .add_sky_layer(
+            "struct SkyLayerParams { rgb:vec4f }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f{return p.rgb.xyz;}",
+        )
+        .unwrap();
+    let [red, blue] = [[1f32, 0., 0., 0.], [0., 0., 1., 0.]].map(|rgb| {
+        let mut frame = input(Vec3::new(0., 0., 8.));
+        frame.environment = crate::FrameEnvironment::Sky(crate::Sky {
+            layer: Some(scene.sky_layer(id, bytemuck::bytes_of(&rgb)).unwrap()),
+            aerial_perspective: 0.,
+            ..Default::default()
+        });
+        frame
+    });
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut other = crate::View::new(
+        &renderer,
+        &device,
+        &queue,
+        gbuffer::COLOR,
+        SIZE,
+        1.,
+        &settings,
+    )
+    .unwrap();
+    for (frame, expected) in [(&red, Vec3::X), (&blue, Vec3::Z), (&red, Vec3::X)] {
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            frame,
+            &settings,
+            1,
+        );
+        assert!(
+            !renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
+            "probes asleep under {expected}"
+        );
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            frame,
+            &settings,
+            400,
+        )
+        .expect("sky did not converge");
+        // A pause means variability has settled, not that every probe has
+        // discarded all history. Both skies have unit total radiance, so
+        // blending must preserve it and the new colour must dominate.
+        for sample in irradiance(&device, &queue, &renderer, &queries()) {
+            let light = Vec3::from_slice(&sample);
+            assert!(
+                close(light.element_sum(), 1., 0.005) && light.dot(expected) > 0.5,
+                "{sample:?} under {expected}"
+            );
+        }
+        std::mem::swap(&mut renderer.view, &mut other);
+    }
+}
+
 // A GI miss samples the sharp sky only. A sun move invalidates its
 // capture once. The remaining fifteen steps filter rough specular alone,
 // so treating them as environment changes keeps diffuse response hot.
@@ -4458,7 +4531,22 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
     for _ in 0..17 {
         frame(&input, &mut renderer, &mut scene);
     }
-    assert_eq!(reports.len(), 19);
+    // A second edit during filtering changes the camera immediately,
+    // but must only wake GI when the new sharp sky actually arrives.
+    let shader = "struct SkyLayerParams { gain:f32 }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            return base+vec3f(p.gain);
+        }";
+    let id = scene.add_sky_layer(shader).unwrap();
+    for (gain, frames) in [(1f32, 1), (2., 16)] {
+        let crate::FrameEnvironment::Sky(sky) = &mut input.environment else {
+            unreachable!()
+        };
+        sky.layer = Some(scene.sky_layer(id, &gain.to_le_bytes()).unwrap());
+        for _ in 0..frames {
+            frame(&input, &mut renderer, &mut scene);
+        }
+    }
     let held = DynamicGiChanges::default();
     let moved = DynamicGiChanges {
         frame: true,
@@ -4468,6 +4556,13 @@ fn a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment() {
     let changes: Vec<_> = reports[1..].iter().map(|report| report.changes).collect();
     let mut expected = vec![held, moved];
     expected.extend([held; 16]);
+    let layer_changed = DynamicGiChanges {
+        environment: true,
+        ..held
+    };
+    expected.push(layer_changed);
+    expected.extend([held; 15]);
+    expected.push(layer_changed);
     assert_eq!(changes, expected);
 }
 

@@ -342,7 +342,9 @@ pub(super) fn begin_view(
         input,
         input.camera.eye,
         effective.aerial_perspective,
+        scene.applied_sky_layer(input),
     );
+    view.opaque.backdrop.set_layer(sky.layer_bindings());
     // After prepare, the local shadows', the fog's, dynamic GI's and the
     // sky's, which may replace a light cluster buffer, a shadow map, the
     // shadow records, the fog volume, the probes or the sky-view table group

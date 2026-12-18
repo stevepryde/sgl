@@ -69,6 +69,10 @@ identity!(
     ShaderId
 );
 identity!(
+    /// A scene's procedural sky layer.
+    SkyLayerId
+);
+identity!(
     /// An HDR effect of a scene: a game's WGSL module a view's frame input
     /// applies to its resolved HDR frame.
     HdrEffectId

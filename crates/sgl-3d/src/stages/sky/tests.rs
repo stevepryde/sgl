@@ -47,6 +47,7 @@ fn tables(device: &wgpu::Device, queue: &wgpu::Queue, input: &FrameInput) -> Sky
         input,
         input.camera.eye,
         false,
+        None,
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     sky.encode_planned((queue, &mut encoder), None);
@@ -121,6 +122,7 @@ fn multiple_scattering_is_finite_and_non_negative_from_empty_to_dense_air() {
                     &input,
                     Vec3::Y,
                     false,
+                    None,
                 );
                 let mut encoder = device.create_command_encoder(&Default::default());
                 sky.encode_planned((&queue, &mut encoder), None);
@@ -197,7 +199,8 @@ fn probe_readiness_waits_for_pipelines_and_a_finished_sky() {
     for (input, aerial) in [(&first, false), (&changed, true)] {
         // First the sky pipeline is absent. Later the sky exists but a
         // newly requested aerial pipeline prevents updating its tables.
-        let (jobs, _) = compiler.plan(|| sky.prepare((&device, &compiler), input, eye, aerial));
+        let (jobs, _) =
+            compiler.plan(|| sky.prepare((&device, &compiler), input, eye, aerial, None));
         assert!(
             !jobs.is_empty(),
             "the planning pass must be missing a pipeline"
@@ -207,11 +210,11 @@ fn probe_readiness_waits_for_pipelines_and_a_finished_sky() {
         for job in jobs {
             job.run();
         }
-        sky.prepare((&device, &compiler), input, eye, aerial);
+        sky.prepare((&device, &compiler), input, eye, aerial, None);
         sky.settle(false);
         assert!(sky.environment_pending(), "the new sky was never submitted");
 
-        sky.prepare((&device, &compiler), input, eye, aerial);
+        sky.prepare((&device, &compiler), input, eye, aerial, None);
         let mut encoder = device.create_command_encoder(&Default::default());
         sky.encode_planned((&queue, &mut encoder), None);
         queue.submit([encoder.finish()]);
@@ -224,6 +227,7 @@ fn probe_readiness_waits_for_pipelines_and_a_finished_sky() {
         &FrameInput::new(camera(eye)),
         eye,
         false,
+        None,
     );
     assert!(!sky.environment_pending(), "no sky to wait for");
 }
@@ -566,6 +570,7 @@ fn level_aerial(
         &input,
         input.camera.eye,
         true,
+        None,
     );
     let mut encoder = device.create_command_encoder(&Default::default());
     sky.encode_planned((queue, &mut encoder), None);
@@ -677,6 +682,7 @@ fn a_sun_behind_an_off_light_gives_the_sky_it_gives_alone() {
             input,
             input.camera.eye,
             true,
+            None,
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         sky.encode_planned((&queue, &mut encoder), None);
@@ -768,4 +774,118 @@ fn aerial_single_scattering_follows_the_phase_functions_across_a_level_row() {
             "channel {channel}: the columns' differences hold the ratio {ratio}, the phase functions {expected}"
         );
     }
+}
+
+// Submit even the abandoned attempt: its level zero can overwrite the
+// committed picture. Check actual atlas texels as well as scheduling.
+#[test]
+fn sky_layer_cycle() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let id = scene
+        .add_sky_layer(
+            "struct SkyLayerParams { rgb:vec3f }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f{return p.rgb;}",
+        )
+        .unwrap();
+    assert!(matches!(
+        scene.sky_layer(id, &[0; 12]),
+        Err(crate::SceneError::SkyLayerParameters { .. })
+    ));
+    let make = |r: f32| {
+        scene
+            .sky_layer(id, bytemuck::cast_slice(&[r, -1., 90000., 0.]))
+            .unwrap()
+    };
+    let first = make(f32::NAN);
+    let second = make(3.);
+    let same = make(3.);
+    let shader = "struct SkyLayerParams { gain:f32 }
+        fn clock(c:SkyLayerContext)->f32 {return c.time;}
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            return vec3f(clock(c)*p.gain);
+        }";
+    let clock_id = scene.add_sky_layer(shader).unwrap();
+    let clock = scene.sky_layer(clock_id, &1f32.to_le_bytes()).unwrap();
+    let mut sky = Sky::default();
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let mut input = sky_input(SkyLook::default(), Vec3::Y, 0.);
+    input.directional_lights = [None; 2];
+    let frame = |sky: &mut Sky, scene: &Scene, input: &FrameInput, finish| {
+        sky.prepare(
+            (&device, &compiler),
+            input,
+            Vec3::Y,
+            false,
+            scene.applied_sky_layer(input),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        sky.encode_planned((&queue, &mut encoder), None);
+        queue.submit([encoder.finish()]);
+        sky.settle(finish);
+        sky.atlas_steps()
+    };
+    let read = |sky: &Sky| {
+        let atlas = sky.atlas().unwrap();
+        let [x, y] = super::environment::ATLAS.level(0).face_origin(0);
+        texels(&device, &queue, atlas)[(y * atlas.width() + x) as usize]
+    };
+    let set = |input: &mut FrameInput, layer| {
+        input.environment = FrameEnvironment::Sky(SkyLook {
+            layer,
+            ..Default::default()
+        })
+    };
+    frame(&mut sky, &scene, &input, true);
+    let black = read(&sky);
+    assert!(sky.layer_bindings().is_none());
+    set(&mut input, Some(first));
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..1);
+    assert_eq!(sky.computed(), Computed::default());
+    assert_eq!(read(&sky), [0., 0., 65504., 1.]);
+    let revision = sky.environment_revision();
+    set(&mut input, Some(second));
+    for step in 1..16 {
+        assert_eq!(frame(&mut sky, &scene, &input, true), step..step + 1);
+        assert_eq!(sky.environment_revision(), revision);
+    }
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..1);
+    assert_eq!(read(&sky)[0], 3.);
+    assert_ne!(sky.environment_revision(), revision);
+    input.camera_cut = true;
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..16);
+    set(&mut input, Some(same));
+    input.elapsed_seconds = 1.;
+    let before = crate::counters::snapshot();
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..0);
+    assert_eq!(
+        crate::counters::snapshot().since(&before).uploaded_bytes(),
+        0,
+        "unchanged static sky despite clock advance"
+    );
+    input.camera_cut = false;
+    set(&mut input, Some(clock));
+    assert_eq!(frame(&mut sky, &scene, &input, false), 0..1);
+    assert_eq!(read(&sky)[0], 1.);
+    set(&mut input, Some(second));
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..1);
+    assert_eq!(read(&sky)[0], 3.);
+    input.camera_cut = true;
+    set(&mut input, Some(clock));
+    frame(&mut sky, &scene, &input, true);
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..0);
+    input.elapsed_seconds = 2.;
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..16);
+    assert_eq!(sky.computed(), Computed::default());
+    assert_eq!(read(&sky)[0], 2.);
+    scene.remove_sky_layer(clock_id).unwrap();
+    assert!(matches!(
+        scene.sky_layer_parameters_layout(clock_id),
+        Err(crate::SceneError::UnknownSkyLayer)
+    ));
+    assert_eq!(frame(&mut sky, &scene, &input, true), 0..16);
+    assert!(sky.layer_bindings().is_none());
+    assert_eq!(read(&sky), black);
 }

@@ -410,6 +410,42 @@ settings.water_caustics = CausticsQuality::Low;
 Run `cargo run --release -p sgl-3d-examples --example water -- --run caustics-high`
 to light the bed beneath the wake.
 
+## Sky layers
+
+Use one WGSL module for clouds, stars or other distant features. Compose
+features in `sky_layer` and return linear RGB radiance. The base is the
+atmosphere along the unit world ray, before the backdrop adds light discs.
+`sun_dir` points to directional slot zero, or +Y when off. `time` is elapsed
+seconds and `phase` cycles from zero to one each hour.
+
+```rust
+let id = scene.add_sky_layer(r#"
+    struct SkyLayerParams { strength: f32 }
+    fn sky_layer(base_sky: vec3f, ctx: SkyLayerContext, params: SkyLayerParams) -> vec3f {
+        let moon = normalize(vec3f(0.3, 0.4, -1.0));
+        let disc = smoothstep(0.999, 0.9995, dot(ctx.ray_dir, moon));
+        return base_sky + vec3f(disc * params.strength);
+    }
+"#)?;
+let layer = scene.sky_layer(id, &2.0_f32.to_le_bytes())?;
+input.environment = sgl_3d::FrameEnvironment::Sky(sgl_3d::Sky {
+    layer: Some(layer),
+    ..Default::default()
+});
+```
+
+Register once. Pass exactly the uniform bytes described by
+`scene.sky_layer_parameters_layout(id)?` (up to 96 bytes). The 256-iteration
+shader budget applies. No textures, globals, derivatives or discard.
+Non-finite channels become zero and radiance is clamped to 0..65504.
+Clear `layer` to disable it or call `scene.remove_sky_layer(id)?` to retire it.
+
+The [sky refresh schedule](docs/features.md#lighting-and-shadows) applies
+to parameter edits and to time changes when the layer reads either clock
+field. Camera and planar views update immediately. TAA refreshes pure sky
+on edits, FSR uses its own shading change detection, and motion follows
+camera rotation. Offline captures sample the layer at each shutter time.
+
 ## HDR effects
 
 Games run a custom full-screen WGSL pass on a view's resolved linear HDR frame

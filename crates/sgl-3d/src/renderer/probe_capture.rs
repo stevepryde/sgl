@@ -129,7 +129,13 @@ impl Renderer {
         // backdrop draw records the reflection sky (`VIEW_PROBE_CAPTURE` in
         // backdrop.wgsl): under a procedural sky, that atlas.
         let mut sky = crate::stages::sky::Sky::default();
-        sky.prepare((device, &self.shared.compiler), input, center, false);
+        sky.prepare(
+            (device, &self.shared.compiler),
+            input,
+            center,
+            false,
+            scene.applied_sky_layer(input),
+        );
         sky.encode_planned((queue, &mut encoder), None);
         let sky = sky.views().map(|views| views.map(Clone::clone));
         // Each face renders at the capture size and is averaged into the

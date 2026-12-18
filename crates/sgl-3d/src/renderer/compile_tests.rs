@@ -30,6 +30,7 @@ struct Level {
     cubes: [crate::InstanceId; 3],
     output: wgpu::Texture,
     settings: Settings,
+    layer: Option<crate::SkyLayer>,
     /// A game's HDR effect the rich level's frames apply, where it has one.
     effect: Option<crate::HdrEffect>,
     /// The outline the rich level's frames draw, where it has one.
@@ -167,6 +168,7 @@ impl Level {
             renderer,
             view,
             feed: None,
+            layer: None,
             effect: None,
             outline: None,
             probes: Vec::new(),
@@ -1217,6 +1219,8 @@ fn low() -> Stages {
             "dynamic GI rays",
             "heat distortion",
             "sky",
+            "sky layer capture",
+            "sky layer backdrop",
         ],
     }
 }
@@ -1595,6 +1599,13 @@ impl Level {
         if stages.feed {
             level.add_feed();
         }
+        if stages.sky {
+            let id = level
+                .scene
+                .add_sky_layer(crate::shading::sky_layer::IDENTITY)
+                .unwrap();
+            level.layer = Some(level.scene.sky_layer(id, &[0; 4]).unwrap());
+        }
         Some(level)
     }
 
@@ -1629,7 +1640,10 @@ impl Level {
             sensor_height: 0.2,
         };
         if sky {
-            input.environment = crate::FrameEnvironment::Sky(crate::Sky::default());
+            input.environment = crate::FrameEnvironment::Sky(crate::Sky {
+                layer: self.layer,
+                ..Default::default()
+            });
         }
         input
     }
@@ -2896,6 +2910,67 @@ fn packed_occlusion_takes_no_variant() {
     assert_eq!(packed, level(false).unwrap());
 }
 
+// Registration alone must not compile either optional program.
+#[test]
+fn every_stage_compiles_in_jobs_skips_unused_sky_layers() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let _id = level
+        .scene
+        .add_sky_layer(crate::shading::sky_layer::IDENTITY)
+        .unwrap();
+    let mut input = Level::input(0.);
+    input.environment = crate::FrameEnvironment::Sky(crate::Sky::default());
+    let ran = level.compile_in_jobs("plain sky", &input);
+    assert!(ran.iter().any(|job| job == "sky"));
+    assert!(
+        !ran.iter()
+            .any(|job| job == "sky layer backdrop" || job == "sky layer capture")
+    );
+}
+
+// An aerial job blocks Sky on the very pass where source IDs require
+// Opaque to plan a new backdrop layout. Retired bindings must be gone.
+#[test]
+fn every_stage_compiles_in_jobs_drops_disabled_sky_layer_before_aerial_job() {
+    use crate::settings::{ScreenSpaceReflections, WorldSpaceReflections};
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let id = level
+        .scene
+        .add_sky_layer(crate::shading::sky_layer::IDENTITY)
+        .unwrap();
+    let mut input = Level::input(0.);
+    input.environment = crate::FrameEnvironment::Sky(crate::Sky {
+        layer: Some(level.scene.sky_layer(id, &[0; 4]).unwrap()),
+        aerial_perspective: 0.,
+        ..Default::default()
+    });
+    level.settings.screen_space_reflections = ScreenSpaceReflections::Full;
+    level.settings.world_space_reflections = WorldSpaceReflections::Off;
+    let active = level.compile_in_jobs("active layer", &input);
+    assert!(active.iter().any(|job| job == "sky layer backdrop"));
+    input.environment = crate::FrameEnvironment::Sky(crate::Sky::default());
+    level.settings.world_space_reflections = WorldSpaceReflections::All;
+    // This pass releases the old programs, so its live counts change.
+    let pass = level.compile(&input);
+    assert_eq!(pass.errors, []);
+    let jobs: Vec<_> = pass.jobs.iter().map(|job| job.label()).collect();
+    assert!(jobs.contains(&"aerial perspective"), "{jobs:?}");
+    assert!(jobs.contains(&"backdrop"), "{jobs:?}");
+    assert!(
+        !jobs.iter().any(|job| job.starts_with("sky layer")),
+        "{jobs:?}"
+    );
+    for job in pass.jobs {
+        job.run();
+    }
+    level.compile_all(&input);
+    level.creates_nothing("first plain frame", |level| level.render(&input));
+}
+
 // A planning pass that misses the capture slot would create its pipelines
 // on the first submitted subframe. Count wgpu's objects across both paths,
 // and check that ending a session releases all its targets and programs.
@@ -2926,6 +3001,27 @@ fn every_stage_compiles_in_jobs_for_offline_capture() {
             &level.settings,
         )
         .unwrap();
+        let mut input = input;
+        let shader = "struct SkyLayerParams { gain:f32 }
+            fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+                return vec3f(c.time*p.gain);
+            }";
+        let id = session.scene().add_sky_layer(shader).unwrap();
+        let layer = session.scene().sky_layer(id, &2f32.to_le_bytes()).unwrap();
+        input.environment = crate::FrameEnvironment::Sky(crate::Sky {
+            layer: Some(layer),
+            aerial_perspective: 0.,
+            ..Default::default()
+        });
+        input.directional_lights = [None; 2];
+        input.backdrop = crate::Backdrop::Environment {
+            yaw: 0.,
+            brightness: 1.,
+        };
+        let request = crate::CaptureRequest {
+            shutter: Some(std::time::Duration::from_secs(1)),
+            ..request
+        };
         let output = level.output.create_view(&Default::default());
         loop {
             let before = level.programs();
@@ -2946,8 +3042,13 @@ fn every_stage_compiles_in_jobs_for_offline_capture() {
                 samples: samples.try_into().unwrap(),
                 ..request
             };
-            pollster::block_on(session.capture(request, &output, None, |_, _| Ok::<_, ()>(input)))
-                .unwrap();
+            let captured = pollster::block_on(
+                session.capture(request, &output, None, |_, _| Ok::<_, ()>(input)),
+            )
+            .unwrap();
+            // The mean of twice the shutter time over [0,1] is one.
+            let hdr = captured.read_hdr().unwrap();
+            assert!((hdr.rgb[0][0] - 1.).abs() < 0.005, "{:?}", hdr.rgb[0]);
             level
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())

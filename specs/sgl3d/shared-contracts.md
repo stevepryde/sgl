@@ -1534,6 +1534,18 @@ and the basin as a uniform in group 0, leaving the Basic tier's sixteenth
 sampled texture available for a game shader. Dry shaders keep the ordinary
 frame layout and fog provider. No private view is bound to probe captures.
 
+## Sky layer contract
+
+Define `struct SkyLayerParams` (uniform layout, at most 96 bytes) and
+`fn sky_layer(base_sky: vec3f, ctx: SkyLayerContext, params: SkyLayerParams) -> vec3f`.
+The shader contract's isolated validation, reserved names and counted-loop
+budget apply. No globals, textures, derivatives or discard. Validate both
+complete programs at registration. The context supplies unit world
+`ray_dir`, `sun_dir` toward directional slot zero (+Y when off), and
+`time` and `phase` as for materials. Both programs share the view's optional
+group 1 (clock and sun, parameter block) and one shading provider. Replace
+non-finite channels with zero and clamp linear RGB to 0..65504.
+
 ## HDR effect contract
 
 `shading/hdr_effect_contract.wgsl` declares what a game's HDR effect

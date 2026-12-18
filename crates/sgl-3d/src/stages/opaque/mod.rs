@@ -66,7 +66,7 @@ use backdrop::BackdropPass;
 
 pub(crate) struct Opaque {
     caustics: caustics::Caustics,
-    backdrop: backdrop::BackdropDraw,
+    pub(crate) backdrop: backdrop::BackdropDraw,
     ambient_occlusion: Compiled<ambient_occlusion::AmbientOcclusion>,
     /// Whether ambient occlusion ran this frame.
     ambient_occlusion_ran: bool,

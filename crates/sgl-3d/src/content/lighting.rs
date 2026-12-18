@@ -6,6 +6,13 @@
 use super::identity::EnvironmentId;
 use glam::Vec3;
 
+/// Validated procedural sky shader and parameter bytes for a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkyLayer {
+    pub(crate) id: super::identity::SkyLayerId,
+    pub(crate) parameters: [u8; super::shader::SKY_LAYER_PARAMS_MAX_BYTES as usize],
+}
+
 /// What surrounds the frame: what its backdrop shows and its environment light comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum FrameEnvironment {
@@ -28,6 +35,8 @@ pub enum FrameEnvironment {
 /// densities as scales of Earth's, the ground's albedo and the discs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sky {
+    /// Optional procedural radiance over the atmosphere, made by `Scene::sky_layer`.
+    pub layer: Option<SkyLayer>,
     /// World Y of the planet's surface below the camera, in the scene's render frame, metres.
     pub ground_height: f32,
     /// Density of the air's molecules (Rayleigh), as a scale of Earth's. Default 1.
@@ -52,6 +61,7 @@ impl Default for Sky {
     /// perspective at its own distance.
     fn default() -> Self {
         Self {
+            layer: None,
             ground_height: 0.,
             rayleigh: 1.,
             mie: 1.,
@@ -83,6 +93,7 @@ impl Sky {
             }
         };
         Self {
+            layer: self.layer,
             ground_height: if self.ground_height.is_finite() {
                 self.ground_height
             } else {

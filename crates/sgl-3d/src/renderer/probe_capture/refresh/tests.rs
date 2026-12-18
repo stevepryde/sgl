@@ -1352,23 +1352,43 @@ fn a_refresh_shows_the_sky_the_views_last_frame_computed() {
         [64, 64],
         crate::shading::gbuffer::COLOR,
     );
-    let mut encoder = fixture.device.create_command_encoder(&Default::default());
-    fixture.renderer.render(
-        &fixture.device,
-        &fixture.queue,
-        &mut encoder,
-        &mut fixture.scene,
-        &fixture.input,
-        &fixture.settings,
-        &output,
-        None,
-    );
-    fixture.queue.submit([encoder.finish()]);
-    fixture.renderer.finish_frame(&mut fixture.scene);
+    let render = |fixture: &mut Fixture| {
+        let mut encoder = fixture.device.create_command_encoder(&Default::default());
+        fixture.renderer.render(
+            &fixture.device,
+            &fixture.queue,
+            &mut encoder,
+            &mut fixture.scene,
+            &fixture.input,
+            &fixture.settings,
+            &output,
+            None,
+        );
+        fixture.queue.submit([encoder.finish()]);
+        fixture.renderer.finish_frame(&mut fixture.scene);
+    };
+    render(&mut fixture);
     let after = zenith(&mut fixture);
     assert!(
         before == 0. && after > 0.01,
         "the zenith is {before} before the view's first frame under the sky and {after} after"
+    );
+    // Adding a constant once distinguishes a missing layer from double
+    // evaluation in the capture face's backdrop.
+    let shader = "struct SkyLayerParams { gain:f32 }
+        fn sky_layer(base:vec3f,c:SkyLayerContext,p:SkyLayerParams)->vec3f {
+            return base+vec3f(p.gain);
+        }";
+    let id = fixture.scene.add_sky_layer(shader).unwrap();
+    let FrameEnvironment::Sky(sky) = &mut fixture.input.environment else {
+        unreachable!()
+    };
+    sky.layer = Some(fixture.scene.sky_layer(id, &2f32.to_le_bytes()).unwrap());
+    render(&mut fixture);
+    let layered = zenith(&mut fixture);
+    assert!(
+        (layered - after - 2.).abs() < 0.01,
+        "before {after}, layered {layered}"
     );
 }
 

@@ -70,6 +70,16 @@ and equilibrium radiance specify the homogeneous medium. An optional
 `WaterField` spans its XZ footprint from the minimum corner. Detach before
 removing either input. Origin moves translate the basin.
 
+### Sky layer
+
+`Scene::add_sky_layer(&str)` validates a WGSL module and returns a
+`SkyLayerId`. Query `sky_layer_parameters_layout` for its `ShaderParamsLayout`.
+`Scene::sky_layer(id, bytes)` requires exactly that size and copies the bytes
+into a `SkyLayer` for `Sky::layer` (default `None`). Removal ends the identity.
+Stale or foreign values draw the ordinary sky and release layer state on
+the next render of that view. Scene operations report `UnknownSkyLayer` or
+`SkyLayerParameters` for unknown IDs or wrong byte counts.
+
 ### HDR effect
 
 A game's WGSL module (`ShaderSource`): `struct EffectParams` and `hdr_effect` over the

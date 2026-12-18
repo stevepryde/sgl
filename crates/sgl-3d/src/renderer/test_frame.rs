@@ -336,7 +336,9 @@ impl TestRenderer {
             &input,
             input.camera.eye,
             effective.aerial_perspective,
+            scene.applied_sky_layer(&input),
         );
+        view.opaque.backdrop.set_layer(view.sky.layer_bindings());
         let mut encoder = device.create_command_encoder(&Default::default());
         view.sky.encode_planned((queue, &mut encoder), None);
         queue.submit([encoder.finish()]);

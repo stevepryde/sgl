@@ -866,7 +866,7 @@ moves the metered frame, below one output code (E-3).
   frames) and its change with the lights writes no motion.
 - **Raised by.** Sky pixels.
 - **Stays triggered while.** Always at the sky.
-- **Source.** Diligent `EnvMap.psh` and Bevy's skybox motion vectors, faithful. Code: `src/stages/opaque/backdrop.wgsl` (`sky_motion`).
+- **Source.** Diligent `EnvMap.psh` and Bevy's skybox motion vectors, faithful. Code: `src/shading/sky/backdrop.wgsl` (`sky_motion`).
 - **Guard.** None.
 - **Status.** Rule.
 
@@ -899,13 +899,25 @@ See M-11, M-16 and M-17a to M-17c.
   again whatever its inputs, a return to the last finished frame's included.
 -  **Raised by.** A change of `Sky` 's medium fields; for the sky-view table also a change
   of a directional light or of the camera's height above `Sky::ground_height` ; for any
-  table, an unfinished render that computed it.
+  table, an unfinished render that computed it. The layer is evaluated
+  after sampling and cannot invalidate an atmosphere table.
 - **Stays triggered while.** The inputs keep changing, and until a frame that computed the table is finished.
 - **Source.** SGL3D's own; Bevy 9d12036 computes every table every frame (`atmosphere/node.rs`). Code: `src/stages/sky.rs`.
 - **Guard.** The stage's encode-count test.
 - **Status.** Rule.
 
 #### X-5 Sky environment atlas
+
+A resolved layer identity or parameter byte change (including enabling,
+clearing or removal), or elapsed time changing when reachable code reads
+time or phase, counts as a changed capture input throughout X-5. None
+invalidates X-4. Commit these inputs only on finish. Retry an abandoned
+layer capture even if the game restores the old inputs. Changes during
+filtering coalesce into the next capture. Only sharp recapture wakes
+dynamic GI for a layer edit. `CaptureSession` uses each sample’s time
+and cut. Only the last sample commits, so earlier samples may repeat
+uncommitted work. GI still uses the first sample. Covered by `sky_layer_cycle`
+and `every_stage_compiles_in_jobs_for_offline_capture`.
 
 -  **Rule.** The sky stage's environment atlas follows the sky-view table over a 16-step
   cycle, one step per finished frame, written in place. A cycle under way runs to its end
@@ -929,7 +941,10 @@ See M-11, M-16 and M-17a to M-17c.
   mid-cycle or not. A frame rendered again runs the same step. An unfinished frame commits
   nothing of the cycle, and a sky-view table it computed is computed again in the next frame
   (X-4), which so starts the cycle that change needs.
-  Only a capture of level zero advances the revision seen by GI misses.
+  Each level-zero capture attempt gets a unique revision across views.
+  GI follows the primary view's sharp revision, even when another view's
+  atlas has completed the same number of cycles (`sky_layer_primary_view_switch`).
+  Filter steps keep that revision.
   `View::sky_environment_pending` tells a live probe when the requested sky
   still needs work. It stays true while sky or aerial pipelines are missing,
   before the first committed atlas, after an unfinished sky change, and

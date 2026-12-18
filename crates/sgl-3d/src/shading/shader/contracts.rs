@@ -4,8 +4,8 @@
 //! parameter limit, what it is parsed against and composed into, and the
 //! names it may not take.
 use super::super::bind::BindingTier;
-use super::super::hdr_effect;
 use super::super::programs::{GeometryForm, ProgramShader, caster_program, geometry_program};
+use super::super::{hdr_effect, sky_layer};
 use super::SHADER_DEFAULT;
 use super::validate::CONTRACT_FUNCTIONS;
 use super::{CONTRACT_NAMES, SHADER_SCENE_DEPTH_NONE, SHADER_TYPES};
@@ -282,6 +282,40 @@ pub(super) static EMISSION: Contract = Contract {
             );
             let mut names = module_names(&naga::front::wgsl::parse_str(&program).unwrap());
             for name in EMISSION.names {
+                names.remove(*name);
+            }
+            names
+        })
+    },
+};
+
+pub(super) static SKY_LAYER: Contract = Contract {
+    names: &["SkyLayerParams", "sky_layer"],
+    params_expected: "struct SkyLayerParams { ... }",
+    provided: &[],
+    functions: &[Function {
+        name: "sky_layer",
+        arguments: [Type::Vec3F32, Type::Named("SkyLayerContext"), Type::Params],
+        result: Type::Vec3F32,
+        expected: "fn sky_layer(base_sky: vec3f, ctx: SkyLayerContext, params: SkyLayerParams) -> vec3f",
+    }],
+    max_params: crate::shader::SKY_LAYER_PARAMS_MAX_BYTES,
+    context: &[&sky_layer::CONTEXT],
+    programs: |_, source| {
+        [&sky_layer::BACKDROP, &sky_layer::SKY_ENVIRONMENT]
+            .map(|root| (root.name.to_owned(), sky_layer::program(root, source)))
+            .into()
+    },
+    reserved: || {
+        static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+        NAMES.get_or_init(|| {
+            let mut names = HashSet::new();
+            for (_, program) in (SKY_LAYER.programs)(BindingTier::Basic, sky_layer::IDENTITY) {
+                names.extend(module_names(
+                    &naga::front::wgsl::parse_str(&program).unwrap(),
+                ));
+            }
+            for name in SKY_LAYER.names {
                 names.remove(*name);
             }
             names
