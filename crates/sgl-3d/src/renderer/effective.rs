@@ -368,7 +368,7 @@ impl SceneContent {
             receivers: scene.materials.counts.holds_receivers(),
             dynamic_gi_volume: scene.dynamic_gi[0].is_some(),
             glow: scene.transient.glow_count > 0,
-            particles: scene.particles.is_some(),
+            particles: !scene.particles.is_empty(),
             mist: !scene.transient.mist_positions.is_empty(),
             heat: scene.transient.heat_count > 0,
             planar: false,

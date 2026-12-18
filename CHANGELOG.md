@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::ParticlePool` adds independent fading orbs or sprite images, `particle simulation` and `particle culling` timings. Extend exhaustive `SceneError` matches for particle errors.
+  Replace `set_particle_pool` and `step_particles` with `let id = scene.add_particle_pool(pool)?`, `scene.step_particle_pool(id, dt, &bursts)?` and `scene.remove_particle_pool(id)?`.
+
 - `sgl-3d::CaptureSession::warmup` adds temporary preview frames. No game-code changes are needed.
 - `sgl-3d::CaptureSample` gains `count()`, `is_first()` and `is_last()`. Use callback samples instead of literals and add `..` to field patterns.
 - `sgl-3d::graphics_device::device_descriptor` combines feature and limit requests. No game-code changes are needed.
@@ -41,9 +44,6 @@ docs and specs the entry links.
   samples and the `water field` GPU timing group. No game-code changes are needed.
 - `sgl-3d` vertex shaders retain motion from intact inputs when another
   input loses its history. No game-code changes are needed.
-- `sgl-3d` adds `Scene::set_particle_pool` and `step_particles` for GPU sparks
-  with `particle simulation` and `particle culling` timings. Extend exhaustive
-  `SceneError` matches for particle errors.
 - `sgl-3d` `SurfaceMaterial::planar_reflector` — opaque and masked only → also
   lit transmitting Blend receivers, with a `planar receiver filter` timing
   group alongside SSR. No game-code changes are needed.

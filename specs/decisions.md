@@ -1360,3 +1360,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   (M-8d) so stable surfaces still accumulate. On M5 Metal at 1080p the
   resolve took 0.475 ms median above the basin and 0.688 ms submerged.
   Default, disabled and behind-camera output matched the parent byte for byte.
+
+- **D-238 — Independent GPU particle pools (#1143).** Keep D-229's dense
+  lists and use their two spare words for stable size and brightness.
+  Prefix ends per burst let a single dispatch admit an ordered prefix even
+  when the live count is GPU-only. Use sprite coverage for both masks and
+  an analytic radial profile when there is no image. Draw in pool slot
+  order without depth sorting individual particles. Use sprite batches
+  for cards that need back-to-front order.

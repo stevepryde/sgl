@@ -28,11 +28,11 @@ pub enum SceneError {
     /// A decal uses the decal image, or a light projects it as its cookie.
     DecalImageInUse,
     /// The sprite image was removed, or another scene issued its identity;
-    /// or a batch names such an image.
+    /// or a batch or pool names such an image.
     UnknownSpriteImage,
     /// The sprite batch was removed, or another scene issued its identity.
     UnknownSpriteBatch,
-    /// A sprite batch shows the sprite image.
+    /// A sprite batch or particle pool shows the sprite image.
     SpriteImageInUse,
     /// A sprite or a sprite batch has a value outside its documented range.
     InvalidSprite,
@@ -40,7 +40,7 @@ pub enum SceneError {
     ParticleCapacity,
     /// Invalid particle box, appearance, step or burst.
     InvalidParticle,
-    /// No particle pool is installed.
+    /// The pool was removed or belongs to another scene.
     MissingParticlePool,
     /// Finish the requested step before requesting another.
     ParticleStepPending,
@@ -247,10 +247,10 @@ impl std::fmt::Display for SceneError {
             Self::DecalImageInUse => "a decal or a light's cookie uses the decal image",
             Self::UnknownSpriteImage => "the sprite image is not in this scene",
             Self::UnknownSpriteBatch => "the sprite batch is not in this scene",
-            Self::SpriteImageInUse => "a sprite batch shows the sprite image",
+            Self::SpriteImageInUse => "a sprite batch or particle pool shows the sprite image",
             Self::ParticleCapacity => "particle capacity must be positive and fit the device storage and dispatch limits",
             Self::InvalidParticle => "invalid particle pool, time step or burst",
-            Self::MissingParticlePool => "no particle pool installed",
+            Self::MissingParticlePool => "the particle pool is not in this scene",
             Self::ParticleStepPending => "the previous particle step has not finished",
             Self::InvalidSprite => {
                 "a sprite's position, size, pivot, rotation and region must be finite, its size and tint nonnegative and its alpha in 0..1; a batch's axis finite and nonzero and its cutoff in 0..1"

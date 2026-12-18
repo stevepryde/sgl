@@ -400,11 +400,13 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (
             crate::stages::transparent::particles::DRAW.name,
             vec![
-                effects::GLOW_VS_ENTRY,
-                effects::GLOW_SOFT_FS_ENTRY,
-                effects::GLOW_SOFT_MASKED_FS_ENTRY,
-                effects::GLOW_DEPTH_FS_ENTRY,
                 "particle_vs",
+                "orb_fs",
+                "orb_masked_fs",
+                "orb_depth_fs",
+                "image_fs",
+                "image_masked_fs",
+                "image_depth_fs",
             ],
         ),
         (
@@ -1157,27 +1159,45 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(super::culling::mirrors())
     .chain(super::decals::mirrors())
     .chain(super::sprite::mirrors())
-    .chain([mirror!(
-        "particle simulation",
-        "ParticleParams",
-        super::particles::Params,
-        [
-            origin,
-            size,
-            extent,
-            lifetime,
-            gravity,
-            drag,
-            color,
-            position,
-            spread,
-            velocity,
-            dt,
-            count,
-            seed,
-            soft_distance
-        ]
-    )])
+    .chain([
+        mirror!(
+            "particle simulation",
+            "ParticleParams",
+            super::particles::Params,
+            [
+                origin,
+                size,
+                extent,
+                lifetime,
+                gravity,
+                drag,
+                color,
+                size_scale,
+                fade_in,
+                fade_out,
+                size_jitter,
+                brightness_jitter,
+                max_size,
+                dt,
+                count,
+                seed,
+                soft_distance,
+                burst_count
+            ]
+        ),
+        mirror!(
+            "particle simulation",
+            "Burst",
+            super::particles::Burst,
+            [position, spread, velocity, end]
+        ),
+        mirror!(
+            "particle simulation",
+            "Particle",
+            super::particles::Particle,
+            [position, age, velocity, size_factor, previous, brightness]
+        ),
+    ])
     .chain(crate::shading::deformation::mirrors())
     .chain(crate::scene::probes::mirrors())
     .chain(crate::stages::reflections::source::mirrors())

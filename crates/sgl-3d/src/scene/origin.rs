@@ -62,7 +62,7 @@ impl Scene {
         }
         self.transient.move_origin(queue, to);
         self.sprites.move_origin(queue, to);
-        if let Some(pool) = &mut self.particles {
+        for (_, pool) in self.particles.iter_mut() {
             pool.move_origin(to);
         }
         if let Some(probes) = &mut self.probes {
@@ -100,8 +100,8 @@ impl Scene {
             && self.sprites.moves_finitely(to)
             && self
                 .particles
-                .as_ref()
-                .is_none_or(|pool| pool.moves_finitely(to))
+                .iter()
+                .all(|(_, pool)| pool.moves_finitely(to))
             && self
                 .probes
                 .as_ref()

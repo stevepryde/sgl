@@ -305,8 +305,8 @@ impl Scene {
             .filter_map(|(_, e)| e.inputs.as_deref());
         if self
             .particles
-            .as_ref()
-            .is_some_and(|pool| pool.field.is_some_and(|field| ids.contains(&field)))
+            .iter()
+            .any(|(_, pool)| pool.field.is_some_and(|field| ids.contains(&field)))
             || self
                 .transient
                 .fog_fields

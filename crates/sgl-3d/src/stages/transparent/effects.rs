@@ -1,20 +1,24 @@
-//! Caller-authored additive glow (`Glow` vertices in the scene's transient
-//! geometry) with metric soft intersections against the opaque depth.
+//! Glow and particle pipelines with metric soft intersections against opaque depth.
 use crate::scene::transient::Transient;
 use crate::shading::gbuffer;
 use crate::shading::vertex::{GlowVertex, VertexLayout, vertex_layout};
 use crate::view::compile::{Creation, Creator};
 use crate::view::targets::mask_targets;
 
+pub(super) static SOFT_FADE: crate::shading::Module = crate::shading::Module {
+    name: "soft fade",
+    source: sgl_post_fx::embed_wgsl!("soft_fade.wgsl"),
+    deps: &[&crate::shading::BIND_UNLIT, &crate::shading::VIEW_DEPTH],
+};
+
 /// Additive glow, under the unlit group 0.
 pub(crate) static GLOW: crate::shading::Module = crate::shading::Module {
     name: "glow",
     source: sgl_post_fx::embed_wgsl!("glow.wgsl"),
     deps: &[
-        &crate::shading::BIND_UNLIT,
+        &SOFT_FADE,
         &crate::shading::FRAME_FOG,
         &crate::shading::TEMPORAL_MASKS,
-        &crate::shading::VIEW_DEPTH,
     ],
 };
 /// The entry points the glow's pipelines are created with.
@@ -43,8 +47,8 @@ pub(crate) struct Effects {
     soft_glow: wgpu::RenderPipeline,
     /// `soft_glow` also writing the temporal masks (`mask_targets`).
     soft_glow_masked: wgpu::RenderPipeline,
-    /// Depth-only pass for displaced planar reflectors' pictures.
-    depth: wgpu::RenderPipeline,
+    /// Depth-only pass for displaced planar reflectors' pictures (dry variants only).
+    depth: Option<wgpu::RenderPipeline>,
     depth_layout: wgpu::BindGroupLayout,
 }
 
@@ -56,21 +60,34 @@ impl Effects {
     pub(super) fn pipelines(
         creator: &Creator<'_>,
         unlit: &wgpu::BindGroupLayout,
-        particles: Option<&wgpu::BindGroupLayout>,
+        particle: Option<&super::particles::ParticleProgram>,
         water: bool,
     ) -> Creation<Self> {
-        let root = if particles.is_some() {
-            &super::particles::DRAW
-        } else {
-            &GLOW
+        let particles = particle.map(|p| &p.draw);
+        let look = particle.map(|p| p.look);
+        let blended = look.is_some_and(|l| l.blend == crate::ParticleBlend::Blended);
+        let [plain, masked_entry, depth_entry] = match look {
+            None => [
+                GLOW_SOFT_FS_ENTRY,
+                GLOW_SOFT_MASKED_FS_ENTRY,
+                GLOW_DEPTH_FS_ENTRY,
+            ],
+            Some(l) if l.textured => ["image_fs", "image_masked_fs", "image_depth_fs"],
+            Some(_) => ["orb_fs", "orb_masked_fs", "orb_depth_fs"],
         };
         let device = creator.device();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("additive glow"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::shading::compose_transparent(&[root], water).into(),
-            ),
-        });
+        let glow;
+        let shader = if let Some(p) = particle {
+            p.shader.get(device)
+        } else {
+            glow = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("additive glow"),
+                source: wgpu::ShaderSource::Wgsl(
+                    crate::shading::compose_transparent(&[&GLOW], water).into(),
+                ),
+            });
+            &glow
+        };
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("soft effect depth"),
             entries: &[
@@ -98,31 +115,36 @@ impl Effects {
         });
         let layouts = [Some(unlit), Some(&depth_layout), particles];
         let soft_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("soft additive geometry"),
+            label: Some("soft effects"),
             bind_group_layouts: &layouts[..2 + usize::from(particles.is_some())],
             immediate_size: 0,
         });
         let buffers = [Some(GLOW_LAYOUT.buffer)];
         let glow_targets = [Some(wgpu::ColorTargetState {
             format: gbuffer::COLOR,
-            blend: Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::SrcAlpha,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent::OVER,
+            blend: Some(if blended {
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+            } else {
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }
             }),
             write_mask: wgpu::ColorWrites::ALL,
         })];
         let [reactive, composition] = mask_targets();
         let masked_targets = [glow_targets[0].clone(), reactive, composition];
+        let constants = [("particle_blended", f64::from(blended))];
         let make = |masked: bool| {
             creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("additive transient geometry"),
+                label: Some("soft effects"),
                 layout: Some(&soft_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some(if particles.is_some() {
                         "particle_vs"
                     } else {
@@ -132,13 +154,12 @@ impl Effects {
                     buffers: if particles.is_some() { &[] } else { &buffers },
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(if masked {
-                        GLOW_SOFT_MASKED_FS_ENTRY
-                    } else {
-                        GLOW_SOFT_FS_ENTRY
-                    }),
-                    compilation_options: Default::default(),
+                    module: shader,
+                    entry_point: Some(if masked { masked_entry } else { plain }),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if particles.is_some() { &constants } else { &[] },
+                        ..Default::default()
+                    },
                     targets: if masked {
                         &masked_targets
                     } else {
@@ -161,18 +182,30 @@ impl Effects {
                 cache: None,
             })
         };
+        let soft_glow = make(false);
+        let soft_glow_masked = make(true);
+        if water {
+            return soft_glow
+                .zip(soft_glow_masked)
+                .map(move |(soft_glow, soft_glow_masked)| Self {
+                    soft_glow,
+                    soft_glow_masked,
+                    depth: None,
+                    depth_layout,
+                });
+        }
         let depth_layouts = [Some(unlit), None, particles];
         let depth_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("additive geometry depth"),
+                label: Some("soft effects depth"),
                 bind_group_layouts: &depth_layouts[..if particles.is_some() { 3 } else { 1 }],
                 immediate_size: 0,
             });
         let depth = creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("additive transient geometry depth"),
+            label: Some("soft effects depth"),
             layout: Some(&depth_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some(if particles.is_some() {
                     "particle_vs"
                 } else {
@@ -182,8 +215,8 @@ impl Effects {
                 buffers: if particles.is_some() { &[] } else { &buffers },
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(GLOW_DEPTH_FS_ENTRY),
+                module: shader,
+                entry_point: Some(depth_entry),
                 compilation_options: Default::default(),
                 targets: &[],
             }),
@@ -202,13 +235,11 @@ impl Effects {
             multiview_mask: None,
             cache: None,
         });
-        let soft_glow = make(false);
-        let soft_glow_masked = make(true);
         soft_glow.zip(soft_glow_masked).zip(depth).map(
             move |((soft_glow, soft_glow_masked), depth)| Self {
                 soft_glow,
                 soft_glow_masked,
-                depth,
+                depth: Some(depth),
                 depth_layout,
             },
         )
@@ -274,7 +305,10 @@ impl Effects {
     }
 
     pub(super) fn bind_depth(&self, pass: &mut wgpu::RenderPass<'_>, unlit: &wgpu::BindGroup) {
-        pass.set_pipeline(&self.depth);
+        let Some(depth) = &self.depth else {
+            return;
+        };
+        pass.set_pipeline(depth);
         pass.set_bind_group(0, unlit, &[]);
     }
 

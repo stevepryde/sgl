@@ -364,7 +364,9 @@ steps and callback edits persist.
 2. Await `capture` once per output. In its callback evaluate the scene and
    return a `FrameInput` at `sample.seconds`. Evaluate from time alone or guard
    per-frame CPU steps and GPU work with `sample.is_first()`. SGL commits
-   `WaterField`, `ParticlePool` and dynamic GI once after `sample.is_last()`.
+   water, [particle pools](features.md#gpu-particles) and dynamic GI once
+   after `sample.is_last()`. Queue each `step_particle_pool(id, dt, bursts)`
+   only on the first sample. All samples read the same simulation step.
    When `sample.count() == 1`, both predicates are true.
    Keep GI placement, exposure and look fixed across the shutter.
    Each sample uses full resolution and base geometry. Sampling replaces

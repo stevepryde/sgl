@@ -1256,7 +1256,7 @@ history, committed at `finish_frame` and uploaded before the next frame; the las
 frame's time is view history, beside its camera (`HistoryFrame::previous_elapsed_seconds`),
 this frame's after a reset. Particle state is scene history. Prepare
 reads the committed dense list and writes the other list and indirect dispatch.
-Only the matching finish swaps them and consumes the burst. A retry, including
+Only the matching finish swaps them and consumes each stepped pool’s bursts and advances its seed. A retry, including
 a planning pass, always starts from committed state. Transparent owns visibility
 for one view at a time. The pool lends the same scratch indices and indirect
 draw arguments to successive views in encoder order, retaining no camera data.

@@ -1,4 +1,4 @@
-// One compacted draw per camera. Test the extent of the actual square
+// One compacted draw per camera. Test the extent of the largest possible quad
 // against each homogeneous clip plane, including an oblique near plane.
 @group(0) @binding(0) var<uniform> view:View;
 @group(1) @binding(0) var<uniform> params:ParticleParams;
@@ -12,8 +12,8 @@ fn particle_cull(@builtin(global_invocation_id) id:vec3u) {
  if id.x>=live.count { return; }
  let center=view.view_projection*vec4(params.origin+live.particles[id.x].position,1.);
  let axes=sprite_axes(view.view,vec3f(0.));
- let x=view.view_projection*vec4(axes.right*params.size*0.5,0.);
- let y=view.view_projection*vec4(axes.up*params.size*0.5,0.);
+ let x=view.view_projection*vec4(axes.right*params.max_size*0.5,0.);
+ let y=view.view_projection*vec4(axes.up*params.max_size*0.5,0.);
  let radius=abs(x)+abs(y);
  let w=center.w+radius.w;
  if any(abs(center.xy)>vec2f(w)+radius.xy) || center.z+radius.z<0. || center.z-radius.z>w { return; }

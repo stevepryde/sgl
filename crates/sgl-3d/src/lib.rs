@@ -26,7 +26,7 @@ pub use content::dynamic_gi::{DYNAMIC_GI_MAX_CASCADES, DynamicGiVolume};
 pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
     DecalId, DecalImageId, EnvironmentId, HdrEffectId, InstanceId, LightId, LiveSpecularProbeId,
-    MaterialId, ModelId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId,
+    MaterialId, ModelId, ParticlePoolId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId,
     ShaderResourceId, SpriteBatchId, SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
@@ -41,7 +41,7 @@ pub use content::material::{AlphaMode, MaterialOverride, NormalLayer, SurfaceMat
 pub use content::model::{AssetIds, ModelMesh};
 pub use content::ocean::Ocean;
 pub use content::outline::Outline;
-pub use content::particles::{ParticleBurst, ParticlePool};
+pub use content::particles::{ParticleBlend, ParticleBurst, ParticlePool};
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
 pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};

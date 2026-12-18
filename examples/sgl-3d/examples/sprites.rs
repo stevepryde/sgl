@@ -60,6 +60,18 @@ fn flipbook() -> Image {
     }))
 }
 
+/// A soft circular mist puff texture with zero alpha at the quad edges.
+fn mist_puff() -> Image {
+    Image::Rgba8(image::RgbaImage::from_fn(64, 64, |x, y| {
+        let u = (x as f32 + 0.5) / 32. - 1.;
+        let v = (y as f32 + 0.5) / 32. - 1.;
+        let r2 = u * u + v * v;
+        let falloff = (1. - r2).max(0.);
+        let puff = falloff * falloff * (0.75 + 0.25 * (u * 5.).sin() * (v * 5.).cos());
+        image::Rgba([230, 238, 245, (puff.clamp(0., 1.) * 255.) as u8])
+    }))
+}
+
 fn options() -> Result<(String, Option<usize>), Box<dyn Error>> {
     let mut output = "target/sgl-3d-sprites.png".to_string();
     let mut compare = None;
@@ -169,13 +181,31 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // An explosion's flipbook, advanced by the game.
     let sheet = scene.add_sprite_image(&device, &queue, &flipbook())?;
     let explosion = scene.add_sprite_batch(&SpriteBatch::new(sheet))?;
-    // One burst. SGL keeps its live state for every camera.
+    // Glowing additive orbs and textured alpha-blended mist simulated on the GPU.
     let mut sparks = sgl_3d::ParticlePool::new(512, [Vec3::splat(-4.), Vec3::splat(4.)]);
     sparks.seed = 17;
-    sparks.size = 0.035;
+    sparks.size = 0.08;
+    sparks.size_scale = [1.0, 0.35];
+    sparks.size_jitter = 0.25;
+    sparks.brightness_jitter = 0.25;
     sparks.color = [6., 2., 0.35, 0.85];
     sparks.drag = 0.8;
-    scene.set_particle_pool(Some(sparks))?;
+    let sparks = scene.add_particle_pool(sparks)?;
+    let puff_image = scene.add_sprite_image(&device, &queue, &mist_puff())?;
+    let mut mist = sgl_3d::ParticlePool::new(256, [Vec3::splat(-4.), Vec3::splat(4.)]);
+    mist.seed = 91;
+    mist.lifetime = 1.2;
+    mist.gravity = Vec3::Y * 0.6;
+    mist.drag = 1.2;
+    mist.size = 0.45;
+    mist.size_scale = [0.6, 1.8];
+    mist.size_jitter = 0.2;
+    mist.fade_in = 0.2;
+    mist.fade_out = 0.35;
+    mist.color = [0.85, 0.9, 0.96, 0.45];
+    mist.blend = sgl_3d::ParticleBlend::Blended;
+    mist.image = Some(puff_image);
+    let mist = scene.add_particle_pool(mist)?;
     let size = [640, 360];
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sprites output"),
@@ -231,14 +261,36 @@ async fn run() -> Result<(), Box<dyn Error>> {
             ..Sprite::new(p, Vec2::splat(0.08))
         });
         scene.set_sprites(&device, &queue, markers, &marked)?;
-        scene.step_particles(
+        scene.step_particle_pool(
+            sparks,
             1. / 60.,
-            (frame == 0).then_some(sgl_3d::ParticleBurst {
-                position: Vec3::new(0., 1.2, 0.),
-                velocity: Vec3::Y * 2.,
-                spread: 3.5,
-                count: 400,
-            }),
+            (frame == 0)
+                .then_some(sgl_3d::ParticleBurst {
+                    position: Vec3::new(0., 1.2, 0.),
+                    velocity: Vec3::Y * 2.,
+                    spread: 3.5,
+                    count: 400,
+                })
+                .as_slice(),
+        )?;
+        let mist_bursts = [
+            sgl_3d::ParticleBurst {
+                position: Vec3::new(-1.6, 0.4, 0.3),
+                velocity: Vec3::new(0.2, 0.9, 0.0),
+                spread: 0.45,
+                count: 6,
+            },
+            sgl_3d::ParticleBurst {
+                position: Vec3::new(1.6, 0.4, -0.3),
+                velocity: Vec3::new(-0.2, 0.9, 0.0),
+                spread: 0.45,
+                count: 6,
+            },
+        ];
+        scene.step_particle_pool(
+            mist,
+            1. / 60.,
+            if frame % 3 == 0 { &mist_bursts } else { &[] },
         )?;
         let blast = Sprite {
             region: SpriteRegion::cell(4, 4, frame / 3),

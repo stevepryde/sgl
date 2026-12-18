@@ -92,28 +92,9 @@ fn glow_color(i:Glow)->vec4<f32> {
  if glow_alpha(i)<=0. {discard;}
 }
 
-@group(1) @binding(1) var effect_depth:texture_depth_2d;
-fn soft_fade(i:Glow)->f32 {
- if i.soft_distance<=0. {
-  return 1.;
- }
- let z=textureLoad(effect_depth,vec2<i32>(i.clip.xy),0);
- // A clear depth texel is sky.
- if z<=0. {
-  return 1.;
- }
- // Whatever projection the view has, a planar reflector's reflected
- // view's clipped one among them (view_depth.wgsl).
- // The fragment's unjittered position: raster offsets clip xy by 2
- // jitter w.
- let ndc=vec2(i.clip.x/view.viewport.x*2.-1.,1.-i.clip.y/view.viewport.y*2.)-2.*view.jitter;
- let oblique=view_oblique_depth(view.projection,ndc);
- let scene_depth=projected_view_depth(view.projection,z,oblique);
- return clamp((scene_depth-i.view_depth)/i.soft_distance,0.,1.);
-}
 fn glow_soft_color(i:Glow)->vec4<f32> {
  let color=glow_color(i);
- return vec4(color.rgb,color.a*soft_fade(i));
+ return vec4(color.rgb,color.a*soft_fade(i.clip,i.view_depth,i.soft_distance));
 }
 @fragment fn glow_soft_fs(i:Glow)->@location(0) vec4<f32> {
  return glow_soft_color(i);

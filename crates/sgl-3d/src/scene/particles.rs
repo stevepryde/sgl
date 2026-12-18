@@ -1,28 +1,42 @@
 //! Scene-owned particle state. Only finish promotes the candidate, even if
 //! the abandoned encoder was submitted. No view or program retains a pool.
 use super::{Scene, SceneError, buffer};
-use crate::shading::particles::{LANES, Layouts, Params, state_bytes};
-use crate::{ParticleBurst, ParticlePool, ShaderResourceId};
+use crate::shading::particles::{Burst, LANES, Layouts, Params, state_bytes};
+use crate::{
+    ParticleBlend, ParticleBurst, ParticlePool, ParticlePoolId, ShaderResourceId, SpriteImageId,
+};
 use glam::Vec3;
 use wgpu::{BindGroupEntry as Entry, BufferUsages as Usage};
 
 pub(crate) struct Pool {
     capacity: u32,
     pub field: Option<ShaderResourceId>,
-    pub layouts: Layouts,
-    uniform: wgpu::Buffer,
+    pub image: Option<SpriteImageId>,
+    pub blend: ParticleBlend,
+    bursts: Vec<Burst>,
+    gpu: Option<Gpu>,
     params: Params,
     dirty: bool,
-    states: [State; 2],
-    pub draw_args: wgpu::Buffer,
+    /// Random sequence advance, including overflow, modulo 2^32.
+    requested: u32,
     committed: usize,
     pending: bool,
     advancing: bool,
-    /// Conservative upper bound (seconds) on remaining particle lifetime
-    /// in the committed / advancing state; zero guarantees every particle
-    /// has expired so culling, indirect draw, and idle steps can stop.
-    committed_remaining: f64,
-    rendered_remaining: f64,
+    /// Youngest live particle age in the committed / advancing state,
+    /// accumulated in `f32` identically to WGSL (`age + dt < lifetime`).
+    /// `None` guarantees every particle has expired on the GPU so culling,
+    /// indirect draw, and idle steps can stop without diverging on fractional
+    /// timesteps (D-229).
+    committed_youngest: Option<f32>,
+    rendered_youngest: Option<f32>,
+}
+
+pub(crate) struct Gpu {
+    pub layouts: Layouts,
+    uniform: wgpu::Buffer,
+    bursts: wgpu::Buffer,
+    states: [State; 2],
+    pub draw_args: wgpu::Buffer,
 }
 
 pub(crate) struct State {
@@ -35,13 +49,8 @@ pub(crate) struct State {
 }
 
 impl Scene {
-    /// Install a new empty pool, or remove it and discard its pending step.
-    /// A rejected change leaves the existing pool intact.
-    pub fn set_particle_pool(&mut self, pool: Option<ParticlePool>) -> Result<(), SceneError> {
-        let Some(p) = pool else {
-            self.particles = None;
-            return Ok(());
-        };
+    /// Add an empty pool. Simulation storage is allocated on first emission.
+    pub fn add_particle_pool(&mut self, p: ParticlePool) -> Result<ParticlePoolId, SceneError> {
         let device = self.materials.device();
         let limits = device.limits();
         let bytes = state_bytes(p.capacity);
@@ -56,7 +65,13 @@ impl Scene {
         }
         let [min, max] = p.bounds;
         let extent = max - min;
+        let max_size = p.size * p.size_scale[0].max(p.size_scale[1]) * (1. + p.size_jitter);
         if !min.is_finite()
+            || !max_size.is_finite()
+            || !p.size_scale.iter().all(|x| x.is_finite() && *x >= 0.)
+            || ![p.fade_in, p.fade_out, p.size_jitter, p.brightness_jitter]
+                .iter()
+                .all(|x| (0.0..=1.).contains(x))
             || !extent.is_finite()
             || extent.min_element() <= 0.
             || !p.gravity.is_finite()
@@ -73,8 +88,10 @@ impl Scene {
         {
             return Err(SceneError::InvalidParticle);
         }
-        let field = p
-            .velocity_field
+        if let Some(id) = p.image {
+            self.sprites.image(id)?;
+        }
+        p.velocity_field
             .map(|id| self.fields.velocity(id))
             .transpose()?;
         let params = Params {
@@ -85,22 +102,141 @@ impl Scene {
             gravity: p.gravity.to_array(),
             drag: p.drag,
             color: p.color,
-            position: [0.; 3],
-            spread: 0.,
-            velocity: [0.; 3],
+            size_scale: p.size_scale,
+            fade_in: p.fade_in,
+            fade_out: p.fade_out,
+            size_jitter: p.size_jitter,
+            brightness_jitter: p.brightness_jitter,
+            max_size,
             dt: 0.,
             count: 0,
             seed: p.seed,
             soft_distance: p.soft_distance,
-            padding: 0,
+            burst_count: 0,
         };
+        Ok(self.particles.insert(Pool {
+            capacity: p.capacity,
+            field: p.velocity_field,
+            image: p.image,
+            blend: p.blend,
+            params,
+            bursts: Vec::new(),
+            gpu: None,
+            dirty: false,
+            requested: 0,
+            committed: 0,
+            pending: false,
+            advancing: false,
+            committed_youngest: None,
+            rendered_youngest: None,
+        }))
+    }
+
+    /// Release the pool, its queued step and its references to scene images and fields.
+    pub fn remove_particle_pool(&mut self, id: ParticlePoolId) -> Result<(), SceneError> {
+        self.particles
+            .remove(id)
+            .ok_or(SceneError::MissingParticlePool)?;
+        if self.particles.is_empty() {
+            self.particles = Default::default();
+        }
+        Ok(())
+    }
+
+    /// Request one nonnegative interval. Bursts in slice order fill the slots
+    /// free at its start. An empty slice only advances existing particles.
+    /// Omit the call to pause. A zero
+    /// interval may still spawn. Finish the frame before requesting another
+    /// step. Retry an abandoned frame without reissuing its request.
+    pub fn step_particle_pool(
+        &mut self,
+        id: ParticlePoolId,
+        seconds: f32,
+        bursts: &[ParticleBurst],
+    ) -> Result<(), SceneError> {
+        let pool = self
+            .particles
+            .get_mut(id)
+            .ok_or(SceneError::MissingParticlePool)?;
+        if pool.pending {
+            return Err(SceneError::ParticleStepPending);
+        }
+        if !seconds.is_finite() || seconds < 0. {
+            return Err(SceneError::InvalidParticle);
+        }
+        let params = &mut pool.params;
+        pool.bursts.clear();
+        let mut count = 0;
+        let mut requested = 0u32;
+        for b in bursts.iter().filter(|b| b.count > 0) {
+            let relative = b.position - Vec3::from(params.origin);
+            if !relative.is_finite()
+                || relative.min_element() < 0.
+                || relative.cmpgt(Vec3::from(params.extent)).any()
+                || !b.velocity.is_finite()
+                || !b.spread.is_finite()
+                || b.spread < 0.
+            {
+                return Err(SceneError::InvalidParticle);
+            }
+            requested = requested.wrapping_add(b.count);
+            if count < pool.capacity {
+                count = count.saturating_add(b.count).min(pool.capacity);
+                pool.bursts.push(Burst {
+                    position: relative.to_array(),
+                    velocity: b.velocity.to_array(),
+                    spread: b.spread,
+                    end: count,
+                });
+            }
+        }
+        if count == 0 && (seconds == 0. || pool.committed_youngest.is_none()) {
+            return Ok(());
+        }
+        let start = if count > 0 {
+            0.0_f32
+        } else {
+            pool.committed_youngest.unwrap()
+        };
+        let next_age = start + seconds;
+        pool.rendered_youngest = (next_age < params.lifetime).then_some(next_age);
+        if pool.rendered_youngest.is_some() && pool.gpu.is_none() {
+            let field = pool.field.map(|id| self.fields.velocity(id)).transpose()?;
+            let image = pool.image.map(|id| self.sprites.image(id)).transpose()?;
+            pool.gpu = Some(Gpu::new(
+                self.materials.device(),
+                pool.capacity,
+                params,
+                field,
+                image,
+            ));
+        }
+        params.dt = seconds;
+        params.burst_count = pool.bursts.len() as u32;
+        params.count = count;
+        pool.requested = requested;
+        pool.pending = true;
+        pool.dirty = true;
+        Ok(())
+    }
+}
+
+impl Gpu {
+    fn new(
+        device: &wgpu::Device,
+        capacity: u32,
+        params: &Params,
+        field: Option<&wgpu::TextureView>,
+        image: Option<&wgpu::TextureView>,
+    ) -> Self {
+        let bytes = state_bytes(capacity);
         let uniform = buffer(
             device,
             "particle parameters",
-            bytemuck::bytes_of(&params),
+            bytemuck::bytes_of(params),
             Usage::UNIFORM | Usage::COPY_DST,
         );
-        let layouts = Layouts::new(device, field.is_some());
+        let layouts = Layouts::new(device, field.is_some(), image.is_some());
         let storage = |label, size| {
             crate::counters::buffer(
                 device,
@@ -124,14 +260,28 @@ impl Scene {
             storage("live particles", bytes),
             storage("live particles", bytes),
         ];
-        let visible = storage("visible particles", u64::from(p.capacity) * 4);
+        // Each retained burst accounts for at least one admission candidate.
+        let bursts = storage(
+            "particle bursts",
+            u64::from(capacity) * size_of::<Burst>() as u64,
+        );
+        let sampler = image.map(|_| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            })
+        });
+        let visible = storage("visible particles", u64::from(capacity) * 4);
         let draw_args = indirect("draw particles", &[6, 0, 0, 0]);
         let states = std::array::from_fn(|i| {
             let dispatch = indirect("dispatch particles", &[0, 1, 1]);
             let group = |label,
                          layout: &wgpu::BindGroupLayout,
                          buffers: &[&wgpu::Buffer],
-                         texture: Option<&wgpu::TextureView>| {
+                         texture: Option<&wgpu::TextureView>,
+                         sampler: Option<&wgpu::Sampler>| {
                 let mut entries: Vec<_> = buffers
                     .iter()
                     .enumerate()
@@ -142,8 +292,14 @@ impl Scene {
                     .collect();
                 if let Some(t) = texture {
                     entries.push(Entry {
-                        binding: 4,
+                        binding: buffers.len() as u32,
                         resource: wgpu::BindingResource::TextureView(t),
+                    });
+                }
+                if let Some(sampler) = sampler {
+                    entries.push(Entry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sampler),
                     });
                 }
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -156,130 +312,79 @@ impl Scene {
                 simulation: group(
                     "particle simulation",
                     &layouts.simulation,
-                    &[&uniform, &live[1 - i], &live[i], &dispatch],
+                    &[&uniform, &live[1 - i], &live[i], &dispatch, &bursts],
                     field,
+                    None,
                 ),
                 cull: group(
                     "particle culling",
                     &layouts.cull,
                     &[&uniform, &live[i], &visible, &draw_args],
                     None,
+                    None,
                 ),
                 draw: group(
                     "particle draw",
                     &layouts.draw,
                     &[&uniform, &live[i], &visible],
-                    None,
+                    image,
+                    sampler.as_ref(),
                 ),
                 live: live[i].clone(),
                 dispatch,
             }
         });
-        self.particles = Some(Box::new(Pool {
-            capacity: p.capacity,
-            field: p.velocity_field,
+        Self {
             layouts,
             uniform,
-            params,
-            dirty: false,
+            bursts,
             states,
             draw_args,
-            committed: 0,
-            pending: false,
-            advancing: false,
-            committed_remaining: 0.0,
-            rendered_remaining: 0.0,
-        }));
-        Ok(())
-    }
-
-    /// Request one nonnegative interval. Omit the call to pause. A zero
-    /// interval may still spawn. Finish the frame before requesting another
-    /// step. Retry an abandoned frame without reissuing its request.
-    pub fn step_particles(
-        &mut self,
-        seconds: f32,
-        burst: Option<ParticleBurst>,
-    ) -> Result<(), SceneError> {
-        let pool = self
-            .particles
-            .as_mut()
-            .ok_or(SceneError::MissingParticlePool)?;
-        if pool.pending {
-            return Err(SceneError::ParticleStepPending);
         }
-        if !seconds.is_finite() || seconds < 0. {
-            return Err(SceneError::InvalidParticle);
-        }
-        let params = &mut pool.params;
-        let burst = burst.filter(|b| b.count > 0);
-        if let Some(b) = burst {
-            let relative = b.position - Vec3::from(params.origin);
-            if !relative.is_finite()
-                || relative.min_element() < 0.
-                || relative.cmpgt(Vec3::from(params.extent)).any()
-                || !b.velocity.is_finite()
-                || !b.spread.is_finite()
-                || b.spread < 0.
-            {
-                return Err(SceneError::InvalidParticle);
-            }
-            params.position = relative.to_array();
-            params.velocity = b.velocity.to_array();
-            params.spread = b.spread;
-        } else if seconds == 0. || pool.committed_remaining <= 0.0 {
-            return Ok(());
-        }
-        let dt = f64::from(seconds);
-        let prev = (pool.committed_remaining - dt).max(0.0);
-        // Add 10 µs margin so f32 age accumulation on the GPU can never outlive
-        // the conservative CPU expiry bound due to sub-ULP rounding.
-        let spawned = if burst.is_some() {
-            (f64::from(params.lifetime) + 1e-5 - dt).max(0.0)
-        } else {
-            0.0
-        };
-        pool.rendered_remaining = prev.max(spawned);
-        params.dt = seconds;
-        params.count = burst.map_or(0, |b| b.count);
-        pool.pending = true;
-        pool.dirty = true;
-        Ok(())
     }
 }
 
 impl Pool {
+    pub fn gpu(&self) -> &Gpu {
+        self.gpu.as_ref().expect("active particle pool")
+    }
+
     pub fn current(&self) -> &State {
-        &self.states[self.committed]
+        &self.gpu().states[self.committed]
     }
     pub fn rendered(&self) -> &State {
-        &self.states[self.committed ^ usize::from(self.advancing)]
+        &self.gpu().states[self.committed ^ usize::from(self.advancing)]
     }
     pub fn step(&self) -> Option<u32> {
-        self.advancing
-            .then_some(self.params.count.min(self.capacity))
+        (self.advancing && self.rendered_youngest.is_some()).then_some(self.params.count)
     }
 
     pub fn bounds(&self) -> Option<[Vec3; 2]> {
-        let remaining = if self.advancing {
-            self.rendered_remaining
+        let youngest = if self.advancing {
+            self.rendered_youngest
         } else {
-            self.committed_remaining
+            self.committed_youngest
         };
-        if remaining <= 0.0 {
-            return None;
-        }
+        youngest?;
         let min = Vec3::from(self.params.origin);
         let max = min + Vec3::from(self.params.extent);
         // A full side encloses the diagonal radius in every camera orientation.
-        Some([min - self.params.size, max + self.params.size])
+        Some([min - self.params.max_size, max + self.params.max_size])
     }
     pub(super) fn begin(&mut self, queue: &wgpu::Queue) {
         self.advancing = self.pending;
-        if self.dirty {
+        if self.dirty && self.bounds().is_some() {
+            if self.pending && !self.bursts.is_empty() {
+                crate::counters::write_buffer(
+                    queue,
+                    &self.gpu().bursts,
+                    0,
+                    bytemuck::cast_slice(&self.bursts),
+                );
+            }
             crate::counters::write_buffer(
                 queue,
-                &self.uniform,
+                &self.gpu().uniform,
                 0,
                 bytemuck::bytes_of(&self.params),
             );
@@ -291,8 +396,12 @@ impl Pool {
             self.committed ^= 1;
             self.advancing = false;
             self.pending = false;
-            self.committed_remaining = self.rendered_remaining;
-            self.params.seed = self.params.seed.wrapping_add(self.params.count);
+            self.committed_youngest = self.rendered_youngest;
+            self.params.seed = self.params.seed.wrapping_add(self.requested);
+            if self.committed_youngest.is_none() {
+                self.gpu = None;
+                self.dirty = false;
+            }
         }
     }
     pub(super) fn moves_finitely(&self, to: Vec3) -> bool {

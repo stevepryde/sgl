@@ -79,7 +79,11 @@ identity!(
     RenderTextureId
 );
 identity!(
-    /// An image a scene's sprite batches show.
+    /// An independent GPU simulation in a scene.
+    ParticlePoolId
+);
+identity!(
+    /// An image a scene's sprite batches or particle pools show.
     SpriteImageId
 );
 identity!(

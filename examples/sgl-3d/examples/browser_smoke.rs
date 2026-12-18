@@ -1126,18 +1126,17 @@ impl CompileLevel {
         // with and without ahead-of-time pipeline jobs.
         let mut sparks = sgl_3d::ParticlePool::new(8, [Vec3::splat(-5.), Vec3::splat(5.)]);
         sparks.size = 0.3;
+        let id = scene.add_particle_pool(sparks).map_err(|e| e.to_string())?;
         scene
-            .set_particle_pool(Some(sparks))
-            .map_err(|e| e.to_string())?;
-        scene
-            .step_particles(
+            .step_particle_pool(
+                id,
                 0.1,
-                Some(sgl_3d::ParticleBurst {
+                &[sgl_3d::ParticleBurst {
                     count: 1,
                     position: Vec3::Y * 1.5,
                     velocity: Vec3::Y,
                     spread: 0.,
-                }),
+                }],
             )
             .map_err(|e| e.to_string())?;
         let settings = Settings {

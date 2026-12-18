@@ -107,6 +107,7 @@ struct Fixture {
     probe: crate::LiveSpecularProbeId,
     /// The scene's dynamic GI volumes, the finer first.
     volumes: [crate::DynamicGiVolume; 2],
+    pools: [crate::ParticlePoolId; 2],
     frames: u32,
 }
 
@@ -272,14 +273,21 @@ impl Fixture {
             at(Vec3::new(0.6, 0.3, 0.4)) * Mat4::from_scale(Vec3::splat(0.2)),
             Mobility::Moving,
         );
-        scene
-            .set_particle_pool(Some(crate::ParticlePool::new(
-                128,
-                [Vec3::splat(-4.), Vec3::splat(4.)],
-            )))
-            .unwrap();
         let white = Image::Rgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])));
         let image = scene.add_sprite_image(&device, &queue, &white).unwrap();
+        let pools = [
+            (None, crate::ParticleBlend::Additive),
+            (Some(image), crate::ParticleBlend::Blended),
+        ]
+        .map(|(image, blend)| {
+            scene
+                .add_particle_pool(crate::ParticlePool {
+                    image,
+                    blend,
+                    ..crate::ParticlePool::new(128, [Vec3::splat(-4.), Vec3::splat(4.)])
+                })
+                .unwrap()
+        });
         for (blend, x) in [
             (SpriteBlend::Blended, -0.3),
             (SpriteBlend::Masked { cutoff: 0.5 }, 0.3),
@@ -376,8 +384,33 @@ impl Fixture {
             blinking,
             probe,
             volumes,
+            pools,
             frames: 0,
         })
+    }
+
+    fn step_particles(&mut self) {
+        let burst = crate::ParticleBurst {
+            position: Vec3::Y,
+            count: 2,
+            velocity: Vec3::Y,
+            spread: 0.5,
+        };
+        for id in self.pools {
+            self.scene
+                .step_particle_pool(
+                    id,
+                    1. / 60.,
+                    &[
+                        burst,
+                        crate::ParticleBurst {
+                            position: Vec3::X,
+                            ..burst
+                        },
+                    ],
+                )
+                .unwrap();
+        }
     }
 
     /// Renders, submits and finishes a frame, the cube moved between two
@@ -387,17 +420,7 @@ impl Fixture {
     fn frame(&mut self, advance: bool) {
         self.frames += 1;
         if advance {
-            self.scene
-                .step_particles(
-                    1. / 60.,
-                    Some(crate::ParticleBurst {
-                        position: Vec3::Y,
-                        count: 4,
-                        velocity: Vec3::Y,
-                        spread: 0.5,
-                    }),
-                )
-                .unwrap();
+            self.step_particles();
         }
         self.scene
             .advance_water(
@@ -583,6 +606,10 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     };
     gather();
     assert_eq!(test_support::allocations(gather), 0);
+    // The trace below sees GPU creations, but cannot see burst scratch
+    // rebuilt on the CPU each step. Measure that before entering wgpu.
+    assert_eq!(test_support::allocations(|| fixture.step_particles()), 0);
+    fixture.frame(false);
     let held = fixture.held();
     let warm = trace().len();
     let steady = 6;
@@ -622,10 +649,14 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     assert!(pause.contains("particle culling") && !pause.contains("particle simulation"));
 
     // Stepping past the pool's lifetime stops culling and simulation work.
-    fixture.scene.step_particles(10., None).unwrap();
+    for id in fixture.pools {
+        fixture.scene.step_particle_pool(id, 10., &[]).unwrap();
+    }
     fixture.frame(false);
     let after_expiry = trace().len();
-    fixture.scene.step_particles(1. / 60., None).unwrap();
+    for id in fixture.pools {
+        fixture.scene.step_particle_pool(id, 1. / 60., &[]).unwrap();
+    }
     fixture.frame(false);
     let expired = trace();
     let idle_slice = &expired[after_expiry..];
@@ -826,21 +857,22 @@ fn intermittent_particle_visibility_keeps_live_depths_and_drops_retired_ones() {
     };
     let mut renderer = crate::Renderer::new(&device);
     let mut scene = Scene::new(&device, &queue);
-    scene
-        .set_particle_pool(Some(crate::ParticlePool::new(
+    let id = scene
+        .add_particle_pool(crate::ParticlePool::new(
             64,
             [Vec3::splat(-2.), Vec3::splat(2.)],
-        )))
+        ))
         .unwrap();
     scene
-        .step_particles(
+        .step_particle_pool(
+            id,
             1. / 60.,
-            Some(crate::ParticleBurst {
+            &[crate::ParticleBurst {
                 position: Vec3::ZERO,
                 count: 8,
                 velocity: Vec3::ZERO,
                 spread: 0.,
-            }),
+            }],
         )
         .unwrap();
     let mut settings = Settings {

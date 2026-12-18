@@ -9,7 +9,8 @@ struct NextParticles {
 @group(0) @binding(1) var<storage,read> live:LiveParticles;
 @group(0) @binding(2) var<storage,read_write> output_particles:NextParticles;
 @group(0) @binding(3) var<storage,read_write> groups:array<atomic<u32>>;
-@group(0) @binding(4) var flow:texture_3d<f32>;
+@group(0) @binding(4) var<storage,read> bursts:array<Burst>;
+@group(0) @binding(5) var flow:texture_3d<f32>;
 override PARTICLE_LANES:u32;
 
 fn advection(p:vec3f)->vec3f {
@@ -29,25 +30,49 @@ fn advance(p:Particle,wind:vec3f) {
  // Emission admits at most capacity - live.count. Every old or
  // admitted particle appends at most once, so both arrays always fit.
  let slot=atomicAdd(&output_particles.count,1u);
- output_particles.particles[slot]=Particle(position,age,velocity,p.position);
+ output_particles.particles[slot]=Particle(position,age,velocity,p.size_factor,p.position,p.brightness);
  if slot%PARTICLE_LANES==0u {
   atomicAdd(&groups[0],1u);
  }
 }
 
-fn birth(index:u32)->Particle {
- // PCG RXS-M-XS permutation, three independent input words per birth.
- let words=(params.seed+index)*3u+vec3u(0u,1u,2u);
- let state=words*747796405u+2891336453u;
- let mixed=((state>>((state>>vec3u(28u))+4u))^state)*277803737u;
- let noise=vec3f((mixed>>vec3u(22u))^mixed)*(2./4294967296.)-vec3f(1.);
- return Particle(params.position,0.,params.velocity+noise*params.spread,params.position);
+// Binary search halves a u32 range each iteration. Real dispatch and
+// buffer limits are smaller. Drop a birth if the range fails to converge.
+const BURST_SEARCH_STEPS=32u;
+fn burst_index(index:u32)->u32 {
+ var lo=0u;
+ var hi=params.burst_count;
+ for(var step=0u;step<BURST_SEARCH_STEPS;step++){
+  if lo>=hi {break;}
+  let mid=lo+(hi-lo)/2u;
+  if index<bursts[mid].end {
+   hi=mid;
+  } else {
+   lo=mid+1u;
+  }
+ }
+ return select(params.burst_count,lo,lo==hi);
+}
+
+// PCG RXS-M-XS permutation. Independent words for each component.
+fn variation(word:u32)->f32 {
+ let state=word*747796405u+2891336453u;
+ let mixed=((state>>((state>>28u)+4u))^state)*277803737u;
+ return f32((mixed>>22u)^mixed)*(2./4294967296.)-1.;
+}
+fn birth(index:u32,b:Burst)->Particle {
+ let word=(params.seed+index)*5u;
+ let noise=vec3f(variation(word),variation(word+1u),variation(word+2u));
+ let scale=1.+variation(word+3u)*params.size_jitter;
+ let brightness=1.+variation(word+4u)*params.brightness_jitter;
+ return Particle(b.position,0.,b.velocity+noise*b.spread,scale,b.position,brightness);
 }
 
 @compute @workgroup_size(PARTICLE_LANES)
 fn emit(@builtin(global_invocation_id) id:vec3u) {
  if id.x<min(params.count,arrayLength(&live.particles)-live.count) {
-  advance(birth(id.x),vec3f(0.));
+  let i=burst_index(id.x);
+  if i<params.burst_count {advance(birth(id.x,bursts[i]),vec3f(0.));}
  }
 }
 @compute @workgroup_size(PARTICLE_LANES)
@@ -59,7 +84,11 @@ fn simulate(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(PARTICLE_LANES)
 fn emit_field(@builtin(global_invocation_id) id:vec3u) {
  if id.x<min(params.count,arrayLength(&live.particles)-live.count) {
-  advance(birth(id.x),advection(params.position));
+  let i=burst_index(id.x);
+  if i<params.burst_count {
+   let b=bursts[i];
+   advance(birth(id.x,b),advection(b.position));
+  }
  }
 }
 @compute @workgroup_size(PARTICLE_LANES)

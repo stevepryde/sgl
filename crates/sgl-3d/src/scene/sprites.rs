@@ -208,6 +208,13 @@ pub(crate) struct Sprites {
 }
 
 impl Sprites {
+    pub(super) fn image(&self, id: SpriteImageId) -> Result<&wgpu::TextureView, SceneError> {
+        self.images
+            .get(id)
+            .map(|image| &image.view)
+            .ok_or(SceneError::UnknownSpriteImage)
+    }
+
     pub fn begin_frame(&mut self) {
         for (_, batch) in self.batches.iter_mut() {
             batch.rendered = Some(batch.revision());
@@ -402,14 +409,19 @@ impl Scene {
         Ok(self.sprites.images.insert(SpriteImage { view, users: 0 }))
     }
 
-    /// Removes a sprite image no batch shows.
+    /// Removes a sprite image no batch or particle pool uses.
     pub fn remove_sprite_image(&mut self, id: SpriteImageId) -> Result<(), SceneError> {
         let image = self
             .sprites
             .images
             .get(id)
             .ok_or(SceneError::UnknownSpriteImage)?;
-        if image.users > 0 {
+        if image.users > 0
+            || self
+                .particles
+                .iter()
+                .any(|(_, pool)| pool.image == Some(id))
+        {
             return Err(SceneError::SpriteImageInUse);
         }
         if let Some(image) = self.sprites.images.remove(id) {

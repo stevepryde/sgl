@@ -817,40 +817,61 @@ size, and record counts must fit `u32`.
 
 ### GPU particles
 
-Use one optional `ParticlePool` for additive spray or sparks. The game owns
-the clock and events. Install it once, then request a step before rendering
-all cameras together. See the [sprites example](../../../examples/sgl-3d/examples/sprites.rs).
+Add one pool per look and simulation box. The game owns time and events.
+Queue each pool’s bursts once before rendering all cameras. See the
+[sprites example](../../../examples/sgl-3d/examples/sprites.rs).
 
 ```rust
-use sgl_3d::{ParticleBurst, ParticlePool, glam::Vec3};
+use sgl_3d::{ParticleBlend, ParticleBurst, ParticlePool, glam::Vec3};
 
-scene.set_particle_pool(Some(ParticlePool::new(
-    4096, [Vec3::splat(-8.), Vec3::splat(8.)],
-)))?;
-scene.step_particles(1. / 60., Some(ParticleBurst {
+let bounds = [Vec3::splat(-8.), Vec3::splat(8.)];
+let sparks = scene.add_particle_pool(ParticlePool::new(4096, bounds))?;
+let mist = scene.add_particle_pool(ParticlePool {
+    blend: ParticleBlend::Blended,
+    image: Some(mist_image), // SpriteImageId from Scene::add_sprite_image
+    gravity: Vec3::ZERO,
+    size: 0.6,
+    size_scale: [0.5, 2.],
+    size_jitter: 0.25,
+    brightness_jitter: 0.1,
+    ..ParticlePool::new(512, bounds)
+})?;
+let spray = ParticleBurst {
     position: Vec3::ZERO, count: 128, velocity: Vec3::Y * 3., spread: 2.,
-}))?;
+};
+scene.step_particle_pool(sparks, dt, &[spray, ParticleBurst {
+    position: Vec3::X, ..spray
+}])?;
+scene.step_particle_pool(mist, dt, &[spray])?;
 ```
 
-- The burst starts at the beginning of the interval. Its first particles
-  fill the slots free before the step. Excess is discarded. A given seed
-  repeats the initial velocities for the same sequence of requests.
+- `ParticlePool::new` draws additive white soft radial orbs with a bright
+  centre and zero opacity at and beyond the radius. No image is allocated.
+  An image replaces the profile with the whole sprite, top left at UV zero,
+  multiplied by `color`. Pools draw in scene slot order. For back-to-front
+  sorting within a batch use sprites instead.
+- `fade_in` and `fade_out` are fractions of lifetime (defaults 0.1 and 0.2).
+  Smooth ramps multiply where they overlap. Set either to zero to disable
+  it, e.g. `fade_in: 0.` to show a burst at zero elapsed time. Size scales
+  linearly between multipliers (default both 1). Jitter values in 0..=1
+  give independent ±fractions of size and RGB intensity, fixed at birth.
+- Bursts start together. The first particles in slice order fill the slots
+  free before the step. Excess is discarded. A seed repeats velocities and
+  jitter for the same requests, including discarded counts.
 - Each step applies ballistic drift and gravity, then damps velocity by
-  `exp(-drag × seconds)`. Optionally register a `ShaderResource::Texture3d`
-  as `velocity_field`. RGB advects the centre in m/s at the starting cell,
-  mapping the box from minimum to maximum across mip zero. Finish producer
-  writes before render. Remove the pool before unregistering its field.
-- Use `step_particles(dt, None)` to let survivors expire at their lifetime
-  or as their centres leave the box. Skip the call to pause. Hidden views
-  never stop time. `move_origin` translates the box and its contents.
-- Only `finish_frame` consumes the request. Retry a dropped render or
-  `compile` without reissuing it. A second pending step returns
-  `SceneError::ParticleStepPending`. Replacing the pool starts empty.
-  `set_particle_pool(None)` releases all particle storage.
-- Camera-facing squares use additive glow with soft intersections, fog
-  and temporal reactivity. They cast no shadows and write no motion.
-  Reserve 100 bytes per slot plus 184 bytes per pool. Creation returns
-  `SceneError::ParticleCapacity` for zero or unsupported capacity.
+  `exp(-drag × seconds)`. An optional `ShaderResource::Texture3d` as
+  `velocity_field` advects the centre by RGB in m/s at the starting cell,
+  mapping the box across mip zero. Finish producer writes before render.
+- Pass `&[]` to advance survivors until expiry or exit from the box. Skip a
+  pool to pause it. Hidden views never stop time. `move_origin` moves every box.
+  Only `finish_frame` consumes steps. Retry after a dropped render or
+  `compile` without reissuing them. A second pending step for the same pool
+  returns `SceneError::ParticleStepPending`.
+- `scene.remove_particle_pool(id)?` releases storage and references to the
+  image and field. Active GPU buffers use 132 bytes per slot plus 184 per
+  pool. Zero or unsupported capacity returns `SceneError::ParticleCapacity`.
+  Both blends use soft intersections, fog and temporal coverage masks.
+  Particles cast no shadows and write no motion.
 
 ## Tools
 

@@ -282,7 +282,7 @@ retires the view's projection. Removing a field evicts its input groups.
    or hybrid reflections and resolve
    [displaced ray positions](rays-and-culling.md#displaced-ray-positions)
    for the union of tracing views before acceleration selection, portable
-   bounds, dynamic GI, reflections and shadow rays. Advance the optional particle
+   bounds, dynamic GI, reflections and shadow rays. Advance each stepped particle
    pool once for the requested step, even outside all cameras (`particle simulation`).
    With no step or burst there is no simulation dispatch.
    List the lights and decals whose bounds reach the camera's
@@ -474,8 +474,10 @@ retires the view's projection. Removing a field evicts its input groups.
 
    Reject a particle box outside the view before per-particle culling.
    Once per admitted view, compact live indices against its jittered clip planes
-   (`particle culling`). Reuse that list for indirect additive quads beside glow
-   in both beauty draws, including its depth fade, fog and masks. Draw
+   (`particle culling`). Reuse that list for indirect particle quads beside glow
+   in both beauty draws, in scene slot order without sorting within a pool.
+   Soft intersections attenuate opacity. Apply fog and masks as for sprites
+   of the same blend. Displaced reflector depth discards zero coverage. Draw
    blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It
    combines the nearest transmitting receiver’s reflected light with transmission
@@ -528,7 +530,7 @@ retires the view's projection. Removing a field evicts its input groups.
    writer marks them in it: a TAA or FSR frame whose view's blended list
    holds a surface, whose camera list
    holds a set of a material whose shading changes in this frame, that
-   shows a planar reflector's picture, draws glow, mist or heat, or lists a
+   shows a planar reflector's picture, admits a particle box, draws glow, mist or heat, or lists a
    blended sprite batch, a changed masked one, a sprite footprint or an
    instance footprint, settled after prepare from the view's lists
    (`stages::transparent::writers`, the register's F-15). An FSR frame

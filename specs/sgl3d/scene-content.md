@@ -243,15 +243,23 @@ finished. A scene or batch without sprites holds no buffer for them.
 
 ### GPU particles
 
-One optional `ParticlePool` per scene for additive sparks. `Scene::set_particle_pool`
-validates capacity against buffer, storage binding and dispatch limits, replaces
-all particle state, and releases it on `None`. The game gives the simulation box,
-lifetime, colour, size, soft distance, gravity, drag and seed. An optional
-registered 3D float texture supplies velocity in the box, retained until replacement.
-`step_particles` queues one interval and burst until finished. A second pending
-request fails. Omission pauses. Admit the burst prefix that fits beside the
-previous live set, then advance both by the interval. Drop particles at lifetime
-or outside the box. Stopping emission alone leaves survivors moving.
+Each `Scene::add_particle_pool` returns a `ParticlePoolId` with its own simulation
+box, capacity (within storage, buffer and dispatch limits), lifetime, seed,
+gravity, drag, colour, size and soft distance. Retain its optional velocity
+volume and sprite image until `remove_particle_pool(id)`. Default to additive
+soft radial orbs, zero outside the inscribed circle, with no image allocation.
+An image replaces the profile with the whole sprite, top left at UV zero.
+`ParticleBlend::Blended` uses alpha over. Fade smoothly over the first and
+last 10% and 20% of life by default (zero disables either fade). Linearly
+interpolate size multipliers and retain independent seeded fractional size
+and brightness jitter from birth. Cull against maximum possible size.
+
+`step_particle_pool(id, seconds, bursts)` queues one interval per pool until
+finished. A second pending step fails. Omission pauses. Admit bursts in
+slice order up to capacity less the previous live count, without backlog,
+then advance births and survivors together. Drop centres outside the box
+or at lifetime. Empty slices advance survivors. Advance the random sequence
+by the requested count only on finish, including discarded overflow.
 
 ### Live specular probe
 
