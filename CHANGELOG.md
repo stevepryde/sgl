@@ -15,62 +15,39 @@ docs and specs the entry links.
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-19
+
+Move every SGL crate to `0.21.0` together and commit the updated `Cargo.lock`.
+This release requires game-code updates in `sgl-3d`: `RenderPreset` expands to
+three tiers (`Low`, `Medium`, `High`), quality enums gain `Preset` variants,
+preset helpers (`Antialiasing::resolve`, `Bloom::enabled`,
+`SoftShadows::enabled`, `RayTracedShadowQuality::resolve`) now take
+`RenderPreset`, and `Antialiasing::Preset` resolves to `Fsr3` (with `Taa`
+fallback) across all three tiers. Update exhaustive struct literals for
+`Settings`, `SurfaceMaterial`, `asset::Material`, `PlanarReflector`, and `Sky`,
+extend exhaustive matches on `SceneError`, `ShaderError`, and
+`DiagnosticTarget`, and keep Basic-tier material shaders within 16 sampled
+textures per stage. Other crates need no game-code, data or settings changes.
+
 - `sgl-3d::settings::RenderPreset` expands from two tiers to three (`Low`, `Medium`, `High` default), adds `Preset` variants (default where quality already scaled with preset, opt-in beside `Off` default for `AmbientOcclusionQuality` and `ScreenSpaceReflections`), resolves `Antialiasing::Preset` to `Fsr3` on all three tiers (with `Taa` fallback), and changes `Antialiasing::resolve`, `Bloom::enabled`, `SoftShadows::enabled`, and `RayTracedShadowQuality::resolve` to take `RenderPreset`. Pass `settings.preset` to those helpers and update exhaustive matches on `RenderPreset` and quality enums.
 - `sgl-3d::settings::AmbientOcclusionQuality::Low` now evaluates at half resolution (one full-resolution receiver per 2×2 block, 18 B/px) with depth/normal bilateral upsampling and temporal accumulation on targets ≥16×16. No game-code changes are needed.
 - `sgl-3d` non-reflected outer directional shadow cascades (`index >= 2`) under fixed filtering now reserve their sampling margin and snap to a coarser whole-texel grid so `S-37` skips static outer cascade redraws during smooth camera motion. No game-code changes are needed.
-- `sgl-3d::graphics_device::features` now requests `wgpu::Features::SHADER_F16` where the adapter supports it (native and WebGPU `shader-f16`) to narrow bounded workgroup tiles with an automatic FP32 fallback. No game-code changes are needed.
-
+- `sgl-3d::graphics_device::features` now requests `wgpu::Features::SHADER_F16` where the adapter supports it (native and WebGPU `shader-f16`) to narrow bounded workgroup tiles with an automatic FP32 fallback, and `graphics_device::device_descriptor` combines feature and limit requests. No game-code changes are needed.
 - `sgl-3d::Settings::occlusion_culling` now runs on WebGPU's four-storage-texture floor (using three 4-level depth-pyramid passes where devices offer fewer than six storage textures per stage). No game-code changes are needed.
-
-- `sgl-3d::WaterMedium` supports local waves inside a larger ocean, shore damping, wet-lens crossings and scattering on refraction misses. Add `field_origin: None, ocean: None` to existing literals. Mask edits add the `water shore` timing.
-- `sgl-3d::PlanarReflector` accepts a clip retreat in metres. Add `clip_margin: None` to literals for automatic retreat.
-
-- `sgl-3d::Sky` gains optional WGSL radiance layers. Add `layer: None` to full `Sky` literals and handle `UnknownSkyLayer` and `SkyLayerParameters` in exhaustive `SceneError` matches.
-
-- `sgl-3d` adds procedural ray emission, blended ray coverage and GPU material displacement. Add `ray_alpha_cutoff: None` to full `SurfaceMaterial` literals. New timings are `ray emission bake`, `ray material vertices` and `ray displaced triangles`.
-
-- `sgl-3d` adds optional detail normals and wetness, plus `SurfaceContext` pixel footprints and `sgl_filter_roughness`. Add `micro_detail: None` and `wetness: None` to full material literals and `detail_image: None` to full `asset::Material` literals.
-
-- `sgl-3d::ParticlePool` adds independent fading orbs or sprite images, `particle simulation` and `particle culling` timings. Extend exhaustive `SceneError` matches for particle errors.
-  Replace `set_particle_pool` and `step_particles` with `let id = scene.add_particle_pool(pool)?`, `scene.step_particle_pool(id, dt, &bursts)?` and `scene.remove_particle_pool(id)?`.
-
-- `sgl-3d::CaptureSession::warmup` adds temporary preview frames. No game-code changes are needed.
-- `sgl-3d::CaptureSample` gains `count()`, `is_first()` and `is_last()`. Use callback samples instead of literals and add `..` to field patterns.
-- `sgl-3d::graphics_device::device_descriptor` combines feature and limit requests. No game-code changes are needed.
+- `sgl-3d` `Scene::set_water_medium` / `WaterMedium` adds an optional bounded underwater waterline to transmitting receivers, including submerged views, local waves inside a larger ocean, shore damping, wet-lens crossings, scattering on refraction misses, and the `waterline` and `water shore` GPU timing groups. No game-code changes are needed.
+- `sgl-3d` adds `Scene::add_ocean` and the `ocean` GPU timing group. Add `ocean: OceanQuality::Off` to exhaustive `Settings` literals.
+- `sgl-3d::Scene::add_water_field` adds persistent local waves, async surface samples, and the `water field` GPU timing group. No game-code changes are needed.
+- `sgl-3d::Scene::set_water_caustics` adds optional directional focusing and the `water caustics` GPU timing group. Add `water_caustics: CausticsQuality::Off` to exhaustive `Settings` literals.
+- `sgl-3d::PlanarReflector` accepts a clip retreat in metres. Add `clip_margin: None` to exhaustive `PlanarReflector` literals for automatic retreat.
+- `sgl-3d` `SurfaceMaterial` adds optional detail normals and wetness (`micro_detail`, `wetness`), `ray_alpha_cutoff` for blended ray coverage, `SurfaceContext` pixel footprints and `sgl_filter_roughness`, and extends `SurfaceMaterial::planar_reflector` from opaque and masked surfaces to lit transmitting `Blend` receivers (adding the `planar receiver filter` timing group alongside SSR). Add `micro_detail: None`, `wetness: None`, and `ray_alpha_cutoff: None` to exhaustive `SurfaceMaterial` literals and `detail_image: None` to exhaustive `asset::Material` literals.
+- `sgl-3d::Sky` gains optional WGSL radiance layers. Add `layer: None` to exhaustive `Sky` literals and handle `UnknownSkyLayer` and `SkyLayerParameters` in exhaustive `SceneError` matches.
+- `sgl-3d` adds `Scene::set_ray_emission` (optional linear HDR texture or procedural WGSL ray emission) and GPU material displacement alongside opt-in `Scene::set_instance_ray_positions` (rays use rest positions otherwise), adding `ray emission mips`, `ray emission bake`, `ray material vertices`, and `ray displaced triangles` GPU timing groups. Add `InvalidRayDisplacement` to exhaustive `SceneError` matches.
+- `sgl-3d::ParticlePool` (`Scene::add_particle_pool`, `step_particle_pool`, `remove_particle_pool`) adds device-resident fading orb or sprite particles and the `particle simulation` and `particle culling` GPU timing groups. Extend exhaustive `SceneError` matches for particle errors.
+- `sgl-3d` `Scene::update_fog_fields` adds local 3D density and emission alongside fog boxes. Set `fog_fields: true` in exhaustive `Settings` literals.
+- `sgl-3d` `Scene::add_shader` and `add_hdr_effect` accept optional GPU textures and read-only buffers through `ShaderSource::with_resources`, validate wet blends, and cap Basic materials at 16 sampled textures per stage; vertex shaders retain motion from intact inputs when another input loses its history. Pack extra fragment inputs into one texture, rename helpers reported by `NameTaken`, and extend exhaustive `SceneError`, `ShaderError`, and `DiagnosticTarget` (`TemporalComposition`) matches.
+- `sgl-3d` `WorldSpaceReflections` stabilizes half-resolution reflections on glossy pixels beside rough ones and keeps grazing reflections above opaque surfaces. No game-code changes are needed.
+- `sgl-3d::CaptureSession` and `CaptureSample` add offline HDR stills and video from multiple samples per frame, optional `warmup` preview frames, `CaptureSample::{count, is_first, is_last}`, and the `capture accumulate` and `capture resolve` GPU timing groups. No game-code changes are needed.
 - `sgl-capture::VideoWriter::open_with_audio` adds optional WAV-to-AAC muxing. No game-code changes are needed.
-
-- `sgl-3d` rays use rest positions unless opted into `Scene::set_instance_ray_positions`.
-  Add `InvalidRayDisplacement` to exhaustive `SceneError` matches.
-- `sgl-3d::Scene::set_water_caustics` adds optional directional focusing
-  and the `water caustics` GPU timing group. Add
-  `water_caustics: CausticsQuality::Off` to exhaustive `Settings` literals.
-- `sgl-3d::Scene::set_ray_emission` — authored ray emission → optional linear
-  HDR texture with `ray emission mips` timing. No game-code changes are needed.
-- `sgl-3d` `Scene::update_fog_fields` adds local 3D density and emission
-  alongside fog boxes. Set `fog_fields: true` in exhaustive `Settings` literals.
-- `sgl-3d::Scene::add_shader` validates wet blends and caps Basic materials at
-  16 sampled textures per stage. Pack extra fragment inputs into one texture
-  and rename helpers reported by `NameTaken`.
-- `sgl-3d` `Scene::set_water_medium` adds an optional bounded waterline to
-  transmitting receivers, including submerged views and a `waterline` GPU
-  timing group. No game-code changes are needed.
-- `sgl-3d` adds `Scene::add_ocean` and the `ocean` GPU timing group.
-  Add `ocean: OceanQuality::Off` to exhaustive `Settings` literals.
-- `sgl-3d::Scene::add_water_field` adds persistent local waves, async surface
-  samples and the `water field` GPU timing group. No game-code changes are needed.
-- `sgl-3d` vertex shaders retain motion from intact inputs when another
-  input loses its history. No game-code changes are needed.
-- `sgl-3d` `SurfaceMaterial::planar_reflector` — opaque and masked only → also
-  lit transmitting Blend receivers, with a `planar receiver filter` timing
-  group alongside SSR. No game-code changes are needed.
-- `sgl-3d` `WorldSpaceReflections` — flickering → stable half-resolution
-  reflections on glossy pixels beside rough ones. No game-code changes are needed.
-- `sgl-3d` `WorldSpaceReflections`: grazing reflections through opaque
-  surfaces → reflections above the surface. No game-code changes are needed.
-- `sgl-3d::CaptureSession` adds offline HDR stills and video from multiple
-  samples per frame, with `capture accumulate` and `capture resolve` GPU timings.
-  No game-code changes are needed.
-- `sgl-3d` `Scene::add_shader` and `add_hdr_effect` now accept optional GPU textures and read-only buffers through `ShaderSource::with_resources`. Extend exhaustive `SceneError` and `ShaderError` matches for input errors and `DiagnosticTarget` matches for `TemporalComposition`.
 
 ## 0.20.0 — 2026-12-17
 
