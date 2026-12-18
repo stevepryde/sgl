@@ -51,14 +51,19 @@ impl ReceiverPictures {
     pub(super) fn clear_coplanar_opaque(
         &mut self,
         ctx: &mut FrameContext<'_>,
+        pictures: &[Picture],
         coverage: &wgpu::TextureView,
     ) {
+        let Some(bounds) = Self::union_bounds(pictures.iter().filter(|p| p.transmitting)) else {
+            return;
+        };
         let shader = self.shader.clone();
         let Some(pipe) = self.clear.get(ctx.compiler, "planar coplanar clear", || {
             move |creator: &Creator<'_>| pipeline(creator, &shader, CLEAR)
         }) else {
             return;
         };
+        let [(x, w), (y, h)] = reflected_camera::texels(bounds, ctx.sizes.render);
         let group = self
             .clear_group
             .get_or_insert_with(|| CachedGroup::new(pipe.get_bind_group_layout(0)))
@@ -85,9 +90,17 @@ impl ReceiverPictures {
             timestamp_writes: ctx.timing.and_then(|t| t.render_pass("planar reflection")),
             ..Default::default()
         });
+        pass.set_scissor_rect(x, y, w, h);
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    fn union_bounds<'a>(pictures: impl Iterator<Item = &'a Picture>) -> Option<Rect> {
+        pictures.map(|p| p.bounds).reduce(|a, b| Rect {
+            min: a.min.min(b.min),
+            max: a.max.max(b.max),
+        })
     }
 
     pub(super) fn prepare(
@@ -201,16 +214,22 @@ impl ReceiverPictures {
         screen: bool,
     ) {
         pass.set_pipeline(pipe);
+        let has_opaque = pictures.iter().any(|p| !p.transmitting);
+        let all_bounds =
+            (screen && has_opaque).then(|| Self::union_bounds(pictures.iter()).unwrap());
         for (i, (picture, slot)) in pictures
             .iter()
             .filter(|p| p.transmitting)
             .zip(slots)
             .enumerate()
         {
-            if !screen || i > 0 || !pictures.iter().any(|p| !p.transmitting) {
-                let [(x, w), (y, h)] = reflected_camera::texels(picture.bounds, size);
-                pass.set_scissor_rect(x, y, w, h);
-            }
+            let bounds = if let (0, Some(all)) = (i, all_bounds) {
+                all
+            } else {
+                picture.bounds
+            };
+            let [(x, w), (y, h)] = reflected_camera::texels(bounds, size);
+            pass.set_scissor_rect(x, y, w, h);
             pass.set_bind_group(0, slot.group.cached().unwrap(), &[]);
             pass.draw(0..3, 0..1);
         }
@@ -228,15 +247,7 @@ impl ReceiverPictures {
                 "planar receiver blend",
                 &[(10, wgpu::BindingResource::TextureView(&screen.light))],
             );
-            let bounds = pictures
-                .iter()
-                .filter(|p| p.transmitting)
-                .map(|p| p.bounds)
-                .reduce(|a, b| Rect {
-                    min: a.min.min(b.min),
-                    max: a.max.max(b.max),
-                })
-                .unwrap();
+            let bounds = Self::union_bounds(pictures.iter().filter(|p| p.transmitting)).unwrap();
             let [(x, w), (y, h)] = reflected_camera::texels(bounds, size);
             pass.set_scissor_rect(x, y, w, h);
             pass.set_pipeline(self.fade.ready().unwrap());

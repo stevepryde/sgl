@@ -705,8 +705,12 @@ has two kinds of workgroup: one per visible candidate of more than one
 section, its threads striding the chosen level's sections, then one per
 64 visible candidates of at most one, a thread each, so a single-section
 candidate holds one lane, not a workgroup of 64 with 63 idle (D-123).
-Each thread tests its section's bounds as the instance's were (frustum; the camera's
-phases' occlusion): one that passes has its draw instance (Scene records:
+A single-section mesh's root bounds equal its sole leaf's bounds, so its
+invocation appends section 0 directly without repeating the frustum or
+occlusion tests that the instance cull already passed (retaining the
+zero-section guard). Each multi-section thread tests its section's bounds
+as the instance's were (frustum; the camera's phases' occlusion): one that
+passes has its draw instance (Scene records:
 object, mesh word, mesh-relative first index, triangle count, and the
 candidate's first vertex in its positions slab where it draws the
 candidate's own mesh, as a cascade always does) appended to
@@ -719,7 +723,8 @@ validation zeroes a draw whose instances pass the bound buffer,
 `wgpu-core/src/command/render.rs` 430-460, and without it the next region
 would be overwritten), as Bevy's `cull_clusters.wesl` appends to its
 raster list, adding the section and its triangles to the view's
-statistics by mobility once it is appended within capacity; one the early
+statistics by mobility once it is appended within capacity (camera views
+only, gated on `CULL_CAMERA`; cascades never read statistics); one the early
 phase finds occluded joins the
 view's late section queue as (its early visible entry, which holds the
 candidate and mesh word, and the section), as Bevy's
@@ -739,8 +744,8 @@ is appended to the early set, drawn rather than lost. The late section cull is o
 dispatch whose workgroups the late finalize derives from the late
 visible list's two counts and the queue's: the late visible list's as the
 early section cull's, then one per 64 queue entries, a thread each, so no
-invocation walks a mesh's sections serially. The view writes its commands
-whole in its per-frame reset, from the scene's set table, each early,
+invocation walks a mesh's sections serially. The view writes only its live command and statistics prefix in its per-frame
+reset (`reset_bytes`), from the scene's set table, each early,
 late and paired command one five-word `DrawCommand` that reads as either
 indirect form: `SECTION_VERTICES` (384) vertices, first vertex 0, first
 instance 0 and a zero count for a pulled draw, and the same words as 384
@@ -857,59 +862,68 @@ one), more than its whole regression; and Bevy's software raster of
 small clusters (`visibility_buffer_software_raster.wesl`, 64-texel
 clusters, `cull_clusters.wesl` 77), a second rasterizer with texture
 atomics the measured fix does not need.
-**Two phases.** Prepare runs the early phase for
-every GPU-built view after deform, and the shadow and opaque stages draw
-from its commands. With occlusion culling off, the opaque stage draws the
-one set in the form the device gives it, fused or two-pass. While
-occlusion culling runs, the renderer interleaves the opaque stage's depth
-part with the cull stage in either form: the depth part (the fused
-form's prepass, or the G-buffer pass) over the early set; the cull
-stage's late phase, which builds the pyramid from the
-opaque depth (Bevy's `downsample_depth.wesl`: R32Float, the depth rounded
-down to a power of two, its minimum per texel, the farthest surface in
-reversed-Z, so the test is conservative), runs the late instance cull over
-the late list, its finalize, then the late section cull over the
-candidates it passed and the queue, so a section hidden last frame inside
-an instance that was not is tested again; the depth part over the late
-set, loading the early one's depth (and the G-buffer pass its targets,
-with the anisotropy fallback at `Equal` over both sets where the device
-needs it); the cull stage's pyramid, built again
-from the complete depth for the next frame's early phase, as Bevy
-downsamples after its late prepass; then, while they run, the ray-traced
-or contact shadow stage; and the lighting part (the fused pass, or the
-lighting pass) once over both sets at `Equal`, then the sky, as Bevy's
-main pass draws both sets once
-(`occlusion_culling/mod.rs` 51-61), followed by ambient occlusion; the
-lighting part draws each set's early region then its
-late, in the depth parts' set order. The
-setting's cost is therefore the late depth part's load and store beside
-two pyramid builds and the culls,
-measured against the fused form on both routes (RD-6). Wicked's and
-Godot's culling has no late phase: an object occluded a frame ago shows a
-frame late, which the late phase avoids. Two-phase culling corrects
-itself: an instance or a section the early phase sets aside is tested
-again late against this frame's depth, so a pyramid or history that
-mismatches the frame costs time, never a surface. The per-frame counts and lists are
-zeroed by the frame's encoder before the early phase, so an abandoned
-frame leaves nothing stale; the pyramid is the cull stage's history
-(History), the last executed build's, which an origin move leaves
-untouched (screen-space depth, while the previous poses and matrices the
-early phase projects with are translated, Scene content); a frame whose
-history restarts, or whose last submitted frame built no pyramid, runs
-its early phase by frustum alone, as Bevy's first frame reads a
-zero-initialised pyramid, far in reversed-Z, that culls nothing.
+**Two phases.** Prepare runs the early phase for the camera and each
+directional cascade marked for redraw after deform, skipping GPU cascade
+culling where no GPU-drawn set can contribute, and the shadow and opaque
+stages draw from their commands. With occlusion culling off, the opaque stage
+draws the one set in the form the device gives it, fused or two-pass. While
+occlusion culling runs, `Cull` chooses `OcclusionPlan` (`Off`, `BuildOnly`,
+`TwoPhase`) before preparing the camera list, keeping late buffers warmed
+while enabled (`LatePhase::CapacityOnly` on `BuildOnly`) and setting
+`GpuList::late()` only when `TwoPhase` actually executes. On a `TwoPhase`
+frame (committed compatible pyramid, previous camera, frustum culling and
+candidates), the renderer interleaves the opaque stage's depth part with the
+cull stage in either form: the depth part (the fused form's prepass, or the
+G-buffer pass) over the early set; the cull stage's late phase, which builds
+the pyramid from the opaque depth (Bevy's `downsample_depth.wesl`: R32Float,
+the depth rounded down to a power of two, its minimum per texel, the farthest
+surface in reversed-Z, so the test is conservative), runs the late instance
+cull over the late list, its finalize, then the late section cull over the
+candidates it passed and the queue, so a section hidden last frame inside an
+instance that was not is tested again; the depth part over the late set,
+loading the early one's depth (and the G-buffer pass its targets, with the
+anisotropy fallback at `Equal` over both sets where the device needs it); the
+cull stage's pyramid, built again from the complete depth for the next
+frame's early phase, as Bevy downsamples after its late prepass; then, while
+they run, the ray-traced or contact shadow stage; and the lighting part (the
+fused pass, or the lighting pass) once over both sets at `Equal`, then the
+sky, as Bevy's main pass draws both sets once (`occlusion_culling/mod.rs`
+51-61), followed by ambient occlusion; the lighting part draws each set's
+early region then its late, in the depth parts' set order. On a `BuildOnly`
+frame (first frame, resize, camera cut, or no candidates), early occlusion
+cannot defer geometry, so the renderer skips `encode_late`, the late depth
+part and late lighting draws, runs any anisotropy fallback after the early
+G-buffer pass, and builds the final depth pyramid once for the next frame
+(planning passes still discover the late-cull pipeline job under AR-13).
+Committed disabled frames release the pyramid texture and its camera bind
+group on `finish_frame` while keeping compiled pipelines ready for re-enable
+(F-4, AR-14); abandoned disabled frames preserve the committed pyramid.
+The setting's cost on continuous frames is therefore the late depth part's
+load and store beside two pyramid builds and the culls, measured against the
+fused form on both routes (RD-6). Wicked's and Godot's culling has no late
+phase: an object occluded a frame ago shows a frame late, which the late
+phase avoids. Two-phase culling corrects itself: an instance or a section the
+early phase sets aside is tested again late against this frame's depth, so a
+pyramid or history that mismatches the frame costs time, never a surface. The
+per-frame counts and lists are zeroed by the frame's encoder before the early
+phase, so an abandoned frame leaves nothing stale; the pyramid is the cull
+stage's history (History), the last executed build's, which an origin move
+leaves untouched (screen-space depth, while the previous poses and matrices
+the early phase projects with are translated, Scene content).
 **Capabilities and fallbacks.** GPU draw lists need what S3D-1 requires
 already: compute and indirect execution, core on every backend and in
 WebGPU; no feature is requested for them and no device draws these views
-another way. Occlusion culling needs the pyramid's six storage textures
-per stage, which `graphics_device::limits` requests from the adapter
-(WebGPU's default is four); a pyramid of fewer levels than a pass writes
-gives each binding past its levels a 1×1 R32Float stand-in of its own,
-as the transmission copy's levels do, since WebGPU refuses a group
-whose writable bindings alias one texture (#1067); a device with fewer
-storage textures culls by frustum alone,
-and the effective configuration reports it
-(`View::occlusion_culling_in_effect`). The cull pipelines bind at
+another way. Occlusion culling runs on every core WebGPU device (four storage
+textures per shader stage, `SUPPORTED_STORAGE_TEXTURES = 4`): devices with
+six or more storage textures run the two 6-level SPD passes (mips 1–6, then
+7–12 from sampled mip 6); devices with four or five run up to three 4-level
+passes (mips 1–4, 5–8 from sampled mip 4, and 9–12 from sampled mip 8) with
+identical reduction semantics and `complete_levels` bounds. A pyramid of
+fewer levels than a pass writes gives each binding past its levels a 1×1
+R32Float stand-in of its own, as the transmission copy's levels do, since
+WebGPU refuses a group whose writable bindings alias one texture (#1067); a
+device with fewer than four storage textures culls by frustum alone, and the
+effective configuration reports it (`View::occlusion_culling_in_effect`). The cull pipelines bind at
 most seven storage buffers to a compute stage, within S3D-1's floor of
 eight (the instance cull: candidates, chains, the object records, the
 sets, the lists, the statistics; the section cull: the lists, candidates,

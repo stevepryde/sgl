@@ -573,7 +573,7 @@ impl PostFx {
                 far_plane_depth: self.far_plane_depth,
                 ..ssr_attribs()
             },
-            pass_timestamps: Some(&timestamps),
+            pass_timestamps: timing.is_some().then_some(&timestamps),
             reset_accumulation: self.reset_accumulation,
             frame_time,
         });
@@ -656,7 +656,7 @@ impl PostFx {
                 rigid_object_motion: u32::from(rigid_object_motion),
             },
             accumulation_buffer_idx: 0,
-            pass_timestamps: Some(&timestamps),
+            pass_timestamps: timing.is_some().then_some(&timestamps),
         });
         status == sgl_post_fx::screen_space_reflection::PostFxExecutionStatus::Ready
     }

@@ -357,8 +357,10 @@ pub(super) fn encode_opaque(
     }
     opaque.encode_gbuffer(ctx, Phase::Early);
     if ctx.effective.occlusion_culling {
-        cull.encode_late(ctx);
-        opaque.encode_gbuffer(ctx, Phase::Late);
+        if cull.runs_late() {
+            cull.encode_late(ctx);
+            opaque.encode_gbuffer(ctx, Phase::Late);
+        }
         cull.encode_pyramid(ctx);
     }
     light_culling.encode(ctx, CullDepth::Opaque);

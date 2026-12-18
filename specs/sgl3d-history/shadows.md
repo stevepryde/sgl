@@ -610,6 +610,35 @@ These rules redraw a cached face exactly; they cost time, not history.
   (`src/stages/shadows/local/tests.rs`).
 - **Status.** Rule.
 
+### Directional shadow cascade cache
+
+#### S-37 Directional cascade layer reuse and invalidation
+
+- **Rule.** Each directional cascade layer is reused without list preparation, GPU culling or
+  shadow rasterization when every depth-affecting input matches the last finished frame: scene
+  identity, render-origin generation (`Scene::origin_revision`), cascade map size, exact
+  IEEE-754 bits of `clip_from_world` (finite), visibility mask, material caster revision,
+  diagnostic map switches, no pending static edit intersecting the cascade's five conservative
+  frustum planes (no near plane), identical static custom-shader state (with conservative
+  redraw for custom masked shaders backed by `emission_render_texture`), no intersecting live
+  moving or deforming directional caster, and continuous static-edit examination (`prev + 1 >=
+  now`). A real redraw clears its physical layer's committed key immediately and publishes its
+  new key only on `finish_frame` (F-4); a real probe capture (`encode_capture`) or allocation
+  replacement (`resize`/`release`) invalidates immediately; a disabled frame retires committed
+  state only on `finish_frame`; planning passes leave committed state untouched.
+- **Raised by.** Camera or light motion changing cascade projection bits, static edits,
+  moving/deforming casters reaching a cascade, render-origin moves, visibility-mask or
+  material-caster edits, skipped views, probe captures, quality resizes.
+- **Stays triggered while.** The projection changes or a moving caster intersects the layer
+  (cost only; one redraw after the last mover leaves restores reuse).
+- **Source.** SGL3D's own, matching `local/cache.rs` commit rules. Code:
+  `src/stages/shadows/directional/cache.rs` (`Cache::plan`, `Cache::finish`),
+  `src/stages/shadows/directional.rs` (`Directional::prepare`, `Directional::encode_capture`).
+- **Guard.** `directional_cascade_cache_reuses_and_invalidates_exactly`,
+  `directional_cascade_cache_honors_commit_and_planning_safety`
+  (`src/stages/shadows/directional/cache_tests.rs`).
+- **Status.** Rule.
+
 ### Shadow-map sampling
 
 #### S-35 Temporal shadow filter (removed, #1021, D-149)

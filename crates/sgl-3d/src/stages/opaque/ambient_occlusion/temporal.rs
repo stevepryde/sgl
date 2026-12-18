@@ -77,6 +77,13 @@ impl Temporal {
         self.fused_groups.iter_mut().for_each(CachedGroup::forget);
     }
 
+    /// Releases private history targets and cached groups while AO is disabled.
+    pub fn release_targets(&mut self) {
+        self.targets = None;
+        self.history.forget();
+        self.forget_inputs();
+    }
+
     fn make_fused(
         creator: &Creator<'_>,
         module: &wgpu::ShaderModule,

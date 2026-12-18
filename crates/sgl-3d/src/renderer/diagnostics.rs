@@ -50,7 +50,14 @@ impl View {
             blended: views.blended.draws(),
             cascades: views.cascades[..views.cascade_count]
                 .iter()
-                .map(|cascade| cascade.list.draws())
+                .enumerate()
+                .map(|(index, cascade)| {
+                    if views.cascade_work[index] == crate::view::CascadeWork::Draw {
+                        cascade.list.draws()
+                    } else {
+                        0
+                    }
+                })
                 .collect(),
         }
     }

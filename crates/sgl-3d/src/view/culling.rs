@@ -1,8 +1,77 @@
 //! Conservative clipping of retained triangle ranges, without changing primitive order.
 use crate::scene::mesh_ranges::MeshRanges;
 use crate::scene::static_edits::grown;
-use glam::{DMat4, DVec4, Mat4, Vec3};
+use glam::{DMat4, DVec4, Mat4, Vec3, Vec4};
 use std::ops::Range;
+
+/// Conservative test of world-space AABB `bounds` against the 5 cascade
+/// frustum planes (no near plane), matching `culling.wgsl::cull_reaches`.
+#[inline]
+pub(crate) fn world_reaches(bounds: [Vec3; 2], planes: &[Vec4; 5], errors: &[Vec4; 5]) -> bool {
+    let [lo, hi] = bounds;
+    if !lo.is_finite() || !hi.is_finite() {
+        return true;
+    }
+    let center = (lo + hi) * 0.5;
+    let extent = (hi - lo) * 0.5;
+    let largest = lo.abs().max(hi.abs());
+    for i in 0..5 {
+        let p = planes[i];
+        let e = errors[i];
+        let tolerance = e.x * largest.x + e.y * largest.y + e.z * largest.z + e.w;
+        let max_dist = p.x * center.x
+            + p.y * center.y
+            + p.z * center.z
+            + p.w
+            + p.x.abs() * extent.x
+            + p.y.abs() * extent.y
+            + p.z.abs() * extent.z;
+        if max_dist < -tolerance {
+            return false;
+        }
+    }
+    true
+}
+
+/// Conservative test of model-space AABB `bounds` at `pose` against the 5
+/// cascade frustum planes (no near plane), matching `culling.wgsl::cull_reaches`.
+#[inline]
+pub(crate) fn posed_reaches(
+    bounds: [Vec3; 2],
+    pose: Mat4,
+    planes: &[Vec4; 5],
+    errors: &[Vec4; 5],
+) -> bool {
+    let [lo, hi] = bounds;
+    if !lo.is_finite() || !hi.is_finite() || !pose.is_finite() {
+        return true;
+    }
+    let center = ((lo + hi) * 0.5).extend(1.0);
+    let extent = ((hi - lo) * 0.5).extend(0.0);
+    let largest = lo.abs().max(hi.abs()).extend(1.0);
+    let abs_pose = Mat4::from_cols(
+        pose.x_axis.abs(),
+        pose.y_axis.abs(),
+        pose.z_axis.abs(),
+        pose.w_axis.abs(),
+    );
+    let in_model = |plane: Vec4, m: Mat4| {
+        Vec4::new(
+            plane.dot(m.x_axis),
+            plane.dot(m.y_axis),
+            plane.dot(m.z_axis),
+            plane.dot(m.w_axis),
+        )
+    };
+    for i in 0..5 {
+        let local = in_model(planes[i], pose);
+        let tolerance = in_model(errors[i], abs_pose).dot(largest);
+        if local.dot(center) + local.abs().dot(extent) < -tolerance {
+            return false;
+        }
+    }
+    true
+}
 
 /// The scale that widens a projection's image, of `render` pixels, by a
 /// render pixel on each side, more than antialiasing's jitter moves it:

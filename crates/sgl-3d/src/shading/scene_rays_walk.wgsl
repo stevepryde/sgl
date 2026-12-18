@@ -333,6 +333,59 @@ fn scene_bvh_push_many(
  return 0u;
 }
 
+// Selects the nearest hit child of interior node `node`, specializing 1-child
+// and 2-child hits before falling back to `scene_bvh_push_many` for 3- or
+// 4-child hits. Returns `0u` if overflow was entered or the escape pointer is
+// corrupt.
+fn scene_bvh_select_child(
+ node:u32,
+ res:SceneNode4Hits,
+ any_hit:bool,
+ stack:ptr<function,SceneBvhStack>,
+ ov:ptr<function,SceneBvhOverflow>,
+ visits:ptr<function,u32>,
+ length:u32,
+)->u32 {
+ let mask=res.mask;
+ let c=res.children;
+ if (mask&(mask-1u))==0u {
+  // Fast path (~60% of nodes): exactly 1 child hit -> no sort, no push.
+  return c[countTrailingZeros(mask)];
+ }
+ let low_bit=countTrailingZeros(mask);
+ let rest=mask&(mask-1u);
+ if (rest&(rest-1u))==0u {
+  // Fast path (~25% of nodes): exactly 2 children hit -> 1 compare, 1 push.
+  let hi_bit=countTrailingZeros(rest);
+  let ca=c[low_bit];
+  let cb=c[hi_bit];
+  var ta=res.t_near[low_bit];
+  var tb=res.t_near[hi_bit];
+  if any_hit {
+   ta=select(ta,-1.,(ca&SCENE_BVH_LEAF_BIT)!=0u);
+   tb=select(tb,-1.,(cb&SCENE_BVH_LEAF_BIT)!=0u);
+  }
+  let swap=tb<ta;
+  let near_c=select(ca,cb,swap);
+  let far_c=select(cb,ca,swap);
+  if (*stack).top<SCENE_BVH_STACK_SIZE {
+   (*stack).nodes[(*stack).top]=far_c;
+   (*stack).top+=1u;
+   return near_c;
+  }
+  let escape=scene_instances[node+SCENE_BVH_NODE_ESCAPE];
+  if escape<node+SCENE_BVH_NODE_WORDS || escape>length {
+   *visits=SCENE_BVH_MOST_VISITS+1u;
+   return 0u;
+  }
+  (*ov).next=node;
+  (*ov).stop=escape;
+  (*ov).leaf_mask=0u;
+  return 0u;
+ }
+ return scene_bvh_push_many(node,res,any_hit,stack,ov,visits,length);
+}
+
 // Instance `index`'s nearest accepted hit closer than `maximum_before`, or
 // with `any_hit` its first: its model's QBVH4 walked with the ray in model
 // space. Traversal and leaf intersection are fused to keep register pressure
@@ -420,52 +473,13 @@ fn scene_trace_model(
      *visits=SCENE_BVH_MOST_VISITS+1u;
      break;
     }
-    var next_child=0u;
-    if (mask&(mask-1u))==0u {
-     // Fast path (~60% of nodes): exactly 1 child hit -> no sort, no push!
-     next_child=c[countTrailingZeros(mask)];
-    } else {
-     let low_bit=countTrailingZeros(mask);
-     let rest=mask&(mask-1u);
-     if (rest&(rest-1u))==0u {
-      // Fast path (~25% of nodes): exactly 2 children hit -> 1 compare, 1 push!
-      let hi_bit=countTrailingZeros(rest);
-      let ca=c[low_bit];
-      let cb=c[hi_bit];
-      var ta=res.t_near[low_bit];
-      var tb=res.t_near[hi_bit];
-      if any_hit {
-       ta=select(ta,-1.,(ca&SCENE_BVH_LEAF_BIT)!=0u);
-       tb=select(tb,-1.,(cb&SCENE_BVH_LEAF_BIT)!=0u);
-      }
-      let swap=tb<ta;
-      let near_c=select(ca,cb,swap);
-      let far_c=select(cb,ca,swap);
-      if (*stack).top<SCENE_BVH_STACK_SIZE {
-       (*stack).nodes[(*stack).top]=far_c;
-       (*stack).top+=1u;
-       next_child=near_c;
-      } else {
-       let escape=scene_instances[curr+SCENE_BVH_NODE_ESCAPE];
-       if escape<curr+SCENE_BVH_NODE_WORDS || escape>length {
-        *visits=SCENE_BVH_MOST_VISITS+1u;
-        break;
-       }
-       ov=SceneBvhOverflow(curr,escape,0u,0u);
-       curr=0u;
-       continue;
-      }
-     } else {
-      // 3 or 4 children hit.
-      next_child=scene_bvh_push_many(curr,res,any_hit,stack,&ov,visits,length);
-      if scene_bvh_exhausted(*visits) {
-       break;
-      }
-      if next_child==0u {
-       curr=0u;
-       continue;
-      }
-     }
+    let next_child=scene_bvh_select_child(curr,res,any_hit,stack,&ov,visits,length);
+    if scene_bvh_exhausted(*visits) {
+     break;
+    }
+    if next_child==0u {
+     curr=0u;
+     continue;
     }
     if (next_child&SCENE_BVH_LEAF_BIT)!=0u {
      leaf_ref=next_child;
@@ -596,7 +610,8 @@ fn scene_trace_instances(
      break;
     }
     let res=scene_node4_intersect(curr,slabs,ray.origin.w,maximum);
-    if res.mask==0u {
+    let mask=res.mask;
+    if mask==0u {
      curr=0u;
      continue;
     }
@@ -608,7 +623,7 @@ fn scene_trace_instances(
      *visits=SCENE_BVH_MOST_VISITS+1u;
      break;
     }
-    let next_child=scene_bvh_push_many(curr,res,any_hit,stack,&ov,visits,length);
+    let next_child=scene_bvh_select_child(curr,res,any_hit,stack,&ov,visits,length);
     if scene_bvh_exhausted(*visits) {
      break;
     }

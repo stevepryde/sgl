@@ -87,6 +87,10 @@ pub(crate) struct GpuList {
     /// follow the early ones, the paired ones the late ones, and the
     /// candidates' statistics them all.
     commands: u32,
+    /// The active prefix of `reset` copied into `draws` by `encode_reset`.
+    reset_bytes: u64,
+    /// Whether this list is a camera view (as opposed to a directional cascade).
+    camera: bool,
     /// Whether the frame culls a late phase.
     late: bool,
     /// Whether the frame pairs (`CULL_PAIRED`), where its paired regions
@@ -142,6 +146,21 @@ fn bytes_of<T>(count: u32) -> u64 {
 
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
 
+/// Whether a GPU-built draw list reserves and/or executes a late occlusion
+/// culling phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LatePhase {
+    /// Occlusion culling is disabled: no late capacity, no late execution.
+    Off,
+    /// Occlusion culling is enabled, but early culling cannot occlude this
+    /// frame: keep late buffers warmed (AR-14) while executing only the early
+    /// phase.
+    CapacityOnly,
+    /// Full two-phase occlusion culling: reserve capacity and execute both
+    /// phases.
+    Run,
+}
+
 impl GpuList {
     pub fn new(device: &wgpu::Device) -> Self {
         let buffer = |label, size, usage| {
@@ -172,6 +191,8 @@ impl GpuList {
             draws: buffer("view draws", 16, STORAGE),
             reset: buffer("view draws reset", 16, wgpu::BufferUsages::COPY_SRC),
             commands: 0,
+            reset_bytes: std::mem::size_of::<CullStatistics>() as u64,
+            camera: false,
             late: false,
             paired: false,
             paired_region: 0,
@@ -204,16 +225,18 @@ impl GpuList {
         queue: &wgpu::Queue,
         scene: &Scene,
         mut view: CullView,
-        late: bool,
+        late: LatePhase,
         mirror: Option<crate::PlanarReflectorId>,
     ) {
         let candidates = scene.candidates.end();
         let sets = &scene.candidates.sets;
         let statistics = view.flags & CULL_CANDIDATE_STATISTICS != 0;
+        let late_capacity = late != LatePhase::Off;
+        let late_run = late == LatePhase::Run;
         // The queue holds a slot for each section a visible candidate's
         // chosen level draws: no more than its set's region holds.
-        let queue_capacity = if late { sets.region_end() } else { 0 };
-        let entries = if late {
+        let queue_capacity = if late_capacity { sets.region_end() } else { 0 };
+        let entries = if late_capacity {
             late_entries(candidates, queue_capacity)
         } else {
             u64::from(candidates)
@@ -236,7 +259,7 @@ impl GpuList {
             "cluster list",
             regions_usage,
         );
-        if late {
+        if late_capacity {
             grown(
                 device,
                 &mut self.late_regions,
@@ -284,8 +307,30 @@ impl GpuList {
         }
         self.candidates = candidates;
         self.candidate_statistics = statistics;
-        self.late = late;
+        self.late = late_run;
         self.paired = paired;
+        let header_bytes = std::mem::size_of::<CullStatistics>() as u64;
+        let command_bytes = std::mem::size_of::<DrawCommand>() as u64;
+        let live_sets = u64::from(sets.end());
+        let mut reset_bytes = header_bytes;
+        if live_sets > 0 {
+            let end_command = if paired {
+                2 * u64::from(commands) + live_sets
+            } else if late_run {
+                u64::from(commands) + live_sets
+            } else {
+                live_sets
+            };
+            reset_bytes = header_bytes + end_command * command_bytes;
+        }
+        if statistics && candidates > 0 {
+            reset_bytes = reset_bytes.max(
+                header_bytes
+                    + u64::from(COMMAND_KINDS * commands) * command_bytes
+                    + u64::from(candidates) * u64::from(CANDIDATE_STATISTICS_WORDS) * 4,
+            );
+        }
+        self.reset_bytes = reset_bytes.min(self.reset.size());
         // The paired regions follow the early ones, which a set's region
         // places alike: past the last, `region_end` draw instances on.
         self.paired_region = if paired { sets.region_end().max(1) } else { 0 };
@@ -300,6 +345,7 @@ impl GpuList {
         view.paired_region = self.paired_region;
         crate::counters::write_buffer(queue, &self.uniform, 0, bytemuck::bytes_of(&view));
         let camera = view.flags & CULL_CAMERA != 0;
+        self.camera = camera;
         self.drawn.clear();
         for (index, key, region) in sets.iter() {
             let material = scene.drawn_material(key.material);
@@ -332,11 +378,11 @@ impl GpuList {
     }
 
     /// Starts the frame's lists in `encoder`, before the cull writes them:
-    /// zero counts and statistics, and every command reset. An abandoned
+    /// zero counts and statistics, and every live command reset. An abandoned
     /// frame's encoder takes its reset with it, so the next frame starts
     /// from its own.
     pub fn encode_reset(&self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.copy_buffer_to_buffer(&self.reset, 0, &self.draws, 0, self.reset.size());
+        encoder.copy_buffer_to_buffer(&self.reset, 0, &self.draws, 0, self.reset_bytes);
         encoder.clear_buffer(
             &self.lists,
             0,
@@ -349,9 +395,11 @@ impl GpuList {
         dispatch_side(self.candidates.div_ceil(CULL_WORKGROUP))
     }
 
-    /// Whether the frame culls any candidate.
+    /// Whether the frame dispatches GPU culling for this view.
+    /// Cascades with no GPU-drawn sets skip culling while keeping any CPU
+    /// indexed list and depth clear intact.
     pub fn culls(&self) -> bool {
-        self.candidates > 0
+        self.candidates > 0 && (self.camera || !self.drawn.is_empty())
     }
 
     /// Whether the frame culls a late phase.

@@ -119,9 +119,16 @@ struct DdgiLightSample {
 // samples of an overlapping cell across scrolls and origin moves. A new
 // occupant of the same slot gets its own sequence. A smaller grant
 // takes a shorter prefix and leaves the next sample for the next turn.
-fn ddgi_light_sample(entry:DdgiRayEntry,lattice:vec3<u32>,sampling_origin:vec4<u32>,density:u32)->DdgiLightSample {
+fn ddgi_sample_key(lattice:vec3<u32>,sampling_origin:vec4<u32>)->u32 {
  let cell=sampling_origin.xyz+lattice;
- let key=ddgi_rng_hash(cell.x^ddgi_rng_hash(cell.y^ddgi_rng_hash(cell.z^sampling_origin.w)));
+ return ddgi_rng_hash(cell.x^ddgi_rng_hash(cell.y^ddgi_rng_hash(cell.z^sampling_origin.w)));
+}
+fn ddgi_sample_spread(density:u32)->f32 {
+ // Ray Tracing Gems ch. 20: use the solid angle at the tier's nominal
+ // density. The same path must read the same mip under a smaller grant.
+ return sqrt(12.566370614359172/f32(max(density,1u)));
+}
+fn ddgi_sphere_direction(entry:DdgiRayEntry,key:u32)->vec3<f32> {
  var seed=ddgi_rng_init(key,0u);
  // Sample a unit quaternion uniformly on S3 to avoid favouring the poles.
  let u=ddgi_rng_next_float(&seed);
@@ -133,11 +140,11 @@ fn ddgi_light_sample(entry:DdgiRayEntry,lattice:vec3<u32>,sampling_origin:vec4<u
  let z=1.-2.*uv.x;
  let phi=6.2831853*uv.y;
  let d=vec3(vec2(cos(phi),sin(phi))*sqrt(max(0.,1.-z*z)),z);
- let direction=normalize(d+2.*cross(q.xyz,cross(q.xyz,d)+q.w*d));
- // Ray Tracing Gems ch. 20: use the solid angle at the tier's nominal
- // density. The same path must read the same mip under a smaller grant.
- let spread=sqrt(12.566370614359172/f32(max(density,1u)));
- return DdgiLightSample(direction,spread,key);
+ return normalize(d+2.*cross(q.xyz,cross(q.xyz,d)+q.w*d));
+}
+fn ddgi_light_sample(entry:DdgiRayEntry,lattice:vec3<u32>,sampling_origin:vec4<u32>,density:u32)->DdgiLightSample {
+ let key=ddgi_sample_key(lattice,sampling_origin);
+ return DdgiLightSample(ddgi_sphere_direction(entry,key),ddgi_sample_spread(density),key);
 }
 // Multiple importance sampling, balance heuristic (Veach & Guibas 1995).
 // For a visible triangle sample, dω/dA = |n·ω|/r². Written in terms
@@ -189,25 +196,23 @@ fn ddgi_trace_ray(id:u32)->DdgiRay {
  // no light: this turn's of its cycle, or all of them where the turn
  // traces a whole cycle's (DDGI_FIXED_CYCLE).
  let fixed=ray_index>=ray_count;
+ let area=ddgi_area_count(ray_count,volume.emitter_info.x);
+ let sphere=ray_count-area;
+ let directed=!fixed && ray_index>=sphere;
  var direction:vec3<f32>;
  var light_sample:DdgiLightSample;
+ var chosen=vec3(0u);
+ var factor=0.;
  if fixed {
   let first=entry.cycle>=DDGI_FIXED_CYCLE;
   let ray=select(entry.cycle*DDGI_FIXED_RAYS_PER_FRAME,0u,first)+ray_index-ray_count;
   direction=ddgi_spherical_fibonacci(f32(ray),f32(DDGI_FIXED_RAYS));
- } else {
-  light_sample=ddgi_light_sample(entry,lattice,volume.sampling_origin,volume.max_rays);
-  direction=light_sample.direction;
- }
- let area=ddgi_area_count(ray_count,volume.emitter_info.x);
- let sphere=ray_count-area;
- let directed=!fixed && ray_index>=sphere;
- var chosen=vec3(0u);
- var factor=0.;
- if directed {
+ } else if directed {
+  let key=ddgi_sample_key(lattice,volume.sampling_origin);
+  light_sample=DdgiLightSample(vec3(0.),ddgi_sample_spread(volume.max_rays),key);
   let i=ddgi_sample_index(entry,sphere);
   let count=volume.emitter_info.x;
-  let scramble=ddgi_rng_hash(light_sample.seed);
+  let scramble=ddgi_rng_hash(key);
   chosen=volume.emitters[(i+scramble%count)%count].xyz;
   let vertices=ddgi_triangle(chosen);
   let uv=ddgi_sobol(i/count,vec2(ddgi_rng_hash(scramble^chosen.z),ddgi_rng_hash(scramble^0x9e3779b9u)));
@@ -217,7 +222,12 @@ fn ddgi_trace_ray(id:u32)->DdgiRay {
   if d2>0. {
    direction=to_light*inverseSqrt(d2);
    factor=ddgi_area_weight(vertices,direction,d2,sphere,area).y;
+  } else {
+   direction=ddgi_sphere_direction(entry,key);
   }
+ } else {
+  light_sample=ddgi_light_sample(entry,lattice,volume.sampling_origin,volume.max_rays);
+  direction=light_sample.direction;
  }
  var ray=DdgiRay(direction,-1.,vec3(0.),0.);
  // One `scene_trace` call site for both the primary probe ray (including up to

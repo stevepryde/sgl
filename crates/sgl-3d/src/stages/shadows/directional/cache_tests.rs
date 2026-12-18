@@ -1,0 +1,407 @@
+//! Behavioral and F-4 commit-safety tests for directional shadow cascade caching.
+use crate::TestRenderer;
+use crate::content::asset::Asset;
+use crate::content::lighting::{DirectionalLight, DirectionalShadow};
+use crate::content::material::AlphaMode;
+use crate::settings::{self, Settings};
+use crate::shading::gbuffer;
+use crate::test_support;
+use crate::view::CascadeWork;
+use crate::{Camera, FrameInput, InstanceState, Mobility, Scene};
+use glam::{Mat4, Vec3};
+
+const SIZE: [u32; 2] = [64, 64];
+
+fn settings() -> Settings {
+    Settings {
+        antialiasing: settings::Antialiasing::Off,
+        bloom: settings::Bloom::Off,
+        ambient_occlusion: settings::AmbientOcclusionQuality::Off,
+        screen_space_reflections: settings::ScreenSpaceReflections::Off,
+        atmosphere: false,
+        shadow_quality: settings::ShadowQuality::Low,
+        ..Settings::default()
+    }
+}
+
+fn input_with_sun(cascades: u32) -> FrameInput {
+    let mut input = FrameInput::new(Camera {
+        view: glam::camera::rh::view::look_at_mat4(Vec3::new(0., 6., 10.), Vec3::ZERO, Vec3::Y),
+        projection: crate::perspective(1.0, 1.0, 0.1),
+        eye: Vec3::new(0., 6., 10.),
+    });
+    input.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::new(-0.2, -1.0, -0.3).normalize(),
+        color: [1.0; 3],
+        illuminance: 20.0,
+        shadow: Some(DirectionalShadow {
+            distance: 80.0,
+            cascades,
+        }),
+        ..DirectionalLight::default()
+    });
+    input
+}
+
+fn add_box(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    scene: &mut Scene,
+    pose: Mat4,
+    mobility: Mobility,
+) -> crate::InstanceId {
+    let asset: Asset = test_support::cube();
+    let model = scene.add_asset(gpu.0, gpu.1, asset).unwrap().model;
+    scene
+        .add_instance(
+            gpu.0,
+            gpu.1,
+            InstanceState {
+                pose,
+                ..InstanceState::new(model)
+            },
+            mobility,
+        )
+        .unwrap()
+}
+
+fn render_frame(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    renderer: &mut TestRenderer,
+    scene: &mut Scene,
+    input: &FrameInput,
+    cfg: &Settings,
+    output: &wgpu::TextureView,
+    finish: bool,
+) {
+    let mut encoder = gpu.0.create_command_encoder(&Default::default());
+    renderer.render(gpu.0, gpu.1, &mut encoder, scene, input, cfg, output, None);
+    if finish {
+        gpu.1.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+    } else {
+        drop(encoder);
+    }
+}
+
+/// Verifies stationary reuse, exact output parity, selective static invalidation
+/// (including a caster beyond the omitted near plane), moving caster lifecycle,
+/// origin-move invalidation (including away-and-back), and material/mask edits.
+#[test]
+fn directional_cascade_cache_reuses_and_invalidates_exactly() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let cfg = settings();
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &cfg);
+    let output = crate::view::targets::target(&device, "output", SIZE, gbuffer::COLOR);
+    let mut scene = Scene::new(&device, &queue);
+    // Floor + static caster inside cascade 0.
+    add_box(
+        gpu,
+        &mut scene,
+        Mat4::from_translation(Vec3::new(0., -0.5, 0.)) * Mat4::from_scale(Vec3::new(40., 1., 40.)),
+        Mobility::Static,
+    );
+    let caster_asset = test_support::cube();
+    let caster_added = scene.add_asset(&device, &queue, caster_asset).unwrap();
+    let caster_material = caster_added.materials[0];
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::new(0., 1.5, 0.)),
+                ..InstanceState::new(caster_added.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let input = input_with_sun(4);
+
+    // Frame 0: draws all 4 cascades.
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    let draws0 = renderer.view.diagnostic_draws();
+    assert!(draws0.cascades.iter().all(|&d| d > 0));
+    let frame0_pixels = test_support::read(&device, &queue, output.texture(), 8);
+
+    // Frame 1: stationary identical inputs -> reuses all 4 cascades, zero draws, bit-identical image.
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+    let draws1 = renderer.view.diagnostic_draws();
+    assert_eq!(draws1.cascades, vec![0, 0, 0, 0]);
+    let frame1_pixels = test_support::read(&device, &queue, output.texture(), 8);
+    assert_eq!(
+        frame0_pixels, frame1_pixels,
+        "cached cascade output must match freshly drawn output bit-for-bit"
+    );
+
+    // Static edit placed high toward the light (beyond the 20m pancake, omitted near plane!)
+    // must still invalidate the cascades it projects onto.
+    let to_light = -input.directional_lights[0].unwrap().direction;
+    let high_caster = add_box(
+        gpu,
+        &mut scene,
+        Mat4::from_translation(to_light * 60.0),
+        Mobility::Static,
+    );
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(
+        renderer.view.views.cascade_work[0],
+        CascadeWork::Draw,
+        "caster beyond the omitted near plane must invalidate cascade 0"
+    );
+    // Next stationary frame reuses again.
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+    scene.remove_instance(high_caster).unwrap();
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work[0], CascadeWork::Draw);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Moving caster: arrival -> Draw, steady presence -> Draw, departure -> Draw once -> Reuse!
+    let mover = add_box(
+        gpu,
+        &mut scene,
+        Mat4::from_translation(Vec3::new(0., 2.0, 0.)),
+        Mobility::Moving,
+    );
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work[0], CascadeWork::Draw);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work[0], CascadeWork::Draw);
+    // Move far out of all cascades: must redraw once to erase shadow, then reuse.
+    scene
+        .set_instance(
+            &queue,
+            mover,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::new(500., 2.0, 500.)),
+                ..*scene.instance(mover).unwrap()
+            },
+        )
+        .unwrap();
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work[0], CascadeWork::Draw);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Render origin move away AND back to zero must still invalidate via origin_revision.
+    scene
+        .move_origin(&device, &queue, Vec3::new(5.0, 0.0, 0.0))
+        .unwrap();
+    scene
+        .move_origin(&device, &queue, Vec3::new(-5.0, 0.0, 0.0))
+        .unwrap();
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Material caster edit invalidates all layers.
+    let mut mat = scene.material(caster_material).unwrap();
+    mat.alpha = AlphaMode::Mask { cutoff: 0.25 };
+    scene.set_material(&queue, caster_material, mat).unwrap();
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Visibility mask change invalidates all layers.
+    let mut masked_input = input;
+    masked_input.visibility_mask = 1;
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &masked_input,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &masked_input,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Anisotropic filtering change updates samplers and must invalidate cached layers.
+    let aniso_off = Settings {
+        anisotropic_filtering: settings::AnisotropicFiltering::Off,
+        ..cfg
+    };
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &masked_input,
+        &aniso_off,
+        &output,
+        true,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &masked_input,
+        &aniso_off,
+        &output,
+        true,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Overflowing (non-empty, nonfinite) static-edit bounds must conservatively invalidate.
+    let mut overflow_asset = test_support::cube();
+    let mut far_vertex = overflow_asset.meshes[0].vertices[0];
+    far_vertex.position = [f32::MAX * 0.75, 0.0, 0.0];
+    overflow_asset.meshes[0].vertices.push(far_vertex);
+    let overflow_model = scene
+        .add_asset(&device, &queue, overflow_asset)
+        .unwrap()
+        .model;
+    let overflow_id = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_scale(Vec3::splat(2.0)),
+                ..InstanceState::new(overflow_model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &masked_input,
+        &aniso_off,
+        &output,
+        true,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    scene.remove_instance(overflow_id).unwrap();
+}
+
+/// Verifies F-4 commit safety for directional cascade caching: abandoned redraws
+/// invalidate overwritten physical layers, abandoned disabled renders preserve
+/// committed layers, finished disabled renders retire them, and planning passes
+/// never corrupt committed cache state.
+#[test]
+fn directional_cascade_cache_honors_commit_and_planning_safety() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let cfg = settings();
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &cfg);
+    let output = crate::view::targets::target(&device, "output", SIZE, gbuffer::COLOR);
+    let mut scene = Scene::new(&device, &queue);
+    add_box(
+        gpu,
+        &mut scene,
+        Mat4::from_translation(Vec3::new(0., -0.5, 0.)) * Mat4::from_scale(Vec3::new(20., 1., 20.)),
+        Mobility::Static,
+    );
+    let input = input_with_sun(4);
+    let mut no_sun = input;
+    no_sun.directional_lights[0] = None;
+
+    // Warm committed cache.
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Real planning pass (even with a turned sun and different ShadowQuality)
+    // must never corrupt or drop committed directional cache layers.
+    let mut planned_sun = input;
+    planned_sun.directional_lights[0]
+        .as_mut()
+        .unwrap()
+        .direction = Vec3::new(0.5, -1.0, 0.1).normalize();
+    let planned_high = Settings {
+        shadow_quality: settings::ShadowQuality::High,
+        ..cfg
+    };
+    let compilation = renderer.renderer.compile(
+        &device,
+        &queue,
+        &mut scene,
+        &mut [crate::ViewFrame {
+            view: &mut renderer.view,
+            input: &planned_sun,
+            settings: &planned_high,
+            output: crate::ViewOutput::Texture(&output),
+            timing: None,
+        }],
+    );
+    for job in compilation.jobs {
+        job.run();
+    }
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(
+        renderer.view.views.cascade_work,
+        [CascadeWork::Reuse; 4],
+        "planning pass must preserve committed directional cascade cache"
+    );
+
+    // Abandoned disabled frame must preserve committed cache on retry.
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &no_sun,
+        &cfg,
+        &output,
+        false,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Unused; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Finished disabled frame retires committed cache -> next enabled frame redraws.
+    render_frame(gpu, &mut renderer, &mut scene, &no_sun, &cfg, &output, true);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Abandoned redraw (different sun angle) marks physical layers untrustworthy -> retry redraws.
+    let mut turned = input;
+    turned.directional_lights[0].as_mut().unwrap().direction =
+        Vec3::new(0.4, -1.0, 0.2).normalize();
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut scene,
+        &turned,
+        &cfg,
+        &output,
+        false,
+    );
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &cfg, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+
+    // Shadow quality resize replaces texture and invalidates cache.
+    let high = Settings {
+        shadow_quality: settings::ShadowQuality::High,
+        ..cfg
+    };
+    render_frame(gpu, &mut renderer, &mut scene, &input, &high, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Draw; 4]);
+    render_frame(gpu, &mut renderer, &mut scene, &input, &high, &output, true);
+    assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
+}

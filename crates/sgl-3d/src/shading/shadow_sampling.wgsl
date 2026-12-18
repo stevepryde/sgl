@@ -228,15 +228,11 @@ fn shadow_hilbert_index(p:vec2<u32>)->u32 {
   let rx=u32((x&s)!=0u);
   let ry=u32((y&s)!=0u);
   d+=s*s*((3u*rx)^ry);
-  if ry==0u {
-   if rx==1u {
-    x=63u-x;
-    y=63u-y;
-   }
-   let tmp=x;
-   x=y;
-   y=tmp;
-  }
+  let flip=ry==0u && rx==1u;
+  let fx=select(x,63u-x,flip);
+  let fy=select(y,63u-y,flip);
+  x=select(fx,fy,ry==0u);
+  y=select(fy,fx,ry==0u);
  }
  return d;
 }
@@ -278,20 +274,21 @@ const SOFT_SHADOW_WIDE_FULL_TEXELS:f32=12.0;
 // SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
 fn sample_shadow_map_vogel_rotated_sized(shadow_map:texture_depth_2d_array,comparison:sampler_comparison,light_local:vec2<f32>,depth:f32,slope:vec2<f32>,array_index:i32,bounds:vec4<f32>,rotation_matrix:mat2x2<f32>,uv_offset_scale:vec2<f32>,shadow_map_size:vec2<f32>)->f32 {
  let scaled=mat2x2(rotation_matrix[0]*uv_offset_scale,rotation_matrix[1]*uv_offset_scale);
- var sum=0.0;
- for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
-  let sample_offset=scaled*vogel_offset(tap);
-  sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
- }
  let radius_texels=max(uv_offset_scale.x*shadow_map_size.x,uv_offset_scale.y*shadow_map_size.y);
+ var sum=0.0;
  if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
   let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
   var sum_wide=0.0;
   for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
-   let sample_offset=-(scaled*vogel_offset(tap));
-   sum_wide+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
+   let sample_offset=scaled*vogel_offset(tap);
+   sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
+   sum_wide+=sample_shadow_map_plane(shadow_map,comparison,light_local,-sample_offset,depth,slope,array_index,bounds);
   }
   return (sum+w_wide*sum_wide)/(f32(SOFT_SHADOW_TAPS)*(1.0+w_wide));
+ }
+ for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
+  let sample_offset=scaled*vogel_offset(tap);
+  sum+=sample_shadow_map_plane(shadow_map,comparison,light_local,sample_offset,depth,slope,array_index,bounds);
  }
  return sum/f32(SOFT_SHADOW_TAPS);
 }

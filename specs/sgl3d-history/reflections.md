@@ -677,9 +677,10 @@ rejection repeats (R-16, R-29).
   at the first traced lobe where the screen-space result leaves the fallback a share
   above 0.001 and no blended receiver covers the pixel. It skips the block if none qualifies.
   Direct hardware rays take zero screen confidence except where a planar picture contributes (D-213).
-  Finite hits use the actual ray length even beyond 1000 m (R-21). Every texel starts unresolved
-  (`a = 0`, length `0`), whereas listed rays that miss every scene triangle keep `a = 0` under
-  `Moving` and resolve sharp sky radiance (`a = 1`, length `world.range`) under `All` (D-186).
+  Finite hits use the actual ray length even beyond 1000 m (R-21). Unlisted texels are cleared
+  to unresolved (`a = 0`, length `0`) by classification, whereas listed rays overwrite all three
+  trace targets—keeping `a = 0` under `Moving` on misses and resolving sharp sky radiance
+  (`a = 1`, length `world.range`) under `All` (D-186).
   The resolve gives neighbours without a ray no weight, so a texel without its own ray takes the
   rays of listed neighbours within its reconstruction reach, and writes 1e-5 where none has one;
   the temporal pass accumulates either as a valid sample wherever the lobe is traced, in the

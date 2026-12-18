@@ -8,11 +8,12 @@
 // most for a probe not yet blended as for every probe on the first frame
 // 60–61, the atomic allocation and the list 63–80) and
 // ddgi_indirectprepareCS.hlsl, MIT (src/LICENSE-wicked.txt). Changed: the
-// inconsistency's maximum taken by one invocation a probe in place of a
-// wave; the list is a texture of ray entries (DdgiRayEntry), the counts a
-// buffer of rays rather than buckets, and the count stays apart from the
-// dispatch; a two-dimensional dispatch where a row of workgroups would not
-// hold them.
+// inconsistency's maximum is reduced during `update_irradiance` into one word
+// per probe (`probe_inconsistency`) rather than rescanned here; the list is a
+// texture of ray entries (DdgiRayEntry) populated indirectly by `list_rays.wgsl`,
+// the counts a buffer of rays rather than buckets, and the count stays apart
+// from the dispatch; a two-dimensional dispatch where a row of workgroups would
+// not hold them.
 //
 // Ports Wicked Engine 4323a33c94d021d45404adaf863e9b01673ab365's surfel GI
 // ray budget, MIT (src/LICENSE-wicked.txt): its frame's most rays
@@ -104,7 +105,9 @@
 // ray buffer holds a slot for every ray each probe may trace, which at 512
 // rays a probe passed the largest texture on a large lattice (D-169).
 @group(0) @binding(0) var<uniform> volume:DdgiVolume;
-@group(0) @binding(1) var<storage,read> variance:array<u32>;
+// Each probe's cached maximum binary16-quantized irradiance inconsistency
+// across its 36 texels, updated in `update_irradiance` and cleared in `scroll`.
+@group(0) @binding(1) var<storage,read> probe_inconsistency:array<u32>;
 @group(0) @binding(2) var<storage,read_write> probe_states:array<vec4<u32>>;
 // Each blended probe's request and periods, and each probe not yet
 // blended's starting rays and bin (`rank`), which the claim reads so that
@@ -112,7 +115,6 @@
 // fixed rays (`claim`), which it blends.
 @group(0) @binding(3) var<storage,read_write> ray_counts:array<u32>;
 @group(0) @binding(4) var<storage,read_write> allocation:DdgiAllocation;
-@group(0) @binding(5) var ray_list:texture_storage_2d<rg32uint,write>;
 // The probes that trace rays this frame and where their rays start, which
 // the blends gather.
 @group(0) @binding(6) var<storage,read_write> traced_probes:array<DdgiTracedProbe>;
@@ -298,15 +300,10 @@ fn ddgi_turn_rays(rays:u32,fixed_rays:u32)->u32 {
  let slots=min(volume.max_rays,DDGI_MOST_RAYS)+DDGI_FIXED_RAYS_PER_FRAME;
  return min(rays,max(slots,fixed_rays+DDGI_RAY_BUCKET_COUNT)-fixed_rays);
 }
-// A blended probe's most inconsistent irradiance texel's inconsistency.
+// A blended probe's most inconsistent irradiance texel's inconsistency,
+// reduced across its 36 texels during `update_irradiance`.
 fn ddgi_inconsistency(probe_index:u32)->f32 {
- let texels=DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION;
- var inconsistency=0.;
- for (var i=0u;i<texels;i++) {
-  let at=(probe_index*texels+i)*DDGI_VARIANCE_WORDS+5u;
-  inconsistency=max(inconsistency,unpack2x16float(variance[at]).x);
- }
- return inconsistency;
+ return bitcast<f32>(probe_inconsistency[probe_index]);
 }
 // The period of a blended probe's shortened turns: its distance's `period`
 // shortened toward 1 as its inconsistency rises from the estimator's noise
@@ -368,7 +365,11 @@ fn rank(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) gro
    // Secondary views and bounce paths can see changes behind the
    // camera. Limit only settled maintenance by the primary frustum.
    let edited=ddgi_edit_frames(probe)!=0u;
-   inconsistency=select(ddgi_inconsistency(probe_index),1.,edited);
+   if edited {
+    inconsistency=1.;
+   } else {
+    inconsistency=ddgi_inconsistency(probe_index);
+   }
    if moving || period==1u || probe.confirmed<DDGI_CONFIRMED_TURNS || inconsistency>DDGI_INCONSISTENCY_NOISE {
     request=max(most,classification);
    } else {
@@ -639,19 +640,13 @@ fn claim(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index)
   atomicAdd(&allocation.traced,sums.y);
  }
 }
-// The most rays one probe lists in a frame, its most and
-// DDGI_FIXED_RAYS_PER_FRAME (ddgi_turn_rays), whatever the buffers hold,
-// which also caps each lane's walk over its probe's rays in `list_rays`
-// (AR-12).
-const DDGI_LIST_MOST_RAYS:u32=DDGI_MOST_RAYS+DDGI_FIXED_RAYS_PER_FRAME;
 // A probe's rays in the frame's list: the `blended` rays its claim granted
 // it, then its fixed rays this turn; none where it traces none.
 fn ddgi_listed_rays(probe_index:u32,blended:u32)->u32 {
  if blended==0u {
   return 0u;
  }
- let fixed_rays=ddgi_turn_fixed_rays(ddgi_unpack_probe(probe_states[probe_index]));
- return min(blended+fixed_rays,DDGI_LIST_MOST_RAYS);
+ return ddgi_listed_rays_for_probe(ddgi_unpack_probe(probe_states[probe_index]),blended);
 }
 // Lists the probes that trace, each with where its rays start in the list:
 // each probe's after those of the probes before it in the claim order, the
@@ -704,41 +699,10 @@ fn list(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) 
  let before=claim_earlier[0]+claim_rays[lane]-rays;
  traced_probes[before.y]=DdgiTracedProbe(claimant,before.x);
 }
-// The lanes of a workgroup of `list_rays`, each listing every
-// DDGI_LIST_LANES-th ray of its probe.
-const DDGI_LIST_LANES:u32=32u;
-// Lists the rays of the probe that traces at the workgroup's place in the
-// list of probes (`list`): the rays its claim granted it, which it blends,
-// then its fixed rays, from where `list` placed them: a workgroup a probe,
-// so each probe's rays are written in parallel. The places past the
-// frame's probes that trace list nothing.
-@compute @workgroup_size(DDGI_LIST_LANES)
-fn list_rays(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
- let place=ddgi_group_probe(group);
- if place>=min(atomicLoad(&allocation.traced),volume.probe_count) {
-  return;
- }
- let traced=traced_probes[place];
- let blended=ray_counts[traced.probe];
- let listed=ddgi_listed_rays(traced.probe,blended);
- let sphere=blended-ddgi_area_count(blended,volume.emitter_info.x);
- let probe=ddgi_unpack_probe(probe_states[traced.probe]);
- // Which of its cycle's fixed rays it traces, a whole cycle's marked
- // DDGI_FIXED_CYCLE.
- let cycle=select(probe.fixed_frames,DDGI_FIXED_CYCLE,ddgi_turn_fixed_rays(probe)==DDGI_FIXED_RAYS);
- for (var step=0u;step<(DDGI_LIST_MOST_RAYS+DDGI_LIST_LANES-1u)/DDGI_LIST_LANES;step++) {
-  let ray=lane+step*DDGI_LIST_LANES;
-  if ray>=listed {
-   break;
-  }
-  let bucket=select(probe.buckets.x,probe.buckets.y,ray>=sphere);
-  textureStore(ray_list,ddgi_ray_texel(traced.first+ray),vec4(ddgi_pack_ray_entry(DdgiRayEntry(traced.probe,ray,blended,cycle,bucket)),0u,0u));
- }
-}
 // The trace's indirect dispatch, a workgroup for each DDGI_TRACE_THREADS
-// rays, and the blends', one for each probe that traces, in rows of
-// DDGI_GROUP_ROW; and the rays of its budget the frame left, in the ledger
-// for the next finer cascade.
+// rays, and the blends' and `list_rays`'s, one for each probe that traces,
+// in rows of DDGI_GROUP_ROW; and the rays of its budget the frame left, in
+// the ledger for the next finer cascade.
 @compute @workgroup_size(1)
 fn prepare_trace() {
  let rays=atomicLoad(&allocation.rays);

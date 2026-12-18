@@ -995,7 +995,6 @@ and `every_stage_compiles_in_jobs_for_offline_capture`.
 
 ### Stages without history
 
-- Directional shadow cascades: every layer is cleared and redrawn each frame; texel snapping is stabilisation, not reuse.
 - Ray-traced shadow upsample: reads only this frame's denoised result.
 - Bloom: a per-frame mip chain.
 - Local exposure: a per-frame grid and blur of the image the tone map reads.

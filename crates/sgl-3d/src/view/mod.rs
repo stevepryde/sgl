@@ -651,11 +651,31 @@ impl ViewSlot {
         }
     }
 
+    /// Resets this slot's build and encode times to zero (for reused or
+    /// unused cascade layers).
+    pub fn clear_times(&mut self) {
+        self.build_ms.set(0.);
+        self.encode_ms.set(0.);
+    }
+
     /// Sets this slot's view and uploads its uniform.
     pub fn set(&mut self, queue: &wgpu::Queue, view: ViewData) {
         self.view = view;
         crate::counters::write_buffer(queue, &self.buffer, 0, bytemuck::bytes_of(&view.uniform));
     }
+}
+
+/// What the current frame does for one directional shadow cascade layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CascadeWork {
+    /// Past `cascade_count` or no directional shadow readers.
+    #[default]
+    Unused,
+    /// Existing depth layer is bit-for-bit valid for this frame; skip
+    /// preparation, GPU culling, and rasterization.
+    Reuse,
+    /// Must cull and rasterize this frame.
+    Draw,
 }
 
 /// The views of one frame and what each sees, built once per frame by the
@@ -685,6 +705,9 @@ pub(crate) struct FrameViews {
     /// first `cascade_count`.
     pub cascades: [ViewSlot; MAX_SHADOW_CASCADES],
     pub cascade_count: usize,
+    /// Per-layer work decision owned by `Directional` and consumed by
+    /// prepare, cull, directional shadows and diagnostics.
+    pub cascade_work: [CascadeWork; MAX_SHADOW_CASCADES],
     /// The camera as reflections and DiligentFX see it: its view and its
     /// projection with the frame's jitter.
     pub reflection_camera: reflection_camera::Camera,
@@ -727,6 +750,7 @@ impl FrameViews {
             volume_lists: clusters::Clusters::new(device, "dynamic GI probe hit lights and decals"),
             cascades: std::array::from_fn(|_| ViewSlot::new(device, "directional shadow cascade")),
             cascade_count: 0,
+            cascade_work: [CascadeWork::Unused; MAX_SHADOW_CASCADES],
             reflection_camera: reflection_camera::Camera::new(Mat4::IDENTITY, Mat4::IDENTITY),
             instances: draw_list::DrawInstances::default(),
             reflected: None,

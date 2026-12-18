@@ -338,6 +338,11 @@ fn resolve(vertex: FullScreenTriangleVSOutput) -> @location(0) vec4f {
     let confidence = mix(next_conf, 1.0, rejection);
     let out_conf = signed_confidence(confidence, responsive);
 
+    // Stationary rejected pixels output center_hdr directly without reading the 8 neighbors.
+    if alpha >= 1.0 && is_still {
+        return vec4f(center_hdr, out_conf);
+    }
+
     // The nine scene loads also supply the current reconstruction.
     let lo = max(p - 1, vec2i(0));
     let hi = min(p + 1, limit);

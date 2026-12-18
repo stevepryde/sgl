@@ -1423,6 +1423,127 @@ fn bounded_filter_filters_as_the_sampler_filters_the_bounded_scene() {
     }
 }
 
+// Verifies that the phase-dependent 4-tap grouped bilinear `sample_input_3x3_tent`
+// matches the 9-tap ClampToEdge bilinear reference across even, odd, non-power-of-two,
+// and 1x1 source dimensions, including border texels and fractional upsampling phases.
+#[test]
+fn four_tap_bloom_tent_matches_nine_tap_reference() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let inputs = inputs::Inputs::new(&device);
+    let source = format!(
+        "{}\n{}",
+        crate::shading::compose(&[&inputs::INPUTS, &bloom::BLOOM_TENT]),
+        r#"
+fn reference_3x3_tent(uv: vec2<f32>) -> vec3<f32> {
+ let frag_size = 1. / vec2<f32>(textureDimensions(scene));
+ let x = frag_size.x;
+ let y = frag_size.y;
+ let a = textureSampleLevel(scene, linear_sampler, vec2(uv.x - x, uv.y + y), 0.).rgb;
+ let b = textureSampleLevel(scene, linear_sampler, vec2(uv.x, uv.y + y), 0.).rgb;
+ let c = textureSampleLevel(scene, linear_sampler, vec2(uv.x + x, uv.y + y), 0.).rgb;
+ let d = textureSampleLevel(scene, linear_sampler, vec2(uv.x - x, uv.y), 0.).rgb;
+ let e = textureSampleLevel(scene, linear_sampler, uv, 0.).rgb;
+ let f = textureSampleLevel(scene, linear_sampler, vec2(uv.x + x, uv.y), 0.).rgb;
+ let g = textureSampleLevel(scene, linear_sampler, vec2(uv.x - x, uv.y - y), 0.).rgb;
+ let h = textureSampleLevel(scene, linear_sampler, vec2(uv.x, uv.y - y), 0.).rgb;
+ let i = textureSampleLevel(scene, linear_sampler, vec2(uv.x + x, uv.y - y), 0.).rgb;
+ return e * .25 + (b + d + f + h) * .125 + (a + c + g + i) * .0625;
+}
+
+@fragment fn fast_tent(i: Output) -> @location(0) vec4<f32> {
+ return vec4(sample_input_3x3_tent(scene, linear_sampler, i.uv), 1.);
+}
+@fragment fn ref_tent(i: Output) -> @location(0) vec4<f32> {
+ return vec4(reference_3x3_tent(i.uv), 1.);
+}
+"#
+    );
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("bloom tent equivalence"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let format = wgpu::TextureFormat::Rgba32Float;
+    let make_pipe = |entry| {
+        inputs::pipeline(
+            &crate::view::compile::Creator::now(&device),
+            &[Some(inputs.layout())],
+            &shader,
+            entry,
+            &[format],
+            (None, &[]),
+        )
+        .now()
+    };
+    let fast_pipe = make_pipe("fast_tent");
+    let ref_pipe = make_pipe("ref_tent");
+    let unread_bloom = target(&device, "unread", [1, 1], HDR);
+    for (src_size, dst_size) in [
+        ([1u32, 1], [3u32, 3]),
+        ([4, 4], [8, 8]),
+        ([5, 3], [11, 7]),
+        ([17, 13], [35, 27]),
+    ] {
+        let tex = target(&device, "tent src", src_size, HDR);
+        let mut pixels = Vec::with_capacity((src_size[0] * src_size[1]) as usize);
+        for y in 0..src_size[1] {
+            for x in 0..src_size[0] {
+                let h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) & 0xFF;
+                let impulse = if x == 0 && y == 0 || x == src_size[0] / 2 && y == src_size[1] / 2 {
+                    8.0
+                } else {
+                    0.0
+                };
+                pixels.push(
+                    [
+                        h as f32 / 255.0 + impulse,
+                        (x + 1) as f32 / src_size[0] as f32,
+                        (y + 1) as f32 / src_size[1] as f32,
+                        1.0,
+                    ]
+                    .map(crate::test_support::to_half),
+                );
+            }
+        }
+        queue.write_texture(
+            tex.texture().as_image_copy(),
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(src_size[0] * 8),
+                rows_per_image: Some(src_size[1]),
+            },
+            tex.texture().size(),
+        );
+        let group = inputs.group(&device, &tex, &unread_bloom);
+        let run = |pipe: &wgpu::RenderPipeline, label| {
+            let out = target(&device, label, dst_size, format);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            inputs::draw(&mut encoder, pipe, &group, &out, label, None);
+            queue.submit([encoder.finish()]);
+            let bytes = read(&device, &queue, out.texture(), 16);
+            bytemuck::cast_slice::<u8, f32>(&bytes).to_vec()
+        };
+        let actual = run(&fast_pipe, "fast_tent");
+        let expected = run(&ref_pipe, "ref_tent");
+        for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            // Algebraically identical to the 9-tap tent in exact real arithmetic;
+            // hardware 8-bit subtexel bilinear coordinate quantization bounds the
+            // worst-case difference to < max_range / 256.
+            let max_range = if idx % 4 == 0 { 9.0_f32 } else { 1.0_f32 };
+            let tol = max_range / 256.0;
+            assert!(
+                (a - e).abs() <= tol,
+                "src {src_size:?} -> dst {dst_size:?} pixel {} ch {}: fast {a}, ref {e} (diff {})",
+                idx / 4,
+                idx % 4,
+                (a - e).abs()
+            );
+        }
+    }
+}
+
 /// `post` holding SMAA's tables, as the renderer readies them before a
 /// frame SMAA may run in (`renderer::frame::render`).
 fn with_tables(device: &wgpu::Device, queue: &wgpu::Queue, mut post: Post) -> Post {

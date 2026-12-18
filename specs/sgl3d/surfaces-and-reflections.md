@@ -429,7 +429,8 @@ AMD FidelityFX SSSR traces its rays (SDK 1.1.4, c6efa6b,
 `ffx_sssr_prepare_indirect_args.h`, dispatched as `ffx_sssr.cpp`
 684–687) and its Hybrid Reflections sample its hardware rays
 (`Intersect.hlsl` 273–300): a classification pass, a workgroup a tile
-of 8 by 8 tracing pixels, writes every tracing pixel's miss. In each 2×2
+of 8 by 8 tracing pixels, writes each unlisted tracing pixel's miss (listed
+pixels overwrite all three trace targets in `world_trace`). In each 2×2
 block it starts at the jittered pixel and lists the first opaque pixel
 that needs a ray, as Crystal chooses an eligible pixel (DFX-58, #1136).
 The lobe must be traced, its fallback share (1 − confidence × fade) above

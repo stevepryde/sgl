@@ -362,6 +362,19 @@ fn ddgi_turn_fixed_rays(probe:DdgiProbe)->u32 {
 // (ddgi_turn_fixed_rays).
 const DDGI_FIXED_RAYS:u32=32u;
 const DDGI_FIXED_CYCLE:u32=DDGI_FIXED_RAYS/DDGI_FIXED_RAYS_PER_FRAME;
+// The most rays a probe lists in a frame (its blended rays plus its fixed
+// rays), which also caps each lane's walk over its probe's rays in `list_rays`
+// (AR-12).
+const DDGI_LIST_MOST_RAYS:u32=DDGI_MOST_RAYS+DDGI_FIXED_RAYS_PER_FRAME;
+// A probe's rays in the frame's list: the `blended` rays its claim granted
+// it, then its fixed rays this turn; none where it traces none.
+fn ddgi_listed_rays_for_probe(probe:DdgiProbe,blended:u32)->u32 {
+ if blended==0u {
+  return 0u;
+ }
+ let fixed_rays=ddgi_turn_fixed_rays(probe);
+ return min(blended+fixed_rays,DDGI_LIST_MOST_RAYS);
+}
 // RTXGI's probeBackfaceThreshold: a probe more than this share of whose rays
 // meet single-sided surfaces from behind is inside geometry or beyond a
 // wall, and inactive.

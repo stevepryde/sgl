@@ -159,6 +159,40 @@ pub fn ray<V: Vector, W: World<V> + ?Sized>(
     cast(&Shape::Box { half: V::ZERO }, origin, motion, world, mask)
 }
 
+/// Visits every collider on a layer in `mask` satisfying `filter` that `body`
+/// at `position` overlaps, in the world's traversal order (possibly with
+/// duplicates). Callers needing deterministic order and deduplication sort and
+/// deduplicate the collected results (as [`overlaps`] and [`crate::sensor::sensors_at`] do).
+pub(crate) fn visit_overlaps<V: Vector, W: World<V> + ?Sized>(
+    body: &Shape<V>,
+    position: V,
+    world: &W,
+    mask: u32,
+    mut filter: impl FnMut(&Collider<V>) -> bool,
+    mut on_hit: impl FnMut(&Collider<V>),
+) -> Result<(), Unanswered> {
+    let half = body.half_extents();
+    let (min, max) = (position - half, position + half);
+    let pad = pad(min, max);
+    let near = (min - pad * 0.5, max + pad * 0.5);
+    world.colliders_near(min - pad, max + pad, &mut |collider| {
+        if collider.layers & mask != 0
+            && filter(collider)
+            && collider.occupies()
+            && (sweep::closed_form(body, &collider.shape)
+                || reaches(near.0, near.1, V::ZERO, collider))
+            && sweep::overlap(
+                body,
+                &collider.shape,
+                collider.cut.as_ref(),
+                collider.position - position,
+            )
+        {
+            on_hit(collider);
+        }
+    })
+}
+
 /// Every collider on a layer in `mask` that `body` at `position` overlaps,
 /// sensors included: how a game finds what is in a trigger or a hit box.
 /// Touching is not overlap, except that two radius-less shapes met through
@@ -175,26 +209,17 @@ pub fn overlaps<V: Vector, W: World<V> + ?Sized>(
     world: &W,
     mask: u32,
 ) -> Result<Vec<Collider<V>>, Unanswered> {
-    let half = body.half_extents();
-    let (min, max) = (position - half, position + half);
-    let pad = pad(min, max);
-    let near = (min - pad * 0.5, max + pad * 0.5);
     let mut found = Vec::new();
-    world.colliders_near(min - pad, max + pad, &mut |collider| {
-        if collider.layers & mask != 0
-            && collider.occupies()
-            && (sweep::closed_form(body, &collider.shape)
-                || reaches(near.0, near.1, V::ZERO, collider))
-            && sweep::overlap(
-                body,
-                &collider.shape,
-                collider.cut.as_ref(),
-                collider.position - position,
-            )
-        {
+    visit_overlaps(
+        body,
+        position,
+        world,
+        mask,
+        |_| true,
+        |collider| {
             found.push(*collider);
-        }
-    })?;
+        },
+    )?;
     found.sort_by(Collider::order);
     found.dedup_by(|a, b| a.order(b).is_eq());
     Ok(found)

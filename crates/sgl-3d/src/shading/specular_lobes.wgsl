@@ -31,6 +31,16 @@ fn specular_coat_direction(coat_normal:vec3<f32>,view:vec3<f32>,coat_roughness:f
  let coat_mirror=reflect(-view,coat_normal);
  return normalize(mix(coat_mirror,coat_normal,pow(coat_roughness,4.)));
 }
+fn specular_base_response(f0:vec3<f32>,f90:f32,base_dfg:vec2<f32>,coat_fresnel:f32)->vec3<f32> {
+ return pbr_split_sum(f0,f90,base_dfg)*(1.-coat_fresnel);
+}
+fn specular_coat_response(coat_normal:vec3<f32>,view:vec3<f32>,coat:f32,coat_roughness:f32,tables:texture_2d_array<f32>,filtering:sampler)->vec3<f32> {
+ var coat_dfg=vec2(0.);
+ if coat>0. {
+  coat_dfg=lookup_dfg(tables,filtering,specular_nv(coat_normal,view),coat_roughness);
+ }
+ return pbr_split_sum(vec3(.04),1.,coat_dfg)*coat;
+}
 // The base lobe and the coat's (no response without a coat) of a surface
 // seen along `view`, its base reflecting `f0` at normal and `f90` at
 // grazing incidence. `base_dfg` is the DFG table at the base's
@@ -41,13 +51,9 @@ fn specular_lobes(normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,f0:vec3<
  let nv=specular_nv(normal,view);
  let coat_nv=specular_nv(coat_normal,view);
  let coat_fresnel=pbr_coat_fresnel(coat_normal,view,coat);
- let base_response=pbr_split_sum(f0,f90,base_dfg)*(1.-coat_fresnel);
+ let base_response=specular_base_response(f0,f90,base_dfg,coat_fresnel);
  let base_direction=pbr_anisotropy_reflection(normal,view,anisotropy,roughness);
- var coat_dfg=vec2(0.);
- if coat>0. {
-  coat_dfg=lookup_dfg(tables,filtering,coat_nv,coat_roughness);
- }
- let coat_response=pbr_split_sum(vec3(.04),1.,coat_dfg)*coat;
+ let coat_response=specular_coat_response(coat_normal,view,coat,coat_roughness,tables,filtering);
  let coat_direction=specular_coat_direction(coat_normal,view,coat_roughness);
  return array(SpecularLobe(base_response,base_direction,roughness,nv),SpecularLobe(coat_response,coat_direction,coat_roughness,coat_nv));
 }
@@ -88,6 +94,16 @@ fn specular_dominant_sky_direction(normal:vec3<f32>,coat_normal:vec3<f32>,geomet
 // (gbuffer_reflection_normal, gbuffer_traced_roughness) select by it.
 fn specular_traced_lobe(coat:f32)->u32 {
  return select(SPECULAR_BASE,SPECULAR_COAT,coat>0.);
+}
+// The split-sum response of the lobe a screen-space method traces
+// (specular_traced_lobe): matches specular_lobes without computing reflection
+// directions or reading the unselected lobe's DFG table.
+fn specular_traced_response(normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,f0:vec3<f32>,f90:f32,roughness:f32,coat:f32,coat_roughness:f32,tables:texture_2d_array<f32>,filtering:sampler)->vec3<f32> {
+ if specular_traced_lobe(coat)==SPECULAR_COAT {
+  return specular_coat_response(coat_normal,view,coat,coat_roughness,tables,filtering);
+ }
+ let base_dfg=lookup_dfg(tables,filtering,specular_nv(normal,view),roughness);
+ return specular_base_response(f0,f90,base_dfg,0.);
 }
 // Whether a method traces a lobe of perceptual `roughness`: below its
 // cutoff, given as the alpha roughness `traced` (the cutoff squared; 0 traces

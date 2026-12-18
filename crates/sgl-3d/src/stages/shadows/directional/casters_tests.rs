@@ -183,7 +183,7 @@ fn a_gpu_built_cascade_draws_the_depth_its_cpu_built_casters_draw() {
         &queue,
         &scene,
         camera_cull(&camera, [TEXELS; 2], mask, true),
-        false,
+        crate::view::draw_list::gpu::LatePhase::Off,
         None,
     );
     crate::stages::prepare::set_cascades(
@@ -341,7 +341,7 @@ fn render_cascade_pair(
         queue,
         scene,
         camera_cull(&camera, [TEXELS; 2], mask, true),
-        false,
+        crate::view::draw_list::gpu::LatePhase::Off,
         None,
     );
     crate::stages::prepare::set_cascades(

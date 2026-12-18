@@ -711,7 +711,6 @@ impl ReflectionSource {
             ),
             (12, input.environment.parameters.as_entire_binding()),
             (13, texture(input.environment.material)),
-            (17, texture(input.anisotropy)),
             (20, texture(screen_space)),
             (23, texture(world_space)),
             (27, texture(surface_depth)),

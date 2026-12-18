@@ -524,8 +524,8 @@ impl View {
     }
 
     /// Whether `Settings::occlusion_culling` runs for `settings`: it is on,
-    /// the device binds the depth pyramid's six storage textures a stage
-    /// (`graphics_device::limits` requests the adapter's) and, with the
+    /// the device binds at least the depth pyramid's four storage textures a
+    /// stage (`graphics_device::limits` requests the adapter's) and, with the
     /// `diagnostics` feature, the culling layer is on. Otherwise the camera
     /// culls by frustum alone. The saved choice is unchanged.
     pub fn occlusion_culling_in_effect(&self, settings: &Settings) -> bool {
@@ -623,6 +623,7 @@ impl View {
                 self.targets.finish_depth();
             }
             self.shadows.local.finish_frame();
+            self.shadows.directional.finish_frame();
             self.cull.finish_frame();
             self.exposure.finish_frame();
             self.statistics.submitted();

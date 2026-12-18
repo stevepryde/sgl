@@ -209,7 +209,11 @@ impl Renderer {
         );
         // The capture draws into the frame's shadow maps, at the settings'
         // quality, and its groups bind them once its shadows are placed.
-        view.shadows.resize(device, settings.shadow_quality);
+        // Planning passes keep existing shadow targets intact so committed
+        // cascade layers are never discarded by discarded discovery draws.
+        if !self.shared.compiler.planning() {
+            view.shadows.resize(device, settings.shadow_quality);
+        }
     }
 
     /// Encodes a capture at `center`, a bake or a live refresh
@@ -324,6 +328,7 @@ impl Renderer {
             (&views.casters, &views.instances),
             views.cascade_groups(),
             timing,
+            self.shared.compiler.planning(),
         );
         match &local {
             Shadows::Live(shadows) => shadows.encode(

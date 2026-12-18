@@ -268,7 +268,8 @@ fn cull_source_v3(at:u32)->vec3<f32> {
 // candidate's own mesh (a cascade's always, at level 0), where a cascade's
 // caster pulls its positions; the camera's pulled passes read none. The
 // view's statistics count the sections appended and their triangles by
-// mobility, and, with CULL_CANDIDATE_STATISTICS, by candidate.
+// mobility, and, with CULL_CANDIDATE_STATISTICS, by candidate (camera views
+// only; cascades never read statistics).
 fn cull_append(index:u32,candidate:DrawCandidate,mesh:u32,at:u32,flags:u32,late:bool) {
  let draw_set=cull_sets[candidate.draw_set];
  let word=cull_source[at+SCENE_SECTION_TRIANGLES];
@@ -288,13 +289,15 @@ fn cull_append(index:u32,candidate:DrawCandidate,mesh:u32,at:u32,flags:u32,late:
  }
  let first_vertex=select(NO_POSITIONS,candidate.positions,mesh==candidate.mesh);
  cull_regions[region+slot]=DrawInstance(candidate.object,mesh,cull_source[at+SCENE_SECTION_FIRST_INDEX],triangles,first_vertex);
- let moving=(flags&OBJECT_STATIC)==0u;
- atomicAdd(&cull_draws[select(CULL_STATIC_SECTIONS,CULL_MOVING_SECTIONS,moving)],1u);
- atomicAdd(&cull_draws[select(CULL_STATIC_TRIANGLES,CULL_MOVING_TRIANGLES,moving)],triangles);
- if (cull_view.flags&CULL_CANDIDATE_STATISTICS)!=0u {
-  let candidate_word=cull_view.candidate_statistics+index*CANDIDATE_STATISTICS_WORDS;
-  atomicAdd(&cull_draws[candidate_word],1u);
-  atomicAdd(&cull_draws[candidate_word+1u],triangles);
+ if (cull_view.flags&CULL_CAMERA)!=0u {
+  let moving=(flags&OBJECT_STATIC)==0u;
+  atomicAdd(&cull_draws[select(CULL_STATIC_SECTIONS,CULL_MOVING_SECTIONS,moving)],1u);
+  atomicAdd(&cull_draws[select(CULL_STATIC_TRIANGLES,CULL_MOVING_TRIANGLES,moving)],triangles);
+  if (cull_view.flags&CULL_CANDIDATE_STATISTICS)!=0u {
+   let candidate_word=cull_view.candidate_statistics+index*CANDIDATE_STATISTICS_WORDS;
+   atomicAdd(&cull_draws[candidate_word],1u);
+   atomicAdd(&cull_draws[candidate_word+1u],triangles);
+  }
  }
 }
 
@@ -390,9 +393,19 @@ fn cull_sections(@builtin(workgroup_id) workgroup:vec3<u32>,@builtin(local_invoc
  if single>=cull_lists.single_dispatched {
   return;
  }
- let entry=cull_entry(cull_view.candidates-1u-single);
- if cull_section_count(entry.mesh)!=0u {
-  cull_section_early(entry,0u);
+ // A single-section mesh's root bounds equal its sole leaf's bounds
+ // (scene/mesh_ranges.rs), so cull_instances already ran the exact frustum
+ // and early occlusion tests on this section (deforming meshes skip section
+ // bounds too). Append directly without re-testing or loading model matrices.
+ let item=cull_lists.entries[cull_view.candidates-1u-single];
+ let mesh=item.y;
+ if cull_section_count(mesh)!=0u {
+  let candidate=cull_candidates[item.x];
+  var flags=0u;
+  if (cull_view.flags&CULL_CAMERA)!=0u {
+   flags=cull_objects[candidate.object].flags;
+  }
+  cull_append(item.x,candidate,mesh,cull_section_words(mesh,0u),flags,false);
  }
 }
 
@@ -466,9 +479,17 @@ fn cull_sections_late(@builtin(workgroup_id) workgroup:vec3<u32>,@builtin(local_
   if single>=cull_lists.late_single_dispatched {
    return;
   }
-  let entry=cull_entry(first+cull_view.candidates-1u-single);
-  if cull_section_count(entry.mesh)!=0u {
-   cull_section_late(entry,0u);
+  // cull_instances and cull_instances_late already passed the sole section's
+  // frustum and current-frame occlusion tests.
+  let item=cull_lists.entries[first+cull_view.candidates-1u-single];
+  let mesh=item.y;
+  if cull_section_count(mesh)!=0u {
+   let candidate=cull_candidates[item.x];
+   var flags=0u;
+   if (cull_view.flags&CULL_CAMERA)!=0u {
+    flags=cull_objects[candidate.object].flags;
+   }
+   cull_append(item.x,candidate,mesh,cull_section_words(mesh,0u),flags,true);
   }
   return;
  }

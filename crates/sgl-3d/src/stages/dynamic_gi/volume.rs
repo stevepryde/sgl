@@ -12,6 +12,7 @@ use crate::shading::dynamic_gi as layout;
 #[derive(Clone)]
 pub(super) struct Layouts {
     pub allocate: wgpu::BindGroupLayout,
+    pub list_rays: wgpu::BindGroupLayout,
     /// The trace's group 3, which `TracePaths` lays out for each path.
     pub trace: [wgpu::BindGroupLayoutEntry; 4],
     pub update: wgpu::BindGroupLayout,
@@ -80,11 +81,21 @@ impl Layouts {
                     storage(2, false),
                     storage(3, false),
                     storage(4, false),
-                    written(5, wgpu::TextureFormat::Rg32Uint),
                     storage(6, false),
                     storage(7, true),
                     storage(8, false),
                     storage(9, false),
+                ],
+            ),
+            list_rays: layout(
+                "dynamic GI list rays",
+                &[
+                    uniform(0),
+                    storage(1, true),
+                    storage(2, true),
+                    storage(3, true),
+                    storage(4, true),
+                    written(5, wgpu::TextureFormat::Rg32Uint),
                 ],
             ),
             trace: [
@@ -106,6 +117,7 @@ impl Layouts {
                     storage(7, true),
                     storage(8, false),
                     storage(9, true),
+                    storage(10, false),
                 ],
             ),
         }
@@ -141,6 +153,8 @@ pub(super) struct Buffers {
     pub moving_bounds: wgpu::Buffer,
     /// Each irradiance texel's estimator.
     pub variance: wgpu::Buffer,
+    /// Per-probe cached maximum binary16 irradiance inconsistency.
+    pub probe_inconsistency: wgpu::Buffer,
     /// Each depth texel's mean and mean square distance, in units of the
     /// volume's longest spacing.
     pub depth_history: wgpu::Buffer,
@@ -165,6 +179,7 @@ pub(super) struct Buffers {
 /// one after another (`ray_texels`), with the groups that bind them.
 pub(super) struct Rays {
     pub allocate: wgpu::BindGroup,
+    pub list_rays: wgpu::BindGroup,
     /// The list the allocation writes and the trace reads, and the results
     /// the trace writes, which the trace's group 3 binds
     /// (`Layouts::trace`).
@@ -331,6 +346,8 @@ impl Volume {
             "dynamic GI irradiance estimators",
             count * irradiance_texels * layout::VARIANCE_WORDS as u64 * 4,
         );
+        let probe_inconsistency =
+            storage_buffer(device, "dynamic GI probe inconsistency", count * 4);
         let depth_history =
             storage_buffer(device, "dynamic GI depth history", count * depth_texels * 4);
         let probe_states = storage_buffer(device, "dynamic GI probe states", count * 16);
@@ -364,6 +381,7 @@ impl Volume {
             uniform,
             moving_bounds,
             variance,
+            probe_inconsistency,
             depth_history,
             probe_states,
             ray_counts,
@@ -495,15 +513,26 @@ impl Buffers {
                 &layouts.allocate,
                 &[
                     buffer(0, &self.uniform),
-                    buffer(1, &self.variance),
+                    buffer(1, &self.probe_inconsistency),
                     buffer(2, &self.probe_states),
                     buffer(3, &self.ray_counts),
                     buffer(4, &self.allocation),
-                    view(5, &list),
                     buffer(6, &self.traced_probes),
                     buffer(7, &self.moving_bounds),
                     buffer(8, &self.convergence),
                     buffer(9, ledger),
+                ],
+            ),
+            list_rays: group(
+                "dynamic GI list rays",
+                &layouts.list_rays,
+                &[
+                    buffer(0, &self.uniform),
+                    buffer(1, &self.probe_states),
+                    buffer(2, &self.ray_counts),
+                    buffer(3, &self.traced_probes),
+                    buffer(4, &self.allocation),
+                    view(5, &list),
                 ],
             ),
             update: group(
@@ -520,6 +549,7 @@ impl Buffers {
                     buffer(7, &self.traced_probes),
                     buffer(8, &self.convergence),
                     buffer(9, &self.allocation),
+                    buffer(10, &self.probe_inconsistency),
                 ],
             ),
             list,

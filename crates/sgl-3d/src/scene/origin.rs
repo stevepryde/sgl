@@ -2,9 +2,11 @@
 //! frame its positions are expressed in lies in the frame the scene was
 //! created in, and `Scene::move_origin`, which translates every position the
 //! scene retains into a new one. It is an edit, not a static edit: it
-//! records no bounds, makes no cache stale, writes no motion and cuts no
-//! history. Renderers carry the origin with their histories and translate
-//! what they retain by the difference.
+//! records no bounds, makes no local-light shadow cache stale, writes no
+//! motion and cuts no history (directional shadow cascade reuse keys on
+//! `origin_revision` so translated `f32` poses redraw cleanly). Renderers
+//! carry the origin with their histories and translate what they retain by
+//! the difference.
 use super::{Scene, SceneError};
 use glam::{DVec3, Mat4, Vec3, Vec3Swizzles};
 
@@ -22,8 +24,9 @@ impl Scene {
     /// frame. A game whose world is larger than `f32` renders precisely
     /// keeps its own coordinates and moves the origin to stay near what it
     /// renders, chunk-aligned in a streamed world. Instances keep their
-    /// motion, static caches and histories stay valid, and a game that
-    /// never moves the origin pays nothing. A move that would carry a
+    /// motion, local-light shadow caches and histories stay valid, directional
+    /// cascades redraw after an origin move, and a game that never moves the
+    /// origin pays nothing. A move that would carry a
     /// position the scene holds past `f32`'s range fails with
     /// `SceneError::InvalidOrigin` and changes nothing.
     pub fn move_origin(
@@ -41,6 +44,7 @@ impl Scene {
         // Light grid and dynamic GI origins stay in the frame the scene was created in,
         // so they translate with the sum.
         self.origin += to.as_dvec3();
+        self.origin_revision += 1;
         if let Some(s) = &mut self.caustics {
             s.config.origin -= to;
         }
@@ -114,5 +118,10 @@ impl Scene {
     /// the sum of its moves.
     pub(crate) fn origin(&self) -> DVec3 {
         self.origin
+    }
+
+    /// Revision incremented by every successful nonzero `move_origin`.
+    pub(crate) fn origin_revision(&self) -> u64 {
+        self.origin_revision
     }
 }

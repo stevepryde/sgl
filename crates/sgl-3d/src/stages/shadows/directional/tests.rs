@@ -1893,7 +1893,7 @@ const STAMP: f32 = 0.123_456;
 
 /// Fills `fixture`'s first cascade layer with [`STAMP`], which a frame that
 /// draws the cascades clears.
-fn stamp(fixture: &Fixture) {
+fn stamp(fixture: &mut Fixture) {
     let layer = &fixture.renderer.view.shadows.directional.layers[0];
     let mut encoder = fixture.device.create_command_encoder(&Default::default());
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1910,6 +1910,8 @@ fn stamp(fixture: &Fixture) {
         ..Default::default()
     });
     fixture.queue.submit([encoder.finish()]);
+    // The test physically overwrote layer 0 out-of-band, so tell the cache.
+    fixture.renderer.view.shadows.directional.invalidate_cache();
 }
 
 /// How many texels of the first cascade layer hold [`STAMP`], and how many

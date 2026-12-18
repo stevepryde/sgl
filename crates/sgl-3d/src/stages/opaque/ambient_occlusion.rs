@@ -177,6 +177,16 @@ impl AmbientOcclusion {
         self.temporal.forget_inputs();
     }
 
+    /// Releases private render-size targets, history, and cached bind groups
+    /// once a frame with ambient occlusion disabled commits (`F-4`, `AR-14`),
+    /// keeping compiled pipelines warm.
+    pub(crate) fn release_targets(&mut self) {
+        self.pyramid = None;
+        self.targets = None;
+        self.groups.iter_mut().for_each(CachedGroup::forget);
+        self.temporal.release_targets();
+    }
+
     /// The denoise and accumulation of the visibility `encode_visibility`
     /// left, into the frame's `pass`.
     #[allow(clippy::too_many_arguments)]

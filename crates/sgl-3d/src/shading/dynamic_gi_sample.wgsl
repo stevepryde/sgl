@@ -130,8 +130,6 @@ const DDGI_TRILINEAR_FLOOR:f32=.001;
 // at least 64 f32 ULPs of each lattice coordinate).
 const DDGI_CELL_NORMAL_BIAS:f32=1e-3;
 const DDGI_CELL_ROUNDING_STEPS:f32=7.6293945e-6; // 64 * f32::EPSILON
-// The probes at the corners of a receiver's cell, which it blends.
-const DDGI_CELL_PROBES:u32=8u;
 // The least share of its cell's weight a probe's irradiance is fetched
 // for: below it, a probe a wall hides (its Chebyshev weight crushed),
 // whose irradiance would move the cell's mean by less than this share of
@@ -144,10 +142,6 @@ const DDGI_LEAST_PROBE_SHARE:f32=1e-5;
 // front-side probes carry a share of the cell.
 const DDGI_BACK_PLANE_TOLERANCE:f32=.15;
 const DDGI_BACK_PLANE_FLOOR:f32=1./32768.;
-// Probe `i`'s corner of a receiver's cell, 0 or 1 on each axis.
-fn ddgi_cell_offset(i:u32)->vec3<u32> {
- return vec3(i,i>>1u,i>>2u)&vec3(1u);
-}
 // A cascade's share of a receiver `at` spacings from its first probe, of a
 // lattice whose last probe is `last` spacings from it. The last cascade's is
 // the volume's (volume_share.wgsl): whole within its extent, fading over the
@@ -175,6 +169,148 @@ struct DdgiCascadeLight {
  visibility:f32,
  ready_visibility:f32,
  covered:bool,
+}
+// One probe corner's evaluated visibility and weighting data, kept in registers
+// rather than dynamically-indexed local arrays to prevent GPU stack spills.
+struct DdgiProbeEval {
+ weight:f32,
+ plane_share:f32,
+ vis_x:f32,
+ vis_y:f32,
+ sky_conf:f32,
+ covered:bool,
+}
+fn ddgi_eval_probe(
+ layer:u32,
+ probe_grid_coord:vec3<u32>,
+ stored:vec3<u32>,
+ origin:vec3<f32>,
+ spacing:vec3<f32>,
+ probes:vec3<u32>,
+ position:vec3<f32>,
+ normal:vec3<f32>,
+ plane_normal:vec3<f32>,
+ bias:vec3<f32>,
+ alpha:vec3<f32>,
+ offset_f:vec3<f32>,
+ min_spacing:f32,
+ inv_size:vec2<f32>,
+ inv_depth_unit:f32,
+ moving:bool,
+ total_raw:ptr<function,f32>,
+ front_raw:ptr<function,f32>,
+)->DdgiProbeEval {
+ let data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,probes),layer,0);
+ // A probe with nothing in its cell lights moving receivers alone.
+ let surfaced=data.a>=DDGI_SURFACED;
+ if data.a<=0. || (!surfaced && !moving) {
+  return DdgiProbeEval(0.,0.,0.,0.,1.,false);
+ }
+ let readiness=(data.a-select(DDGI_READY_RANGE,DDGI_SURFACED,surfaced))/DDGI_READY_RANGE;
+ if readiness<=0. {
+  return DdgiProbeEval(0.,0.,0.,0.,1.,true);
+ }
+ let probe_pos=ddgi_probe_position(probe_grid_coord,origin,spacing,data.rgb);
+ let probe_to_point=position-probe_pos+bias;
+ // Never 0, so the probes a step off a receiver's lattice plane weigh
+ // where its own are skipped.
+ let trilinear=max(vec3(DDGI_TRILINEAR_FLOOR),mix(1.-alpha,alpha,offset_f));
+ var weight=1.;
+ // Smooth backface test. A probe at the receiver has no direction from
+ // it: the cosine of one in its tangent plane.
+ let to_probe=probe_pos-position;
+ let to_probe_sq=dot(to_probe,to_probe);
+ var toward_probe=0.;
+ if to_probe_sq>0. {
+  toward_probe=dot(to_probe,normal)*inverseSqrt(to_probe_sq);
+ }
+ let wrap=max(.0001,(toward_probe+1.)*.5);
+ weight*=wrap*wrap+.2;
+ // Moment visibility test, which a probe at the visibility point
+ // passes: no depth is nearer than it.
+ var raw_visibility=1.;
+ var sky_conf=1.;
+ let probe_distance_sq=dot(probe_to_point,probe_to_point);
+ if probe_distance_sq>0. {
+  // One reciprocal root gives both the direction and the distance.
+  let inverse_distance=inverseSqrt(probe_distance_sq);
+  let depth_at=vec2<f32>(ddgi_probe_depth_pixel(stored,probes))+ddgi_probe_oct_texels(DDGI_DEPTH_RESOLUTION,probe_to_point*inverse_distance);
+  // In the depth moments' unit.
+  let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
+  let moments=textureSampleLevel(dynamic_gi_probes,linear_sampler,depth_at*inv_size,layer,0.).xy;
+  let mean=moments.x;
+  let variance=abs(mean*mean-moments.y);
+  let behind=dist_to_probe-mean;
+  if behind>0. {
+   let chebyshev_weight=variance/(variance+behind*behind);
+   raw_visibility=chebyshev_weight*chebyshev_weight*chebyshev_weight;
+   weight*=raw_visibility;
+  }
+  // Combine the measured spread and one depth texel in quadrature.
+  // Move the sky test toward the near side by the extra spread. This
+  // grows smoothly from zero so small depth reconstruction differences
+  // do not abruptly change ambient fill. Keep the cubed falloff one
+  // texel wide so a distant miss cannot also widen the test.
+  let footprint=1./f32(DDGI_DEPTH_RESOLUTION);
+  let excess=sqrt(variance+footprint*footprint)-footprint;
+  let delta=max(behind+excess,0.);
+  let confidence=footprint*footprint/(footprint*footprint+delta*delta);
+  sky_conf=confidence*confidence*confidence;
+ }
+ // Avoid zero weight.
+ weight=max(.000001,weight);
+ // Crush tiny weights but keep the curve continuous, before the
+ // trilinear weights.
+ if weight<DDGI_WEIGHT_CRUSH_THRESHOLD {
+  weight*=weight*weight/(DDGI_WEIGHT_CRUSH_THRESHOLD*DDGI_WEIGHT_CRUSH_THRESHOLD);
+ }
+ let plane_t=smoothstep(-DDGI_BACK_PLANE_TOLERANCE*min_spacing,0.,dot(to_probe,plane_normal));
+ let plane_share=plane_t*plane_t;
+ // Readiness reduces a new neighbour's influence before normalization.
+ // Only physical visibility can limit the whole cell's brightness.
+ weight*=readiness;
+ *total_raw+=weight;
+ *front_raw+=weight*plane_share;
+ weight*=trilinear.x*trilinear.y*trilinear.z;
+ let visible=smoothstep(0.,DDGI_WEIGHT_CRUSH_THRESHOLD,raw_visibility);
+ return DdgiProbeEval(weight,plane_share,visible,visible*readiness,sky_conf,true);
+}
+fn ddgi_accum_probe(
+ layer:u32,
+ stored:vec3<u32>,
+ probes:vec3<u32>,
+ weight:f32,
+ least:f32,
+ vis:vec2<f32>,
+ confidence:f32,
+ normal_texels:vec2<f32>,
+ sky_texels:vec2<f32>,
+ separate_sky:bool,
+ inv_size:vec2<f32>,
+ sum_irradiance:ptr<function,vec3<f32>>,
+ sum_sky_visibility:ptr<function,f32>,
+ sky_weight:ptr<function,f32>,
+ sum_weight:ptr<function,f32>,
+ max_visibility:ptr<function,vec2<f32>>,
+) {
+ if weight<=least {
+  return;
+ }
+ *max_visibility=max(*max_visibility,vis);
+ let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
+ let probe_irradiance=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
+ var probe_sky=probe_irradiance.a;
+ if separate_sky {
+  probe_sky=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
+ }
+ *sum_irradiance+=weight*probe_irradiance.rgb;
+ // Downweight uncertain sky, retaining at least the occluded share of
+ // the hemisphere over the receiver in the denominator. Normalizing by
+ // confidence alone restores a leak when all probes are uncertain, while
+ // using full weights darkens a completely exposed deck at grazing angles.
+ *sum_sky_visibility+=weight*confidence*probe_sky;
+ *sky_weight+=weight*max(confidence,1.-probe_irradiance.a);
+ *sum_weight+=weight;
 }
 // Cascade `layer`'s light at `position` along `normal` on a surface with
 // unmapped `geometry_normal`, gathering sky visibility along `sky_direction`
@@ -229,109 +365,35 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  let sky_texels=ddgi_probe_oct_texels(DDGI_COLOR_RESOLUTION,sky_dir);
  let separate_sky=any(abs(sky_texels-normal_texels)>vec2(1e-5));
  let inv_depth_unit=1./ddgi_depth_unit(spacing);
- // Each probe's weight first, 0 for one that lights nothing, then the
- // irradiance of those that carry a share of the cell's light.
- var weights:array<f32,DDGI_CELL_PROBES>;
- var plane_shares:array<f32,DDGI_CELL_PROBES>;
- var visibilities:array<vec2<f32>,DDGI_CELL_PROBES>;
- var sky_confidences:array<f32,DDGI_CELL_PROBES>;
- var covered=false;
+ // Evaluate the 8 cell corners explicitly in registers (matching ddgi_cell_offset
+ // order 0..7) so Metal/WebGPU never spill dynamically-indexed local arrays.
  var total_raw=0.;
  var front_raw=0.;
- for (var i=0u;i<DDGI_CELL_PROBES;i++) {
-  let offset=ddgi_cell_offset(i);
-  let high=offset!=vec3(0u);
-  let probe_grid_coord=select(base_grid_coord,next_grid_coord,high);
-  // Its texels, where the cascade's scroll stores them.
-  let stored=select(stored0,stored1,high);
-  let data=textureLoad(dynamic_gi_probes,ddgi_probe_data_pixel(stored,probes),layer,0);
-  // A probe with nothing in its cell lights moving receivers alone.
-  let surfaced=data.a>=DDGI_SURFACED;
-  if data.a<=0. || (!surfaced && !moving) {
-   continue;
-  }
-  covered=true;
-  let readiness=(data.a-select(DDGI_READY_RANGE,DDGI_SURFACED,surfaced))/DDGI_READY_RANGE;
-  if readiness<=0. {
-   continue;
-  }
-  let probe_pos=ddgi_probe_position(probe_grid_coord,origin,spacing,data.rgb);
-  let probe_to_point=position-probe_pos+bias;
-  // Never 0, so the probes a step off a receiver's lattice plane weigh
-  // where its own are skipped.
-  let trilinear=max(vec3(DDGI_TRILINEAR_FLOOR),mix(1.-alpha,alpha,vec3<f32>(offset)));
-  var weight=1.;
-  // Smooth backface test. A probe at the receiver has no direction from
-  // it: the cosine of one in its tangent plane.
-  let to_probe=probe_pos-position;
-  let to_probe_sq=dot(to_probe,to_probe);
-  var toward_probe=0.;
-  if to_probe_sq>0. {
-   toward_probe=dot(to_probe,normal)*inverseSqrt(to_probe_sq);
-  }
-  let wrap=max(.0001,(toward_probe+1.)*.5);
-  weight*=wrap*wrap+.2;
-  // Moment visibility test, which a probe at the visibility point
-  // passes: no depth is nearer than it.
-  var raw_visibility=1.;
-  sky_confidences[i]=1.;
-  let probe_distance_sq=dot(probe_to_point,probe_to_point);
-  if probe_distance_sq>0. {
-   // One reciprocal root gives both the direction and the distance.
-   let inverse_distance=inverseSqrt(probe_distance_sq);
-   let depth_at=vec2<f32>(ddgi_probe_depth_pixel(stored,probes))+ddgi_probe_oct_texels(DDGI_DEPTH_RESOLUTION,probe_to_point*inverse_distance);
-   // In the depth moments' unit.
-   let dist_to_probe=probe_distance_sq*inverse_distance*inv_depth_unit;
-   let moments=textureSampleLevel(dynamic_gi_probes,linear_sampler,depth_at*inv_size,layer,0.).xy;
-   let mean=moments.x;
-   let variance=abs(mean*mean-moments.y);
-   let behind=dist_to_probe-mean;
-   if behind>0. {
-    let chebyshev_weight=variance/(variance+behind*behind);
-    raw_visibility=chebyshev_weight*chebyshev_weight*chebyshev_weight;
-    weight*=raw_visibility;
-   }
-   // Combine the measured spread and one depth texel in quadrature.
-   // Move the sky test toward the near side by the extra spread. This
-   // grows smoothly from zero so small depth reconstruction differences
-   // do not abruptly change ambient fill. Keep the cubed falloff one
-   // texel wide so a distant miss cannot also widen the test.
-   let footprint=1./f32(DDGI_DEPTH_RESOLUTION);
-   let excess=sqrt(variance+footprint*footprint)-footprint;
-   let delta=max(behind+excess,0.);
-   let confidence=footprint*footprint/(footprint*footprint+delta*delta);
-   sky_confidences[i]=confidence*confidence*confidence;
-  }
-  // Avoid zero weight.
-  weight=max(.000001,weight);
-  // Crush tiny weights but keep the curve continuous, before the
-  // trilinear weights.
-  if weight<DDGI_WEIGHT_CRUSH_THRESHOLD {
-   weight*=weight*weight/(DDGI_WEIGHT_CRUSH_THRESHOLD*DDGI_WEIGHT_CRUSH_THRESHOLD);
-  }
-  let plane_t=smoothstep(-DDGI_BACK_PLANE_TOLERANCE*min_spacing,0.,dot(to_probe,plane_normal));
-  let plane_share=plane_t*plane_t;
-  // Readiness reduces a new neighbour's influence before normalization.
-  // Only physical visibility can limit the whole cell's brightness.
-  weight*=readiness;
-  total_raw+=weight;
-  front_raw+=weight*plane_share;
-  weight*=trilinear.x*trilinear.y*trilinear.z;
-  weights[i]=weight;
-  plane_shares[i]=plane_share;
-  let visible=smoothstep(0.,DDGI_WEIGHT_CRUSH_THRESHOLD,raw_visibility);
-  visibilities[i]=vec2(visible,visible*readiness);
+ let s0=vec3(stored0.x,stored0.y,stored0.z);
+ let s1=vec3(stored1.x,stored0.y,stored0.z);
+ let s2=vec3(stored0.x,stored1.y,stored0.z);
+ let s3=vec3(stored1.x,stored1.y,stored0.z);
+ let s4=vec3(stored0.x,stored0.y,stored1.z);
+ let s5=vec3(stored1.x,stored0.y,stored1.z);
+ let s6=vec3(stored0.x,stored1.y,stored1.z);
+ let s7=vec3(stored1.x,stored1.y,stored1.z);
+ let c0=ddgi_eval_probe(layer,vec3(base_grid_coord.x,base_grid_coord.y,base_grid_coord.z),s0,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(0.,0.,0.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c1=ddgi_eval_probe(layer,vec3(next_grid_coord.x,base_grid_coord.y,base_grid_coord.z),s1,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(1.,0.,0.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c2=ddgi_eval_probe(layer,vec3(base_grid_coord.x,next_grid_coord.y,base_grid_coord.z),s2,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(0.,1.,0.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c3=ddgi_eval_probe(layer,vec3(next_grid_coord.x,next_grid_coord.y,base_grid_coord.z),s3,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(1.,1.,0.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c4=ddgi_eval_probe(layer,vec3(base_grid_coord.x,base_grid_coord.y,next_grid_coord.z),s4,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(0.,0.,1.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c5=ddgi_eval_probe(layer,vec3(next_grid_coord.x,base_grid_coord.y,next_grid_coord.z),s5,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(1.,0.,1.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c6=ddgi_eval_probe(layer,vec3(base_grid_coord.x,next_grid_coord.y,next_grid_coord.z),s6,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(0.,1.,1.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let c7=ddgi_eval_probe(layer,vec3(next_grid_coord.x,next_grid_coord.y,next_grid_coord.z),s7,origin,spacing,probes,position,normal,plane_normal,bias,alpha,vec3(1.,1.,1.),min_spacing,inv_size,inv_depth_unit,moving,&total_raw,&front_raw);
+ let covered=c0.covered || c1.covered || c2.covered || c3.covered || c4.covered || c5.covered || c6.covered || c7.covered;
+ if total_raw<=0. {
+  return DdgiCascadeLight(vec3(0.),0.,0.,0.,0.,covered);
  }
- var total=0.;
- if total_raw>0. {
-  let front_open=smoothstep(.002,.02,front_raw/total_raw);
-  let back_floor=mix(1.,DDGI_BACK_PLANE_FLOOR,front_open);
-  for (var i=0u;i<DDGI_CELL_PROBES;i++) {
-   let weighted=weights[i]*mix(back_floor,1.,plane_shares[i]);
-   weights[i]=weighted;
-   total+=weighted;
-  }
- }
+ let front_open=smoothstep(.002,.02,front_raw/total_raw);
+ let back_floor=mix(1.,DDGI_BACK_PLANE_FLOOR,front_open);
+ let w0=vec4(c0.weight,c1.weight,c2.weight,c3.weight)*mix(vec4(back_floor),vec4(1.),vec4(c0.plane_share,c1.plane_share,c2.plane_share,c3.plane_share));
+ let w1=vec4(c4.weight,c5.weight,c6.weight,c7.weight)*mix(vec4(back_floor),vec4(1.),vec4(c4.plane_share,c5.plane_share,c6.plane_share,c7.plane_share));
+ let total=((((((w0.x+w0.y)+w0.z)+w0.w)+w1.x)+w1.y)+w1.z)+w1.w;
  // A probe carrying no more than DDGI_LEAST_PROBE_SHARE of the cell's
  // weight, one a wall or the receiver's tangent plane hides, fetches no
  // irradiance and leaves the mean to the rest. The heaviest probe carries at
@@ -342,29 +404,14 @@ fn ddgi_cascade_light(layer:u32,cells:vec3<f32>,position:vec3<f32>,geometry_norm
  var sky_weight=0.;
  var sum_weight=0.;
  var max_visibility=vec2(0.);
- for (var i=0u;i<DDGI_CELL_PROBES;i++) {
-  let weight=weights[i];
-  if weight<=least {
-   continue;
-  }
-  max_visibility=max(max_visibility,visibilities[i]);
-  let stored=select(stored0,stored1,ddgi_cell_offset(i)!=vec3(0u));
-  let base_pixel=vec2<f32>(ddgi_probe_color_pixel(stored,probes));
-  let probe_irradiance=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+normal_texels)*inv_size,layer,0.);
-  var probe_sky=probe_irradiance.a;
-  if separate_sky {
-   probe_sky=textureSampleLevel(dynamic_gi_probes,linear_sampler,(base_pixel+sky_texels)*inv_size,layer,0.).a;
-  }
-  sum_irradiance+=weight*probe_irradiance.rgb;
-  // Downweight uncertain sky, retaining at least the occluded share of
-  // the hemisphere over the receiver in the denominator. Normalizing by
-  // confidence alone restores a leak when all probes are uncertain, while
-  // using full weights darkens a completely exposed deck at grazing angles.
-  let confidence=sky_confidences[i];
-  sum_sky_visibility+=weight*confidence*probe_sky;
-  sky_weight+=weight*max(confidence,1.-probe_irradiance.a);
-  sum_weight+=weight;
- }
+ ddgi_accum_probe(layer,s0,probes,w0.x,least,vec2(c0.vis_x,c0.vis_y),c0.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s1,probes,w0.y,least,vec2(c1.vis_x,c1.vis_y),c1.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s2,probes,w0.z,least,vec2(c2.vis_x,c2.vis_y),c2.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s3,probes,w0.w,least,vec2(c3.vis_x,c3.vis_y),c3.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s4,probes,w1.x,least,vec2(c4.vis_x,c4.vis_y),c4.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s5,probes,w1.y,least,vec2(c5.vis_x,c5.vis_y),c5.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s6,probes,w1.z,least,vec2(c6.vis_x,c6.vis_y),c6.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
+ ddgi_accum_probe(layer,s7,probes,w1.w,least,vec2(c7.vis_x,c7.vis_y),c7.sky_conf,normal_texels,sky_texels,separate_sky,inv_size,&sum_irradiance,&sum_sky_visibility,&sky_weight,&sum_weight,&max_visibility);
  if sky_weight>0. {
   let horizon=mix(.5+.5*saturate(dot(sky_dir,plane_normal)),1.,saturate(sky_alpha));
   sum_sky_visibility=saturate(sum_sky_visibility/(sky_weight*horizon))*sum_weight;

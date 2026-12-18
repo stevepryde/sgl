@@ -795,6 +795,8 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
  var total=0.;
  var pick=ProbeHitPick(vec3(0.),0.,vec3(0.),0u,false);
  var draw=min(random.x,PROBE_HIT_DRAW_MOST);
+ // Lazily cache the front/back light-grid sun visibility across directional lights.
+ var sun_cached=vec2(-1.);
  // The directional lights, then the cluster's, in their lists' order: at
  // most FRAME_DIRECTIONAL_LIGHTS and CLUSTER_MOST_ITEMS (cluster_range).
  for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+list.lights;at++) {
@@ -811,7 +813,18 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
    if behind && !transmits {
     continue;
    }
-   let sun=grid_sun(grid_sample(select(s.position,back,behind),select(s.geometry_normal,-s.geometry_normal,behind)));
+   var sun:f32;
+   if behind {
+    if sun_cached.y<0. {
+     sun_cached.y=grid_sun(grid_sample(back,-s.geometry_normal));
+    }
+    sun=sun_cached.y;
+   } else {
+    if sun_cached.x<0. {
+     sun_cached.x=grid_sun(grid_sample(s.position,s.geometry_normal));
+    }
+    sun=sun_cached.x;
+   }
    sample=LightSample(direction,light.color*light.illuminance*sun,select(1.,0.,behind),select(0.,1.,behind),0.,NO_RECT_LIGHT,0.);
   } else {
    index=cluster_item(list.first+at-FRAME_DIRECTIONAL_LIGHTS);

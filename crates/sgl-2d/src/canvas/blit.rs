@@ -386,11 +386,18 @@ impl CompositePass {
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&modulate));
     }
 
-    /// Encode the composite into `target` (fully overwritten); nothing
-    /// before [`rebind`](Self::rebind).
-    fn run(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    /// Encode the composite into `target` (fully overwritten) and invoke
+    /// `after` inside the same render pass (e.g., screen-channel UI draws) to
+    /// avoid a tile store/reload on TBDR GPUs. Returns `false` before
+    /// [`rebind`](Self::rebind).
+    fn run_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        after: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) -> bool {
         let Some(bind_group) = &self.bind_group else {
-            return;
+            return false;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composite pass"),
@@ -412,6 +419,15 @@ impl CompositePass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
+        after(&mut pass);
+        true
+    }
+
+    /// Encode the composite into `target` (fully overwritten); nothing
+    /// before [`rebind`](Self::rebind).
+    #[cfg(test)]
+    fn run(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.run_with(encoder, target, |_| {});
     }
 }
 
@@ -1166,10 +1182,16 @@ impl Renderer {
         self.lights.run(encoder);
 
         // --- Composite: albedo × (modulate + light accumulation), encoded
-        // to sRGB once here under Linear.
-        self.composite.run(encoder, &self.composited_view);
-
-        self.encode_screen_pass(encoder);
+        // to sRGB once here under Linear, followed by the screen-channel UI
+        // inside the same render pass when compositing runs.
+        if !self
+            .composite
+            .run_with(encoder, &self.composited_view, |pass| {
+                self.sprites.draw_screen(pass);
+            })
+        {
+            self.encode_screen_pass(encoder);
+        }
     }
 
     /// The screen channel's view-projection and clip scale. It lays out in
@@ -1182,8 +1204,12 @@ impl Renderer {
     }
 
     /// Encode the prepared screen channel (UI/HUD) over the composited
-    /// target's contents — bypasses lighting.
+    /// target's contents — bypasses lighting. Skips the pass when no screen
+    /// sprites were prepared.
     fn encode_screen_pass(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.sprites.has_screen_draws() {
+            return;
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("screen sprite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -136,6 +136,7 @@ impl Materials {
             };
             if flags != material.flags {
                 material.write_flags(queue, rays, flags);
+                self.casters = super::next_generation();
             }
         }
     }
@@ -398,6 +399,7 @@ impl Materials {
         if !self.groups.set_anisotropy(anisotropy) {
             return;
         }
+        self.casters = super::next_generation();
         self.regroup(device, render_textures, |_| true);
     }
 

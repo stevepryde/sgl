@@ -14,9 +14,9 @@
 // world_trace_ray would trace one (its receiver traced, its
 // fallback taking a share of it, as composition gives the fallback what
 // the screen-space method's confidence times the roughness fade leaves,
-// not under a blended receiver); every
-// pixel's trace targets start as a miss, which the trace overwrites where
-// it traces, as ClassifyTiles stores every pixel's result; the ray list is
+// not under a blended receiver); unlisted
+// pixels' trace targets are cleared to a miss here while listed pixels
+// overwrite all three targets in world_trace; the ray list is
 // a texture and its count reaches the trace through WorldParams (world.rs),
 // since the trace's compute stage holds S3D-1's storage buffers already;
 // the count is cleared each frame before the classification rather than
@@ -88,9 +88,6 @@ fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
  var pixel=vec2(0u);
  var needs_ray=false;
  if all(tracing<vec2<u32>(world.reduced.xy)) {
-  textureStore(classify_indirect,tracing,vec4(0.));
-  textureStore(classify_direction_pdf,tracing,vec4(0.));
-  textureStore(classify_length,tracing,vec4(0.));
   // Try at most the four pixels in this block. On exhaustion leave the miss and the
   // zero offset (the first pixel for unlisted reconstruction, R-30).
   for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
@@ -100,6 +97,12 @@ fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
     needs_ray=true;
     break;
    }
+  }
+  // Listed pixels unconditionally overwrite all three targets in world_trace.
+  if !needs_ray {
+   textureStore(classify_indirect,tracing,vec4(0.));
+   textureStore(classify_direction_pdf,tracing,vec4(0.));
+   textureStore(classify_length,tracing,vec4(0.));
   }
  }
  var slot=0u;
@@ -115,7 +118,11 @@ fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup
  }
  if lane==0u {
   let rays=atomicLoad(&tile_rays);
-  tile_base=atomicAdd(&world_ray_count.rays,rays);
+  if rays>0u {
+   tile_base=atomicAdd(&world_ray_count.rays,rays);
+  } else {
+   tile_base=0u;
+  }
   world_denoise_tiles[tile].rays=rays;
  }
  let base=workgroupUniformLoad(&tile_base);
@@ -168,7 +175,12 @@ fn world_prepare_tiles(@builtin(global_invocation_id) id:vec3<u32>,@builtin(loca
  }
  workgroupBarrier();
  if lane==0u {
-  tiles_base=atomicAdd(&world_ray_count.tiles,atomicLoad(&tiles_listed));
+  let listed=atomicLoad(&tiles_listed);
+  if listed>0u {
+   tiles_base=atomicAdd(&world_ray_count.tiles,listed);
+  } else {
+   tiles_base=0u;
+  }
  }
  let base=workgroupUniformLoad(&tiles_base);
  if entry!=WORLD_TILE_NONE {

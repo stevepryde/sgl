@@ -14,9 +14,11 @@
 // source scaled up to a power of two whose first level is the depth's size
 // rounded down to one (load_mip_0), and the min reduction. Changed: the
 // second pass reads mip 6 as a sampled texture of its own and the first
-// writes it as storage, so neither pass binds more than six storage
-// textures, what occlusion culling needs of a device (WebGPU's default is
-// four), and no texture is read-write; the second pass clamps its loads of
+// writes it as storage, so neither wide pass binds more than six storage
+// textures and no texture is read-write, and a four-storage-texture variant
+// (`downsample_depth_first_four` / `downsample_depth_next_four`) writes at
+// most four levels per pass so WebGPU's four-storage-texture floor runs
+// occlusion culling too; the continuation passes clamp their loads of
 // mip 6 to that level, which Bevy loads past where it is narrower than 64
 // texels a side; the mip count travels in a uniform, not an immediate, so
 // the browser runs it. Loops are bounded by constants
@@ -64,6 +66,81 @@ fn downsample_depth_second(@builtin(local_invocation_index) local_invocation_ind
  let y=sub_xy.y+8u*(local_invocation_index>>7u);
  downsample_mips_6_and_7(x,y);
  downsample_mips_8_to_11(x,y,local_invocation_index);
+}
+
+// Four-storage-texture variant (WebGPU core limit of four writable storage
+// textures per compute stage): writes mips 1-4 from the camera depth.
+@compute @workgroup_size(256,1,1)
+fn downsample_depth_first_four(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_invocation_index) local_invocation_index:u32) {
+ let sub_xy=remap_for_wave_reduction(local_invocation_index%64u);
+ let x=sub_xy.x+8u*((local_invocation_index>>6u)%2u);
+ let y=sub_xy.y+8u*(local_invocation_index>>7u);
+ downsample_mips_0_and_1(x,y,workgroup_id.xy,local_invocation_index);
+ if constants.max_mip_level<=2u {
+  return;
+ }
+ workgroupBarrier();
+ downsample_mip_2(x,y,workgroup_id.xy,local_invocation_index);
+ if constants.max_mip_level<=3u {
+  return;
+ }
+ workgroupBarrier();
+ downsample_mip_3(x,y,workgroup_id.xy,local_invocation_index);
+}
+
+// Four-storage-texture continuation pass: reads one sampled R32Float mip
+// (mip_6_input) in 64x64 tiles per workgroup and writes 1..=4 coarser mips
+// (mip_7..mip_10), where constants.max_mip_level holds the count for this pass.
+@compute @workgroup_size(256,1,1)
+fn downsample_depth_next_four(@builtin(workgroup_id) workgroup_id:vec3<u32>,@builtin(local_invocation_index) local_invocation_index:u32) {
+ let sub_xy=remap_for_wave_reduction(local_invocation_index%64u);
+ let x=sub_xy.x+8u*((local_invocation_index>>6u)%2u);
+ let y=sub_xy.y+8u*(local_invocation_index>>7u);
+ let wg=workgroup_id.xy;
+ let in_base=wg*64u;
+ let out1_base=wg*32u;
+ var v:vec4<f32>;
+ v[0]=reduce_load_mip_6(in_base+vec2(x*4u+0u,y*4u+0u));
+ textureStore(mip_7,out1_base+vec2(x*2u+0u,y*2u+0u),vec4(v[0]));
+ v[1]=reduce_load_mip_6(in_base+vec2(x*4u+2u,y*4u+0u));
+ textureStore(mip_7,out1_base+vec2(x*2u+1u,y*2u+0u),vec4(v[1]));
+ v[2]=reduce_load_mip_6(in_base+vec2(x*4u+0u,y*4u+2u));
+ textureStore(mip_7,out1_base+vec2(x*2u+0u,y*2u+1u),vec4(v[2]));
+ v[3]=reduce_load_mip_6(in_base+vec2(x*4u+2u,y*4u+2u));
+ textureStore(mip_7,out1_base+vec2(x*2u+1u,y*2u+1u),vec4(v[3]));
+ if constants.max_mip_level<=1u {
+  return;
+ }
+ let vr=reduce_4(v);
+ textureStore(mip_8,wg*16u+vec2(x,y),vec4(vr));
+ intermediate_memory[x][y]=vr;
+ if constants.max_mip_level<=2u {
+  return;
+ }
+ workgroupBarrier();
+ if local_invocation_index<64u {
+  let v3=reduce_4(vec4(
+   intermediate_memory[x*2u+0u][y*2u+0u],
+   intermediate_memory[x*2u+1u][y*2u+0u],
+   intermediate_memory[x*2u+0u][y*2u+1u],
+   intermediate_memory[x*2u+1u][y*2u+1u],
+  ));
+  textureStore(mip_9,wg*8u+vec2(x,y),vec4(v3));
+  intermediate_memory[x*2u+y%2u][y*2u]=v3;
+ }
+ if constants.max_mip_level<=3u {
+  return;
+ }
+ workgroupBarrier();
+ if local_invocation_index<16u {
+  let v4=reduce_4(vec4(
+   intermediate_memory[x*4u+0u+0u][y*4u+0u],
+   intermediate_memory[x*4u+2u+0u][y*4u+0u],
+   intermediate_memory[x*4u+0u+1u][y*4u+2u],
+   intermediate_memory[x*4u+2u+1u][y*4u+2u],
+  ));
+  textureStore(mip_10,wg*4u+vec2(x,y),vec4(v4));
+ }
 }
 
 fn downsample_mips_0_and_1(x:u32,y:u32,workgroup_id:vec2<u32>,local_invocation_index:u32) {

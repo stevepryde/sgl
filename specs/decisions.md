@@ -1397,3 +1397,40 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   [2012](https://cs.brown.edu/people/pfelzens/papers/dt-final.pdf)) cost
   linear work only on mask edits and avoid jump-flood errors near cliffs.
   Keep planar clipping independent of conservative displacement for culling.
+
+- **D-243 — Exact per-pipeline efficiency and work-skipping pass (RD-2, RD-6,
+  2026-12-18).** Measured on Apple M5 Metal at 1920×1080 across `sgl-3d`,
+  `sgl-post-fx`, `sgl-2d`, and `sgl-physics` with exact visual equivalence
+  retained by default. Kept:
+  (1) DDGI probe sampling unrolled out of dynamically-indexed local arrays
+  (`reflection source completion` 3.03 → 2.21 ms, `-27%`), cached binary16
+  max probe inconsistency during `update_irradiance` (`dynamic GI allocation`
+  `-11%`), indirect `list_rays`, skipped spherical Sobol generation for
+  directed emitter rays (`dynamic GI rays` `-4%`), branchless Hilbert index
+  + cached rotation + antipodal Vogel PCSS fusion (`many-lights-pcss`
+  `opaque geometry + lighting` `-6.6%`), and shared 1-/2-child BVH fast path
+  (`AR-2`).
+  (2) Untimed Crystal SSR compute-pass batching (`pass_timestamps` gated on
+  `timing.is_some()`), stationary-rejected fragment TAA early-out, Velvet
+  14×14 LDS + unrolled Gaussian filter (`-21.5%`) and 6×6 LDS resolve,
+  conditional world-reflection miss clears, unified specular lobe helpers
+  (`AR-2`), and planar reflector scissor bounds.
+  (3) 4-tap grouped bilinear bloom tent (`bloom` `-13%`, `tone map` `-20%`),
+  deferred AO target release on committed disable (`F-4`/`AR-14`), froxel
+  light gating, metering-weight early-out in exposure, $O(N)$ epoch sprite
+  retention, merged 2D screen-channel HUD pass (`2d-ui-panel-text` `-13%`,
+  `2d-lit-shadows` CPU `-24%`), and sensor-filtered overlap visitor + linear
+  sensor diff (`sim-physics-world` `-9%`).
+  (4) Phase 2 work-skipping: single-section direct append + camera-only
+  `CullStatistics` atomics + live-range command reset (`cull` `-11%` to
+  `-21%`), `OcclusionPlan` (`BuildOnly` skips redundant late pyramid/cull/depth
+  on restarts; committed `Off` releases pyramid), 3-pass × 4-storage-texture
+  depth pyramid fallback bringing occlusion culling to WebGPU's core floor
+  (`D-48`), and exact per-layer directional shadow cascade caching (`S-37`,
+  zero extra VRAM; separate 64 MiB static cascade atlas rejected).
+  Rejected on M5 measurements and deleted (RD-3): compute TAA with storage
+  writes (`+18–22%`, confirming D-159 lossless framebuffer compression),
+  interleaved-branch TAA neighbor streaming (`+10 µs`), 3-mip Velvet Hi-Z
+  (`0.054 → 0.062 ms` on odd 240×135 mip 2), 5-output AO prefilter + bent-normal
+  branching (`+0.5–2%` + R16Float rounding delta), LDS fog volume bitmask
+  (`+4%`), and `R8Unorm` DoF presort (`0%` + unsafe adapter feature assumption).

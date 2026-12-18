@@ -393,9 +393,10 @@ pub struct Settings {
     /// frame is tested again this frame against what the frame draws first,
     /// so nothing visible is lost, and what stays hidden is not drawn. It
     /// runs a late depth pass between the early depth pass and the lit pass and
-    /// builds two depth pyramids a frame, which pays only where a frame
-    /// submits much hidden geometry; a device without six storage textures
-    /// a stage culls by frustum alone (`View::occlusion_culling_in_effect`).
+    /// builds two depth pyramids a frame on continuous frames, which pays only
+    /// where a frame submits much hidden geometry; a device without four storage
+    /// textures a stage (WebGPU's core floor) culls by frustum alone
+    /// (`View::occlusion_culling_in_effect`).
     pub occlusion_culling: bool,
     /// The volumetric fog and mist, while the frame turns its atmosphere on
     /// (`FrameInput::atmosphere`, off by default); this allows them, and is

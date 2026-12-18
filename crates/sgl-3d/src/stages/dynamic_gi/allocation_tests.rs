@@ -92,15 +92,17 @@ fn allocate_turns(
                 | wgpu::BufferUsages::COPY_DST,
         )
     };
-    let texels = (layout::COLOR_RESOLUTION * layout::COLOR_RESOLUTION) as usize;
-    let mut variance = vec![0u32; count as usize * texels * layout::VARIANCE_WORDS];
-    for probe in 0..count as usize {
-        for texel in 0..texels {
-            variance[(probe * texels + texel) * layout::VARIANCE_WORDS + 5] =
-                u32::from(test_support::to_half(inconsistency(probe)));
-        }
-    }
-    let variance = storage("variance", bytemuck::cast_slice(&variance));
+    let probe_inconsistency: Vec<u32> = (0..count as usize)
+        .map(|probe| {
+            let quantized =
+                test_support::half(&test_support::to_half(inconsistency(probe)).to_le_bytes());
+            quantized.max(0.0).to_bits()
+        })
+        .collect();
+    let probe_inconsistency = storage(
+        "probe inconsistency",
+        bytemuck::cast_slice(&probe_inconsistency),
+    );
     let states: Vec<_> = (0..count as usize).map(state).collect();
     let states = storage("probe states", bytemuck::cast_slice(&states));
     let ray_counts = storage("ray counts", &vec![0; count as usize * 4]);
@@ -120,23 +122,16 @@ fn allocate_turns(
     );
     // No instance moves: the count is 0.
     let moving_bounds = storage("moving bounds", &[0; 32]);
-    let list = super::volume::texture(
-        &device,
-        "ray list",
-        layout::ray_texture_size(u64::from(ray_budget)),
-        wgpu::TextureFormat::Rg32Uint,
-    );
     let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &stage.layouts.allocate,
         entries: &[
             entry(0, volume.as_entire_binding()),
-            entry(1, variance.as_entire_binding()),
+            entry(1, probe_inconsistency.as_entire_binding()),
             entry(2, states.as_entire_binding()),
             entry(3, ray_counts.as_entire_binding()),
             entry(4, allocation.as_entire_binding()),
-            entry(5, wgpu::BindingResource::TextureView(&list)),
             entry(6, traced_probes.as_entire_binding()),
             entry(7, moving_bounds.as_entire_binding()),
             entry(8, convergence.as_entire_binding()),

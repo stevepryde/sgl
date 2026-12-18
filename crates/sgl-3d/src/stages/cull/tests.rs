@@ -56,7 +56,7 @@ fn cull(
         queue,
         scene,
         camera_cull(&camera, size, mask, culling),
-        false,
+        crate::view::draw_list::gpu::LatePhase::Off,
         None,
     );
     crate::stages::prepare::set_cascades(

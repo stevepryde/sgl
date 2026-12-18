@@ -784,3 +784,88 @@ fn holds_the_farthest_depth_each_texel_covers(
     }
     true
 }
+
+/// Verifies `OcclusionPlan` lifecycle: restart frames (`first frame`, `camera_cut`)
+/// skip the late phase (`BuildOnly`), continuous frames run two phases (`TwoPhase`),
+/// abandoned disabled renders preserve the committed pyramid (F-4), and committed
+/// disabled renders release the pyramid (AR-14).
+#[test]
+fn occlusion_plan_skips_late_on_restart_and_releases_pyramid_on_committed_disable() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let Some(mut frames) = Frames::new(&device, &queue) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let _ = wall_and_boxes(gpu, &mut scene);
+    let on = settings();
+    let off = Settings {
+        occlusion_culling: false,
+        ..on
+    };
+    let render = |frames: &mut Frames,
+                  scene: &mut Scene,
+                  input: &FrameInput,
+                  cfg: &Settings,
+                  finish: bool| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        frames.renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            input,
+            cfg,
+            &frames.output,
+            None,
+        );
+        if finish {
+            queue.submit([encoder.finish()]);
+            frames.renderer.finish_frame(scene);
+        } else {
+            drop(encoder);
+        }
+    };
+
+    // Frame 0: first frame -> BuildOnly (late skipped), pyramid built and committed.
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(!frames.renderer.view.views.camera.list.late());
+    assert!(frames.renderer.test_pyramid().is_some());
+
+    // Frame 1: continuous -> TwoPhase (late runs).
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(frames.renderer.view.views.camera.list.late());
+
+    // Frame 2: camera cut -> BuildOnly (late skipped).
+    let mut cut = input();
+    cut.camera_cut = true;
+    render(&mut frames, &mut scene, &cut, &on, true);
+    assert!(!frames.renderer.view.views.camera.list.late());
+
+    // Frame 3: continuous after cut -> TwoPhase.
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(frames.renderer.view.views.camera.list.late());
+
+    // Frame 4: disabled render that is ABANDONED must preserve committed pyramid (F-4).
+    render(&mut frames, &mut scene, &input(), &off, false);
+    assert!(frames.renderer.test_pyramid().is_some());
+
+    // Frame 5: retry with occlusion enabled still runs TwoPhase from committed pyramid.
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(frames.renderer.view.views.camera.list.late());
+
+    // Frame 6: disabled render that FINISHES must release the pyramid on settlement (AR-14).
+    render(&mut frames, &mut scene, &input(), &off, true);
+    frames.renderer.view.settle(false);
+    assert!(!frames.renderer.view.views.camera.list.late());
+    assert!(frames.renderer.test_pyramid().is_none());
+
+    // Frame 7: re-enabling allocates pyramid, runs BuildOnly, then Frame 8 runs TwoPhase.
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(!frames.renderer.view.views.camera.list.late());
+    assert!(frames.renderer.test_pyramid().is_some());
+    render(&mut frames, &mut scene, &input(), &on, true);
+    assert!(frames.renderer.view.views.camera.list.late());
+}

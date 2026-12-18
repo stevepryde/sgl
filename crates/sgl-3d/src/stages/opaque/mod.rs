@@ -208,9 +208,15 @@ impl Opaque {
     }
 
     /// Settles the last render's ambient occlusion history: see `Kept::settle`.
+    /// Releases private AO targets only once a frame without AO commits, so an
+    /// abandoned or planning pass never discards committed history (`F-4`).
     pub fn settle(&mut self, finished: bool) {
         if let Some(ambient_occlusion) = self.ambient_occlusion.ready_mut() {
-            ambient_occlusion.settle(finished);
+            if finished && !self.ambient_occlusion_ran {
+                ambient_occlusion.release_targets();
+            } else {
+                ambient_occlusion.settle(finished);
+            }
         }
     }
 

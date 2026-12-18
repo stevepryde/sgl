@@ -374,6 +374,12 @@ impl Plan {
     /// `_update_instance`). A face no edit reaches keeps its layer however
     /// many edits there are elsewhere.
     fn mark_static_edits(&mut self, scene: &Scene) {
+        if scene.static_edits.has_unbounded() {
+            for (_, slot) in self.cache.held() {
+                *slot = Slot::default();
+            }
+            return;
+        }
         let edits = scene.static_edits.pending();
         if edits.is_empty() {
             return;

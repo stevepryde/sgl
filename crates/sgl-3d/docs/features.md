@@ -235,8 +235,9 @@ them through unrefracted. A probe captured on an
   They write motion from the last submitted frame.
 - **Render origin**: positions are `f32` in the scene's render frame, which
   `Scene::move_origin` moves by an exact delta, so a large or streamed world
-  renders near the origin. Motion, shadow caches and histories carry across
-  the move; nothing redraws and no history restarts.
+  renders near the origin. Motion, local shadow caches and histories carry
+  across the move with no history restart (directional shadow cascades redraw
+  on the moved frame so translated `f32` poses stay exact).
   [Lifecycle](../README.md#retained-scene-and-frame-lifecycle).
 - **Alpha modes** (`AlphaMode`, glTF `alphaMode`): masked materials are cut
   out below their cutoff in every view, shadow and ray; blended ones are lit,

@@ -21,6 +21,12 @@ pub(crate) static ALLOCATE: shading::Module = shading::Module {
     source: sgl_post_fx::embed_wgsl!("allocate.wgsl"),
     deps: &[&COMMON],
 };
+/// The indirect per-traced-probe ray listing pass, at its own read-only group 0.
+pub(crate) static LIST_RAYS: shading::Module = shading::Module {
+    name: "dynamic_gi_list_rays",
+    source: sgl_post_fx::embed_wgsl!("list_rays.wgsl"),
+    deps: &[&COMMON],
+};
 /// The entry points the allocation's pipelines are created with.
 pub(crate) const RANK_ENTRY: &str = "rank";
 pub(crate) const THRESHOLD_ENTRY: &str = "threshold";
@@ -100,6 +106,7 @@ impl Pipelines {
             })
         };
         let allocate_shader = module("dynamic GI allocation", &ALLOCATE);
+        let list_rays_shader = module("dynamic GI list rays", &LIST_RAYS);
         let update_shader = module("dynamic GI blend", &UPDATE);
         let pipeline = |label, layout: &wgpu::BindGroupLayout, shader, entry_point| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -148,8 +155,8 @@ impl Pipelines {
         );
         let list_rays = pipeline(
             "dynamic GI list rays",
-            &layouts.allocate,
-            &allocate_shader,
+            &layouts.list_rays,
+            &list_rays_shader,
             LIST_RAYS_ENTRY,
         );
         let prepare_trace = pipeline(

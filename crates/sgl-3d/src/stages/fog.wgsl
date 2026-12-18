@@ -494,24 +494,27 @@ fn froxel_light(position:vec3<f32>,view_ray:vec3<f32>,pixel:vec2<f32>,unit:vec3<
   light+=directional.color*directional.illuminance*shadow*henyey_greenstein(dot(view_ray,toward),froxels.anisotropy)*directional.fog_energy;
  }
  light+=ambient;
- // The squared diagonal of the froxel's bounding box in view space: its
- // depth between its slice's ends, and across the frame, on each axis, the
- // extent of its corners at both ends, which the frustum shears apart off
- // its axis, so the bias is as large wherever the froxel lies on screen.
- let high=max(max(n0*z0,n0*z1),max(n1*z0,n1*z1));
- let low=min(min(n0*z0,n0*z1),min(n1*z0,n1*z1));
- let lateral=(high-low)/froxels.projection.xy;
- let froxel_square=dot(lateral,lateral)+(z1-z0)*(z1-z0);
- // Its extent across the frame at the point's depth, along the view's
- // right and up, in the world: a spot cookie's footprint, so the level it
- // samples matches the froxel.
- let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length)/froxels.projection.xy;
- let froxel_dx=(froxels.world_from_view*vec4(extent.x,0.,0.,0.)).xyz;
- let froxel_dy=(froxels.world_from_view*vec4(0.,extent.y,0.,0.)).xyz;
+ // Only compute froxel box bias and cookie footprint when this cluster has local lights.
  let range=cluster_range(position,pixel);
- let end=range.first+range.lights;
- for(var at=range.first;at<end;at++) {
-  light+=fog_scene_light(cluster_item(at),position,view_ray,pixel,froxel_square,froxel_dx,froxel_dy);
+ if range.lights>0u {
+  // The squared diagonal of the froxel's bounding box in view space: its
+  // depth between its slice's ends, and across the frame, on each axis, the
+  // extent of its corners at both ends, which the frustum shears apart off
+  // its axis, so the bias is as large wherever the froxel lies on screen.
+  let high=max(max(n0*z0,n0*z1),max(n1*z0,n1*z1));
+  let low=min(min(n0*z0,n0*z1),min(n1*z0,n1*z1));
+  let lateral=(high-low)/froxels.projection.xy;
+  let froxel_square=dot(lateral,lateral)+(z1-z0)*(z1-z0);
+  // Its extent across the frame at the point's depth, along the view's
+  // right and up, in the world: a spot cookie's footprint, so the level it
+  // samples matches the froxel.
+  let extent=abs(n1-n0)*fog_slice_depth(unit.z,froxels.length)/froxels.projection.xy;
+  let froxel_dx=froxels.world_from_view[0].xyz*extent.x;
+  let froxel_dy=froxels.world_from_view[1].xyz*extent.y;
+  let end=range.first+range.lights;
+  for(var at=range.first;at<end;at++) {
+   light+=fog_scene_light(cluster_item(at),position,view_ray,pixel,froxel_square,froxel_dx,froxel_dy);
+  }
  }
  return light;
 }

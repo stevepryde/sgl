@@ -86,6 +86,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::cull::CULL,
         &crate::stages::cull::pyramid::PYRAMID,
         &crate::stages::dynamic_gi::pipelines::ALLOCATE,
+        &crate::stages::dynamic_gi::pipelines::LIST_RAYS,
         &crate::stages::dynamic_gi::pipelines::UPDATE,
         &crate::stages::depth_of_field::DEPTH_OF_FIELD,
         &crate::stages::outline::OUTLINE,
@@ -698,6 +699,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 pyramid::DOWNSAMPLE_DEPTH_FIRST_ENTRY,
                 pyramid::DOWNSAMPLE_DEPTH_SECOND_ENTRY,
+                pyramid::DOWNSAMPLE_DEPTH_FIRST_FOUR_ENTRY,
+                pyramid::DOWNSAMPLE_DEPTH_NEXT_FOUR_ENTRY,
             ],
         ),
         (
@@ -708,10 +711,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 gi::CLAIM_SUMS_ENTRY,
                 gi::CLAIM_ENTRY,
                 gi::LIST_ENTRY,
-                gi::LIST_RAYS_ENTRY,
                 gi::PREPARE_TRACE_ENTRY,
             ],
         ),
+        (gi::LIST_RAYS.name, vec![gi::LIST_RAYS_ENTRY]),
         (
             gi::UPDATE.name,
             vec![

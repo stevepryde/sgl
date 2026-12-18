@@ -121,15 +121,27 @@ between the light and the cascade still casts: one within the pancake at
 its own depth, one beyond it at the near plane's. The camera's surfaces
 take the cascade at their view depth and blend into the next across the
 overlap; a probe capture fits its own cascades about its centre, and its
-surfaces and ray hits take the first cascade that holds them. Shadow views
-render through the common draw-list path. A move of the render origin
-([Scene content](scene-content.md)) leaves every static layer valid: a layer
-is depth from its light, and a face's view is rebuilt from the translated
-light; the cascades snap their texel grid about the frame the scene was
-created in: the scene's summed moves are taken into light space in double
-precision and reduced modulo the texel size, as Filament computes its
-snapping reference from its world origin in double, so a move shifts no
-shadow texel and the sum's magnitude costs none.
+surfaces and ray hits take the first cascade that holds them. Shadow views render through the common draw-list path. `Directional` caches
+each cascade's committed depth layer (`stages/shadows/directional/cache.rs`,
+`S-37`) and skips list preparation, GPU culling and shadow rasterization when
+every depth input matches the last finished frame: scene identity, render-origin
+generation, map size, exact IEEE-754 projection bits, visibility mask, material
+caster revision, diagnostic map switches, no intersecting pending static edit
+against the cascade's five conservative frustum planes (`view::culling`),
+matching static custom-shader state (with conservative redraw for
+render-texture-masked custom shaders) and no intersecting moving or deforming
+caster. A real redraw clears its layer's committed key immediately (single-buffered
+overwrite safety) and commits only at `finish_frame`; real probe captures and
+texture replacements invalidate immediately, while planning passes leave
+committed state untouched. A move of the render origin
+([Scene content](scene-content.md)) leaves every local-light static layer valid:
+a layer is depth from its light, and a face's view is rebuilt from the translated
+light; directional cascades redraw after an origin move because translated `f32`
+poses can round differently even when the origin returns, while still snapping
+their texel grid about the frame the scene was created in: the scene's summed
+moves are taken into light space in double precision and reduced modulo the texel
+size, as Filament computes its snapping reference from its world origin in double,
+so a move shifts no shadow texel and the sum's magnitude costs none.
 ## Ray-traced shadows
 
 While hardware ray tracing is in effect

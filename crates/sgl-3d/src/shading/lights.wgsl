@@ -53,7 +53,7 @@
 // 5e-7).
 const LIGHT_SHADOW_LEAST_RADIANCE:f32=5.9604645e-8;
 
-fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,pixel:vec2<f32>,receiver:u32,transmits:bool,back:vec3<f32>,distance_bias_square:f32,position_dx:vec3<f32>,position_dy:vec3<f32>,shadow_pixel:LocalShadowPixel)->LightSample {
+fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,pixel:vec2<f32>,receiver:u32,transmits:bool,back:vec3<f32>,distance_bias_square:f32,position_dx:vec3<f32>,position_dy:vec3<f32>,shadow_pixel:ptr<function,LocalShadowPixel>)->LightSample {
  let unreached=LightSample(vec3(0.),vec3(0.),0.,0.,0.,NO_RECT_LIGHT,0.);
  let light=lights[index];
  let reach=light_reach(light,position,normal,coat_normal,receiver==SHADOW_RECEIVER_MEDIUM||transmits,distance_bias_square);
@@ -76,7 +76,7 @@ fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_norm
  // A probe hit looks up no map: its caller casts a visibility ray. The
  // camera's surfaces take a light the ray-traced shadow mask holds from it
  // (camera_shadow_mask, whose provider the program composes).
- if light.shadow_opacity>SHADOW_OPACITY_CUTOFF && receiver!=SHADOW_RECEIVER_PROBE_HIT && max(radiance.r,max(radiance.g,radiance.b))>LIGHT_SHADOW_LEAST_RADIANCE {
+ if (light.flags&LIGHT_CASTS_SHADOW)!=0u && light.shadow_opacity>SHADOW_OPACITY_CUTOFF && receiver!=SHADOW_RECEIVER_PROBE_HIT && max(radiance.r,max(radiance.g,radiance.b))>LIGHT_SHADOW_LEAST_RADIANCE {
   if front {
    var shadow=SHADOW_MASK_NO_SLOT;
    if receiver==SHADOW_RECEIVER_CAMERA {
@@ -98,5 +98,6 @@ fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_norm
  return LightSample(reach.direction,radiance,visibility,transmitted,light.specular,select(NO_RECT_LIGHT,index,reach.rect),reach.size);
 }
 fn scene_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,pixel:vec2<f32>,receiver:u32,transmits:bool,back:vec3<f32>,distance_bias_square:f32,position_dx:vec3<f32>,position_dy:vec3<f32>)->LightSample {
- return scene_light_sample_at(index,position,normal,coat_normal,geometry_normal,pixel,receiver,transmits,back,distance_bias_square,position_dx,position_dy,local_shadow_pixel(pixel,receiver));
+ var shadow_pixel=local_shadow_pixel(pixel,receiver);
+ return scene_light_sample_at(index,position,normal,coat_normal,geometry_normal,pixel,receiver,transmits,back,distance_bias_square,position_dx,position_dy,&shadow_pixel);
 }

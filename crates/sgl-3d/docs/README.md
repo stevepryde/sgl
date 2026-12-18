@@ -126,7 +126,8 @@ captures on the same renderer reuse the cached pipelines.
 5. A large world: keep the game's own coordinates and call
    `Scene::move_origin` to keep what it renders near the render origin
    (chunk-aligned in a streamed world); then give the camera and edits in
-   the new frame. Nothing restarts or redraws.
+   the new frame. No history restarts and local shadow layers stay valid
+   (directional shadow cascades redraw on the moved frame).
 
 ### Compiling ahead
 

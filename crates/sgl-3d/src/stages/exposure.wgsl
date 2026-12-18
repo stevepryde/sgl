@@ -101,10 +101,10 @@ fn compute_histogram(
    for(var dx=0u;dx<HISTOGRAM_TILE_STEPS;dx++) {
     let coord_x=base.x+dx*16u;
     if coord_x<dim.x {
-     let col=textureLoad(tex_color,vec2<i32>(i32(coord_x),i32(coord_y)),0).rgb;
-     let bin=color_to_bin(col);
      let weight=metering_weight(vec2<f32>(f32(coord_x)/dim_f.x,v));
      if weight>0u {
+      let col=textureLoad(tex_color,vec2<i32>(i32(coord_x),i32(coord_y)),0).rgb;
+      let bin=color_to_bin(col);
       if run_weight==0u {
        run_bin=bin;
        run_weight=weight;

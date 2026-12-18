@@ -1297,6 +1297,11 @@ impl SpritePass {
         self.draw_channel(pass, &self.scene_pipeline, 0);
     }
 
+    /// Whether the prepared frame has any screen-channel batches to draw.
+    pub fn has_screen_draws(&self) -> bool {
+        self.batches.iter().any(|b| b.camera == 1)
+    }
+
     /// Encode the screen-channel batches into the (post-composite,
     /// single-target) UI pass.
     pub fn draw_screen(&self, pass: &mut wgpu::RenderPass<'_>) {

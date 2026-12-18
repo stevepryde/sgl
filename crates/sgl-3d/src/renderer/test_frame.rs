@@ -277,6 +277,13 @@ impl TestRenderer {
             view.sizes.render,
             &mut view.views,
         );
+        let occlusion_plan = view.cull.plan_occlusion(
+            effective.occlusion_culling,
+            view.sizes.render,
+            history.previous_camera.is_some(),
+            effective.culling,
+            scene.candidates.end(),
+        );
         let values = crate::stages::prepare::Prepare::run_view(
             device,
             queue,
@@ -284,9 +291,21 @@ impl TestRenderer {
             &input,
             history,
             &effective,
+            occlusion_plan.late_phase(),
             view.sizes.render,
             &mut view.views,
             &view.bindings.frame,
+        );
+        let cascade_count = (values.frame.shadow_cascade_count as usize)
+            .min(crate::view::cascades::MAX_SHADOW_CASCADES);
+        crate::stages::prepare::set_cascades(
+            (device, queue),
+            scene,
+            &mut view.views,
+            values.frame.visibility_mask,
+            values.frame.shadow_cascades[..cascade_count]
+                .iter()
+                .map(|cascade| glam::Mat4::from_cols_array_2d(&cascade.clip_from_world)),
         );
         if scene.materials.counts.holds_receivers() {
             view.targets.hold_surface(device);

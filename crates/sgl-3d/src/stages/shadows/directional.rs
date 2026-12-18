@@ -1,11 +1,19 @@
 //! The directional light's shadow cascades: one layer of a depth array per
-//! cascade, each drawn from its view's GPU-built draw list. A probe capture
-//! draws its own cascades, CPU-built, into the same layers.
+//! cascade, each drawn from its view's GPU-built draw list when its content
+//! or projection changed (`cache`). A probe capture draws its own cascades,
+//! CPU-built, into the same layers.
+mod cache;
+
 use crate::Scene;
+use crate::shading::uniforms::FrameUniform;
+use crate::stages::shadows::local::ShadowFrame;
 use crate::view::cascades::MAX_SHADOW_CASCADES;
+use crate::view::draw_list::gpu::{LatePhase, cascade_cull};
 use crate::view::draw_list::{DrawInstances, DrawList};
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::{GeometryPass, GeometryPipelines};
+use crate::view::{CascadeWork, FrameViews, ViewData};
+use glam::Mat4;
 
 /// Each cascade's timing group, nearest first.
 const TIMING: [&str; MAX_SHADOW_CASCADES] = [
@@ -23,6 +31,8 @@ pub(crate) struct Directional {
     pub array: wgpu::TextureView,
     /// Each cascade's layer, nearest first.
     pub layers: [wgpu::TextureView; MAX_SHADOW_CASCADES],
+    /// Exact per-layer reuse cache.
+    cache: cache::Cache,
 }
 
 impl Directional {
@@ -55,6 +65,7 @@ impl Directional {
                     ..Default::default()
                 })
             }),
+            cache: cache::Cache::default(),
         }
     }
 
@@ -63,14 +74,78 @@ impl Directional {
         self.array.texture().width()
     }
 
-    /// Each of the frame's cascades from its view and draw list, while
-    /// something in the frame reads them (`ShadowMapDraws::directional`).
+    /// Commits the last prepared frame's cache state once submitted (F-4).
+    pub fn finish_frame(&mut self) {
+        self.cache.finish();
+    }
+
+    /// Invalidates all cached cascade layers after a test overwrites a layer
+    /// out-of-band.
+    #[cfg(test)]
+    pub(crate) fn invalidate_cache(&mut self) {
+        self.cache.invalidate_all();
+    }
+
+    /// Plans which cascade layers need redrawing and prepares only those
+    /// slots' uniforms and draw lists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        scene: &Scene,
+        views: &mut FrameViews,
+        frame_uniform: &FrameUniform,
+        frame: ShadowFrame,
+        readers: bool,
+        planning: bool,
+    ) {
+        let count = (frame_uniform.shadow_cascade_count as usize).min(MAX_SHADOW_CASCADES);
+        let mut matrices = [Mat4::IDENTITY; MAX_SHADOW_CASCADES];
+        let mut cascade_views = [ViewData::shadow_cascade(Mat4::IDENTITY); MAX_SHADOW_CASCADES];
+        let mut culls = [bytemuck::Zeroable::zeroed(); MAX_SHADOW_CASCADES];
+        for index in 0..count {
+            let matrix =
+                Mat4::from_cols_array_2d(&frame_uniform.shadow_cascades[index].clip_from_world);
+            let view = ViewData::shadow_cascade(matrix);
+            matrices[index] = matrix;
+            cascade_views[index] = view;
+            culls[index] = cascade_cull(&view, frame.mask);
+        }
+        let work = self.cache.plan(
+            scene,
+            self.size(),
+            &matrices[..count],
+            &culls[..count],
+            frame,
+            readers,
+            planning,
+        );
+        views.cascade_count = count;
+        views.cascade_work = work;
+        for (index, slot) in views.cascades.iter_mut().enumerate() {
+            if index < count && work[index] == CascadeWork::Draw {
+                slot.set(queue, cascade_views[index]);
+                let started = crate::counters::Moment::now();
+                slot.list
+                    .prepare(device, queue, scene, culls[index], LatePhase::Off, None);
+                slot.built(started);
+            } else {
+                slot.clear_times();
+            }
+        }
+    }
+
+    /// Each of the frame's cascades that requires redraw, while something in
+    /// the frame reads them (`ShadowMapDraws::directional`).
     pub fn encode(&self, ctx: &mut FrameContext<'_>) {
         if !ctx.effective.shadow_maps.directional {
             return;
         }
         let count = ctx.views.cascade_count;
         for (index, slot) in ctx.views.cascades[..count].iter().enumerate() {
+            if ctx.views.cascade_work[index] != CascadeWork::Draw {
+                continue;
+            }
             let started = crate::counters::Moment::now();
             let mut pass = begin(
                 ctx.encoder,
@@ -91,16 +166,22 @@ impl Directional {
 
     /// A probe capture's cascades: `casters` drawn under each of `groups`,
     /// one per cascade, nearest first; a live refresh's `timing` times them
-    /// as `probe refresh shadows`.
+    /// as `probe refresh shadows`. Real captures overwrite the shared layers
+    /// and immediately invalidate the directional cache.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_capture(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
         pipelines: &mut GeometryPipelines,
         (casters, drawn): (&DrawList, &DrawInstances),
         groups: &[wgpu::BindGroup],
         timing: Option<&crate::timing::GpuTiming>,
+        planning: bool,
     ) {
+        if !planning && !groups.is_empty() {
+            self.cache.invalidate_all();
+        }
         for (layer, group) in self.layers.iter().zip(groups) {
             let mut pass = begin(
                 encoder,
@@ -142,6 +223,8 @@ fn begin<'a>(
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cache_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod casters_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

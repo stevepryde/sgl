@@ -114,11 +114,16 @@
 // The allocation's buffer, its words as they stand after the allocation:
 // the probes that trace (DDGI_ALLOCATION_TRACED).
 @group(0) @binding(9) var<storage,read> ray_allocation:array<u32>;
+// Per-probe maximum binary16-quantized inconsistency across the 36 irradiance
+// texels, stored as bitcast<u32>(max_inconsistency) so `rank` reads 1 word
+// per probe instead of 36 strided variance words.
+@group(0) @binding(10) var<storage,read_write> probe_inconsistency:array<u32>;
 // Fixed-point units of variability in the sums, and the most a texel adds,
 // which keeps the sum of a lattice's worth within a word.
 const DDGI_VARIABILITY_UNIT:f32=1024.;
 const DDGI_MOST_VARIABILITY:f32=4.;
 var<workgroup> probe_variability:atomic<u32>;
+var<workgroup> probe_max_inconsistency:atomic<u32>;
 // The probes that trace this frame.
 fn ddgi_traced()->u32 {
  return ray_allocation[DDGI_ALLOCATION_TRACED];
@@ -244,12 +249,13 @@ fn ddgi_load_variance(index:u32)->DdgiVariance {
  let at=index*DDGI_VARIANCE_WORDS;
  return ddgi_unpack_variance(array<u32,8>(variance[at],variance[at+1u],variance[at+2u],variance[at+3u],variance[at+4u],variance[at+5u],variance[at+6u],variance[at+7u]));
 }
-fn ddgi_store_variance(index:u32,data:DdgiVariance) {
+fn ddgi_store_variance(index:u32,data:DdgiVariance)->f32 {
  let at=index*DDGI_VARIANCE_WORDS;
  let words=ddgi_pack_variance(data);
  for (var word=0u;word<DDGI_VARIANCE_WORDS;word++) {
   variance[at+word]=words[word];
  }
+ return unpack2x16float(words[5]).x;
 }
 const IRRADIANCE_THREADS:u32=8u;
 const IRRADIANCE_CACHE:u32=IRRADIANCE_THREADS*IRRADIANCE_THREADS;
@@ -272,6 +278,7 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  if group_index==0u {
   irradiance_ray_count=min(ray_counts[probe_index],min(volume.max_rays,DDGI_MOST_RAYS));
   atomicStore(&probe_variability,0u);
+  atomicStore(&probe_max_inconsistency,0u);
  }
  let ray_count=workgroupUniformLoad(&irradiance_ray_count);
  if ray_count==0u {
@@ -382,7 +389,8 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
     previous_mean=data.mean;
    }
   }
-  ddgi_store_variance(index,data);
+  let packed_inconsistency=ddgi_store_variance(index,data);
+  atomicMax(&probe_max_inconsistency,bitcast<u32>(max(packed_inconsistency,0.)));
   // RTXGI's coefficient of variation of the texel (ProbeBlendingCS.hlsl
   // 552-562): the sample's spread about the means before and after it, over
   // the mean.
@@ -405,9 +413,12 @@ fn update_irradiance(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invoc
  let tile=ddgi_probe_color_pixel(probe_coord,volume.probes)-vec2(1u);
  textureStore(probes_out,tile+thread.xy,shared_texels[group_index]);
  // An active probe's mean over its texels joins the volume's.
- if group_index==0u && ddgi_probe_active(probe) && probe.surfaced {
-  atomicAdd(&convergence.variability,atomicLoad(&probe_variability)/(DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION));
-  atomicAdd(&convergence.probes,1u);
+ if group_index==0u {
+  probe_inconsistency[probe_index]=atomicLoad(&probe_max_inconsistency);
+  if ddgi_probe_active(probe) && probe.surfaced {
+   atomicAdd(&convergence.variability,atomicLoad(&probe_variability)/(DDGI_COLOR_RESOLUTION*DDGI_COLOR_RESOLUTION));
+   atomicAdd(&convergence.probes,1u);
+  }
  }
 }
 // Averages the frame's variability over the active probes that blended,
@@ -708,5 +719,6 @@ fn scroll(@builtin(global_invocation_id) id:vec3<u32>) {
   return;
  }
  probe_states[probe_index]=ddgi_pack_probe(ddgi_fresh_probe());
+ probe_inconsistency[probe_index]=0u;
  textureStore(probes_out,ddgi_probe_data_pixel(stored,volume.probes),vec4(0.));
 }

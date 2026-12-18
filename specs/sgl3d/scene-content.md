@@ -593,9 +593,11 @@ chooses, chunk-aligned in a streamed world. `Scene::move_origin(to)` moves
 that origin to `to`, a finite `Vec3` in the current render frame, applied
 exactly as given: every position the scene holds becomes what it was less
 `to`, and from then on the game expresses the camera, the frame input and
-what it edits in the new frame. It is an edit under the rule above and not
-a static edit: it records no bounds, makes no cache stale, writes no motion
-and cuts no history. The scene translates every position and transform it
+what it edits in the new frame. It is an edit under the rule above and not a static edit: it records no bounds,
+makes no local-light shadow cache stale, writes no motion and cuts no history
+(directional shadow cascade depth reuse keys on the scene's `origin_revision`,
+which every nonzero `move_origin` advances, so translated `f32` poses never
+reuse pre-move cascade depth). The scene translates every position and transform it
 retains, CPU state and GPU mirror alike, and uploads them as an edit does:
 each instance's pose and the pose its motion is measured from, its bounds
 and the culling hierarchy, the object records, the ray source's instances

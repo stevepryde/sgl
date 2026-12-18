@@ -679,11 +679,11 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  let radiance=water_radiance(index,position,frame.directional_lights[index].color*frame.directional_lights[index].illuminance);
  let disc=frame.directional_lights[index].disc_radius;
  var shadow=0.;
- if light_faces(normal,coat_normal,l,disc) {
+ if sun.x>0. && light_faces(normal,coat_normal,l,disc) {
   shadow=sun.x*directional_light_shadow(index,position,geometry_normal,context.pixel,context.receiver,true);
  }
  var transmitted=0.;
- if transmits && dot(normal,l)<0. {
+ if transmits && sun.y>0. && dot(normal,l)<0. {
   transmitted=sun.y*directional_light_shadow(index,back,-geometry_normal,context.pixel,context.receiver,false);
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
@@ -838,9 +838,9 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
   let end=cluster.first+cluster.lights;
   if cluster.first<end {
    // What the lights' shadow lookups share at this pixel, found once.
-   let shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
+   var shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
    for (var at=cluster.first;at<end;at++) {
-    let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,shadow_pixel);
+    let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,&shadow_pixel);
     if light.visibility>0. || light.transmitted_visibility>0. {
      color+=surface_direct_light(s,reflectance,light);
     }

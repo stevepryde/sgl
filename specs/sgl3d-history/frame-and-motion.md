@@ -307,7 +307,8 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
   attempt carries a flag that `finish_frame` sets, which the renderer and every view the
   frame rendered hold: a view settles its last render by that flag, so a view left out of
   the next finished frame still settles its own frame as finished and commits its
-  statistics, frame-probe readback, culling pyramid, exposure and local shadow cache. The
+  statistics, frame-probe readback, culling pyramid, exposure, local shadow cache
+  and directional shadow cascade cache. The
   frame's views are listed in one `Renderer::render` ; two renderers drawing one scene in
   the same frame is not a supported way to draw several views: the second renderer's
   `render` begins a new attempt of the scene, superseding the first's, so only the attempt
@@ -442,15 +443,23 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
 #### F-14 The occlusion pyramid is read only after a continuous frame
 
 -  **Rule.** When the camera history has no previous camera (a reset), the last finished
-  frame built no depth pyramid, or the pyramid was recreated for a new render size, the cull
-  stage's early phase tests the frustum alone; the late phase tests occlusion against this
-  frame's depth, so this costs time and never a surface. The next frame reads the pyramid
-  again.
-- **Raised by.** Resets, `Settings::occlusion_culling` toggles, resizes.
+  frame built no depth pyramid, the pyramid was recreated for a new render size, frustum
+  culling is off, or there are no candidates, the cull stage chooses `BuildOnly`: its early
+  phase tests the frustum alone, the late phase and late depth pass are skipped (since early
+  occlusion cannot defer geometry), and the final pyramid is built once for the next frame.
+  When a committed compatible pyramid and previous camera are available (`TwoPhase`), early
+  culling tests occlusion against the previous pyramid and the late phase retests deferred
+  geometry against this frame's depth. A committed disabled frame (`Off`) releases the pyramid
+  texture and its camera bind group on `finish_frame` while keeping compiled pipelines ready;
+  an abandoned disabled frame preserves the committed pyramid.
+- **Raised by.** Resets, `Settings::occlusion_culling` toggles, resizes, empty scenes.
 - **Stays triggered while.** Nothing visible.
-- **Source.** Bevy's two-phase culling. Code: `stages/cull.rs` (`Cull::encode_early`, `Cull::finish_frame`).
+- **Source.** Bevy's two-phase culling; `BuildOnly` skip and committed disable release are
+  SGL3D's own. Code: `stages/cull.rs` (`Cull::plan_occlusion`, `Cull::encode_early`,
+  `Cull::finish_frame`).
 -  **Guard.** `an_object_that_comes_into_view_is_drawn_in_that_frame` ,
-  `sections_behind_a_wall_are_culled_and_drawn_again_when_it_moves`
+  `sections_behind_a_wall_are_culled_and_drawn_again_when_it_moves` ,
+  `occlusion_plan_skips_late_on_restart_and_releases_pyramid_on_committed_disable`
   (`stages/cull/occlusion_tests.rs`);
   `an_abandoned_frame_reports_nothing_and_the_next_reports_its_own`
   (`stages/cull/tests.rs`).

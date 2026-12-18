@@ -721,6 +721,7 @@ mod ray_data_tests {
                 &input,
                 history,
                 &effective,
+                crate::view::draw_list::gpu::LatePhase::Off,
                 [16; 2],
                 &mut renderer.view.views,
                 &renderer.view.bindings.frame,

@@ -38,7 +38,7 @@ use crate::settings::WorldSpaceReflections;
 use crate::shading::uniforms::{FrameValues, ViewUniform};
 use crate::view::cascades::MAX_SHADOW_CASCADES;
 use crate::view::clusters::{BoxVolume, Clusters, ViewVolume};
-use crate::view::draw_list::gpu::{camera_cull, cascade_cull};
+use crate::view::draw_list::gpu::{LatePhase, camera_cull};
 use crate::view::draw_list::{DrawInstances, DrawList};
 use crate::view::effective::{Effective, HardwareRayTracing};
 use crate::view::frame::FrameContext;
@@ -56,6 +56,7 @@ pub(crate) use capture::CaptureViews;
 /// `clip_from_world`, nearest first, and prepares each one's GPU-built list
 /// of casters under the frame's `mask`, which are its own, independently of
 /// the main view's.
+#[cfg(test)]
 pub(crate) fn set_cascades(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     scene: &Scene,
@@ -63,14 +64,32 @@ pub(crate) fn set_cascades(
     mask: u32,
     clip_from_world: impl ExactSizeIterator<Item = Mat4>,
 ) {
-    views.cascade_count = clip_from_world.len();
-    for (slot, clip_from_world) in views.cascades.iter_mut().zip(clip_from_world) {
+    let count = clip_from_world.len().min(MAX_SHADOW_CASCADES);
+    views.cascade_count = count;
+    views.cascade_work = [crate::view::CascadeWork::Unused; MAX_SHADOW_CASCADES];
+    for (index, (slot, clip_from_world)) in views
+        .cascades
+        .iter_mut()
+        .zip(clip_from_world)
+        .take(count)
+        .enumerate()
+    {
+        views.cascade_work[index] = crate::view::CascadeWork::Draw;
         let view = ViewData::shadow_cascade(clip_from_world);
         slot.set(queue, view);
         let started = crate::counters::Moment::now();
-        slot.list
-            .prepare(device, queue, scene, cascade_cull(&view, mask), false, None);
+        slot.list.prepare(
+            device,
+            queue,
+            scene,
+            crate::view::draw_list::gpu::cascade_cull(&view, mask),
+            LatePhase::Off,
+            None,
+        );
         slot.built(started);
+    }
+    for slot in &mut views.cascades[count..] {
+        slot.clear_times();
     }
 }
 
@@ -284,6 +303,7 @@ impl Prepare {
         input: &FrameInput,
         history: HistoryFrame,
         effective: &Effective,
+        late_phase: LatePhase,
         render_size: [u32; 2],
         views: &mut FrameViews,
         frame_buffer: &wgpu::Buffer,
@@ -385,18 +405,10 @@ impl Prepare {
             queue,
             scene,
             camera_cull,
-            effective.occlusion_culling,
+            late_phase,
             views.reflected.map(|reflected| reflected.reflector),
         );
         views.camera.built(started);
-        let cascades = shadow.cascades.as_slice().iter();
-        set_cascades(
-            (device, queue),
-            scene,
-            views,
-            mask,
-            cascades.map(|cascade| cascade.clip_from_world),
-        );
         values
     }
 

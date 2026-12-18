@@ -136,16 +136,24 @@ struct LocalShadowPixel {
  max_texel:vec2<i32>,
  border:f32,
  pixel:vec2<f32>,
+ rotation:mat2x2<f32>,
+ has_rotation:bool,
 }
 // The lookups' shared values for `receiver` (SHADOW_RECEIVER_*) seen at
-// `pixel`. Defers Hilbert + sin/cos rotation to lights whose soft filter
-// actually executes (skipping it on out-of-range, unshadowed, hard, and
-// radius=0 rectangle lights).
+// `pixel`. Defers Hilbert + sin/cos rotation to the first soft-shadowed light
+// that actually executes, then reuses it across subsequent soft lights.
 fn local_shadow_pixel(pixel:vec2<f32>,receiver:u32)->LocalShadowPixel {
  let size=vec2<i32>(textureDimensions(local_shadow_atlas));
  let map_size=vec2<f32>(size);
  let inv_map_size=1./map_size;
- return LocalShadowPixel(map_size,inv_map_size,size-1,LOCAL_SHADOW_BORDER*inv_map_size.x,pixel);
+ return LocalShadowPixel(map_size,inv_map_size,size-1,LOCAL_SHADOW_BORDER*inv_map_size.x,pixel,mat2x2(vec2(1.,0.),vec2(0.,1.)),false);
+}
+fn local_shadow_rotation(shadow_pixel:ptr<function,LocalShadowPixel>)->mat2x2<f32> {
+ if !(*shadow_pixel).has_rotation {
+  (*shadow_pixel).rotation=random_rotation_matrix((*shadow_pixel).pixel);
+  (*shadow_pixel).has_rotation=true;
+ }
+ return (*shadow_pixel).rotation;
 }
 // The atlas rectangle a kernel's taps stay in on the face at `corner`, with
 // `border` in UV (LocalShadowPixel.border).
@@ -257,20 +265,23 @@ fn local_soft_penumbra(light_radius:f32,f_eff:f32,blocker_count:f32)->f32 {
 // radius at the receiver, weighted by receiver-proximity f^2 so contact
 // casters dominate over fixtures near the bulb, and Godot's penumbra
 // constrained by `local_soft_penumbra`.
-fn local_shadow_spot_soft(shadow:LocalShadow,range:f32,lookup:LocalShadowLookup,slope:vec2<f32>,shadow_pixel:LocalShadowPixel,light_radius:f32)->f32 {
+fn local_shadow_spot_soft(shadow:LocalShadow,range:f32,lookup:LocalShadowLookup,slope:vec2<f32>,shadow_pixel:ptr<function,LocalShadowPixel>,light_radius:f32)->f32 {
  let depth_k=local_shadow_depth_k(shadow,range);
  let receiver=local_shadow_distance_fast(depth_k,lookup.depth);
  // Atlas UV per metre at the receiver.
- let uv_per_metre=shadow_pixel.inv_map_size/(shadow.texel_scale*receiver);
+ let map_size_f=(*shadow_pixel).map_size;
+ let inv_map_size=(*shadow_pixel).inv_map_size;
+ let max_texel=(*shadow_pixel).max_texel;
+ let uv_per_metre=inv_map_size/(shadow.texel_scale*receiver);
  let search=light_radius*uv_per_metre;
- let fixed=calculate_uv_offset_scale_jimenez_fourteen_sized(shadow_pixel.map_size,SPOT_SHADOW_TEXEL_SIZE,frame.shadow_softness);
+ let fixed=calculate_uv_offset_scale_jimenez_fourteen_sized(map_size_f,SPOT_SHADOW_TEXEL_SIZE,frame.shadow_softness);
  // The widest the filter can be.
  let reach=max(fixed,SOFT_SHADOW_MAX_PENUMBRA_RATIO*search);
  if all(reach<=fixed) {
-  return sample_shadow_map_castano_thirteen_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,shadow_pixel.map_size,shadow_pixel.inv_map_size);
+  return sample_shadow_map_castano_thirteen_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,map_size_f,inv_map_size);
  }
- let rotation=random_rotation_matrix(shadow_pixel.pixel);
- let diagonals=any(reach*shadow_pixel.map_size>vec2(LOCAL_SOFT_DIAGONAL_TEXELS));
+ let rotation=local_shadow_rotation(shadow_pixel);
+ let diagonals=any(reach*map_size_f>vec2(LOCAL_SOFT_DIAGONAL_TEXELS));
  let precheck=shadow_soft_precheck_probes(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,slope,0,lookup.bounds,rotation,search,diagonals);
  if precheck>0.0 {
   return 1.0;
@@ -287,7 +298,7 @@ fn local_shadow_spot_soft(shadow:LocalShadow,range:f32,lookup:LocalShadowLookup,
   let offset=scaled_search*vogel_offset(tap);
   let uv=clamp(lookup.uv+offset,lookup.bounds.xy,lookup.bounds.zw);
   let plane_depth=max(lookup.depth,receiver_plane_depth(lookup.depth,slope,uv-lookup.uv));
-  let blocker=shadow_blocker_texel_sized(local_shadow_atlas,uv,plane_depth,0,shadow_pixel.map_size,shadow_pixel.max_texel);
+  let blocker=shadow_blocker_texel_sized(local_shadow_atlas,uv,plane_depth,0,map_size_f,max_texel);
   if blocker.y>0. {
    let tap_receiver=local_shadow_distance_fast(depth_k,plane_depth);
    let blocker_dist=local_shadow_distance_fast(depth_k,blocker.x);
@@ -303,7 +314,7 @@ fn local_shadow_spot_soft(shadow:LocalShadow,range:f32,lookup:LocalShadowLookup,
   let f_eff=weighted_f/weight_sum;
   penumbra=local_soft_penumbra(light_radius,f_eff,blocker_count)*uv_per_metre;
  }
- return sample_shadow_map_soft_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,slope,0,lookup.bounds,rotation,fixed,penumbra,shadow_pixel.map_size,shadow_pixel.inv_map_size);
+ return sample_shadow_map_soft_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,slope,0,lookup.bounds,rotation,fixed,penumbra,map_size_f,inv_map_size);
 }
 // How far along its face's axis the receiver's plane lies on the ray from a
 // cube's light through a point `across` metres along that axis, where the
@@ -495,24 +506,27 @@ fn local_shadow_cube_single_soft(shadow:LocalShadow,range:f32,plane:LocalShadowC
   return sample_shadow_map_castano_thirteen_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,sf.bounds,shadow_pixel.map_size,shadow_pixel.inv_map_size);
  }
  let scaled_filter=mat2x2(rotation[0]*radius,rotation[1]*radius);
+ let radius_texels=radius/max(metres_per_texel,1e-6);
  var sum=0.;
+ if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
+  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
+  var sum_wide=0.;
+  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
+   let disc=scaled_filter*vogel_offset(tap);
+   let uva=local_shadow_cube_single_tap_uv_across(sf,range,disc);
+   let distance=local_shadow_plane_distance(range,uva.z,dot(plane.slope,disc));
+   sum+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,uva.xy,local_shadow_depth_fast(sf.depth_k,distance),0,sf.bounds);
+   let uva_w=local_shadow_cube_single_tap_uv_across(sf,range,-disc);
+   let distance_w=local_shadow_plane_distance(range,uva_w.z,-dot(plane.slope,disc));
+   sum_wide+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,uva_w.xy,local_shadow_depth_fast(sf.depth_k,distance_w),0,sf.bounds);
+  }
+  return (sum+w_wide*sum_wide)/(f32(LOCAL_SOFT_PCF_TAPS)*(1.0+w_wide));
+ }
  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
   let disc=scaled_filter*vogel_offset(tap);
   let uva=local_shadow_cube_single_tap_uv_across(sf,range,disc);
   let distance=local_shadow_plane_distance(range,uva.z,dot(plane.slope,disc));
   sum+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,uva.xy,local_shadow_depth_fast(sf.depth_k,distance),0,sf.bounds);
- }
- let radius_texels=radius/max(metres_per_texel,1e-6);
- if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
-  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
-  var sum_wide=0.;
-  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
-   let disc=-(scaled_filter*vogel_offset(tap));
-   let uva=local_shadow_cube_single_tap_uv_across(sf,range,disc);
-   let distance=local_shadow_plane_distance(range,uva.z,dot(plane.slope,disc));
-   sum_wide+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,uva.xy,local_shadow_depth_fast(sf.depth_k,distance),0,sf.bounds);
-  }
-  return (sum+w_wide*sum_wide)/(f32(LOCAL_SOFT_PCF_TAPS)*(1.0+w_wide));
  }
  return sum/f32(LOCAL_SOFT_PCF_TAPS);
 }
@@ -524,11 +538,11 @@ fn local_shadow_cube_single_soft(shadow:LocalShadow,range:f32,plane:LocalShadowC
 // light's radius at the receiver give a receiver-proximity f^2-weighted
 // penumbra constrained by `local_soft_penumbra`; within the fixed filter's
 // radius, or with none, it is the fixed filter.
-fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:vec3<f32>,lookup:LocalShadowLookup,shadow_pixel:LocalShadowPixel,light_radius:f32)->f32 {
- let map_size_f=shadow_pixel.map_size;
- let inv_map_size=shadow_pixel.inv_map_size;
- let max_texel=shadow_pixel.max_texel;
- let border=shadow_pixel.border;
+fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:vec3<f32>,lookup:LocalShadowLookup,shadow_pixel:ptr<function,LocalShadowPixel>,light_radius:f32)->f32 {
+ let map_size_f=(*shadow_pixel).map_size;
+ let inv_map_size=(*shadow_pixel).inv_map_size;
+ let max_texel=(*shadow_pixel).max_texel;
+ let border=(*shadow_pixel).border;
  // The radii in metres at the receiver, and the widest the filter can be.
  let abs_ls=abs(frag_ls);
  let center_dist=min(max(abs_ls.x,max(abs_ls.y,abs_ls.z)),range);
@@ -545,7 +559,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  let v0=select(vec3(0.,1.,0.),vec3(0.,0.,1.),abs(direction.z)<.999);
  let tangent=normalize(cross(v0,direction));
  let bitangent=cross(tangent,direction);
- let rotation=random_rotation_matrix(shadow_pixel.pixel);
+ let rotation=local_shadow_rotation(shadow_pixel);
  // The share of the receiver's distance by which its plane nears the light
  // per metre across the direction to it (receiver_plane_depth_slope, in
  // the taps' frame: the two directions across, then toward the light).
@@ -577,7 +591,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
    lookup.bounds,
    depth_k,
   );
-  return local_shadow_cube_single_soft(shadow,range,plane,sf,lookup,shadow_pixel,rotation,light_radius,fixed,reach,metres_per_texel);
+  return local_shadow_cube_single_soft(shadow,range,plane,sf,lookup,*shadow_pixel,rotation,light_radius,fixed,reach,metres_per_texel);
  }
  let precheck=local_shadow_cube_precheck(shadow,range,plane,lookup,rotation,light_radius,reach>LOCAL_SOFT_DIAGONAL_TEXELS*metres_per_texel,border);
  if precheck>0.0 {
@@ -622,7 +636,31 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
  }
  // A tap in a face not drawn is lit.
  let scaled_filter=mat2x2(rotation[0]*radius,rotation[1]*radius);
+ let radius_texels=radius/max(metres_per_texel,1e-6);
  var sum=0.;
+ if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
+  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
+  var sum_wide=0.;
+  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
+   let disc=scaled_filter*vogel_offset(tap);
+   let s_slope=dot(slope,disc);
+   let face=local_shadow_cube_face(shadow,range,local_shadow_cube_disc_point(plane,disc),border);
+   if !face.drawn {
+    sum+=1.;
+   } else {
+    let distance=local_shadow_plane_distance(range,face.across,s_slope);
+    sum+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,face.uv,local_shadow_depth_fast(depth_k,distance),0,face.bounds);
+   }
+   let face_w=local_shadow_cube_face(shadow,range,local_shadow_cube_disc_point(plane,-disc),border);
+   if !face_w.drawn {
+    sum_wide+=1.;
+   } else {
+    let distance_w=local_shadow_plane_distance(range,face_w.across,-s_slope);
+    sum_wide+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,face_w.uv,local_shadow_depth_fast(depth_k,distance_w),0,face_w.bounds);
+   }
+  }
+  return (sum+w_wide*sum_wide)/(f32(LOCAL_SOFT_PCF_TAPS)*(1.0+w_wide));
+ }
  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
   let disc=scaled_filter*vogel_offset(tap);
   let face=local_shadow_cube_face(shadow,range,local_shadow_cube_disc_point(plane,disc),border);
@@ -632,22 +670,6 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
   }
   let distance=local_shadow_plane_distance(range,face.across,dot(slope,disc));
   sum+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,face.uv,local_shadow_depth_fast(depth_k,distance),0,face.bounds);
- }
- let radius_texels=radius/max(metres_per_texel,1e-6);
- if radius_texels>SOFT_SHADOW_WIDE_START_TEXELS {
-  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
-  var sum_wide=0.;
-  for(var tap=0u;tap<LOCAL_SOFT_PCF_TAPS;tap++) {
-   let disc=-(scaled_filter*vogel_offset(tap));
-   let face=local_shadow_cube_face(shadow,range,local_shadow_cube_disc_point(plane,disc),border);
-   if !face.drawn {
-    sum_wide+=1.;
-    continue;
-   }
-   let distance=local_shadow_plane_distance(range,face.across,dot(slope,disc));
-   sum_wide+=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,face.uv,local_shadow_depth_fast(depth_k,distance),0,face.bounds);
-  }
-  return (sum+w_wide*sum_wide)/(f32(LOCAL_SOFT_PCF_TAPS)*(1.0+w_wide));
  }
  return sum/f32(LOCAL_SOFT_PCF_TAPS);
 }
@@ -660,7 +682,7 @@ fn local_shadow_cube_soft(shadow:LocalShadow,range:f32,frag_ls:vec3<f32>,normal:
 // layers, where it has them. The camera's soft filter widens to the
 // penumbra of any light of nonzero radius whose reach exceeds the fixed
 // filter's radius, across all atlas slot sizes (D-191).
-fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,range:f32,world:vec3<f32>,normal:vec3<f32>,shadow_pixel:LocalShadowPixel,receiver:u32)->f32 {
+fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,range:f32,world:vec3<f32>,normal:vec3<f32>,shadow_pixel:ptr<function,LocalShadowPixel>,receiver:u32)->f32 {
  if index>=arrayLength(&local_shadows) {
   return 1.;
  }
@@ -678,13 +700,14 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
  let shadow_filtering=shadow_filter(receiver);
  let soft_radius=light_radius*frame.shadow_softness;
  let soft=soft_shadows_enabled && shadow_filtering==SHADOW_FILTER_SOFT && soft_radius>0.;
+ let border=(*shadow_pixel).border;
  var lookup:LocalShadowLookup;
  if shadow.kind==LOCAL_SHADOW_CUBE || !spot_lights_enabled {
   // The texel size grows with the distance along the face's axis.
   let distance_to_light=max(abs(surface_to_light.x),max(abs(surface_to_light.y),abs(surface_to_light.z)));
   let offset_position=shadow_receiver_offset(world,normal,toward_light,shadow.texel_scale*distance_to_light,SPOT_SHADOW_NORMAL_BIAS,SPOT_SHADOW_DEPTH_BIAS);
   let frag_ls=offset_position-light_position;
-  let face=local_shadow_cube_face(shadow,range,frag_ls,shadow_pixel.border);
+  let face=local_shadow_cube_face(shadow,range,frag_ls,border);
   // A receiver inside the near plane has no represented occlusion interval.
   if face.across<=shadow.near || !face.drawn {
    return 1.;
@@ -705,10 +728,10 @@ fn local_shadow_visibility(index:u32,light_position:vec3<f32>,light_radius:f32,r
   let face_uv=ndc.xy*vec2(.5,-.5)+vec2(.5);
   let corner=local_shadow_corner(shadow,0u);
   // No deeper than the far plane at the range (local_shadow_depth).
-  lookup=LocalShadowLookup(corner+face_uv*shadow.size,max(ndc.z,0.),local_shadow_bounds(shadow,corner,shadow_pixel.border));
+  lookup=LocalShadowLookup(corner+face_uv*shadow.size,max(ndc.z,0.),local_shadow_bounds(shadow,corner,border));
   if soft {
    return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),shadow_pixel,soft_radius);
   }
  }
- return sample_shadow_map_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,shadow_filtering,shadow_pixel.map_size,shadow_pixel.inv_map_size);
+ return sample_shadow_map_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,shadow_filtering,(*shadow_pixel).map_size,(*shadow_pixel).inv_map_size);
 }

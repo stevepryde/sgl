@@ -23,9 +23,10 @@ use crate::content::identity::{Identity, MaterialId};
 use crate::scene::static_edits::posed_grown;
 use crate::shading::culling::{CULL_FRUSTUM, CullView};
 use crate::shading::vertex::{CASTER_SLOT, DRAW_INSTANCE_SLOT, DrawInstance};
+use crate::view::culling::world_reaches;
 use crate::view::pipelines::{Alpha, GeometryPass, GeometryPipelines, Variant};
 use crate::view::population::camera_variant;
-use glam::{Vec3, Vec4};
+use glam::Vec4;
 use std::ops::Range;
 
 type SortKey = (u8, bool, u8, u32, u32, u32, i32, u32, u32);
@@ -292,33 +293,4 @@ impl IndexedCascade {
         }
         issued
     }
-}
-
-/// Conservative test of world-space AABB `bounds` against the 5 cascade
-/// frustum planes (no near plane), matching `culling.wgsl::cull_reaches`.
-#[inline]
-fn world_reaches(bounds: [Vec3; 2], planes: &[Vec4; 5], errors: &[Vec4; 5]) -> bool {
-    let [lo, hi] = bounds;
-    if !lo.is_finite() || !hi.is_finite() {
-        return true;
-    }
-    let center = (lo + hi) * 0.5;
-    let extent = (hi - lo) * 0.5;
-    let largest = lo.abs().max(hi.abs());
-    for i in 0..5 {
-        let p = planes[i];
-        let e = errors[i];
-        let tolerance = e.x * largest.x + e.y * largest.y + e.z * largest.z + e.w;
-        let max_dist = p.x * center.x
-            + p.y * center.y
-            + p.z * center.z
-            + p.w
-            + p.x.abs() * extent.x
-            + p.y.abs() * extent.y
-            + p.z.abs() * extent.z;
-        if max_dist < -tolerance {
-            return false;
-        }
-    }
-    true
 }

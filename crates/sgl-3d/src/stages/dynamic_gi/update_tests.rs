@@ -299,6 +299,7 @@ impl Blends {
         let convergence = storage(&[0; std::mem::size_of::<Convergence>()]);
         let depths = storage(bytemuck::cast_slice(old_depths));
         let variance = storage(bytemuck::cast_slice(old_variance));
+        let probe_inconsistency = storage(&[0u8; 4]);
         let states = storage(bytemuck::cast_slice(&state.pack()));
         let output = texture(
             device,
@@ -321,6 +322,7 @@ impl Blends {
                 entry(7, traced.as_entire_binding()),
                 entry(8, convergence.as_entire_binding()),
                 entry(9, allocation.as_entire_binding()),
+                entry(10, probe_inconsistency.as_entire_binding()),
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -331,9 +333,25 @@ impl Blends {
             pass.dispatch_workgroups(1, 1, 1);
         }
         queue.submit([encoder.finish()]);
+        let variance_words = test_support::read_words(device, queue, &variance);
+        let expected_max = (0..(crate::shading::dynamic_gi::COLOR_RESOLUTION
+            * crate::shading::dynamic_gi::COLOR_RESOLUTION)
+            as usize)
+            .map(|texel| {
+                let word = variance_words[texel * VARIANCE_WORDS + 5];
+                test_support::half(&word.to_le_bytes()[..2]).max(0.0)
+            })
+            .fold(0.0f32, f32::max);
+        let cached_max =
+            f32::from_bits(test_support::read_words(device, queue, &probe_inconsistency)[0]);
+        assert_eq!(
+            cached_max.to_bits(),
+            expected_max.to_bits(),
+            "cached probe inconsistency must match the exact binary16 max across all 36 texels"
+        );
         Turn {
             depths: test_support::read_words(device, queue, &depths),
-            variance: test_support::read_words(device, queue, &variance),
+            variance: variance_words,
             state: State::unpack(&test_support::read_words(device, queue, &states)),
             // The texture and its copied borders are what receivers sample.
             pixels: test_support::read(device, queue, output.texture(), 8),

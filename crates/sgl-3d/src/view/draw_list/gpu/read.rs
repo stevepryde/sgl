@@ -44,10 +44,12 @@ pub(crate) fn read_phases(
 ) -> [Vec<DrawInstance>; 2] {
     let read = |buffer| crate::test_support::read_words(device, queue, buffer);
     let draws = read(&list.draws);
-    [
-        appended(scene, (&draws, &read(&list.regions)), 0, 0),
-        appended(scene, (&draws, &read(&list.late_regions)), list.commands, 0),
-    ]
+    let late = if list.late {
+        appended(scene, (&draws, &read(&list.late_regions)), list.commands, 0)
+    } else {
+        Vec::new()
+    };
+    [appended(scene, (&draws, &read(&list.regions)), 0, 0), late]
 }
 
 /// What the early phase appended to `list`'s sets' regions, read back: its

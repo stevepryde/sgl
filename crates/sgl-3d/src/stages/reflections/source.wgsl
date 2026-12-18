@@ -49,13 +49,6 @@ fn source_lobes_decoded(base:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,mate
  let base_dfg=lookup_dfg(source_lookup_tables,environment_sampler,specular_nv(base,view),material.roughness);
  return specular_lobes(base,coat_normal,view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,aniso,source_lookup_tables,environment_sampler);
 }
-// A receiver's specular lobes (specular_lobes.wgsl) from its G-buffer at
-// `world`, seen from the camera; `anisotropy` is its anisotropy target's
-// texel (gbuffer_anisotropy).
-fn source_lobes(normals:vec4<f32>,material:GBufferMaterial,f0:vec4<f32>,anisotropy:vec4<f32>,world:vec3<f32>,camera:SourceCamera)->array<SpecularLobe,2> {
- let view=pbr_view(world,camera.eye.xyz,-camera.forward,(camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
- return source_lobes_decoded(gbuffer_base_normal(normals),gbuffer_coat_normal(normals),view,material,f0,gbuffer_anisotropy(anisotropy));
-}
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
 // frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
@@ -333,11 +326,14 @@ struct CompletionOutput {
  }
  let material=gbuffer_material(textureLoad(receiver_material,p,0));
  let world=source_world(z,vec2<u32>(p),textureDimensions(source_depth),source_camera);
- let lobes=source_lobes(textureLoad(source_normal,p,0),material,textureLoad(source_f0,p,0),gbuffer_load_anisotropy(source_anisotropy,p),world,source_camera);
- let lobe=lobes[specular_traced_lobe(material.coat)];
- let fade=specular_trace_fade(lobe.roughness,sqrt(env.traced),env.fade);
+ let view=pbr_view(world,source_camera.eye.xyz,-source_camera.forward,(source_camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
+ let normals=textureLoad(source_normal,p,0);
+ let f0=textureLoad(source_f0,p,0);
+ let response=specular_traced_response(gbuffer_base_normal(normals),gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,material.coat,material.coat_roughness,source_lookup_tables,environment_sampler);
+ let roughness=gbuffer_traced_roughness(material,true);
+ let fade=specular_trace_fade(roughness,sqrt(env.traced),env.fade);
  // specular_traced with the fallback's response and fog already applied.
  let share=specular_fallback_share(reflected.a,fade);
- let traced=lobe.response*fallback.a*(reflected.rgb*fade+world_hit.rgb*share);
+ let traced=response*fallback.a*(reflected.rgb*fade+world_hit.rgb*share);
  return vec4(traced+fallback.rgb*(share*(1.-world_hit.a)),0.);
 }

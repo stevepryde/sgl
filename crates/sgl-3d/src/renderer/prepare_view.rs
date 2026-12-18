@@ -225,6 +225,13 @@ pub(super) fn begin_view(
     // this frame.
     statistics.poll(device);
     statistics.begin();
+    let occlusion_plan = cull.plan_occlusion(
+        effective.occlusion_culling,
+        sizes.render,
+        history.previous_camera.is_some(),
+        effective.culling,
+        scene.candidates.end(),
+    );
     let values = Prepare::run_view(
         device,
         queue,
@@ -232,6 +239,7 @@ pub(super) fn begin_view(
         input,
         history,
         &effective,
+        occlusion_plan.late_phase(),
         sizes.render,
         views,
         &bindings.frame,
@@ -275,7 +283,9 @@ pub(super) fn begin_view(
         effective.taa || effective.fsr,
     );
     let targets: &SharedTargets = targets;
-    shadows.resize(device, effective.shadow_quality);
+    if !compiler.planning() {
+        shadows.resize(device, effective.shadow_quality);
+    }
     shadows.local.place(
         scene,
         (input.camera.view, input.camera.projection),
@@ -302,17 +312,27 @@ pub(super) fn begin_view(
             planning: compiler.planning(),
         },
     );
+    let shadow_frame = crate::stages::shadows::local::ShadowFrame {
+        mask: values.frame.visibility_mask,
+        time: input.elapsed_seconds,
+        layers: effective.layers,
+    };
     shadows.local.prepare(
         device,
         queue,
         bindings,
         (scene, &mut views.instances),
-        crate::stages::shadows::local::ShadowFrame {
-            mask: values.frame.visibility_mask,
-            time: input.elapsed_seconds,
-            layers: effective.layers,
-        },
+        shadow_frame,
         narrowed.shadow_maps.local,
+    );
+    shadows.directional.prepare(
+        (device, queue),
+        scene,
+        views,
+        &values.frame,
+        shadow_frame,
+        narrowed.shadow_maps.directional,
+        compiler.planning(),
     );
     // The outline's mask, of the selected instances alone.
     if history.capture.is_none_or(|phase| phase.last) {

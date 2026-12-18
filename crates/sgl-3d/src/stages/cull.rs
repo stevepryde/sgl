@@ -165,16 +165,36 @@ struct ViewGroups {
     groups: [wgpu::BindGroup; 4],
 }
 
-/// Retained from the first frame that uses two-phase occlusion culling.
-struct Occlusion {
-    late: Compiled<Phase>,
-    builder: Compiled<Builder>,
-    pyramid: Pyramid,
+/// What the cull stage does with the depth pyramid on the current frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OcclusionPlan {
+    /// Occlusion culling is disabled; frustum culling only.
+    #[default]
+    Off,
+    /// Occlusion culling is enabled, but early culling cannot occlude this
+    /// frame (no finished compatible pyramid, no previous camera, frustum
+    /// culling off, or no candidates). Skip late culling and the late depth
+    /// pass, building the final pyramid once for the next frame.
+    BuildOnly,
+    /// Full two-phase occlusion culling against the previous pyramid.
+    TwoPhase,
+}
+
+impl OcclusionPlan {
+    pub(crate) fn late_phase(self) -> crate::view::draw_list::gpu::LatePhase {
+        match self {
+            Self::Off => crate::view::draw_list::gpu::LatePhase::Off,
+            Self::BuildOnly => crate::view::draw_list::gpu::LatePhase::CapacityOnly,
+            Self::TwoPhase => crate::view::draw_list::gpu::LatePhase::Run,
+        }
+    }
 }
 
 pub(crate) struct Cull {
     module: SharedModule,
     early: Compiled<Phase>,
+    late: Compiled<Phase>,
+    builder: Compiled<Builder>,
     layouts: [wgpu::BindGroupLayout; 3],
     /// The camera's groups, then each cascade's.
     groups: Vec<Option<ViewGroups>>,
@@ -185,7 +205,12 @@ pub(crate) struct Cull {
     /// A 1×1 pyramid that a view without one binds and never reads.
     no_pyramid: wgpu::TextureView,
     occlusion_supported: bool,
-    occlusion: Option<Occlusion>,
+    /// Resolution-dependent depth pyramid; kept separate from compiled
+    /// pipelines so committed disable releases GPU storage (AR-14) without
+    /// discarding compiled shaders.
+    pyramid: Option<Pyramid>,
+    /// Plan chosen for the current frame (`plan_occlusion`).
+    frame_plan: OcclusionPlan,
     /// Whether this frame built the pyramid for the next, and whether the
     /// last submitted frame did, which `finish_frame` commits.
     frame_builds: bool,
@@ -197,8 +222,8 @@ impl Cull {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
-        if let Some(occlusion) = &mut self.occlusion {
-            occlusion.pyramid.forget_inputs();
+        if let Some(pyramid) = &mut self.pyramid {
+            pyramid.forget_inputs();
         }
     }
 
@@ -278,6 +303,8 @@ impl Cull {
             device.limits().max_storage_textures_per_shader_stage >= SUPPORTED_STORAGE_TEXTURES;
         Self {
             early: Compiled::default(),
+            late: Compiled::default(),
+            builder: Compiled::default(),
             module: SharedModule::composed("cull", &CULL),
             layouts,
             groups: Vec::new(),
@@ -285,7 +312,8 @@ impl Cull {
             no_occlusion: occlusion_buffer("no cull occlusion"),
             no_pyramid,
             occlusion_supported: supported,
-            occlusion: None,
+            pyramid: None,
+            frame_plan: OcclusionPlan::Off,
             frame_builds: false,
             submitted_build: false,
         }
@@ -297,37 +325,73 @@ impl Cull {
         self.occlusion_supported
     }
 
+    /// Chooses this frame's occlusion plan before the camera draw list is
+    /// prepared. Only a committed compatible pyramid with a previous camera,
+    /// frustum culling and candidates can defer geometry in the early phase.
+    pub fn plan_occlusion(
+        &mut self,
+        enabled: bool,
+        render_size: [u32; 2],
+        has_previous_camera: bool,
+        frustum_cull: bool,
+        candidates: u32,
+    ) -> OcclusionPlan {
+        let plan = if !enabled {
+            OcclusionPlan::Off
+        } else if self.submitted_build
+            && self
+                .pyramid
+                .as_ref()
+                .is_some_and(|pyramid| Builder::fits(pyramid, render_size))
+            && has_previous_camera
+            && frustum_cull
+            && candidates > 0
+        {
+            OcclusionPlan::TwoPhase
+        } else {
+            OcclusionPlan::BuildOnly
+        };
+        self.frame_plan = plan;
+        plan
+    }
+
+    /// Whether the current frame runs the late culling and late depth passes.
+    pub fn runs_late(&self) -> bool {
+        self.frame_plan == OcclusionPlan::TwoPhase
+    }
+
     /// The early phase for every GPU-built view of the frame: each view's
     /// lists reset in the frame's encoder, then, in one compute pass, its
     /// instance cull, finalize and section cull. The camera's tests
-    /// occlusion against the pyramid where its list culls a late phase,
-    /// the camera history continues and the last submitted frame built the
-    /// pyramid.
+    /// occlusion against the pyramid only when `plan_occlusion` chose
+    /// `TwoPhase`.
     pub fn encode_early(&mut self, ctx: &mut FrameContext<'_>) {
         self.frame_builds = false;
-        let late = ctx.views.camera.list.late();
         let mut occlusion = <CullOcclusion as bytemuck::Zeroable>::zeroed();
-        if late {
+        if self.frame_plan != OcclusionPlan::Off {
             let size = ctx.sizes.render;
-            let state = self.occlusion.get_or_insert_with(|| Occlusion {
-                late: Compiled::default(),
-                builder: Compiled::default(),
-                pyramid: Builder::pyramid(ctx.device, size),
-            });
-            if !Builder::fits(&state.pyramid, size) {
-                state.pyramid = Builder::pyramid(ctx.device, size);
-                self.submitted_build = false;
-            }
-            let pyramid = &state.pyramid;
-            occlusion.current = ctx
-                .history
-                .camera
-                .jittered_view_projection()
-                .to_cols_array_2d();
-            occlusion.levels = pyramid.complete();
-            if let Some(previous) = ctx.history.previous_camera
-                && self.submitted_build
+            if self
+                .pyramid
+                .as_ref()
+                .is_none_or(|pyramid| !Builder::fits(pyramid, size))
             {
+                self.pyramid = Some(Builder::pyramid(ctx.device, size));
+                if let Some(camera) = self.groups.first_mut() {
+                    *camera = None;
+                }
+                self.submitted_build = false;
+                self.frame_plan = OcclusionPlan::BuildOnly;
+            }
+            if self.frame_plan == OcclusionPlan::TwoPhase
+                && let Some(previous) = ctx.history.previous_camera
+            {
+                let pyramid = self.pyramid.as_ref().expect("pyramid prepared");
+                occlusion.current = ctx
+                    .history
+                    .camera
+                    .jittered_view_projection()
+                    .to_cols_array_2d();
+                occlusion.levels = pyramid.complete();
                 occlusion.previous = previous.jittered_view_projection().to_cols_array_2d();
                 occlusion.flags = OCCLUSION_EARLY;
             }
@@ -351,34 +415,29 @@ impl Cull {
     /// pyramid from its depth, then, in one compute pass, the camera's late
     /// instance cull over the early phase's late list, its finalize and the
     /// late section cull over the candidates it passed and the late section
-    /// queue, appending to the late set. Nothing where the camera's list
-    /// culls no late phase.
+    /// queue, appending to the late set. Nothing unless the frame runs
+    /// `TwoPhase`.
     pub fn encode_late(&mut self, ctx: &mut FrameContext<'_>) {
         let list = &ctx.views.camera.list;
-        if !list.late() || !list.culls() {
+        if self.frame_plan != OcclusionPlan::TwoPhase || !list.late() || !list.culls() {
             return;
         }
         self.encode_pyramid_build(ctx);
-        let Some(groups) = self.groups.first().and_then(Option::as_ref) else {
+        let late_compiled = self.late.get(ctx.compiler, "late cull", || {
+            Phase::job(
+                &self.module,
+                &self.layouts,
+                [
+                    CULL_INSTANCES_LATE_ENTRY,
+                    CULL_FINALIZE_LATE_ENTRY,
+                    CULL_SECTIONS_LATE_ENTRY,
+                ],
+            )
+        });
+        let Some(late) = late_compiled else {
             return;
         };
-        let Some(late) = self
-            .occlusion
-            .as_mut()
-            .expect("early cull prepared the pyramid")
-            .late
-            .get(ctx.compiler, "late cull", || {
-                Phase::job(
-                    &self.module,
-                    &self.layouts,
-                    [
-                        CULL_INSTANCES_LATE_ENTRY,
-                        CULL_FINALIZE_LATE_ENTRY,
-                        CULL_SECTIONS_LATE_ENTRY,
-                    ],
-                )
-            })
-        else {
+        let Some(groups) = self.groups.first().and_then(Option::as_ref) else {
             return;
         };
         let started = crate::counters::Moment::now();
@@ -405,23 +464,37 @@ impl Cull {
     }
 
     /// The pyramid again, from the complete opaque depth after the depth
-    /// part over the late set, for the next frame's early phase. Nothing
-    /// where the camera's list culls no late phase.
+    /// part over the early (or late) set, for the next frame's early phase.
+    /// During planning passes, also discovers the late-cull pipeline job even
+    /// when `BuildOnly` skips executing it (AR-13).
     pub fn encode_pyramid(&mut self, ctx: &mut FrameContext<'_>) {
-        if !ctx.views.camera.list.late() {
+        if self.frame_plan == OcclusionPlan::Off {
             return;
+        }
+        if ctx.compiler.planning() {
+            let _ = self.late.get(ctx.compiler, "late cull", || {
+                Phase::job(
+                    &self.module,
+                    &self.layouts,
+                    [
+                        CULL_INSTANCES_LATE_ENTRY,
+                        CULL_FINALIZE_LATE_ENTRY,
+                        CULL_SECTIONS_LATE_ENTRY,
+                    ],
+                )
+            });
         }
         self.frame_builds |= self.encode_pyramid_build(ctx);
     }
 
     /// Builds the pyramid from the opaque depth; whether there is one.
     fn encode_pyramid_build(&mut self, ctx: &mut FrameContext<'_>) -> bool {
-        let Some(state) = &mut self.occlusion else {
+        let Some(pyramid) = &mut self.pyramid else {
             return false;
         };
         // The pyramid is counted built in a planning pass too, whose frame
         // is not finished and so never submits one.
-        let Some(builder) = state
+        let Some(builder) = self
             .builder
             .get(ctx.compiler, "depth pyramid", || Builder::new)
         else {
@@ -430,25 +503,39 @@ impl Cull {
         builder.encode(
             ctx.device,
             ctx.encoder,
-            &mut state.pyramid,
+            pyramid,
             &ctx.targets.depth,
             ctx.timing,
         );
         true
     }
 
-    /// After the caller submitted the last rendered frame: its pyramid, if
-    /// it built one, is what the next frame's early phase reads.
+    /// After the caller submitted the last rendered frame: commits whether
+    /// the next frame's early phase may read the pyramid, and releases the
+    /// pyramid (and any camera bind group holding its view) on a committed
+    /// disabled frame (F-4, AR-14).
     pub fn finish_frame(&mut self) {
-        self.submitted_build = std::mem::take(&mut self.frame_builds);
+        match self.frame_plan {
+            OcclusionPlan::Off => {
+                self.submitted_build = false;
+                if self.pyramid.take().is_some()
+                    && let Some(camera) = self.groups.first_mut()
+                {
+                    *camera = None;
+                }
+            }
+            OcclusionPlan::BuildOnly | OcclusionPlan::TwoPhase => {
+                self.submitted_build = self.frame_builds;
+            }
+        }
+        self.frame_builds = false;
+        self.frame_plan = OcclusionPlan::Off;
     }
 
     /// The camera's pyramid, which tests read back.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pyramid(&self) -> Option<&wgpu::Texture> {
-        self.occlusion
-            .as_ref()
-            .map(|occlusion| occlusion.pyramid.texture())
+        self.pyramid.as_ref().map(Pyramid::texture)
     }
 
     /// Dispatches the early draw lists. A full frame goes through `encode_early`
@@ -461,21 +548,35 @@ impl Cull {
         views: &FrameViews,
         timing: Option<&crate::timing::GpuTiming>,
     ) {
-        // The camera, then each cascade in use.
-        let slots = || std::iter::once(&views.camera).chain(&views.cascades[..views.cascade_count]);
+        // The camera (slot 0), then each directional cascade marked for redraw.
+        // Enumerate before filtering so cascade `i` always keeps group index `1 + i`.
+        let active = || {
+            std::iter::once((0usize, &views.camera)).chain(
+                views.cascades[..views.cascade_count]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, _)| {
+                        views.cascade_work[index] == crate::view::CascadeWork::Draw
+                    })
+                    .map(|(index, slot)| (index + 1, slot)),
+            )
+        };
         let count = 1 + views.cascade_count;
-        for slot in slots() {
+        for (_, slot) in active() {
             let started = crate::counters::Moment::now();
             slot.list.encode_reset(encoder);
             slot.culled_since(started);
         }
-        if slots().all(|slot| !slot.list.culls()) {
+        if active().all(|(_, slot)| !slot.list.culls()) {
             return;
         }
         if self.groups.len() < count {
             self.groups.resize_with(count, || None);
         }
-        for (at, slot) in slots().enumerate() {
+        for (at, slot) in active() {
+            if !slot.list.culls() {
+                continue;
+            }
             self.prepare_groups(device, scene, at, slot.list.buffers());
         }
         let Some(early) = self.early.get(compiler, "cull", || {
@@ -495,7 +596,7 @@ impl Cull {
             label: Some("cull"),
             timestamp_writes: timing.and_then(|timing| timing.compute_pass("cull")),
         });
-        for (at, slot) in slots().enumerate() {
+        for (at, slot) in active() {
             if !slot.list.culls() {
                 continue;
             }
@@ -550,10 +651,10 @@ impl Cull {
             &self.no_occlusion
         };
         let pyramid = self
-            .occlusion
+            .pyramid
             .as_ref()
-            .filter(|_| camera)
-            .map_or(&self.no_pyramid, |occlusion| occlusion.pyramid.view());
+            .filter(|_| camera && self.frame_plan != OcclusionPlan::Off)
+            .map_or(&self.no_pyramid, Pyramid::view);
         if self.groups[at]
             .as_ref()
             .is_some_and(|groups| groups.bound.iter().eq(buffers) && groups.pyramid == *pyramid)

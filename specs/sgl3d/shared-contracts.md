@@ -1252,12 +1252,17 @@ shadow stage's history (its temporal mask pair, and the denoiser's moments and f
 history for the slots it denoises) is screen space, reset by the view's one reset, after a
 frame in which the stage did not run and when `Settings::ray_traced_shadow_quality` changes;
 a slot whose light changed restarts alone, through the slot table's restart bit, and a move
-of the render origin touches none of it. The cull stage's history is the camera's depth
-pyramid, its own last executed build, so it holds the last submitted frame's; the next
-frame's early phase reads it through the camera history's previous matrices and jitter and
-the object records' previous poses, and a reset frame, or one whose last submitted frame
-built none, reads none and culls by frustum alone; a mismatch costs time, not a surface,
-since the late phase tests again ([GPU draw lists](../sgl3d-architecture.md#designs-that-span-stages)). A material's
+of the render origin touches none of it. The cull stage's history is the camera's depth pyramid, its own last executed
+build, so it holds the last submitted frame's; the next frame's early phase
+reads it through the camera history's previous matrices and jitter and the
+object records' previous poses (`TwoPhase`), while a reset frame or one whose
+last submitted frame built none runs `BuildOnly` (early frustum culling and a
+single final pyramid build, skipping late culling and late depth). A committed
+disabled frame releases the pyramid texture and its camera bind group while
+retaining compiled pipelines; an abandoned disabled frame preserves the
+committed pyramid. Directional shadow cascades keep per-layer committed
+descriptions settled at `finish_frame` (`S-37`), clearing overwritten layers
+immediately before redraw so abandoned writes cannot leak stale depth. A material's
 shader parameter block and an instance's shader data of the last submitted frame are scene
 history, committed at `finish_frame` and uploaded before the next frame; the last submitted
 frame's time is view history, beside its camera (`HistoryFrame::previous_elapsed_seconds`),

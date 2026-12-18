@@ -618,11 +618,14 @@ impl DynamicGi {
                     pass.set_pipeline(pipeline);
                     pass.dispatch_workgroups(blocks[0], blocks[1], 1);
                 }
-                let probes = dispatch(uniform.probe_count);
-                pass.set_pipeline(&pipelines.list_rays);
-                pass.dispatch_workgroups(probes[0], probes[1], 1);
                 pass.set_pipeline(&pipelines.prepare_trace);
                 pass.dispatch_workgroups(1, 1, 1);
+                pass.set_bind_group(0, &rays.list_rays, &[]);
+                pass.set_pipeline(&pipelines.list_rays);
+                pass.dispatch_workgroups_indirect(
+                    &volume.buffers.allocation,
+                    ALLOCATION_BLEND_GROUPS,
+                );
             }
         }
         {

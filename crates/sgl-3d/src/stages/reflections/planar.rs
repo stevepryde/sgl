@@ -345,7 +345,7 @@ impl Planar {
             let water = self
                 .receivers
                 .get_or_insert_with(|| Box::new(ReceiverPictures::new()));
-            water.clear_coplanar_opaque(ctx, &targets.coverage);
+            water.clear_coplanar_opaque(ctx, pictures, &targets.coverage);
             if pictures.iter().any(|picture| picture.opaque) {
                 let mut coverage = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("planar opaque coverage"),

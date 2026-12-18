@@ -274,6 +274,7 @@ impl Programs {
 /// A view's order of a blended batch and what it was sorted for.
 struct Order {
     key: OrderKey,
+    epoch: u64,
     buffer: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -306,6 +307,7 @@ pub(crate) struct Sprites {
     wet: Compiled<Programs>,
     /// The view's order of each blended batch it drew in its last frame.
     orders: HashMap<SpriteBatchId, Order>,
+    order_epoch: u64,
     order_layout: Option<wgpu::BindGroupLayout>,
     /// Kept between frames for their capacity: a batch's sprites by order
     /// key, and their indices in that order.
@@ -340,11 +342,12 @@ impl Sprites {
     /// orders of batches it no longer draws.
     pub fn order(&mut self, ctx: &FrameContext<'_>) {
         let listed = ctx.views.sprites.blended();
-        self.orders
-            .retain(|id, _| listed.iter().any(|batch| batch.id == *id));
         if listed.is_empty() {
+            self.orders.clear();
             return;
         }
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        let epoch = self.order_epoch;
         let view = Mat4::from_cols_array_2d(&ctx.values.view.view);
         let eye = ctx.input.camera.eye;
         let perspective = ctx.input.camera.projection.z_axis.w != 0.;
@@ -362,11 +365,10 @@ impl Sprites {
                 eye: if eye_matters { eye.to_array() } else { [0.; 3] },
                 normal: normal.to_array(),
             };
-            if self
-                .orders
-                .get(&listed.id)
-                .is_some_and(|order| order.key.serves(&key))
+            if let Some(order) = self.orders.get_mut(&listed.id)
+                && order.key.serves(&key)
             {
+                order.epoch = epoch;
                 continue;
             }
             self.indices.clear();
@@ -415,8 +417,17 @@ impl Sprites {
                 }
             };
             crate::counters::write_buffer(ctx.queue, &buffer, 0, bytes);
-            self.orders.insert(listed.id, Order { key, buffer, group });
+            self.orders.insert(
+                listed.id,
+                Order {
+                    key,
+                    epoch,
+                    buffer,
+                    group,
+                },
+            );
         }
+        self.orders.retain(|_, order| order.epoch == epoch);
     }
 
     /// Frame item 7: the camera's masked batches' depth over the opaque

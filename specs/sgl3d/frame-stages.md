@@ -300,9 +300,10 @@ retires the view's projection. Removing a field evicts its input groups.
    unless its allocation and admitted inputs still match a finished build.
    All views share it. Retry abandoned builds on the next traced frame
    ([Hardware ray tracing](rays-and-culling.md#hardware-ray-tracing)).
-   The cull stage's early phase follows for every GPU-built view: its candidates,
+   The cull stage's early phase follows for the camera and each directional
+   shadow cascade marked for redraw: its candidates,
    then their sections, against its frustum and, the camera's while
-   occlusion culling runs, the last submitted frame's depth pyramid,
+   two-phase occlusion culling runs, the last submitted frame's depth pyramid,
    appended to the draws they pass
    ([GPU draw lists](../sgl3d-architecture.md#designs-that-span-stages)).
 2. **Sky**: while the view's frame names a procedural sky, the sky stage's
@@ -327,8 +328,8 @@ retires the view's projection. Removing a field evicts its input groups.
    pass: its hits take their visibility from rays, so it needs nothing of
    the shadows, no depth and no camera pass, and everything that shades
    reads it.
-4. **Shadows**: the local-light atlas and the directional cascades, each
-   while something in the frame reads it
+4. **Shadows**: the local-light atlas and the directional cascades marked for
+   redraw, each while something in the frame reads it
    ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)).
 5. **Opaque**: the sky, the G-buffer and lit colour (direct, emitted and
    ambient light, the ambient light also recorded apart, unoccluded), then
@@ -380,11 +381,16 @@ retires the view's projection. Removing a field evicts its input groups.
    or the G-buffer pass), per phase of the camera's draw list; what reads
    its depth; the lighting part (the fused pass, or the lighting pass) once
    over every phase's sets, with the sky; then ambient occlusion. While
-   occlusion culling runs, it interleaves the depth part with the cull
-   stage in either form: the depth part over the early set; the cull
-   stage's late phase (the depth pyramid from the opaque depth, then the
-   late cull); the depth part over the late set; the cull stage's pyramid
-   again, for the next frame ([GPU draw lists](../sgl3d-architecture.md#designs-that-span-stages)).
+   occlusion culling runs, the renderer builds the camera's depth pyramid
+   after the depth part for the next frame; when the early phase had a
+   committed compatible pyramid to occlude against (`TwoPhase`), it interleaves
+   the depth part with the cull stage in either form: the depth part over the
+   early set; the cull stage's late phase (the depth pyramid from the early
+   opaque depth, then the late cull); the depth part over the late set; and
+   the final pyramid build. On restart frames (`BuildOnly`, where early
+   occlusion cannot defer geometry), the late phase and late depth pass are
+   skipped and the final pyramid is built once from the early opaque depth
+   ([GPU draw lists](../sgl3d-architecture.md#designs-that-span-stages)).
    While **ray-traced shadows** run ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)),
    whose stage reads the G-buffer's normals and F0 and the motion, the
    stage takes its two-pass form whatever the device, and the renderer

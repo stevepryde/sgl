@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::Settings::occlusion_culling` now runs on WebGPU's four-storage-texture floor (using three 4-level depth-pyramid passes where devices offer fewer than six storage textures per stage). No game-code changes are needed.
+
 - `sgl-3d::WaterMedium` supports local waves inside a larger ocean, shore damping, wet-lens crossings and scattering on refraction misses. Add `field_origin: None, ocean: None` to existing literals. Mask edits add the `water shore` timing.
 - `sgl-3d::PlanarReflector` accepts a clip retreat in metres. Add `clip_margin: None` to literals for automatic retreat.
 

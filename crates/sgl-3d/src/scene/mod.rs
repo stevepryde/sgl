@@ -192,6 +192,8 @@ pub struct Scene {
     /// Where the render origin lies in the frame the scene was created in
     /// (`origin`).
     origin: glam::DVec3,
+    /// Incremented on every successful nonzero `Scene::move_origin`.
+    origin_revision: u64,
 }
 
 /// Group 1 (`shading::bind::scene`) over `objects`, `source`, `instances`
@@ -294,6 +296,7 @@ impl Scene {
             frame: FrameRecord::default(),
             deformations: Vec::new(),
             origin: glam::DVec3::ZERO,
+            origin_revision: 0,
         }
     }
 
@@ -367,6 +370,27 @@ impl Scene {
             .fold(0., f32::max)
     }
 
+    /// How `material`'s shader may change what its casters cast
+    /// (`Material::shader_casts`): None where it cannot; else whether it reads
+    /// the frame's time and the latest of its parameter and shader-input
+    /// revisions.
+    pub(crate) fn material_caster_shading(
+        &self,
+        material: &materials::Material,
+    ) -> Option<CasterShading> {
+        if !material.shader_casts() {
+            return None;
+        }
+        let id = material.values.shader.expect("a shader casts").shader;
+        let shader = self.shaders.get(id).expect("live shader");
+        Some(CasterShading {
+            reads_time: shader.reads_time || material.coverage_moves(),
+            parameters: material
+                .parameters
+                .max(shader.inputs.as_ref().map_or(0, |i| i.revision)),
+        })
+    }
+
     /// How the shaders of `model`'s meshes' materials may change what it
     /// casts in a local light's shadow (`Material::shader_casts`): None
     /// where none may; else whether one reads the frame's time and the
@@ -375,18 +399,7 @@ impl Scene {
         model
             .meshes
             .iter()
-            .map(|mesh| self.drawn_material(mesh.material))
-            .filter(|material| material.shader_casts())
-            .map(|material| {
-                let id = material.values.shader.expect("a shader casts").shader;
-                let shader = self.shaders.get(id).expect("live shader");
-                CasterShading {
-                    reads_time: shader.reads_time || material.coverage_moves(),
-                    parameters: material
-                        .parameters
-                        .max(shader.inputs.as_ref().map_or(0, |i| i.revision)),
-                }
-            })
+            .filter_map(|mesh| self.material_caster_shading(self.drawn_material(mesh.material)))
             .reduce(|a, b| CasterShading {
                 reads_time: a.reads_time || b.reads_time,
                 parameters: a.parameters.max(b.parameters),

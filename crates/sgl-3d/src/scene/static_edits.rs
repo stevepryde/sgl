@@ -20,6 +20,9 @@ const MAX_BOXES: usize = 1024;
 /// The corners are posed in double precision and rounded outward, so the
 /// box holds the posed box whatever the rounding.
 pub(crate) fn posed_bounds(bounds: [Vec3; 2], pose: Mat4) -> [Vec3; 2] {
+    if bounds[0].cmpgt(bounds[1]).any() {
+        return [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
+    }
     let pose = pose.as_dmat4();
     let [low, high] = bounds.map(|corner| corner.as_dvec3());
     let mut min = DVec3::splat(f64::INFINITY);
@@ -135,6 +138,10 @@ fn halve(boxes: &mut Vec<[Vec3; 2]>) -> usize {
 #[derive(Default)]
 pub(crate) struct StaticEdits {
     pending: Vec<[Vec3; 2]>,
+    /// Non-empty edits whose posed world bounds overflowed `f32` (nonfinite
+    /// but not empty): conservatively invalidate any static cache.
+    unbounded: u64,
+    rendered_unbounded: u64,
     /// How many of `pending` the frame being rendered saw, and whether they
     /// were merged since, which reorders them.
     rendered: usize,
@@ -147,10 +154,16 @@ pub(crate) struct StaticEdits {
 
 impl StaticEdits {
     /// Records the world `bounds` a static edit touched. Bounds of empty
-    /// geometry touch nothing.
+    /// geometry (`min > max` on any axis) touch nothing; non-empty nonfinite
+    /// bounds (e.g. `f32` overflow) mark an unbounded edit so caches
+    /// conservatively invalidate.
     pub fn record(&mut self, bounds: [Vec3; 2]) {
         self.edits += 1;
+        if bounds[0].cmpgt(bounds[1]).any() {
+            return;
+        }
         if !bounds[0].is_finite() || !bounds[1].is_finite() {
+            self.unbounded += 1;
             return;
         }
         let merged = if self.pending.len() == MAX_BOXES {
@@ -161,6 +174,11 @@ impl StaticEdits {
         };
         crate::counters::static_edit(merged);
         self.pending.push(bounds);
+    }
+
+    /// Whether any non-empty pending static edit had nonfinite world bounds.
+    pub fn has_unbounded(&self) -> bool {
+        self.unbounded > 0
     }
 
     /// The bounds static edits touched since the last submitted frame.
@@ -203,6 +221,7 @@ impl StaticEdits {
     /// Begins a frame, which sees the bounds pending now.
     pub fn begin_frame(&mut self) {
         self.rendered = self.pending.len();
+        self.rendered_unbounded = self.unbounded;
         self.merged = false;
     }
 
@@ -214,7 +233,9 @@ impl StaticEdits {
         if !self.merged {
             self.pending.drain(..self.rendered);
         }
+        self.unbounded -= self.rendered_unbounded;
         self.rendered = 0;
+        self.rendered_unbounded = 0;
         self.finished += 1;
     }
 }
