@@ -832,6 +832,27 @@ invalidates affected lighting. Use the emission binding's coordinates and
 wrap, with linear filtering within and between cone-selected levels. This
 does not change raster shading, ray intersection, shadows or screen traces.
 
+## Micro-detail and wetness
+
+A cliff can repeat a second linear normal image independently of stretched
+mesh UVs. An asset names its fixed `detail_image`. Its editable
+`micro_detail` sets UV0 repeats or world triplanar repeats per metre,
+strength and a smooth fade between two eye distances. World coordinates
+are relative to the render origin. Sample repeating linear mips at neutral
+bias, blend projected perturbations in the tangent plane and combine their
+Toksvig variance with the base map's before filtering. On back faces reverse
+the perturbation with the base normal for both projections. The normal-map
+diagnostic switch covers both. Detail has no effect on the coat.
+
+An optional `wetness` darkens porous dielectric base colour, smooths the
+base lobe and shifts IOR towards 1.333 by the wet dielectric fraction,
+before variance filtering. Darkening applies to unlit surfaces too.
+Dry and fully metallic texels are unchanged.
+Both modifiers feed the programmable surface before decals in every raster
+evaluation, including captures. Decals have no IOR and remain unchanged.
+As for material shaders, secondary hits take the recorded surface.
+No new stage, history, vertex interpolant or G-buffer channel.
+
 ## Material mip chains
 
 A decoded RGBA8 image (`Image::Rgba8`), or one

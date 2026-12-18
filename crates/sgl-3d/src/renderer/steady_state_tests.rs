@@ -2054,3 +2054,95 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
     drop((view, output, renderer, scene, queue, device, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+// AR-14 covers warmed frames. Material edits are exempt. Separately
+// check that changing only a level reuses the GPU bindings. CPU counts
+// isolate validation and frame completion, excluding set_material and
+// wgpu's staging and encoding allocations.
+#[test]
+fn shader_modifiers_reuse_warm_bindings_while_wetness_changes() {
+    use super::shader_tests::{Harness, settings};
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-modifiers-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let mut h = Harness::on((device, queue), settings());
+    let mut asset = test_support::cube();
+    test_support::add_detail(&mut asset);
+    asset.materials[0].metallic = 0.;
+    asset.materials[0].wetness = Some(crate::Wetness {
+        level: 0.5,
+        porosity: 0.5,
+    });
+    let (ids, _) = test_support::add_static(&h.device, &h.queue, &mut h.scene, asset);
+    let id = ids.materials[0];
+    let field = test_support::field_shader(&h.device, &mut h.scene);
+    test_support::set_shader(&mut h.scene, &h.queue, id, (field.0, 0.5));
+    let eye = Vec3::Z * 4.;
+    let input = FrameInput::new(Camera {
+        eye,
+        view: Mat4::from_translation(-eye),
+        projection: crate::perspective(1., 1., 0.1),
+    });
+    for _ in 0..4 {
+        h.frame(&input);
+    }
+    h.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let warm = trace().len();
+    for level in [0.75, 0.25, 0.5] {
+        let scene = &mut h.scene;
+        let mut next = scene.material(id).unwrap();
+        next.wetness.as_mut().unwrap().level = level;
+        let allocations = test_support::allocations(|| {
+            scene
+                .materials
+                .validate_edit(
+                    (
+                        &scene.shaders,
+                        &scene.render_textures,
+                        &scene.planar_reflectors,
+                    ),
+                    id,
+                    &next,
+                )
+                .unwrap();
+        });
+        assert_eq!(allocations, 0, "validating an unchanged binding layout");
+        scene.set_material(&h.queue, id, next).unwrap();
+        let mut encoder = h.device.create_command_encoder(&Default::default());
+        h.renderer.render(
+            &h.device,
+            &h.queue,
+            &mut encoder,
+            scene,
+            &input,
+            &h.settings,
+            &h.output,
+            None,
+        );
+        h.queue.submit([encoder.finish()]);
+        assert_eq!(
+            test_support::allocations(|| h.renderer.finish_frame(scene)),
+            0
+        );
+    }
+    h.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let all = trace();
+    let frames = &all[warm..];
+    assert!(count(frames, "RunRenderPass") >= 3);
+    for action in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+        "CreateRenderPipeline",
+    ] {
+        assert_eq!(count(frames, action), 0, "{action} during a level edit");
+    }
+    drop((h, instance));
+    let _ = std::fs::remove_dir_all(&directory);
+}

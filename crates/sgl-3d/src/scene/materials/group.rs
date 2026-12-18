@@ -11,6 +11,7 @@ use crate::scene::render_textures::RenderTextures;
 use crate::scene::textures::{self, Textures};
 use crate::shading::bind::{BindingTier, group2};
 use crate::shading::map_uvs::MapUvs;
+use crate::shading::material::{MaterialModifiers, Modifiers};
 use crate::shading::samplers::{self, MapSamplers};
 use std::collections::HashMap;
 
@@ -23,6 +24,62 @@ pub(super) struct Bound {
     pub maps: InEffect,
     pub samplers: MapSamplers,
     pub uvs: MapUvs,
+    pub modifiers: Option<Box<ModifierBindings>>,
+}
+
+/// Present only while one or both raster modifiers are active.
+pub(super) struct ModifierBindings {
+    pub uniform: wgpu::Buffer,
+    active: Modifiers,
+    pub detail: Option<wgpu::TextureView>,
+}
+
+impl Bound {
+    pub fn set_modifiers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &mut Textures,
+        image: Option<&textures::DetailImage>,
+        values: &crate::SurfaceMaterial,
+    ) -> bool {
+        let active = Modifiers::of(values);
+        let previous = self.modifiers.as_ref().map(|m| m.detail.is_some());
+        if previous == Some(true) && !active.detail {
+            self.modifiers.as_mut().unwrap().detail = None;
+            textures.release_detail(image.expect("active detail image"));
+        }
+        if active == Modifiers::default() {
+            self.modifiers = None;
+            return previous.is_some();
+        }
+        let data = MaterialModifiers::new(values);
+        if let Some(bound) = &mut self.modifiers {
+            crate::counters::write_buffer(queue, &bound.uniform, 0, bytemuck::bytes_of(&data));
+            bound.active = active;
+        } else {
+            self.modifiers = Some(Box::new(ModifierBindings {
+                uniform: crate::scene::buffer(
+                    device,
+                    "material modifiers",
+                    bytemuck::bytes_of(&data),
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+                active,
+                detail: None,
+            }));
+        }
+        if active.detail {
+            self.modifiers
+                .as_mut()
+                .unwrap()
+                .detail
+                .get_or_insert_with(|| {
+                    textures.acquire_detail(device, queue, image.expect("validated detail image"))
+                });
+        }
+        previous != Some(active.detail)
+    }
 }
 
 /// What every material's group 2 shares: the device, which a material's
@@ -128,6 +185,15 @@ impl Groups {
         };
         let state = bound.samplers.bound();
         let anisotropy = self.anisotropy;
+        let detail = bound.modifiers.as_ref().and_then(|m| m.detail.as_ref());
+        let detail_sampler = detail.map(|_| {
+            self.samplers
+                .entry(Sampler::default())
+                .or_insert_with(|| {
+                    device.create_sampler(&samplers::descriptor(&Sampler::default(), anisotropy))
+                })
+                .clone()
+        });
         let sampler: &wgpu::Sampler = self
             .samplers
             .entry(state)
@@ -169,9 +235,26 @@ impl Groups {
                 ),
             }),
         );
+        let layout = bound.modifiers.as_ref().map(|mods| {
+            entries.push(wgpu::BindGroupEntry {
+                binding: group2::MODIFIERS,
+                resource: mods.uniform.as_entire_binding(),
+            });
+            if let Some(view) = detail {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: group2::DETAIL_MAP,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: group2::DETAIL_SAMPLER,
+                    resource: wgpu::BindingResource::Sampler(detail_sampler.as_ref().unwrap()),
+                });
+            }
+            group2::modified_layout(device, self.tier, mods.active)
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("retained material"),
-            layout: &self.layout,
+            layout: layout.as_ref().unwrap_or(&self.layout),
             entries: &entries,
         })
     }

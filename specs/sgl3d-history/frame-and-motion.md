@@ -733,14 +733,18 @@ deformation and skips exchanging position slots.
   Surface reads and vertex reads that
   can change more than position mark coverage when their handles change.
   A position-only swap also marks coverage if the surface reads displaced
-  `position` or `view_depth`, including through helpers. Otherwise intact
+  `position`, `view_depth`, `position_dx`, `position_dy` or `world_pixel_size`,
+  including through helpers, or active triplanar detail samples the
+  displaced world point. This dependency belongs to each material using
+  the shader. Otherwise intact
   displacement needs motion alone. Treat uncertain outputs as shading
   changes. A finished replacement restores history. HDR effects read
   current inputs only.
 - **Raised by.** Rewriting a field still needed for motion or changing a shading input.
 - **Stays triggered while.** The game repeats those changes every frame.
 - **Source.** SGL scene submission contract, as for M-8.
-- **Guard.** `scenario_shader_resources` and
+- **Guard.** `scenario_shader_resources`,
+  `shader_displacement_marks_only_triplanar_users` and
   `a_new_material_does_not_pin_the_departed_materials_vertex_history`.
 - **Status.** Rule.
 
@@ -1197,8 +1201,11 @@ deformation and skips exchanging position slots.
   depth (hit flashes, equal-luminance hue swaps, patterned tint edits) or returns its opaque
   meshes to opaque depth when a fade ends. Hiding or removing a visible instance and replacing its model with
   empty geometry also mark the vacated opaque and masked bounds (D-217).
-  Changes to a material's base RGB, emission or unlit mode mark the same
-  bounds for opaque and masked meshes that drew with that material (D-218).
+  Changes to a material's base RGB, emission, unlit mode or effective
+  wetness or micro-detail mark the same bounds for opaque and masked meshes
+  that drew with that material (D-218). Zero level or strength counts as
+  off. Plain unlit surfaces use only wet darkening. A solid metal without
+  a metallic map ignores wetness.
   These changes can occur without a depth or motion change. A repeated
   write of the same values marks nothing.
   Publishing a live reflection cube can also replace a receiver's light at
@@ -1258,6 +1265,7 @@ deformation and skips exchanging position slots.
   `a_departure_marks_both_masks_except_in_front_of_the_card` ,
   `departures_use_submitted_geometry_after_intervening_edits` ,
   `departure_overflow_marks_one_fsr_frame` ,
+  `stationary_wetness_edits_clear_subpixel_colour` (`scenario_specular_aa.rs`),
   `colour_changes_mark_only_the_affected_mesh` ,
   `changing_alpha_tracking_spares_opaque_siblings_in_fsr` ,
   `an_override_edit_marks_its_instance_and_a_fade_marks_its_coverage` ,

@@ -1,12 +1,3 @@
-// A fragment's position's screen derivatives under the view's mip bias, as
-// material samples follow their UVs': the footprint along which decals and
-// spot cookies select the decal atlas's level.
-fn raster_position_dx(i:Fragment)->vec3<f32> {
- return dpdx(i.world)*exp2(view.mip_bias);
-}
-fn raster_position_dy(i:Fragment)->vec3<f32> {
- return dpdy(i.world)*exp2(view.mip_bias);
-}
 // A rasterized fragment's Surface: its evaluated material, decals and
 // per-lobe filtered roughness, shared by every camera and capture pass.
 // Each lobe filters its perceptual roughness in uniform control flow from
@@ -20,8 +11,8 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  let object=fragment_object(i);
  let geometry_normal=surface_geometry_normal(i,front);
  let unlit=(material.flags&MATERIAL_UNLIT)!=0u;
- let position_dx=raster_position_dx(i);
- let position_dy=raster_position_dy(i);
+ let position_dx=raster_position_dx(i.world);
+ let position_dy=raster_position_dy(i.world);
  let geometry_kernel=surface_kernel_roughness(i);
  var decaled=DecalSurface(m.base_color.rgb,m.normal,m.roughness,m.metallic);
  if !unlit {
@@ -107,12 +98,12 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
 // so keeping these literals lets the shader compiler fold away probe-capture
 // environment specular and non-camera shadow paths.
 fn camera_raster_context(i:Fragment)->ShadeContext {
- return ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,false,false,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i),raster_position_dy(i));
+ return ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,false,false,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i.world),raster_position_dy(i.world));
 }
 // The view's pixel and the cluster that holds a forward-drawn fragment (`fs`).
 // A probe capture is not the frame's camera: it adds its own environment
 // specular and occludes by its material's occlusion itself.
 fn raster_context(i:Fragment)->ShadeContext {
  let capture=(view.flags&VIEW_PROBE_CAPTURE)!=0u;
- return ShadeContext(i.clip.xy,select(SHADOW_RECEIVER_CAMERA,SHADOW_RECEIVER_CAPTURE,capture),capture,capture,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i),raster_position_dy(i));
+ return ShadeContext(i.clip.xy,select(SHADOW_RECEIVER_CAMERA,SHADOW_RECEIVER_CAPTURE,capture),capture,capture,cluster_range(i.world,i.clip.xy),untraced_reflection(),raster_position_dx(i.world),raster_position_dy(i.world));
 }

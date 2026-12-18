@@ -70,6 +70,7 @@ impl DrawList {
             let key = batch.key;
             let material = if shares_opaque
                 && key.variant.alpha == Alpha::Opaque
+                && key.variant.modifiers == Default::default()
                 && scene.drawn_material(key.material).values.shader.is_none()
             {
                 *opaque_material.get_or_insert(key.material)

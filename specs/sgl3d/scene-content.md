@@ -97,7 +97,9 @@ Share immutable material textures and ray records across scene uploads
 when dimensions, representation, content and colour/data uses match.
 Prepared RGBA8 chains are deterministic from level zero. For compressed
 images include every stored level, format and any decoded ray companion.
-Browser handles have no CPU content key.
+Browser handles have no CPU content key. Active detail users share one
+raster-only linear texture and mip chain per image. The last user disabling
+detail or leaving releases both, while materials retain their source for edits.
 Removing a material releases only its own references. In particular,
 a texture lives as long as a material that uses it. An image is decoded RGBA8, whose mip
 chain the GPU builds before any draw samples it ([Material mip

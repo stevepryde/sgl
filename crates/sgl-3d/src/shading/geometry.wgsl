@@ -92,7 +92,7 @@ struct UnlitShaded {
 fn raster_unlit_shaded(i:Fragment,front:bool)->UnlitShaded {
  var base:vec4<f32>;
  var emission:vec3<f32>;
- if MATERIAL_HAS_SHADER {
+ if MATERIAL_HAS_SHADER || MATERIAL_WET {
   let m=raster_material(i,front);
   base=m.base_color;
   emission=m.emission;
@@ -139,8 +139,8 @@ fn camera_ambient(shaded:Shaded)->vec4<f32> {
 }
 fn shade_surface(i:Fragment,raster_front:bool,camera_only:bool)->ShadedFragment {
  let front=object_front_face(i,raster_front);
- // Early unlit exit before cluster lookup, decals, normal maps and BRDF
- // sampling: an unlit material reads only its base colour and emission.
+ // Skip lighting and decals for unlit draws. Only plain dry surfaces
+ // can read base colour and emission without evaluating the full material.
  if (material.flags&MATERIAL_UNLIT)!=0u {
   let unlit=raster_unlit_shaded(i,front);
   return ShadedFragment(unlit.shaded,unlit.alpha,fragment_velocity(i));
@@ -418,7 +418,7 @@ struct BlendedColor {
 }
 fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  let front=object_front_face(i,raster_front);
- let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,cluster_range(i.world,i.clip.xy),blended_traced_reflection(i),raster_position_dx(i),raster_position_dy(i));
+ let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,cluster_range(i.world,i.clip.xy),blended_traced_reflection(i),raster_position_dx(i.world),raster_position_dy(i.world));
  let m=raster_material(i,front);
  var s=raster_surface(i,front,m,context.clusters);
  let coverage=select(1.,s.base.a,material_blends(material.flags,object_override_blends(fragment_object(i))));

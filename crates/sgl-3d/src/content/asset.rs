@@ -31,7 +31,7 @@ pub use super::gltf::{decode_image_in_browser, load_slice_in_browser};
 pub use super::images::BrowserImage;
 pub use super::images::{CompressedFormat, CompressedImage, Image, ImageError, Rgba8MipChain};
 pub use super::load_budget::LoadBudget;
-use super::material::{AlphaMode, NormalLayer};
+use super::material::{AlphaMode, MicroDetail, NormalLayer, Wetness};
 pub use super::material_texture::{
     MaterialTexture, Sampler, TextureFilter, TextureWrap, UvSet, UvTransform,
 };
@@ -239,6 +239,12 @@ pub struct Material {
     /// `None` draws it once. glTF has no such extension: the loader leaves
     /// it `None`.
     pub normal_layers: Option<[NormalLayer; 2]>,
+    /// Index of a repeating linear RGB detail normal in the asset images.
+    pub detail_image: Option<usize>,
+    /// Optional raster detail. Requires the asset's detail image.
+    pub micro_detail: Option<MicroDetail>,
+    /// Optional dielectric water film in raster shading.
+    pub wetness: Option<Wetness>,
     /// Bump map, sampled as linear height data.
     pub bump_texture: Option<MaterialTexture>,
     /// Finite bump height multiplier
@@ -372,6 +378,9 @@ impl Material {
             normal_texture,
             normal_scale: _,
             normal_layers: _,
+            detail_image: _,
+            micro_detail: _,
+            wetness: _,
             bump_texture,
             bump_scale: _,
             transmission: _,
@@ -467,6 +476,9 @@ impl Default for Material {
             normal_texture: None,
             normal_scale: 1.0,
             normal_layers: None,
+            detail_image: None,
+            micro_detail: None,
+            wetness: None,
             bump_texture: None,
             bump_scale: 0.0,
             transmission: 0.0,

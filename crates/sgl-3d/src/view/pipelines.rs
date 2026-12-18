@@ -18,7 +18,7 @@
 use crate::Scene;
 use crate::content::identity::ShaderId;
 use crate::shading::bind::{BindingTier, LitLayout};
-use crate::shading::programs::*;
+use crate::shading::programs::GeometryForm;
 use crate::shading::{self, gbuffer};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::view::targets::{composition_targets, mask_targets};
@@ -32,43 +32,11 @@ mod variant;
 pub(crate) use crate::shading::programs::CameraShadows;
 pub(crate) use key::{LayerConstants, LitConstants};
 use key::{PipelineKey, Specialisation};
-use pass::attachments_fit;
 pub(crate) use pass::{GeometryPass, depth, targets};
+use pass::{PassLayout, attachments_fit};
 use programs::{Program, ProgramSet};
 pub(crate) use retention::PipelineSpecialisations;
 pub(crate) use variant::{Alpha, Cull, Variant};
-
-/// All passes share their frame, material and optional fourth group with
-/// the layout specialised for a game's fields. Only group 1 changes.
-struct PassLayout {
-    ordinary: wgpu::PipelineLayout,
-    frame: wgpu::BindGroupLayout,
-    material: wgpu::BindGroupLayout,
-    extra: Option<wgpu::BindGroupLayout>,
-}
-
-impl PassLayout {
-    fn for_shader(&self, scene: &Scene, shader: Option<ShaderId>) -> wgpu::PipelineLayout {
-        let Some(inputs) = shader.and_then(|id| scene.shaders.get(id).unwrap().inputs.as_deref())
-        else {
-            return self.ordinary.clone();
-        };
-        let groups = [
-            Some(&self.frame),
-            Some(&inputs.layout),
-            Some(&self.material),
-            self.extra.as_ref(),
-        ];
-        scene
-            .materials
-            .device()
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("geometry with game inputs"),
-                bind_group_layouts: &groups[..3 + usize::from(self.extra.is_some())],
-                immediate_size: 0,
-            })
-    }
-}
 
 pub(crate) struct GeometryPipelines {
     /// Group 0 lit, then scene and material.
@@ -396,7 +364,6 @@ impl GeometryPipelines {
     ) {
         use GeometryPass::*;
 
-        let masked = key.variant.alpha == Alpha::Mask;
         let shaded = key.shader.is_some();
         let vertex_buffers = &shading::vertex::GEOMETRY_BUFFERS;
         let (program, layout, label) = match key.pass {
@@ -492,7 +459,8 @@ impl GeometryPipelines {
                 "lit scene geometry",
             ),
         };
-        let layout = layout.for_shader(scene, key.shader);
+        let layout =
+            layout.for_shader(scene, key.shader, key.variant.modifiers, &self.scene_layout);
         let tier = self.tier;
         let programs = match key.shader {
             Some(id) => self
@@ -501,94 +469,14 @@ impl GeometryPipelines {
                 .or_insert_with(|| ProgramSet::of(scene, id)),
             None => &mut self.programs,
         };
-        let module = programs.module(tier, program, key.variant.occlusion_specular);
-        // Casters are depth-only: their cull selects the side that casts. A
-        // directional cascade's depth is unclipped, so casters between the
-        // light and the cascade are drawn at its near plane, as Bevy's
-        // `UNCLIPPED_DEPTH_ORTHO` shadow views and Wicked's directional
-        // shadow cameras draw them; a device without `DEPTH_CLIP_CONTROL`
-        // emulates it in the shader, as Bevy does. A masked material's
-        // casters discard what it cuts out, as Bevy's do (MAY_DISCARD).
-        let (vertex, fragment) = match key.pass {
-            // A shader's masked casters take their coverage from its surface
-            // function, whose context their vertices carry.
-            DirectionalShadow if masked && shaded && !self.unclipped_depth => (
-                SHADOW_PULLED_SHADED_MASKED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY),
-            ),
-            DirectionalShadow if masked && shaded => (
-                SHADOW_PULLED_SHADED_MASKED_VS_ENTRY,
-                Some(SHADOW_SHADED_MASKED_FS_ENTRY),
-            ),
-            CaptureShadow if masked && shaded && !self.unclipped_depth => (
-                SHADOW_SHADED_MASKED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY),
-            ),
-            CaptureShadow | LocalShadow if masked && shaded => (
-                SHADOW_SHADED_MASKED_VS_ENTRY,
-                Some(SHADOW_SHADED_MASKED_FS_ENTRY),
-            ),
-            DirectionalShadow if masked && !self.unclipped_depth => (
-                SHADOW_PULLED_MASKED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_MASKED_UNCLIPPED_FS_ENTRY),
-            ),
-            DirectionalShadow if masked => {
-                (SHADOW_PULLED_MASKED_VS_ENTRY, Some(SHADOW_MASKED_FS_ENTRY))
-            }
-            DirectionalShadow if !self.unclipped_depth => (
-                SHADOW_PULLED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_UNCLIPPED_FS_ENTRY),
-            ),
-            DirectionalShadow => (SHADOW_PULLED_VS_ENTRY, None),
-            PairedShadow if !self.unclipped_depth => (
-                SHADOW_PAIRED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_UNCLIPPED_FS_ENTRY),
-            ),
-            PairedShadow => (SHADOW_PAIRED_VS_ENTRY, None),
-            CaptureShadow if masked && !self.unclipped_depth => (
-                SHADOW_MASKED_UNCLIPPED_VS_ENTRY,
-                Some(SHADOW_MASKED_UNCLIPPED_FS_ENTRY),
-            ),
-            CaptureShadow | LocalShadow if masked => {
-                (SHADOW_MASKED_VS_ENTRY, Some(SHADOW_MASKED_FS_ENTRY))
-            }
-            Forward => (SOURCE_VS_ENTRY, Some(FS_ENTRY)),
-            // A masked material's prepass evaluates its coverage, which
-            // takes the whole fragment; a blended material writes depth
-            // only in a displaced planar reflector's picture.
-            Depth if masked => (SOURCE_VS_ENTRY, Some(DEPTH_MASKED_FS_ENTRY)),
-            Depth if key.variant.alpha == Alpha::Blend => {
-                (SOURCE_VS_ENTRY, Some(BLENDED_DEPTH_FS_ENTRY))
-            }
-            Depth => (DEPTH_VS_ENTRY, None),
-            GBuffer {
-                anisotropy: true, ..
-            } => (SOURCE_VS_ENTRY, Some(STABLE_FS_ENTRY)),
-            GBuffer {
-                anisotropy: false, ..
-            } => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
-            GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
-            Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
-            Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
-            CaptureShadow if !self.unclipped_depth => {
-                (SHADOW_UNCLIPPED_VS_ENTRY, Some(SHADOW_UNCLIPPED_FS_ENTRY))
-            }
-            CaptureShadow | LocalShadow => (SHADOW_VS_ENTRY, None),
-            Blended {
-                temporal_masks: false,
-                ..
-            } => (SOURCE_VS_ENTRY, Some(BLENDED_FS_ENTRY)),
-            Blended {
-                temporal_masks: true,
-                ..
-            } => (SOURCE_VS_ENTRY, Some(BLENDED_MASKED_FS_ENTRY)),
-            Receivers | WaterReceiver => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
-            TemporalComposition { .. } => (SOURCE_VS_ENTRY, Some(TEMPORAL_COMPOSITION_FS_ENTRY)),
-            PlanarCoverage => (SOURCE_VS_ENTRY, Some(PLANAR_COVERAGE_FS_ENTRY)),
-            VolumeEntry => (SOURCE_VS_ENTRY, Some(VOLUME_ENTRY_FS_ENTRY)),
-            VolumeExit => (SOURCE_VS_ENTRY, Some(VOLUME_EXIT_FS_ENTRY)),
-            VolumeSecondExit => (SOURCE_VS_ENTRY, Some(VOLUME_SECOND_EXIT_FS_ENTRY)),
-        };
+        let module = programs.module(
+            tier,
+            program,
+            key.variant.occlusion_specular,
+            key.variant.modifiers,
+        );
+        let (vertex, fragment) =
+            pass::entries(key.pass, key.variant.alpha, shaded, self.unclipped_depth);
         let unclipped_depth = key.pass.directional_caster() && self.unclipped_depth;
         // Blended surfaces blend over the beauty premultiplied, their colour
         // carrying its alpha (blended_color in geometry.wgsl), as Filament

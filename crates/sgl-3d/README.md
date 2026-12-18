@@ -102,6 +102,13 @@ cascaded `DynamicGiVolume`, baked and live specular reflection probes,
 and viewer-distance-attenuated `AmbientFloor`
 (`FrameInput::ambient_floor`) for sky-occluded interiors.
 
+## Detail normals and wetness
+
+Use [micro-detail and wetness](docs/README.md#close-up-rock-and-wet-surfaces)
+on `asset::Material` or edit them through `SurfaceMaterial`. Both are optional
+raster inputs to `material_surface`. On Basic, pairing detail with a shader
+that reads a fragment texture returns `ShaderError::Limit` at assignment.
+
 ## Programmable surfaces
 
 Games attach custom WGSL vertex and surface functions to materials via
@@ -115,6 +122,11 @@ into every raster, shadow, receiver, and capture pass over the contract in
   `shader::SHADER_PARAMS_MAX_BYTES`),
   `fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex`,
   and `fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface`.
+- Read `ctx.position_dx`, `ctx.position_dy` and `ctx.world_pixel_size` even
+  inside a branch. They give the displaced world derivatives under the
+  view mip bias and the larger vector length. Apply additional unresolved
+  normal variance with `sgl_filter_roughness(s.roughness, variance)`.
+  The input roughness already includes normal-map mip variance.
 - Update parameters via `Scene::set_shader_parameters`, per-instance `vec4<f32>`
   via `Scene::set_instance_shader_data`, and per-vertex `vec4<f32>` via
   `PreparedModel::with_shader_data`.

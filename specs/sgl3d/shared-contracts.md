@@ -72,6 +72,13 @@ tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampl
 the runtime light grid and dynamic GI probe texture, filtered with its
 `linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
 Blended draws add seven and two in group 3 (below), for totals of 35 and 15.
+Only opted-in group 2 layouts add a fragment uniform (25) and, for
+micro-detail alone or combined with wetness, one linear image (26) and
+repeat sampler (27). A material edit checks the combined shader resource
+budget before assignment. Detail consumes the optional fragment texture
+on Basic. Each combination uses the existing geometry and caster compile
+slots on demand. Removing a modifier drops its live bindings. Compiled
+programs remain reusable. The common material and ray records are unchanged.
 Basic material shaders stay within 16 sampled textures per stage, including
 one optional fragment texture input, even if the device offers more.
 Compute sees eight textures in lit group 0, since only fragments read fog.
@@ -1408,7 +1415,12 @@ its alpha, emission, metallic, perceptual roughness, the mapped world normal, oc
 specular, clearcoat and its roughness, transmission, thickness, attenuation, IOR and
 dispersion) and `SurfaceContext` (position, geometry normal, view (`pbr_view`), UV, colour,
 `custom` , the instance's data, the pose and its axis scales, time, phase, front, pixel and
-view depth). The module defines `struct ShaderParams` , a uniform block of at most
+view depth). Before calling the surface function, raster provides
+`position_dx` and `position_dy` (world position derivatives under the view
+mip bias) and `world_pixel_size` (the larger of their lengths), safe to read
+in divergent branches. `sgl_filter_roughness(roughness, normal_variance)`
+applies the same GGX alpha-squared variance as `pbr_filtered_roughness`.
+The module defines `struct ShaderParams` , a uniform block of at most
 `SHADER_PARAMS_MAX_BYTES` (4096),
 `fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex`
 and

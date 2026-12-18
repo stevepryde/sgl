@@ -6,6 +6,7 @@
 //! same programs (specs/sgl3d-architecture.md, Shader contract).
 use super::Module;
 use super::bind::BindingTier;
+use super::material::Modifiers;
 use super::shader::{
     SHADER_DEFAULT, SHADER_INPUTS_BOUND, SHADER_INPUTS_NONE, SHADER_SCENE_DEPTH,
     SHADER_SCENE_DEPTH_NONE,
@@ -33,8 +34,18 @@ fn shaded(
     shader: ProgramShader<'_>,
     caustics: bool,
     water_fog: bool,
+    modifiers: Modifiers,
 ) -> String {
     let mut all = roots.to_vec();
+    if modifiers != Modifiers::default() {
+        all.push(&MODIFIERS);
+    }
+    all.push(if modifiers.detail {
+        &DETAIL
+    } else {
+        &NO_DETAIL
+    });
+    all.push(if modifiers.wet { &WETNESS } else { &DRY });
     if caustics {
         all.push(&super::WATER_PARAMS);
     }
@@ -67,6 +78,32 @@ fn shaded(
         }
     }
 }
+
+static MODIFIERS: Module = Module {
+    name: "material_modifiers",
+    source: sgl_post_fx::embed_wgsl!("material_modifiers.wgsl"),
+    deps: &[],
+};
+static DETAIL: Module = Module {
+    name: "material_detail",
+    source: sgl_post_fx::embed_wgsl!("material_detail.wgsl"),
+    deps: &[],
+};
+static NO_DETAIL: Module = Module {
+    name: "material_detail_none",
+    source: "fn material_detail(i:Fragment,front:bool,base:SurfaceNormalSample)->SurfaceNormalSample{return base;}",
+    deps: &[],
+};
+static WETNESS: Module = Module {
+    name: "material_wetness",
+    source: sgl_post_fx::embed_wgsl!("material_wetness.wgsl"),
+    deps: &[],
+};
+static DRY: Module = Module {
+    name: "material_dry",
+    source: "const MATERIAL_WET:bool=false;\nfn material_wetness(base:MaterialSurface)->MaterialSurface{return base;}",
+    deps: &[],
+};
 
 /// Where the camera lighting's surfaces take their shadows from beside the
 /// maps: one mask at most, bound at the pass's group 3.
@@ -192,6 +229,7 @@ pub(crate) fn geometry_program(
     tier: BindingTier,
     shader: ProgramShader<'_>,
     occlusion_specular: bool,
+    modifiers: Modifiers,
 ) -> String {
     let shadows = match form {
         GeometryForm::Camera { shadows } => shadows,
@@ -233,6 +271,7 @@ pub(crate) fn geometry_program(
         shader,
         shadows.has_water(),
         form == GeometryForm::WaterBlended,
+        modifiers,
     )
 }
 
@@ -286,6 +325,7 @@ pub(crate) fn caster_program(
     tier: BindingTier,
     shader: ProgramShader<'_>,
     occlusion_specular: bool,
+    modifiers: Modifiers,
 ) -> String {
     shaded(
         &[
@@ -297,5 +337,6 @@ pub(crate) fn caster_program(
         shader,
         false,
         false,
+        modifiers,
     )
 }

@@ -185,6 +185,7 @@ pub(crate) fn camera_variant(material: &Material, mirrored: bool, deformed: bool
         uv1: material.map_uvs().0,
         transformed: material.map_uvs().1,
         occlusion_specular: material.occlusion_specular(),
+        modifiers: crate::shading::material::Modifiers::of(&material.values),
     }
 }
 

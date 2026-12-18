@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds optional detail normals and wetness, plus `SurfaceContext` pixel footprints and `sgl_filter_roughness`. Add `micro_detail: None` and `wetness: None` to full material literals and `detail_image: None` to full `asset::Material` literals.
+
 - `sgl-3d::ParticlePool` adds independent fading orbs or sprite images, `particle simulation` and `particle culling` timings. Extend exhaustive `SceneError` matches for particle errors.
   Replace `set_particle_pool` and `step_particles` with `let id = scene.add_particle_pool(pool)?`, `scene.step_particle_pool(id, dt, &bursts)?` and `scene.remove_particle_pool(id)?`.
 

@@ -27,6 +27,11 @@ pub(super) fn validate_authored(
                 validate_uv_transform(&texture.transform)?;
             }
         }
+        if let Some(index) = material.detail_image {
+            textures::validate(device, images.get(index).ok_or(SceneError::MissingImage)?)?;
+        } else if material.micro_detail.is_some() {
+            return Err(SceneError::MissingImage);
+        }
         let values = SurfaceMaterial::authored(material);
         validate_values(&values, 0, normal_wrap(material))?;
     }
@@ -98,6 +103,17 @@ fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> {
         && values.normal_scale.is_finite()
         && values.coat_normal_scale.is_finite()
         && values.bump_scale.is_finite()
+        && values.micro_detail.is_none_or(|d| {
+            d.scale.is_finite()
+                && d.scale > 0.
+                && nonnegative(&d.strength)
+                && nonnegative(&d.fade_start)
+                && d.fade_end.is_finite()
+                && d.fade_end > d.fade_start
+        })
+        && values
+            .wetness
+            .is_none_or(|w| unit(w.level) && unit(w.porosity))
     {
         Ok(())
     } else {

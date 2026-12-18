@@ -3,7 +3,7 @@ use super::{Fields, MAX_GROUPS};
 use crate::ShaderResourceId as Id;
 use crate::scene::SceneError;
 use crate::shader::{ShaderError, ShaderParamsLayout};
-use crate::shading::shader::resources::{Input, Usage};
+use crate::shading::shader::resources::{Input, Kind, Usage};
 use std::sync::OnceLock;
 
 pub(in crate::scene) struct Program {
@@ -50,13 +50,26 @@ pub(crate) struct Inputs {
     pub(super) rendered_users: usize,
     pub(super) committed_users: usize,
     pub(super) marked: bool,
-    pub(super) plans_motion: bool,
+    pub(super) plans_ocean_motion: bool,
     pub(super) usage: Usage,
     // Only an effect in HdrEffects::active holds an attempt.
     pub(super) applied: Option<u64>,
 }
 
 impl Inputs {
+    pub(in crate::scene) fn check_modifiers(
+        &self,
+        limits: &wgpu::Limits,
+        modifiers: crate::shading::material::Modifiers,
+    ) -> Result<(), ShaderError> {
+        crate::shading::shader::resources::check_limits(
+            self.usage,
+            self.slots.iter().map(|s| s.input),
+            limits,
+            modifiers,
+        )
+    }
+
     pub(super) fn uses(&self, id: Id) -> bool {
         self.slots.iter().any(|s| {
             s.current == id
@@ -165,14 +178,14 @@ impl Inputs {
 
     /// Recoverable displacement has real motion. Surface changes and lost
     /// vertex history additionally need the local temporal mask.
-    pub(crate) fn rejects(&self) -> bool {
-        self.plans_motion
-            || self.lost()
-            || (self.committed_users > 0
-                && self
-                    .slots
-                    .iter()
-                    .any(|s| s.input.shades && s.previous() != Some(s.current)))
+    pub(crate) fn rejects(&self, triplanar: bool) -> bool {
+        self.lost()
+            || self.slots.iter().any(|s| {
+                let shades = s.input.shades || (triplanar && s.input.vertex());
+                shades
+                    && ((self.plans_ocean_motion && s.input.kind == Kind::Ocean)
+                        || (self.committed_users > 0 && s.previous() != Some(s.current)))
+            })
     }
 
     pub(super) fn bindings(&self, first: bool) -> impl Iterator<Item = (u32, Id)> + '_ {
@@ -231,7 +244,7 @@ impl Inputs {
     }
 
     pub(super) fn discard(&mut self) {
-        self.plans_motion = false;
+        self.plans_ocean_motion = false;
         self.rendered_users = 0;
         for s in &mut self.slots {
             s.rendered = None;

@@ -53,6 +53,7 @@ fn pipelines_of_the_current_and_previous_specialisation_stay() {
                 uv1: 0,
                 transformed: 0,
                 occlusion_specular: false,
+                modifiers: Default::default(),
                 cull: Cull::Back,
                 alpha: Alpha::Opaque,
                 deformed: false,
@@ -129,6 +130,7 @@ fn passes_that_sample_none_of_these_maps_key_none_of_them() {
         uv1: 0,
         transformed: 0,
         occlusion_specular: false,
+        modifiers: Default::default(),
     };
     let mapped = Variant {
         shader_sampled: slot,
@@ -180,6 +182,7 @@ fn directional_shadow_passes_canonicalize_cull_none_while_local_and_camera_keep_
                 uv1: 0,
                 transformed: 0,
                 occlusion_specular: false,
+                modifiers: Default::default(),
             },
             None,
             (LayerConstants::ALL, LitConstants::default()),

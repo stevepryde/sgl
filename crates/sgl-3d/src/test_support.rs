@@ -812,6 +812,9 @@ pub(crate) fn cube() -> crate::asset::Asset {
             normal_texture: None,
             normal_scale: 1.,
             normal_layers: None,
+            detail_image: None,
+            micro_detail: None,
+            wetness: None,
             bump_texture: None,
             bump_scale: 0.,
             transmission: 0.,
@@ -1458,4 +1461,20 @@ pub(crate) fn ray_cube(
         )
         .unwrap();
     poses
+}
+
+pub(crate) fn add_detail(asset: &mut crate::asset::Asset) {
+    asset.materials[0].detail_image = Some(asset.images.len());
+    asset.images.push(Image::Rgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([180, 128, 244, 255]),
+    )));
+    asset.materials[0].micro_detail = Some(crate::MicroDetail {
+        projection: crate::DetailProjection::Triplanar,
+        scale: 4.,
+        strength: 0.6,
+        fade_start: 8.,
+        fade_end: 20.,
+    });
 }

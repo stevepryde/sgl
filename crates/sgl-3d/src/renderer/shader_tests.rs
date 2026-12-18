@@ -972,3 +972,236 @@ fn only_shaders_that_can_add_clearcoat_widen_the_material_target() {
     test_support::set_shader(&mut h.scene, &h.queue, material, (shader, 0.5));
     assert_eq!(format(&h.scene), Rg8Unorm);
 }
+
+// Observe the material input to a shader directly as linear emission.
+// A front-facing plane at z=-4 has a known screen footprint, including
+// the sign of the screen Y axis. Distinct x/y scales catch a swapped max.
+fn observe_surface(body: &str, check: impl Fn(Harness, MaterialId, FrameInput)) {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    let floor = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    for device in [Some(floor), test_support::device()].into_iter().flatten() {
+        let mut h = Harness::on(device, settings());
+        let shader = h
+            .scene
+            .add_shader(ShaderSource {
+                label: "material observer".into(),
+                wgsl: format!(
+                    r#"
+struct ShaderParams {{ unused:vec4f }}
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {{ return v; }}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface {{
+ var result=s;
+ result.base_color=vec4(0.,0.,0.,1.);
+ {body}
+ return result;
+}}
+"#
+                ),
+            })
+            .unwrap();
+        let id = h.shaded(
+            asset::Material {
+                roughness: 0.5,
+                ior: 1.6,
+                unlit: true,
+                ..opaque()
+            },
+            shader,
+            0.,
+        );
+        h.place(wall([-12., 12.], [-8., 8.], -4.), id, [0.; 4]);
+        let input = frame(
+            Camera {
+                view: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                projection: crate::perspective(std::f32::consts::FRAC_PI_2, 2., 0.1),
+            },
+            0.,
+        );
+        check(h, id, input);
+    }
+}
+
+#[test]
+fn shader_pixel_footprint_and_specular_filter_in_divergent_control_flow() {
+    let body = r#"
+ if c.pixel.x<16. {
+  result.emission=vec3(c.position_dx.x,-c.position_dy.y,c.world_pixel_size);
+ } else {
+  result.emission=vec3(sgl_filter_roughness(s.roughness,0.1875),sgl_filter_roughness(0.,0.),sgl_filter_roughness(1.,0.5));
+ }"#;
+    observe_surface(body, |mut h, _, input| {
+        h.frame(&input);
+        let pixels = h.composite();
+        // 16 x 8 metres on a 32 x 32 target. Adding 3/16 variance
+        // to alpha²=1/16 gives a perceptual roughness of sqrt(1/2).
+        for (x, expected) in [
+            (8, [0.5, 0.25, 0.5]),
+            (24, [std::f32::consts::FRAC_1_SQRT_2, 0.045, 1.]),
+        ] {
+            let actual = texel(&pixels, [x, 16]);
+            for c in 0..3 {
+                assert!(
+                    (actual[c] - expected[c]).abs() < 0.001,
+                    "{actual:?} vs {expected:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn shader_observes_wet_dielectrics_and_unchanged_dry_or_metal_surfaces() {
+    let body = "result.emission=vec3(s.base_color.r,s.roughness,s.ior);";
+    observe_surface(body, |mut h, id, input| {
+        let original = h.scene.material(id).unwrap();
+        let mut sample = |metallic, wetness| {
+            h.scene
+                .set_material(
+                    &h.queue,
+                    id,
+                    crate::SurfaceMaterial {
+                        metallic,
+                        wetness,
+                        ..original
+                    },
+                )
+                .unwrap();
+            h.frame(&input);
+            texel(&h.composite(), [16, 16])
+        };
+        let film = |level, porosity| Some(crate::Wetness { level, porosity });
+        let dry = sample(0., None);
+        let wet = sample(0., film(1., 1.));
+        assert!(
+            wet[0] > 0. && wet[0] < dry[0] && wet[1] < dry[1] && (wet[2] - 1.333).abs() < 0.002,
+            "{wet:?} vs {dry:?}"
+        );
+        let sealed = sample(0., film(1., 0.));
+        assert_eq!(sealed[0], dry[0]);
+        assert_eq!(sample(0., film(0., 1.)), dry);
+        assert_eq!(sample(1., film(1., 1.)), sample(1., None));
+    });
+}
+
+#[test]
+fn shader_identity_and_blending_preserve_unlit_wet_colour() {
+    let Some(mut h) = Harness::new(settings()) else {
+        return;
+    };
+    let id = h.material(asset::Material {
+        unlit: true,
+        ..opaque()
+    });
+    h.place(wall([-2., 2.], [-2., 2.], -3.), id, [0.; 4]);
+    let input = frame(
+        Camera {
+            eye: Vec3::ZERO,
+            view: Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+        },
+        0.,
+    );
+    let shader = h
+        .scene
+        .add_shader(ShaderSource {
+            label: "identity".into(),
+            wgsl: include_str!("../shading/shader_default.wgsl").into(),
+        })
+        .unwrap();
+    let dry = h.scene.material(id).unwrap();
+    let mut wet = dry;
+    wet.wetness = Some(crate::Wetness {
+        level: 1.,
+        porosity: 1.,
+    });
+    let mut draw = |values| {
+        h.scene.set_material(&h.queue, id, values).unwrap();
+        h.frame(&input);
+        let rgb = texel(&h.composite(), [16, 16]);
+        Vec3::from_slice(&rgb)
+    };
+    let reference = draw(dry);
+    let plain = draw(wet);
+    assert!(
+        plain.min_element() > 0. && plain.cmplt(reference).all(),
+        "{plain} vs {reference}"
+    );
+    let shaded = draw(crate::SurfaceMaterial {
+        shader: Some(MaterialShader {
+            shader,
+            displacement_bound: 0.,
+        }),
+        ..wet
+    });
+    let blended = draw(crate::SurfaceMaterial {
+        alpha: AlphaMode::Blend {
+            receives_screen_space_reflections: false,
+            keeps_specular: false,
+        },
+        ..wet
+    });
+    for actual in [shaded, blended] {
+        assert!(actual.abs_diff_eq(plain, 0.001), "{actual} vs {plain}");
+    }
+}
+
+// Observe each positive face from outside and inside the same cube.
+// The two unequal slopes distinguish U from decreasing V on every plane.
+#[test]
+fn shader_triplanar_detail_reverses_the_whole_frame_on_back_faces() {
+    let Some(mut h) = Harness::new(settings()) else {
+        return;
+    };
+    let mut asset = test_support::cube();
+    test_support::add_detail(&mut asset);
+    asset.materials[0].unlit = true;
+    asset.materials[0].micro_detail.as_mut().unwrap().strength = 1.;
+    asset.images[0] = asset::Image::Rgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([204, 153, 226, 255]),
+    ));
+    let (ids, _) = test_support::add_static(&h.device, &h.queue, &mut h.scene, asset);
+    let shader = h
+        .scene
+        .add_shader(ShaderSource {
+            label: "normal observer".into(),
+            wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex { return v; }
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=vec4(0.,0.,0.,1.);
+ out.emission=s.normal*0.5+vec3(0.5);
+ return out;
+}"#
+            .into(),
+        })
+        .unwrap();
+    test_support::set_shader(&mut h.scene, &h.queue, ids.materials[0], (shader, 0.));
+    for (axis, up, expected) in [
+        (Vec3::X, Vec3::Z, Vec3::new(1., 0.6, -0.2)),
+        (Vec3::Y, Vec3::X, Vec3::new(-0.2, 1., 0.6)),
+        (Vec3::Z, Vec3::Y, Vec3::new(0.6, -0.2, 1.)),
+    ] {
+        for (eye, sign) in [(axis * 2., 1.), (Vec3::ZERO, -1.)] {
+            h.frame(&frame(
+                Camera {
+                    eye,
+                    view: glam::camera::rh::view::look_at_mat4(eye, axis * 0.5, up),
+                    projection: crate::perspective(1., 1., 0.1),
+                },
+                0.,
+            ));
+            let observed = Vec3::from_slice(&texel(&h.composite(), [16, 16])) * 2. - Vec3::ONE;
+            let wanted = expected.normalize() * sign;
+            assert!(
+                observed.abs_diff_eq(wanted, 0.002),
+                "{axis} from {eye}: {observed} vs {wanted}"
+            );
+        }
+    }
+}

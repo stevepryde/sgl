@@ -220,7 +220,15 @@ impl ShadingChanges {
         let shader = scene.shaders.get(shader.shader).expect("a live shader");
         if material.parameters_changed()
             || self.edited.contains(&id)
-            || shader.inputs.as_ref().is_some_and(|i| i.rejects())
+            || shader.inputs.as_ref().is_some_and(|i| {
+                // The built-in projection reads displaced world position even
+                // if this shader's own surface function does not (M-8a).
+                let triplanar = material
+                    .values
+                    .active_detail()
+                    .is_some_and(|d| d.projection == crate::DetailProjection::Triplanar);
+                i.rejects(triplanar)
+            })
         {
             ShadingChange::Edited
         } else if material.record_moves() || picture || shader.reads_time {

@@ -5,6 +5,11 @@
 //! tiers).
 use super::{layout, texture};
 
+use crate::shading::material::Modifiers;
+pub(crate) const MODIFIERS: u32 = 25;
+pub(crate) const DETAIL_MAP: u32 = 26;
+pub(crate) const DETAIL_SAMPLER: u32 = 27;
+
 pub(crate) const MATERIAL: u32 = 0;
 pub(crate) const BASE_MAP: u32 = 1;
 pub(crate) const MR_MAP: u32 = 2;
@@ -298,6 +303,21 @@ pub(crate) fn material(device: &wgpu::Device, tier: BindingTier) -> wgpu::BindGr
 
 /// Group 2's entries on a device of `tier`.
 pub(crate) fn material_entries(tier: BindingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
+    entries_for(tier, Modifiers::default())
+}
+
+pub(crate) fn modified_layout(
+    device: &wgpu::Device,
+    tier: BindingTier,
+    modifiers: Modifiers,
+) -> wgpu::BindGroupLayout {
+    layout(device, "modified material", &entries_for(tier, modifiers))
+}
+
+pub(crate) fn entries_for(
+    tier: BindingTier,
+    modifiers: Modifiers,
+) -> Vec<wgpu::BindGroupLayoutEntry> {
     let uniform = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -329,5 +349,21 @@ pub(crate) fn material_entries(tier: BindingTier) -> Vec<wgpu::BindGroupLayoutEn
             ..uniform(binding)
         }
     }));
+    if modifiers != Modifiers::default() {
+        entries.push(uniform(MODIFIERS));
+    }
+    if modifiers.detail {
+        entries.push(texture(
+            DETAIL_MAP,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2,
+        ));
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: DETAIL_SAMPLER,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
     entries
 }

@@ -675,3 +675,222 @@ fn normal_maps_sample_at_neutral_mip_bias_under_taa() {
         );
     }
 }
+
+// A front-facing cliff at z=-4. Its U spans only 1/1000 of a tile.
+// One world metre subtends 16 pixels at the initial pose, so equal
+// half-tile X tilts must alternate every eight pixels, independently
+// of the stretched UVs. The final mip has no resolved X tilt. A missing
+// variance term there would make a nearly perfect mirror under the sun.
+fn cliff_case(gpu: &Gpu) {
+    use sgl_3d::{DetailProjection, MicroDetail};
+    let map = image::RgbaImage::from_fn(8, 8, |x, _| {
+        image::Rgba(quantize_normal([if x < 4 { 0.6 } else { -0.6 }, 0., 0.8]))
+    });
+    let detail = MicroDetail {
+        projection: DetailProjection::Triplanar,
+        scale: 1.,
+        strength: 1.,
+        fade_start: 5.,
+        fade_end: 7.,
+    };
+    let mut asset = quad_asset(
+        Material {
+            base: [1.; 4],
+            metallic: 1.,
+            roughness: 0.1,
+            detail_image: Some(0),
+            micro_detail: Some(detail),
+            ..Default::default()
+        },
+        vec![Image::Rgba8(map)],
+        1.,
+    );
+    for v in &mut asset.meshes[0].vertices {
+        v.uv[0] = 0.25 + v.uv[0] * 0.001;
+    }
+    let mut scene = Scene::new(&gpu.device, &gpu.queue);
+    let ids = scene.add_asset(&gpu.device, &gpu.queue, asset).unwrap();
+    scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState::new(ids.model),
+            Mobility::Static,
+        )
+        .unwrap();
+    let settings = fixture_settings(Antialiasing::Off);
+    let mut renderer = Renderer::new(&gpu.device);
+    let mut view = make_view(gpu, &renderer, &settings);
+    let out = output_texture(&gpu.device).create_view(&Default::default());
+    let mut draw = |scene: &mut Scene, eye: Vec3, target| {
+        let mut input = FrameInput::new(Camera {
+            eye,
+            view: Mat4::from_translation(-eye),
+            projection: perspective(std::f32::consts::FRAC_PI_2, 1., 0.1),
+        });
+        input.backdrop = Backdrop::Color([0.; 3]);
+        input.exposure = fixed_exposure();
+        input.hemisphere_light.intensity = 0.;
+        input.directional_lights[0] = Some(DirectionalLight {
+            direction: -Vec3::Z,
+            color: [1.; 3],
+            illuminance: 1.,
+            shadow: None,
+            ..Default::default()
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            scene,
+            &mut [ViewFrame {
+                view: &mut view,
+                input: &input,
+                settings: &settings,
+                output: ViewOutput::Texture(&out),
+                timing: None,
+            }],
+        );
+        gpu.queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        read_rgba16f(
+            &gpu.device,
+            &gpu.queue,
+            view.diagnostic_target(target).unwrap().texture(),
+        )
+    };
+    let sample = |texels: &[[f32; 4]], x: usize| texels[64 * 128 + x][0];
+    let near = draw(&mut scene, Vec3::ZERO, DiagnosticTarget::Normal);
+    for i in 0..8 {
+        let signed = sample(&near, 36 + 8 * i) * if i % 2 == 0 { 1. } else { -1. };
+        assert!(signed > 0.3, "missing half-tile {i}: {signed}");
+    }
+    let shifted = draw(&mut scene, Vec3::X * 0.25, DiagnosticTarget::Normal);
+    for x in 40..88 {
+        assert!(
+            (sample(&shifted, x - 4) - sample(&near, x)).abs() < 0.01,
+            "world phase drift at {x}"
+        );
+    }
+    let middle = draw(&mut scene, Vec3::Z * 2., DiagnosticTarget::Normal);
+    let far = draw(&mut scene, Vec3::Z * 4., DiagnosticTarget::Normal);
+    assert!(
+        (0.15..0.28).contains(&sample(&middle, 66)),
+        "half fade {}",
+        sample(&middle, 66)
+    );
+    assert!(sample(&far, 66).abs() < 0.001);
+    let id = ids.materials[0];
+    let mut values = scene.material(id).unwrap();
+    values.micro_detail = Some(MicroDetail {
+        scale: 16.,
+        ..detail
+    });
+    scene.set_material(&gpu.queue, id, values).unwrap();
+    let mut peaks = Vec::new();
+    for phase in 0..6 {
+        let hdr = draw(
+            &mut scene,
+            Vec3::X * (phase as f32 / 96.),
+            DiagnosticTarget::Composite,
+        );
+        peaks.push(sample(&hdr, 64));
+    }
+    let min = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = peaks.iter().copied().fold(0., f32::max);
+    assert!(
+        min > 0.05 && max < 1. && max - min < 0.01,
+        "unresolved specular {peaks:?}"
+    );
+    // UV projection must stay on the same positive tilt across the
+    // stretched wall, even where world projection gave a negative one.
+    values.micro_detail = Some(MicroDetail {
+        projection: DetailProjection::Uv,
+        ..detail
+    });
+    scene.set_material(&gpu.queue, id, values).unwrap();
+    let uv = draw(&mut scene, Vec3::ZERO, DiagnosticTarget::Normal);
+    for x in 36..96 {
+        assert!(sample(&uv, x) > 0.3, "UV tilt at {x}: {}", sample(&uv, x));
+    }
+    values.micro_detail = None;
+    scene.set_material(&gpu.queue, id, values).unwrap();
+    let plain = draw(&mut scene, Vec3::ZERO, DiagnosticTarget::Composite);
+    assert!(
+        sample(&plain, 64) > max * 10.,
+        "unfiltered peak {}",
+        sample(&plain, 64)
+    );
+}
+
+#[test]
+fn moving_cliff_detail_at_the_webgpu_floor() {
+    if let Some(gpu) = scenario::rig::floor_gpu() {
+        cliff_case(&gpu);
+    }
+}
+
+#[test]
+fn moving_cliff_detail_at_adapter_limits() {
+    if let Some(gpu) = gpu() {
+        cliff_case(&gpu);
+    }
+}
+
+// At rest, TAA integrates the tilted 0.4-pixel strips across jitter
+// phases. On each wet/dry edit even a missed strip must lose its old
+// contribution. The current raster is the one-frame colour oracle.
+#[test]
+fn stationary_wetness_edits_clear_subpixel_colour() {
+    use scenario::geometry::Pose;
+    use scenario::rig::Rig;
+    use scenario::temporal::{DEPTH, SETTLE, VIEW, grating};
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, 0.);
+    let (_, materials) = rig.add_placed_as(
+        &grating(),
+        Pose::at(Vec3::NEG_Z * DEPTH),
+        0,
+        false,
+        Mobility::Static,
+    );
+    let centre = || (50..58).flat_map(|y| (86..106).map(move |x| [x, y]));
+    let film = sgl_3d::Wetness {
+        level: 1.,
+        porosity: 1.,
+    };
+    let mut frame = 0;
+    for wetness in [Some(film), None] {
+        for _ in 0..SETTLE {
+            rig.render(frame);
+            frame += 1;
+        }
+        let history = rig.read(DiagnosticTarget::Antialiased);
+        let before = rig.read(DiagnosticTarget::Composite);
+        assert!(
+            centre().any(|p| (history.at(p)[0] - before.at(p)[0]).abs() > 0.005),
+            "expected subpixel accumulation"
+        );
+        // Material zero is the backing card. Only edit the strips.
+        for &id in &materials[1..] {
+            let mut values = rig.scene.material(id).unwrap();
+            values.wetness = wetness;
+            rig.scene.set_material(&gpu.queue, id, values).unwrap();
+        }
+        rig.render(frame);
+        frame += 1;
+        let current = rig.read(DiagnosticTarget::Composite);
+        let resolved = rig.read(DiagnosticTarget::Antialiased);
+        let peak = centre().map(|p| current.at(p)[0]).fold(0., f32::max);
+        let expected = if wetness.is_some() { 0.15 } else { 0.5 };
+        assert!((peak - expected).abs() < 0.001, "strip radiance {peak}");
+        for p in centre() {
+            assert_eq!(
+                resolved.at(p)[..3],
+                current.at(p)[..3],
+                "{wetness:?} at {p:?}"
+            );
+        }
+    }
+}

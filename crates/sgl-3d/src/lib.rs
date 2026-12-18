@@ -37,7 +37,10 @@ pub use content::lighting::{
     FrameEnvironment, HemisphereLight, Mist, Sky,
 };
 pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRefreshPace};
-pub use content::material::{AlphaMode, MaterialOverride, NormalLayer, SurfaceMaterial};
+pub use content::material::{
+    AlphaMode, DetailProjection, MaterialOverride, MicroDetail, NormalLayer, SurfaceMaterial,
+    Wetness,
+};
 pub use content::model::{AssetIds, ModelMesh};
 pub use content::ocean::Ocean;
 pub use content::outline::Outline;

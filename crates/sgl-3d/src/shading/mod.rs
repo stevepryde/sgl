@@ -254,7 +254,7 @@ pub(crate) static MATERIAL_RASTER: Module = Module {
     deps: &[
         &BIND_MATERIAL,
         &samplers::MATERIAL_SAMPLING,
-        &shader::SHADER_CONTRACT,
+        &shader::SHADER_TYPES,
     ],
 };
 /// Rec. 709 luminance of linear RGB, for SGL3D's own shaders; ports keep

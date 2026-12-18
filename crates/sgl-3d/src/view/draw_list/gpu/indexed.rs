@@ -122,7 +122,9 @@ impl IndexedCascade {
                 }
                 let variant = camera_variant(material, mirrored, false);
                 let shaded = material.values.shader.is_some();
-                let plain_opaque = variant.alpha == Alpha::Opaque && !shaded;
+                let plain_opaque = variant.alpha == Alpha::Opaque
+                    && !shaded
+                    && variant.modifiers == Default::default();
                 let grow = material.displacement_bound();
                 let posed = &instance.casters[mesh_index];
                 let first_call = self.calls.len();

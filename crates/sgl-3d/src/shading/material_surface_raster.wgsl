@@ -61,11 +61,13 @@ fn surface_map_frame(i:Fragment,front:bool,slot:u32)->mat3x3<f32> {
   }
   return map_uv_authored_frame(material_bindings.map_uvs[slot],authored);
  }
+ return surface_derivative_frame(i,front,surface_map_uv(i,slot));
+}
+fn surface_derivative_frame(i:Fragment,front:bool,uv:vec2<f32>)->mat3x3<f32> {
  let face=select(-1.0,1.0,front);
  let n=surface_geometry_normal(i,front);
  let dx=dpdx(i.world);
  let dy=dpdy(i.world);
- let uv=surface_map_uv(i,slot);
  let uv_dx=dpdx(uv);
  let uv_dy=dpdy(uv);
  // Three185.1 TangentUtils uses GLSL dFdy; its WebGPU builder lowers that
@@ -198,12 +200,15 @@ fn raster_material(i:Fragment,front:bool)->MaterialSurface {
  }
  let object=fragment_object(i);
  let texels=MaterialTexels(material_base_color(i.uv,i.uv1,i.color)*object_override_tint(object),emission,mr,occlusion,specular,coat,coat_roughness,transmission,thickness);
- let sampled_normal=surface_normal_sample(i,front);
- var recorded=material_texel_surface(texels,sampled_normal.normal);
+ let sampled_normal=material_detail(i,front,surface_normal_sample(i,front));
+ var recorded=material_wetness(material_texel_surface(texels,sampled_normal.normal));
  if sampled_normal.variance>0. {
   recorded.roughness=pbr_filtered_roughness(recorded.roughness,sampled_normal.variance);
  }
  recorded.emission+=object_override_emission(object);
+ if !MATERIAL_HAS_SHADER {
+  return recorded;
+ }
  return material_surface(recorded,material_surface_context(i,front),material_shader_params(false));
 }
 // What the material's shader function evaluates a fragment at

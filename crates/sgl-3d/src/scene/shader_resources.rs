@@ -475,7 +475,7 @@ impl Scene {
                 rendered_users: 0,
                 committed_users: 0,
                 marked: false,
-                plans_motion: false,
+                plans_ocean_motion: false,
                 usage,
                 applied: None,
             })
@@ -531,12 +531,7 @@ impl Scene {
     // Plan the first animated frame even on first use, before there
     // are two distinct surfaces. Actual pauses need no temporal mask.
     pub(crate) fn plan_ocean_motion(&mut self) {
-        self.shaders.for_inputs(|i| {
-            i.plans_motion = i
-                .slots
-                .iter()
-                .any(|s| s.input.kind == Kind::Ocean && s.input.shades);
-        });
+        self.shaders.for_inputs(|i| i.plans_ocean_motion = true);
     }
 
     /// Probe captures can precede frame preparation. Bind current fields

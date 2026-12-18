@@ -249,6 +249,20 @@ field, floor material and pool bounds. Match the water's IOR and attenuation.
 Choose `settings::CausticsQuality::Low` or `High` for `Settings::water_caustics`.
 Use the same field even when the camera is below the surface.
 
+### Close-up rock and wet surfaces
+
+Set `asset::Material::detail_image` to an index into the asset images, using
+a repeating linear RGB normal. For a cliff, use
+`micro_detail: Some(MicroDetail { projection: DetailProjection::Triplanar, scale: 4., strength: 0.5, fade_start: 8., fade_end: 18. })`.
+This repeats four times per metre relative to the render origin. For moving
+objects choose `DetailProjection::Uv` to repeat per UV0 unit instead.
+For damp stone set `metallic: 0.` and
+`wetness: Some(Wetness { level: 0.6, porosity: 0.8 })`.
+Use `Scene::set_material` with either option set to `None` to disable it.
+Materials sharing a detail image use one GPU texture. The scene releases it
+when the last user disables detail or leaves, retaining the source for
+reactivation. Wetness also darkens porous unlit surfaces.
+
 ### A mirror or a water plane
 
 A flat surface that should mirror the scene, off-screen and moving things

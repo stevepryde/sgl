@@ -97,6 +97,17 @@ fn refused(source: &str) -> ShaderError {
 // contract: the fixture uses only what it lists.
 #[wasm_bindgen_test(unsupported = test)]
 fn the_contract_is_accepted() {
+    validated(&with("").replace(
+        "return s;",
+        "
+        var out=s;
+        if ctx.pixel.x>1. {
+            out.normal=normalize(cross(ctx.position_dy,ctx.position_dx));
+            out.roughness=sgl_filter_roughness(s.roughness,ctx.world_pixel_size);
+        }
+        return out;",
+    ))
+    .unwrap();
     validated(FIXTURE).unwrap_or_else(|error| panic!("{error}"));
     validated(&with("")).unwrap_or_else(|error| panic!("{error}"));
 }

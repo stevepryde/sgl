@@ -5,11 +5,13 @@
 //! names it may not take.
 use super::super::bind::BindingTier;
 use super::super::hdr_effect;
-use super::super::programs::ProgramShader;
-use super::validate::{CONTRACT_FUNCTIONS, effect_reserved_names, programs, reserved_names};
-use super::{CONTRACT_NAMES, SHADER_CONTRACT, SHADER_SCENE_DEPTH_NONE};
+use super::super::programs::{GeometryForm, ProgramShader, caster_program, geometry_program};
+use super::SHADER_DEFAULT;
+use super::validate::CONTRACT_FUNCTIONS;
+use super::{CONTRACT_NAMES, SHADER_SCENE_DEPTH_NONE, SHADER_TYPES};
 use crate::content::shader::{HDR_EFFECT_PARAMS_MAX_BYTES, SHADER_PARAMS_MAX_BYTES};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// A function a contract has a game's module define: its name, its
 /// arguments' and result's types, and how the contract writes it.
@@ -50,6 +52,14 @@ pub(super) struct Contract {
     pub reserved: fn() -> &'static HashSet<String>,
 }
 
+// Only the signature is visible during isolated validation. Complete
+// programs resolve the helper against PBR without exposing private symbols.
+static FILTER_SIGNATURE: super::super::Module = super::super::Module {
+    name: "filter_signature",
+    source: "fn sgl_filter_roughness(roughness:f32,normal_variance:f32)->f32{return roughness;}",
+    deps: &[],
+};
+
 /// A material shader's contract (the shader contract).
 pub(super) static MATERIAL: Contract = Contract {
     names: &CONTRACT_NAMES,
@@ -78,7 +88,7 @@ pub(super) static MATERIAL: Contract = Contract {
         },
     ],
     max_params: SHADER_PARAMS_MAX_BYTES,
-    context: &[&SHADER_CONTRACT, &SHADER_SCENE_DEPTH_NONE],
+    context: &[&SHADER_TYPES, &SHADER_SCENE_DEPTH_NONE, &FILTER_SIGNATURE],
     programs: |tier, source| programs(tier, ProgramShader::Game(source)),
     reserved: reserved_names,
 };
@@ -104,3 +114,128 @@ const VERTEX_EXPECTED: &str = "fn material_vertex(v: MaterialVertex, ctx: Vertex
 const SURFACE_EXPECTED: &str = "fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface";
 const EFFECT_EXPECTED: &str =
     "fn hdr_effect(color: vec3<f32>, ctx: EffectContext, params: EffectParams) -> vec3<f32>";
+
+/// Every program a device of `tier` composes `shader` into, by label: the
+/// geometry program of each form that differs (`GeometryForm::distinct`)
+/// and the caster program, with the occlusion and specular maps' fallback
+/// provider. Their sampling provider (`Variant::occlusion_specular`), which
+/// a game's module may also be composed with, differs only in that
+/// provider's function bodies, which name SGL3D's declarations alone, all
+/// of them reserved from a game's module (`reserved_names`), so a module
+/// these programs accept is accepted there too; the layout tests validate
+/// those programs with a game's module.
+fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String)> {
+    use crate::shading::programs::CameraShadows::{ContactMask, ShadowMask};
+    // The plain form also checks the superset of both optional material
+    // providers' declarations, including their reserved binding names.
+    let mut programs = vec![(
+        "geometry".to_owned(),
+        geometry_program(
+            GeometryForm::Plain,
+            tier,
+            shader,
+            false,
+            crate::shading::material::Modifiers {
+                detail: true,
+                wet: true,
+            },
+        ),
+    )];
+    for (label, shadows) in [
+        ("geometry with the shadow mask", ShadowMask),
+        // The wet provider declares a superset of the dry names. Include
+        // its globals in registration without adding another validation pass.
+        ("geometry with the contact mask", ContactMask.water()),
+    ] {
+        let form = GeometryForm::Camera { shadows };
+        programs.push((
+            label.to_owned(),
+            geometry_program(form, tier, shader, false, Default::default()),
+        ));
+    }
+    if GeometryForm::Blended.distinct(tier, shader) {
+        programs.push((
+            "blended geometry".to_owned(),
+            geometry_program(
+                GeometryForm::Blended,
+                tier,
+                shader,
+                false,
+                Default::default(),
+            ),
+        ));
+    }
+    programs.push((
+        "wet blended geometry".to_owned(),
+        geometry_program(
+            GeometryForm::WaterBlended,
+            tier,
+            shader,
+            false,
+            Default::default(),
+        ),
+    ));
+    programs.push((
+        "casters".to_owned(),
+        caster_program(tier, shader, false, Default::default()),
+    ));
+    programs
+}
+
+/// The names SGL3D's programs on a device of either binding tier declare
+/// at module scope, but those a game's module defines: each program parsed
+/// with the default provider's text where a game's module goes. Both
+/// tiers', so a module one tier accepts never takes a name the other's
+/// programs declare. Found once.
+fn reserved_names() -> &'static HashSet<String> {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = HashSet::new();
+        let tiers = [BindingTier::Basic, BindingTier::Extended];
+        let shader = ProgramShader::Game(SHADER_DEFAULT.source);
+        for (label, program) in tiers.into_iter().flat_map(|tier| programs(tier, shader)) {
+            let module = naga::front::wgsl::parse_str(&program)
+                .unwrap_or_else(|error| panic!("{label}: {}", error.message()));
+            names.extend(module_names(&module));
+        }
+        for name in CONTRACT_NAMES {
+            names.remove(name);
+        }
+        names
+    })
+}
+
+/// The names an HDR effect's program declares at module scope, but those
+/// a game's module defines: the program parsed with an effect that returns
+/// its colour. Found once.
+fn effect_reserved_names() -> &'static HashSet<String> {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let program = hdr_effect::program(hdr_effect::IDENTITY);
+        let module = naga::front::wgsl::parse_str(&program)
+            .unwrap_or_else(|error| panic!("HDR effect: {}", error.message()));
+        let mut names = module_names(&module);
+        for name in hdr_effect::CONTRACT_NAMES {
+            names.remove(name);
+        }
+        names
+    })
+}
+
+/// The names `module` declares at module scope.
+fn module_names(module: &naga::Module) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let name = |name: &Option<String>| name.clone();
+    names.extend(module.types.iter().filter_map(|(_, ty)| name(&ty.name)));
+    names.extend(module.constants.iter().filter_map(|(_, c)| name(&c.name)));
+    names.extend(module.overrides.iter().filter_map(|(_, o)| name(&o.name)));
+    names.extend(
+        module
+            .global_variables
+            .iter()
+            .filter_map(|(_, variable)| name(&variable.name)),
+    );
+    names.extend(module.functions.iter().filter_map(|(_, f)| name(&f.name)));
+    names.extend(module.entry_points.iter().map(|entry| entry.name.clone()));
+    names
+}

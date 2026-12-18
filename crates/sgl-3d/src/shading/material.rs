@@ -309,3 +309,51 @@ impl MaterialUniform {
             .any(|layer| layer.cycles != [0.; 2])
     }
 }
+
+/// Raster program and group 2 specialisation. No continuous value keys a pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Modifiers {
+    pub detail: bool,
+    pub wet: bool,
+}
+
+impl Modifiers {
+    pub fn of(values: &SurfaceMaterial) -> Self {
+        Self {
+            detail: values.active_detail().is_some(),
+            wet: values.active_wetness().is_some(),
+        }
+    }
+}
+
+/// Only present on opted-in draws. Mirrors MaterialModifiers in WGSL.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MaterialModifiers {
+    pub scale: f32,
+    pub strength: f32,
+    pub fade_start: f32,
+    pub fade_end: f32,
+    pub triplanar: u32,
+    pub wetness: f32,
+    pub porosity: f32,
+    pub padding: u32,
+}
+
+impl MaterialModifiers {
+    pub fn new(values: &SurfaceMaterial) -> Self {
+        let mut data = Self::default();
+        if let Some(d) = values.micro_detail {
+            data.scale = d.scale;
+            data.strength = d.strength;
+            data.fade_start = d.fade_start;
+            data.fade_end = d.fade_end;
+            data.triplanar = u32::from(d.projection == crate::DetailProjection::Triplanar);
+        }
+        if let Some(w) = values.wetness {
+            data.wetness = w.level;
+            data.porosity = w.porosity;
+        }
+        data
+    }
+}

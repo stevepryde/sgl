@@ -275,9 +275,16 @@ impl Materials {
                 uploaded[index] = Some(self.textures.add(device, queue, rays, image, use_as)?);
             }
         }
+        let mut details = HashMap::new();
         for (material, &maps) in materials.iter().zip(in_effect) {
+            let detail = material.detail_image.map(|i| {
+                details
+                    .entry(i)
+                    .or_insert_with(|| std::sync::Arc::new(textures::DetailImage::new(&images[i])))
+                    .clone()
+            });
             let maps = maps.map(|index| uploaded[index].expect("a map in effect is uploaded"));
-            added.push(self.add_one(device, queue, rays, material, maps)?);
+            added.push(self.add_one(device, queue, rays, material, maps, detail)?);
         }
         Ok(())
     }
@@ -290,6 +297,7 @@ impl Materials {
         rays: &mut SceneRays,
         material: &AuthoredMaterial,
         maps: InEffect,
+        detail_image: Option<std::sync::Arc<textures::DetailImage>>,
     ) -> Result<MaterialId, SceneError> {
         let values = SurfaceMaterial::authored(material);
         let samplers = maps.samplers();
@@ -327,11 +335,19 @@ impl Materials {
             }),
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let bound = Bound {
+        let mut bound = Bound {
             maps,
             samplers,
             uvs,
+            modifiers: None,
         };
+        bound.set_modifiers(
+            device,
+            queue,
+            &mut self.textures,
+            detail_image.as_deref(),
+            &values,
+        );
         let group = self.groups.group(
             device,
             &self.textures,
@@ -350,6 +366,7 @@ impl Materials {
         self.counts.count_maps(maps.occlusion_specular(), 1);
         let id = self.slots.insert(Material {
             values,
+            detail_image,
             normal_wrap: normal_wrap(material),
             group,
             bound,
@@ -429,6 +446,19 @@ impl Materials {
     ) -> Result<(), SceneError> {
         validate_references(values, references)?;
         let material = self.slots.get(id).ok_or(SceneError::UnknownMaterial)?;
+        if values.micro_detail.is_some() && material.detail_image.is_none() {
+            return Err(SceneError::MissingImage);
+        }
+        use crate::shading::material::Modifiers;
+        let modifiers = Modifiers::of(values);
+        if modifiers != Default::default()
+            && let Some(shader) = values.shader
+            && (modifiers != Modifiers::of(&material.values)
+                || material.values.shader.map(|s| s.shader) != Some(shader.shader))
+            && let Some(inputs) = &references.0.get(shader.shader)?.inputs
+        {
+            inputs.check_modifiers(&self.device().limits(), modifiers)?;
+        }
         validate_values(values, material.untangented, material.normal_wrap)
     }
 
@@ -468,7 +498,19 @@ impl Materials {
                     self.moving_params.push(id);
                 }
             }
-            if reshaded || old.0.emission_render_texture != values.emission_render_texture {
+            let rebound = (old.0.micro_detail != values.micro_detail
+                || old.0.wetness != values.wetness)
+                && material.bound.set_modifiers(
+                    device,
+                    queue,
+                    &mut self.textures,
+                    material.detail_image.as_deref(),
+                    &values,
+                );
+            if rebound
+                || reshaded
+                || old.0.emission_render_texture != values.emission_render_texture
+            {
                 material.group = self
                     .groups
                     .of(device, &self.textures, render_textures, material);
@@ -487,6 +529,10 @@ impl Materials {
         self.counts
             .count(&material.values, material.record_moves(), -1);
         self.counts.count_maps(material.occlusion_specular(), -1);
+        if material.bound.modifiers.and_then(|m| m.detail).is_some() {
+            self.textures
+                .release_detail(material.detail_image.as_deref().unwrap());
+        }
         rays.free(material.record);
         for texture in material.textures {
             self.textures.release(rays, texture);

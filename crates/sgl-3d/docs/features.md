@@ -274,6 +274,13 @@ them through unrefracted. A probe captured on an
   water's waves with a shader's vertex function and add their detail with
   scrolling normal layers; a mesh replaced every frame with
   `Scene::set_model` is prepared again, ray BVH included, every frame.
+- **Micro-detail and wetness** work on both tiers. Give `asset::Material`
+  a linear RGB normal `detail_image` index. Set `micro_detail` to repeat it
+  on UV0 or across three world planes. Set `wetness` independently to darken
+  porous dielectrics and smooth the base reflection. Neither changes the coat.
+  Edit either through `SurfaceMaterial`. Raster captures and game shaders see
+  the result. Secondary rays see the underlying material. On Basic, detail
+  uses the slot otherwise available to a fragment texture input.
 - **Scrolling normal layers** (`asset::Material::normal_layers`,
   `SurfaceMaterial::normal_layers`, `NormalLayer`): a material's repeating
   normal map drawn as two layers, each with its velocity, scale and

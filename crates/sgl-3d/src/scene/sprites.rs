@@ -405,7 +405,10 @@ impl Scene {
         image: &Image,
     ) -> Result<SpriteImageId, SceneError> {
         super::textures::validate(device, image)?;
-        let view = super::textures::upload_color(device, queue, image, self.materials.chains());
+        let view = self
+            .materials
+            .chains()
+            .raster_map(device, queue, image, true);
         Ok(self.sprites.images.insert(SpriteImage { view, users: 0 }))
     }
 

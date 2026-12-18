@@ -33,6 +33,37 @@ pub enum AlphaMode {
     },
 }
 
+/// Coordinates of a repeating detail normal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailProjection {
+    /// The mesh's first UV set.
+    Uv,
+    /// Three planes in render-frame world space.
+    Triplanar,
+}
+
+/// A secondary linear normal map over the base lobe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MicroDetail {
+    pub projection: DetailProjection,
+    /// Positive repeats per UV unit or world metre.
+    pub scale: f32,
+    /// Nonnegative normal strength.
+    pub strength: f32,
+    /// Eye distances in metres where detail starts fading and disappears.
+    pub fade_start: f32,
+    pub fade_end: f32,
+}
+
+/// Water film on the dielectric fraction of a surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wetness {
+    /// From dry (0) to fully covered (1).
+    pub level: f32,
+    /// From sealed (0) to fully porous (1). Controls diffuse darkening.
+    pub porosity: f32,
+}
+
 /// One layer of a material's scrolling normals
 /// ([`SurfaceMaterial::normal_layers`]): the material's normal map drawn at
 /// its own scale, moving across the surface.
@@ -204,6 +235,10 @@ pub struct SurfaceMaterial {
     /// no geometry uploaded per frame. Needs a normal map that repeats on
     /// both axes. `None` draws the map once at the material's UVs.
     pub normal_layers: Option<[NormalLayer; 2]>,
+    /// Optional raster detail. Requires the asset's detail image.
+    pub micro_detail: Option<MicroDetail>,
+    /// Optional dielectric water film in raster shading.
+    pub wetness: Option<Wetness>,
     /// Finite bump height multiplier: the height change over one pixel times this
     /// tilts a rasterised surface (the camera's and probe captures'), as
     /// three.js's `bumpScale`, and over one metre at a world-space
@@ -328,6 +363,14 @@ impl Default for SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
+    pub(crate) fn active_detail(&self) -> Option<MicroDetail> {
+        self.micro_detail.filter(|d| d.strength > 0.)
+    }
+
+    pub(crate) fn active_wetness(&self) -> Option<Wetness> {
+        self.wetness.filter(|w| w.level > 0.)
+    }
+
     /// The values of an authored material, as a scene adds them.
     pub(crate) fn authored(m: &Material) -> Self {
         Self {
@@ -351,6 +394,8 @@ impl SurfaceMaterial {
             diffuse_transmission_color: m.diffuse_transmission_color,
             normal_scale: m.normal_scale,
             normal_layers: m.normal_layers,
+            micro_detail: m.micro_detail,
+            wetness: m.wetness,
             bump_scale: m.bump_scale,
             transmission: m.transmission,
             thickness: m.thickness,

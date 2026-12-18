@@ -1311,9 +1311,17 @@ impl Level {
             };
             scene.set_instance(queue, instance, state).unwrap();
         };
+        let mut cliff = test_support::cube();
+        test_support::add_detail(&mut cliff);
+        let (_, cliff) = test_support::add_static(device, queue, scene, cliff);
+        place(scene, cliff, Vec3::new(-0.75, -1.5, 0.));
         let mut glass = test_support::cube();
         glass.materials[0].transmission = 1.;
         glass.materials[0].thickness = 0.5;
+        glass.materials[0].wetness = Some(crate::Wetness {
+            level: 0.5,
+            porosity: 0.2,
+        });
         let (_, glass) = test_support::add_static(device, queue, scene, glass);
         place(scene, glass, Vec3::new(0.75, 1.5, 0.));
         // A decoded image, whose mip chain the GPU builds.
@@ -1324,6 +1332,11 @@ impl Level {
             image::Rgba([200, 100, 50, 255]),
         ))];
         mapped.materials[0].base_texture = Some(crate::asset::MaterialTexture::new(0));
+        test_support::add_detail(&mut mapped);
+        mapped.materials[0].wetness = Some(crate::Wetness {
+            level: 0.8,
+            porosity: 0.5,
+        });
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
         scene.add_ocean(Default::default()).unwrap();
@@ -3689,4 +3702,60 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     // Committed ocean history must still be unpromoted before any main frame finishes.
     assert_eq!(level.scene.oceans[0].current, 0);
     assert!(level.scene.oceans[0].committed.is_none());
+}
+
+// A dormant image and a zero film must use the same ordinary pipelines.
+// Measure actual job demand and live GPU objects separately. Disabling
+// both drops live inputs while reusing the original programs.
+#[test]
+fn every_stage_compiles_in_jobs_only_for_active_material_modifiers() {
+    let mut cube = test_support::cube();
+    test_support::add_detail(&mut cube);
+    let detail = cube.materials[0].micro_detail.take();
+    let Some(mut level) = Level::with_opaque(cube) else {
+        return;
+    };
+    let input = Level::input(0.);
+    level.compile_in_jobs("ordinary", &input);
+    // Warm both temporal binding parities before comparing live objects.
+    for _ in 0..2 {
+        level.render(&input);
+    }
+    level.compile_in_jobs("ordinary", &input);
+    let initial = level.held();
+    let mut values = level.scene.material(level.opaque).unwrap();
+    values.wetness = Some(crate::Wetness {
+        level: 0.,
+        porosity: 1.,
+    });
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, values)
+        .unwrap();
+    assert!(level.compile_in_jobs("dry", &input).is_empty());
+    assert_eq!(level.held(), initial);
+    let mut active = values;
+    active.micro_detail = detail;
+    active.wetness.as_mut().unwrap().level = 1.;
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, active)
+        .unwrap();
+    assert!(
+        !level
+            .compile_in_jobs("detail and wetness", &input)
+            .is_empty()
+    );
+    level.creates_nothing("modified frame", |l| l.render(&input));
+    let live = level.held();
+    assert!(live.textures > initial.textures && live.buffers > initial.buffers);
+    level
+        .scene
+        .set_material(&level.queue, level.opaque, values)
+        .unwrap();
+    assert!(level.compile_in_jobs("restored", &input).is_empty());
+    let restored = level.held();
+    assert_eq!(restored.textures, initial.textures);
+    assert_eq!(restored.buffers, initial.buffers);
+    assert_eq!(restored.render_pipelines, live.render_pipelines);
 }

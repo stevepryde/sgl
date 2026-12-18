@@ -1368,3 +1368,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   an analytic radial profile when there is no image. Draw in pool slot
   order without depth sorting individual particles. Use sprite batches
   for cards that need back-to-front order.
+
+- **D-239 — Raster micro-detail and wetness (#1146).** Specialise the
+  material group per draw. Spend Basic's final fragment texture only for
+  detail, retaining the ordinary shader input budget elsewhere. Like game
+  shaders these modifiers leave secondary hits on the authored material.
+  This keeps ray records and mixed-scene draws unchanged. Apply wetness
+  before filtering so a smooth film cannot erase subpixel normal variance.

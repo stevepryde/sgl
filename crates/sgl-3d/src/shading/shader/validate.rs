@@ -18,18 +18,14 @@
 //! validating at the add returns it to the game instead.
 use super::super::bind::BindingTier;
 use super::super::compose;
-use super::super::hdr_effect;
-use super::super::programs::{
-    GAME_MODULE_HEADER, GeometryForm, ProgramShader, caster_program, geometry_program,
-};
+use super::super::programs::GAME_MODULE_HEADER;
 use super::calls::reaches;
 use super::contracts::{Contract, HDR_EFFECT, MATERIAL, Type};
 use super::resources::{self, Input, Kind, Usage};
 use super::tokens::{declared_names, leading_directive, tokens};
-use super::{CONTRACT_NAMES, SHADER_DEFAULT, derivatives, loops};
+use super::{derivatives, loops};
 use crate::content::shader::{ForbiddenItem, ShaderError, ShaderParamField, ShaderParamsLayout};
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 /// What validation learns of an accepted module.
 #[derive(Clone, Debug)]
@@ -46,13 +42,13 @@ pub(crate) struct ValidatedShader {
     pub reads_time: bool,
 }
 
-/// The contract's scene depth functions, which a game's module calls and
-/// does not define.
-pub(super) const CONTRACT_FUNCTIONS: [&str; 4] = [
+/// The four fragment-only depth functions followed by the pure filter.
+pub(super) const CONTRACT_FUNCTIONS: [&str; 5] = [
     "scene_depth_available",
     "scene_depth",
     "scene_depth_behind",
     VOLUME_PATH,
+    "sgl_filter_roughness",
 ];
 
 /// The predeclared types naga 30 resolves (`front::wgsl::parse::conv`,
@@ -139,7 +135,7 @@ pub(crate) fn validate(
         params,
     } = parse_checked(contract, source, &signatures)?;
     if usage != Usage::Effect
-        && let Some(function) = reaches(&module, "material_vertex", &CONTRACT_FUNCTIONS)
+        && let Some(function) = reaches(&module, "material_vertex", &CONTRACT_FUNCTIONS[..4])
     {
         return Err(ShaderError::SceneDepthInVertex { function });
     }
@@ -298,47 +294,6 @@ pub(super) fn reads_context(
             name == root || reaches(module, root, &[name]).is_some()
         })
     })
-}
-
-/// Every program a device of `tier` composes `shader` into, by label: the
-/// geometry program of each form that differs (`GeometryForm::distinct`)
-/// and the caster program, with the occlusion and specular maps' fallback
-/// provider. Their sampling provider (`Variant::occlusion_specular`), which
-/// a game's module may also be composed with, differs only in that
-/// provider's function bodies, which name SGL3D's declarations alone, all
-/// of them reserved from a game's module (`reserved_names`), so a module
-/// these programs accept is accepted there too; the layout tests validate
-/// those programs with a game's module.
-pub(crate) fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String)> {
-    use crate::shading::programs::CameraShadows::{ContactMask, ShadowMask};
-    let mut programs = vec![(
-        "geometry".to_owned(),
-        geometry_program(GeometryForm::Plain, tier, shader, false),
-    )];
-    for (label, shadows) in [
-        ("geometry with the shadow mask", ShadowMask),
-        // The wet provider declares a superset of the dry names. Include
-        // its globals in registration without adding another validation pass.
-        ("geometry with the contact mask", ContactMask.water()),
-    ] {
-        let form = GeometryForm::Camera { shadows };
-        programs.push((
-            label.to_owned(),
-            geometry_program(form, tier, shader, false),
-        ));
-    }
-    if GeometryForm::Blended.distinct(tier, shader) {
-        programs.push((
-            "blended geometry".to_owned(),
-            geometry_program(GeometryForm::Blended, tier, shader, false),
-        ));
-    }
-    programs.push((
-        "wet blended geometry".to_owned(),
-        geometry_program(GeometryForm::WaterBlended, tier, shader, false),
-    ));
-    programs.push(("casters".to_owned(), caster_program(tier, shader, false)));
-    programs
 }
 
 /// A validation error with what it holds, outermost first.
@@ -598,62 +553,4 @@ fn params_layout(
             })
             .collect(),
     })
-}
-
-/// The names SGL3D's programs on a device of either binding tier declare
-/// at module scope, but those a game's module defines: each program parsed
-/// with the default provider's text where a game's module goes. Both
-/// tiers', so a module one tier accepts never takes a name the other's
-/// programs declare. Found once.
-pub(super) fn reserved_names() -> &'static HashSet<String> {
-    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut names = HashSet::new();
-        let tiers = [BindingTier::Basic, BindingTier::Extended];
-        let shader = ProgramShader::Game(SHADER_DEFAULT.source);
-        for (label, program) in tiers.into_iter().flat_map(|tier| programs(tier, shader)) {
-            let module = naga::front::wgsl::parse_str(&program)
-                .unwrap_or_else(|error| panic!("{label}: {}", error.message()));
-            names.extend(module_names(&module));
-        }
-        for name in CONTRACT_NAMES {
-            names.remove(name);
-        }
-        names
-    })
-}
-
-/// The names an HDR effect's program declares at module scope, but those
-/// a game's module defines: the program parsed with an effect that returns
-/// its colour. Found once.
-pub(super) fn effect_reserved_names() -> &'static HashSet<String> {
-    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let program = hdr_effect::program(hdr_effect::IDENTITY);
-        let module = naga::front::wgsl::parse_str(&program)
-            .unwrap_or_else(|error| panic!("HDR effect: {}", error.message()));
-        let mut names = module_names(&module);
-        for name in hdr_effect::CONTRACT_NAMES {
-            names.remove(name);
-        }
-        names
-    })
-}
-
-/// The names `module` declares at module scope.
-fn module_names(module: &naga::Module) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let name = |name: &Option<String>| name.clone();
-    names.extend(module.types.iter().filter_map(|(_, ty)| name(&ty.name)));
-    names.extend(module.constants.iter().filter_map(|(_, c)| name(&c.name)));
-    names.extend(module.overrides.iter().filter_map(|(_, o)| name(&o.name)));
-    names.extend(
-        module
-            .global_variables
-            .iter()
-            .filter_map(|(_, variable)| name(&variable.name)),
-    );
-    names.extend(module.functions.iter().filter_map(|(_, f)| name(&f.name)));
-    names.extend(module.entry_points.iter().map(|entry| entry.name.clone()));
-    names
 }

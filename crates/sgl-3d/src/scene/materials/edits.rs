@@ -50,7 +50,9 @@ impl Scene {
         id: MaterialId,
         values: SurfaceMaterial,
     ) -> Result<(), SceneError> {
-        let old = self.materials.get(id)?.values;
+        let material = self.materials.get(id)?;
+        let old = material.values;
+        let modifiers_changed = material.modifier_shading_changed(&values);
         if self.water_medium.is_some_and(|m| m.surface == id) {
             crate::WaterMedium::validate_surface(values)?;
         }
@@ -130,6 +132,7 @@ impl Scene {
         if old.base[..3] != values.base[..3]
             || old.emission != values.emission
             || old.unlit != values.unlit
+            || modifiers_changed
         {
             self.footprint_colour(id, &users);
         }

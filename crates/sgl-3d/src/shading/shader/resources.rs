@@ -219,7 +219,7 @@ pub(super) fn compose(
     } else {
         bind::group1::OBJECT_SHADER_DATA + 1
     };
-    // material_context derives both fields from the displaced world point.
+    // material_context derives these fields from the displaced world point.
     // Motion cannot recover a colour or coverage change at that point.
     let vertex_shades = usage != Usage::Effect
         && (super::validate::changes_output(module, "material_vertex", |field| {
@@ -229,7 +229,15 @@ pub(super) fn compose(
             info,
             Some(surface),
             |context, member| {
-                context == "SurfaceContext" && matches!(member, "position" | "view_depth")
+                context == "SurfaceContext"
+                    && matches!(
+                        member,
+                        "position"
+                            | "view_depth"
+                            | "position_dx"
+                            | "position_dy"
+                            | "world_pixel_size"
+                    )
             },
         ));
     let mut inputs = Vec::new();
@@ -303,17 +311,24 @@ pub(super) fn compose(
         inputs.push(input);
         binding += 1 + u32::from(input.vertex());
     }
-    check_limits(usage, &inputs, binding, limits)?;
+    if binding > limits.max_bindings_per_bind_group {
+        return Err(ShaderError::Limit {
+            resource: "group 1 binding range",
+            required: binding,
+            limit: limits.max_bindings_per_bind_group,
+        });
+    }
+    check_limits(usage, inputs.iter().copied(), limits, Default::default())?;
     text.push_str(source);
     *source = text;
     Ok(inputs)
 }
 
-fn check_limits(
+pub(crate) fn check_limits(
     usage: Usage,
-    inputs: &[Input],
-    end: u32,
+    inputs: impl Iterator<Item = Input>,
     limits: &wgpu::Limits,
+    modifiers: crate::shading::material::Modifiers,
 ) -> Result<(), ShaderError> {
     let limit = |resource, required, limit| {
         if required > limit {
@@ -326,11 +341,6 @@ fn check_limits(
             Ok(())
         }
     };
-    limit(
-        "group 1 binding range",
-        end,
-        limits.max_bindings_per_bind_group,
-    )?;
     let mut sampled_limit = limits.max_sampled_textures_per_shader_stage;
     let mut entries = base(usage);
     if let Usage::Material(tier) = usage {
@@ -338,7 +348,7 @@ fn check_limits(
             sampled_limit = sampled_limit.min(16);
         }
         entries.extend(bind::water_frame_entries(true));
-        entries.extend(bind::group2::material_entries(tier));
+        entries.extend(bind::group2::entries_for(tier, modifiers));
         // Blending has the most sampled textures. Pulled casters have
         // the most vertex storage buffers. Neither consumes the other's budget.
         entries.extend(bind::blended_entries(tier));
@@ -346,7 +356,7 @@ fn check_limits(
     } else {
         entries.extend(crate::shading::hdr_effect::frame_entries());
     }
-    for &input in inputs {
+    for input in inputs {
         entries.push(input.entry(false));
         if input.vertex() {
             entries.push(input.entry(true));

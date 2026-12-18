@@ -354,7 +354,7 @@ fn gpu_pbr_toksvig_and_filtered_roughness_match_f64_oracle() {
 
     let shader_source = format!(
         "{}\n{}",
-        compose(&[&PBR]),
+        compose(&[&shader::SHADER_CONTRACT]),
         r#"
 struct Case {
  raw:vec3<f32>,
@@ -372,7 +372,7 @@ struct Case {
  let combined=pbr_filtered_roughness(c.rough,tok+c.kernel);
  let step1=select(c.rough,pbr_filtered_roughness(c.rough,tok),tok>0.);
  let two_step=pbr_filtered_roughness(step1,c.kernel);
- out[id.x]=vec4(tok,combined,two_step,0.);
+ out[id.x]=vec4(tok,combined,two_step,sgl_filter_roughness(c.rough,tok+c.kernel));
 }
 "#
     );
@@ -443,6 +443,11 @@ struct Case {
         let expected_tok = toksvig_variance_f64(raw_f64, f64::from(case.scale));
         let expected_rough =
             filtered_roughness_f64(f64::from(case.rough), expected_tok + f64::from(case.kernel));
+        assert_eq!(
+            res[3].to_bits(),
+            res[1].to_bits(),
+            "public roughness helper"
+        );
         assert!(res[0].is_finite() && res[1].is_finite() && res[2].is_finite());
         assert!(
             (f64::from(res[0]) - expected_tok).abs() < 1e-5,

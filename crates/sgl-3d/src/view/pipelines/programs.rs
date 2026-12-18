@@ -9,6 +9,7 @@
 use crate::Scene;
 use crate::content::identity::ShaderId;
 use crate::shading::bind::BindingTier;
+use crate::shading::material::Modifiers;
 use crate::shading::programs::{
     CameraShadows, GeometryForm, ProgramShader, caster_program, geometry_program,
 };
@@ -60,6 +61,7 @@ pub(super) struct ProgramSet {
     label: String,
     /// By `Variant::occlusion_specular`.
     programs: [Programs; 2],
+    modified: std::collections::HashMap<Modifiers, [Programs; 2]>,
 }
 
 impl ProgramSet {
@@ -69,6 +71,7 @@ impl ProgramSet {
             source: None,
             label: "SGL material".into(),
             programs: Default::default(),
+            modified: Default::default(),
         }
     }
 
@@ -100,6 +103,7 @@ impl ProgramSet {
         tier: BindingTier,
         program: Program,
         occlusion_specular: bool,
+        modifiers: Modifiers,
     ) -> SharedModule {
         let program = match program {
             Program::Geometry(form) if !form.distinct(tier, self.shader()) => {
@@ -107,7 +111,12 @@ impl ProgramSet {
             }
             program => program,
         };
-        let programs = &mut self.programs[usize::from(occlusion_specular)];
+        let sets = if modifiers == Modifiers::default() {
+            &mut self.programs
+        } else {
+            self.modified.entry(modifiers).or_default()
+        };
+        let programs = &mut sets[usize::from(occlusion_specular)];
         let (slot, name) = match program {
             Program::Geometry(GeometryForm::Plain) => (&mut programs.geometry, "geometry"),
             Program::Geometry(GeometryForm::Camera { shadows }) => {
@@ -139,9 +148,9 @@ impl ProgramSet {
                     .map_or(ProgramShader::Default, ProgramShader::Game);
                 match program {
                     Program::Geometry(form) => {
-                        geometry_program(form, tier, shader, occlusion_specular)
+                        geometry_program(form, tier, shader, occlusion_specular, modifiers)
                     }
-                    Program::Caster => caster_program(tier, shader, occlusion_specular),
+                    Program::Caster => caster_program(tier, shader, occlusion_specular, modifiers),
                 }
             })
         })
@@ -153,6 +162,7 @@ impl ProgramSet {
     pub fn modules(&self) -> usize {
         self.programs
             .iter()
+            .chain(self.modified.values().flatten())
             .flat_map(|programs| {
                 [
                     &programs.geometry,

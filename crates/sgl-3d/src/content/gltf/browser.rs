@@ -124,9 +124,7 @@ impl Decoding {
             } => (bitmap, blob, size, mime_type, remaining),
         };
         if let Ok(bitmap) = bitmap.await {
-            let image = BrowserImage {
-                bitmap: bitmap.unchecked_into(),
-            };
+            let image = BrowserImage::new(bitmap.unchecked_into());
             // Another size means the browser turned it by metadata the
             // `image` crate did not read as an orientation.
             if image.size() == size {

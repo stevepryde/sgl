@@ -45,10 +45,22 @@ pub enum Image {
 #[derive(Clone, Debug)]
 pub struct BrowserImage {
     pub(crate) bitmap: web_sys::ImageBitmap,
+    /// Stable identity assigned when this decoded bitmap is created,
+    /// preserved across clones so separate material uploads share one GPU copy.
+    pub(crate) id: u64,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl BrowserImage {
+    pub(crate) fn new(bitmap: web_sys::ImageBitmap) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            bitmap,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
     /// Its width and height in texels.
     pub fn size(&self) -> [u32; 2] {
         [self.bitmap.width(), self.bitmap.height()]

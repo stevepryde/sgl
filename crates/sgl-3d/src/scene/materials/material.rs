@@ -19,6 +19,8 @@ pub(crate) fn group_enabled(group: u32, mask: Option<u32>) -> bool {
 
 pub(crate) struct Material {
     pub values: SurfaceMaterial,
+    /// Retained source for re-enabling detail after releasing its GPU image.
+    pub(super) detail_image: Option<std::sync::Arc<crate::scene::textures::DetailImage>>,
     /// The wrapping of the normal map it was added with, which normal
     /// layers' validation reads; none without one.
     pub(super) normal_wrap: Option<[TextureWrap; 2]>,
@@ -55,6 +57,30 @@ pub(crate) struct Material {
 }
 
 impl Material {
+    /// M-23 covers even samples missed by jitter on the edit frame.
+    /// Plain unlit draws only see the film's diffuse darkening. A metallic
+    /// map can leave dielectric texels even with a factor of one.
+    pub(super) fn modifier_shading_changed(&self, next: &SurfaceMaterial) -> bool {
+        let effective = |v: &SurfaceMaterial| {
+            let full = !v.unlit || v.shader.is_some();
+            let detail = v.active_detail().filter(|_| full);
+            let wet = v
+                .active_wetness()
+                .filter(|w| full || w.porosity > 0.)
+                .filter(|_| {
+                    v.metallic < 1.
+                        || self
+                            .bound
+                            .maps
+                            .get(super::MaterialMap::MetallicRoughness)
+                            .is_some()
+                })
+                .map(|film| (film, v.metallic));
+            (detail, wet)
+        };
+        effective(&self.values) != effective(next)
+    }
+
     /// Its record in the ray source.
     pub fn word(&self) -> u32 {
         self.record.start

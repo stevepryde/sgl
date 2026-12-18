@@ -125,7 +125,7 @@ fn programs() -> Vec<(&'static str, String)> {
         use crate::shading::programs::{
             CameraShadows::{ContactMask, ShadowMask},
             GeometryForm::{Blended, Camera, Plain},
-            ProgramShader::{Default, Game},
+            ProgramShader::{Default as Ordinary, Game},
             caster_program, geometry_program,
         };
         // Source completion with each provider of its deferred dynamic GI
@@ -154,27 +154,40 @@ fn programs() -> Vec<(&'static str, String)> {
         programs.extend([
             (
                 "geometry",
-                geometry_program(Plain, Extended, Default, false),
+                geometry_program(Plain, Extended, Ordinary, false, Default::default()),
+            ),
+            (
+                "geometry_modifiers",
+                geometry_program(
+                    Blended,
+                    Basic,
+                    game,
+                    false,
+                    super::material::Modifiers {
+                        detail: true,
+                        wet: true,
+                    },
+                ),
             ),
             (
                 "geometry_basic",
-                geometry_program(Plain, Basic, Default, false),
+                geometry_program(Plain, Basic, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_shadow_mask",
-                geometry_program(shadow_mask, Extended, Default, false),
+                geometry_program(shadow_mask, Extended, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_shadow_mask_basic",
-                geometry_program(shadow_mask, Basic, Default, false),
+                geometry_program(shadow_mask, Basic, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_contact_shadow",
-                geometry_program(contact, Extended, Default, false),
+                geometry_program(contact, Extended, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_contact_shadow_basic",
-                geometry_program(contact, Basic, Default, false),
+                geometry_program(contact, Basic, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_water",
@@ -185,6 +198,7 @@ fn programs() -> Vec<(&'static str, String)> {
                     Basic,
                     game,
                     false,
+                    Default::default(),
                 ),
             ),
             (
@@ -194,51 +208,64 @@ fn programs() -> Vec<(&'static str, String)> {
                         shadows: ShadowMask.water(),
                     },
                     Extended,
-                    Default,
+                    Ordinary,
                     false,
+                    Default::default(),
                 ),
             ),
-            ("caster", caster_program(Extended, Default, false)),
-            ("caster_basic", caster_program(Basic, Default, false)),
+            (
+                "caster",
+                caster_program(Extended, Ordinary, false, Default::default()),
+            ),
+            (
+                "caster_basic",
+                caster_program(Basic, Ordinary, false, Default::default()),
+            ),
             (
                 "geometry_shader",
-                geometry_program(Plain, Extended, game, false),
+                geometry_program(Plain, Extended, game, false, Default::default()),
             ),
             (
                 "geometry_shader_basic",
-                geometry_program(Plain, Basic, game, false),
+                geometry_program(Plain, Basic, game, false, Default::default()),
             ),
             (
                 "geometry_shader_shadow_mask",
-                geometry_program(shadow_mask, Extended, game, false),
+                geometry_program(shadow_mask, Extended, game, false, Default::default()),
             ),
             (
                 "geometry_shader_contact_shadow",
-                geometry_program(contact, Extended, game, false),
+                geometry_program(contact, Extended, game, false, Default::default()),
             ),
             (
                 "geometry_shader_blended",
-                geometry_program(Blended, Extended, game, false),
+                geometry_program(Blended, Extended, game, false, Default::default()),
             ),
-            ("caster_shader", caster_program(Extended, game, false)),
-            ("caster_shader_basic", caster_program(Basic, game, false)),
+            (
+                "caster_shader",
+                caster_program(Extended, game, false, Default::default()),
+            ),
+            (
+                "caster_shader_basic",
+                caster_program(Basic, game, false, Default::default()),
+            ),
             // With the occlusion and specular maps' sampling provider, which
             // Extended alone composes.
             (
                 "geometry_occlusion_specular",
-                geometry_program(Plain, Extended, Default, true),
+                geometry_program(Plain, Extended, Ordinary, true, Default::default()),
             ),
             (
                 "geometry_occlusion_specular_shader",
-                geometry_program(shadow_mask, Extended, game, true),
+                geometry_program(shadow_mask, Extended, game, true, Default::default()),
             ),
             (
                 "blended_occlusion_specular_shader",
-                geometry_program(Blended, Extended, game, true),
+                geometry_program(Blended, Extended, game, true, Default::default()),
             ),
             (
                 "caster_occlusion_specular_shader",
-                caster_program(Extended, game, true),
+                caster_program(Extended, game, true, Default::default()),
             ),
         ]);
     }
@@ -347,6 +374,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         (view::GEOMETRY.name, geometry.clone()),
         ("geometry_basic", geometry.clone()),
+        ("geometry_modifiers", geometry.clone()),
         ("geometry_shadow_mask", geometry.clone()),
         ("geometry_shadow_mask_basic", geometry.clone()),
         ("geometry_contact_shadow", geometry.clone()),
@@ -1104,6 +1132,14 @@ fn rust_mirrors_match_wgsl_layouts() {
             ]
         ),
         mirror!(
+            "geometry_modifiers",
+            "MaterialModifiers",
+            super::material::MaterialModifiers,
+            [
+                scale, strength, fade_start, fade_end, triplanar, wetness, porosity, padding
+            ]
+        ),
+        mirror!(
             "geometry",
             "Material",
             super::material::MaterialUniform,
@@ -1571,6 +1607,9 @@ fn rust_binding_names_match_wgsl_bindings() {
         (1, "scene_source", group1::SCENE_SOURCE),
         (1, "scene_instances", group1::SCENE_INSTANCES),
         (1, "object_shader_data", group1::OBJECT_SHADER_DATA),
+        (2, "modifiers", group2::MODIFIERS),
+        (2, "detail_map", group2::DETAIL_MAP),
+        (2, "detail_sampler", group2::DETAIL_SAMPLER),
         (2, "material", group2::MATERIAL),
         (2, "base_map", group2::BASE_MAP),
         (2, "mr_map", group2::MR_MAP),
@@ -1650,6 +1689,10 @@ fn rust_binding_names_match_wgsl_bindings() {
     ];
     let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
         entries.iter().map(|entry| entry.binding).collect()
+    };
+    let modified = crate::shading::material::Modifiers {
+        detail: true,
+        wet: true,
     };
     let layouts = [
         (
@@ -1764,8 +1807,24 @@ fn rust_binding_names_match_wgsl_bindings() {
         ),
     ];
     let mut used = vec![false; named.len()];
-    for (label, modules, group, mut layout) in layouts {
-        let mut declared = declared_bindings(label, &compose(modules), group);
+    let modified_program = super::programs::geometry_program(
+        super::programs::GeometryForm::Plain,
+        bind::BindingTier::Basic,
+        super::programs::ProgramShader::Game(super::shader::tests::FIXTURE),
+        false,
+        modified,
+    );
+    for (label, source, group, mut layout) in layouts
+        .into_iter()
+        .map(|(label, modules, group, layout)| (label, compose(modules), group, layout))
+        .chain([(
+            "modified",
+            modified_program,
+            2,
+            numbers(&group2::entries_for(bind::BindingTier::Basic, modified)),
+        )])
+    {
+        let mut declared = declared_bindings(label, &source, group);
         for (name, binding) in &declared {
             let index = named
                 .iter()
@@ -2063,6 +2122,34 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
         &device.limits(),
     )
     .unwrap();
+    // Detail alone must fit the same last slot. With both inputs a
+    // registration must fail before wgpu sees a 17-texture pipeline.
+    let modified = super::material::Modifiers {
+        detail: true,
+        wet: true,
+    };
+    assert!(matches!(
+        resources::check_limits(
+            usage,
+            shader.inputs.iter().copied(),
+            &device.limits(),
+            modified
+        ),
+        Err(crate::shader::ShaderError::Limit {
+            resource: "sampled textures per stage",
+            ..
+        })
+    ));
+    let _ = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Basic wet blended material with detail"),
+        bind_group_layouts: &[
+            Some(&bind::water_frame(&device, true)),
+            Some(&bind::scene(&device)),
+            Some(&bind::group2::modified_layout(&device, tier, modified)),
+            Some(&bind::blended(&device, tier)),
+        ],
+        immediate_size: 0,
+    });
     let _ = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Basic wet blended material with a fragment input"),
         bind_group_layouts: &[

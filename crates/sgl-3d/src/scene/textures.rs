@@ -114,27 +114,6 @@ pub(crate) fn upload(
     .create_view(&Default::default())
 }
 
-/// `image` as one sampled texture of sRGB colour with its mips, as a
-/// material samples a colour map: a sprite image (`scene::sprites`). A
-/// decoded image's chain waits in `chains` for the mip chain stage.
-pub(crate) fn upload_color(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    image: &Image,
-    chains: &mut Chains,
-) -> wgpu::TextureView {
-    match image {
-        Image::Rgba8(image) => chains.upload(device, queue, image, true, None),
-        Image::Rgba8Mips(image) => upload_rgba8_levels(device, queue, image.levels(true), true),
-        Image::Compressed(image) => {
-            let [color, _] = upload_compressed(device, queue, image, [true, false]);
-            color.expect("a colour view was asked for")
-        }
-        #[cfg(target_arch = "wasm32")]
-        Image::Browser(image) => chains.upload_browser(device, queue, image, true),
-    }
-}
-
 /// Uploads already filtered levels without cloning or filtering them.
 fn upload_rgba8_levels(
     device: &wgpu::Device,
@@ -168,6 +147,26 @@ pub(crate) struct Chains {
 }
 
 impl Chains {
+    /// Raster-only sprites and detail normals share mip generation,
+    /// without a ray descriptor or software copy.
+    pub(super) fn raster_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: &Image,
+        srgb: bool,
+    ) -> wgpu::TextureView {
+        match image {
+            Image::Rgba8(image) => self.upload(device, queue, image, srgb, None),
+            Image::Rgba8Mips(mips) => upload_rgba8_levels(device, queue, mips.levels(srgb), srgb),
+            Image::Compressed(image) => upload_compressed(device, queue, image, [srgb, !srgb])
+                [usize::from(!srgb)]
+            .take()
+            .unwrap(),
+            #[cfg(target_arch = "wasm32")]
+            Image::Browser(image) => self.upload_browser(device, queue, image, srgb),
+        }
+    }
     /// A decoded image as a texture with every level down to one texel,
     /// its first written and the rest waiting for the mip chain stage,
     /// which draws each into the texture and then copies them into `ray`,
@@ -468,6 +467,41 @@ pub(crate) struct Texture {
     key: Option<MapKey>,
 }
 
+/// Raster-only detail has no ray record. Compute its content key once at
+/// import, even when several materials enable it later on separate edits.
+pub(super) struct DetailImage {
+    image: Image,
+    key: DetailKey,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum DetailKey {
+    Immutable(MapKey),
+    #[cfg(target_arch = "wasm32")]
+    Browser(u64),
+}
+
+impl DetailImage {
+    pub(super) fn new(image: &Image) -> Self {
+        let key = match image {
+            #[cfg(target_arch = "wasm32")]
+            Image::Browser(browser) => DetailKey::Browser(browser.id),
+            _ => DetailKey::Immutable(
+                MapKey::of(image, [false, true]).expect("non-browser images have immutable keys"),
+            ),
+        };
+        Self {
+            image: image.clone(),
+            key,
+        }
+    }
+}
+
+struct DetailTexture {
+    view: wgpu::TextureView,
+    users: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Textures {
     ray_slots: usize,
@@ -475,6 +509,7 @@ pub(crate) struct Textures {
     samplers: OnceLock<Vec<wgpu::Sampler>>,
     entries: Vec<Option<Texture>>,
     shared: rustc_hash::FxHashMap<MapKey, usize>,
+    details: rustc_hash::FxHashMap<DetailKey, DetailTexture>,
     // Reuse an array slot before falling back to the software sampler.
     free_bound: Vec<usize>,
     free: Vec<usize>,
@@ -487,6 +522,32 @@ impl Textures {
         Self {
             ray_slots: ray_maps::capacity(device.features(), &device.limits()) as usize,
             ..Default::default()
+        }
+    }
+
+    pub(super) fn acquire_detail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: &DetailImage,
+    ) -> wgpu::TextureView {
+        let texture = self
+            .details
+            .entry(image.key)
+            .or_insert_with(|| DetailTexture {
+                view: self.chains.raster_map(device, queue, &image.image, false),
+                users: 0,
+            });
+        texture.users += 1;
+        texture.view.clone()
+    }
+
+    pub(super) fn release_detail(&mut self, image: &DetailImage) {
+        let texture = self.details.get_mut(&image.key).expect("active detail");
+        texture.users -= 1;
+        if texture.users == 0 {
+            self.chains.forget(texture.view.texture());
+            self.details.remove(&image.key);
         }
     }
 

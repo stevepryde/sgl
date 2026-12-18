@@ -7,7 +7,9 @@
 // shader_scene_depth.wgsl): scene_depth_available, scene_depth,
 // scene_depth_behind and scene_volume_path, which return SCENE_DEPTH_FAR at
 // the sky (view_depth.wgsl, with projected_view_depth, the view depth of a
-// device depth under a projection); nothing else SGL3D declares is the
+// device depth under a projection). sgl_filter_roughness(roughness,
+// normal_variance) filters perceptual roughness (shader_filter.wgsl).
+// Nothing else SGL3D declares is the
 // contract. SGL3D's own programs compose shader_default.wgsl in its
 // place, whose functions return their argument.
 // The pattern is Filament ef1a133's materialVertex() and material()
@@ -113,6 +115,10 @@ struct SurfaceContext {
  front:bool,
  pixel:vec2<f32>,
  view_depth:f32,
+ // Mip-biased world derivatives, evaluated before divergent game code.
+ position_dx:vec3<f32>,
+ position_dy:vec3<f32>,
+ world_pixel_size:f32,
 }
 // What scene_volume_path returns: the `length` in metres along the
 // fragment's view ray inside the volume its material bounds, at most

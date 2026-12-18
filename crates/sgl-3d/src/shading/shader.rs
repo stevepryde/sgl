@@ -15,17 +15,24 @@ mod validate;
 pub(crate) use validate::validate;
 
 /// The structs a game's module takes and returns.
-pub(crate) static SHADER_CONTRACT: Module = Module {
+pub(crate) static SHADER_TYPES: Module = Module {
     name: "shader_contract",
     source: sgl_post_fx::embed_wgsl!("shader_contract.wgsl"),
     deps: &[&super::VIEW_DEPTH],
+};
+/// The executable material contract. Validation uses only SHADER_TYPES
+/// and a signature so that private PBR declarations stay inaccessible.
+pub(crate) static SHADER_CONTRACT: Module = Module {
+    name: "shader_filter",
+    source: sgl_post_fx::embed_wgsl!("shader_filter.wgsl"),
+    deps: &[&SHADER_TYPES, &super::PBR],
 };
 /// The default provider: `ShaderParams` and functions that return their
 /// argument, composed by every program of a material without a shader.
 pub(crate) static SHADER_DEFAULT: Module = Module {
     name: "shader_default",
     source: sgl_post_fx::embed_wgsl!("shader_default.wgsl"),
-    deps: &[&SHADER_CONTRACT],
+    deps: &[&SHADER_TYPES],
 };
 /// The inputs of the default provider's programs: a zero parameter block
 /// and zero instance data, no binding.
@@ -46,7 +53,7 @@ pub(crate) static SHADER_INPUTS_BOUND: Module = Module {
 pub(crate) static SHADER_SCENE_DEPTH_NONE: Module = Module {
     name: "shader_scene_depth_none",
     source: sgl_post_fx::embed_wgsl!("shader_scene_depth_none.wgsl"),
-    deps: &[&SHADER_CONTRACT],
+    deps: &[&SHADER_TYPES],
 };
 /// The scene depth provider of a game's shader's blended draws on the
 /// Extended binding tier: the opaque depth.

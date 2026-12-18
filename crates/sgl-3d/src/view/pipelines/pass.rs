@@ -272,3 +272,148 @@ pub(super) fn attachments_fit(
     formats.len() <= limits.max_color_attachments as usize
         && bytes <= limits.max_color_attachment_bytes_per_sample
 }
+
+use super::{Alpha, Scene, ShaderId, shading};
+
+/// All passes share their frame, material and optional fourth group with
+/// the layout specialised for a game's fields. Groups 1 and 2 specialise independently.
+pub(super) struct PassLayout {
+    pub(super) ordinary: wgpu::PipelineLayout,
+    pub(super) frame: wgpu::BindGroupLayout,
+    pub(super) material: wgpu::BindGroupLayout,
+    pub(super) extra: Option<wgpu::BindGroupLayout>,
+}
+
+impl PassLayout {
+    pub(super) fn for_shader(
+        &self,
+        scene: &Scene,
+        shader: Option<ShaderId>,
+        modifiers: shading::material::Modifiers,
+        scene_layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::PipelineLayout {
+        let inputs = shader.and_then(|id| scene.shaders.get(id).unwrap().inputs.as_deref());
+        let modified = modifiers != Default::default();
+        if inputs.is_none() && !modified {
+            return self.ordinary.clone();
+        }
+        let material = modified.then(|| {
+            shading::bind::group2::modified_layout(
+                scene.materials.device(),
+                scene.materials.tier(),
+                modifiers,
+            )
+        });
+        let groups = [
+            Some(&self.frame),
+            Some(inputs.map_or(scene_layout, |i| &i.layout)),
+            Some(material.as_ref().unwrap_or(&self.material)),
+            self.extra.as_ref(),
+        ];
+        scene
+            .materials
+            .device()
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("geometry with game inputs"),
+                bind_group_layouts: &groups[..3 + usize::from(self.extra.is_some())],
+                immediate_size: 0,
+            })
+    }
+}
+
+/// Vertex and fragment entry points for the draw's program.
+pub(super) fn entries(
+    pass: GeometryPass,
+    alpha: Alpha,
+    shaded: bool,
+    unclipped_depth: bool,
+) -> (&'static str, Option<&'static str>) {
+    use crate::shading::programs::*;
+    use GeometryPass::*;
+    let masked = alpha == Alpha::Mask;
+    // Casters are depth-only: their cull selects the side that casts. A
+    // directional cascade's depth is unclipped, so casters between the
+    // light and the cascade are drawn at its near plane, as Bevy's
+    // `UNCLIPPED_DEPTH_ORTHO` shadow views and Wicked's directional
+    // shadow cameras draw them; a device without `DEPTH_CLIP_CONTROL`
+    // emulates it in the shader, as Bevy does. A masked material's
+    // casters discard what it cuts out, as Bevy's do (MAY_DISCARD).
+    match pass {
+        // A shader's masked casters take their coverage from its surface
+        // function, whose context their vertices carry.
+        DirectionalShadow if masked && shaded && !unclipped_depth => (
+            SHADOW_PULLED_SHADED_MASKED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY),
+        ),
+        DirectionalShadow if masked && shaded => (
+            SHADOW_PULLED_SHADED_MASKED_VS_ENTRY,
+            Some(SHADOW_SHADED_MASKED_FS_ENTRY),
+        ),
+        CaptureShadow if masked && shaded && !unclipped_depth => (
+            SHADOW_SHADED_MASKED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY),
+        ),
+        CaptureShadow | LocalShadow if masked && shaded => (
+            SHADOW_SHADED_MASKED_VS_ENTRY,
+            Some(SHADOW_SHADED_MASKED_FS_ENTRY),
+        ),
+        DirectionalShadow if masked && !unclipped_depth => (
+            SHADOW_PULLED_MASKED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_MASKED_UNCLIPPED_FS_ENTRY),
+        ),
+        DirectionalShadow if masked => {
+            (SHADOW_PULLED_MASKED_VS_ENTRY, Some(SHADOW_MASKED_FS_ENTRY))
+        }
+        DirectionalShadow if !unclipped_depth => (
+            SHADOW_PULLED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_UNCLIPPED_FS_ENTRY),
+        ),
+        DirectionalShadow => (SHADOW_PULLED_VS_ENTRY, None),
+        PairedShadow if !unclipped_depth => (
+            SHADOW_PAIRED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_UNCLIPPED_FS_ENTRY),
+        ),
+        PairedShadow => (SHADOW_PAIRED_VS_ENTRY, None),
+        CaptureShadow if masked && !unclipped_depth => (
+            SHADOW_MASKED_UNCLIPPED_VS_ENTRY,
+            Some(SHADOW_MASKED_UNCLIPPED_FS_ENTRY),
+        ),
+        CaptureShadow | LocalShadow if masked => {
+            (SHADOW_MASKED_VS_ENTRY, Some(SHADOW_MASKED_FS_ENTRY))
+        }
+        Forward => (SOURCE_VS_ENTRY, Some(FS_ENTRY)),
+        // A masked material's prepass evaluates its coverage, which
+        // takes the whole fragment; a blended material writes depth
+        // only in a displaced planar reflector's picture.
+        Depth if masked => (SOURCE_VS_ENTRY, Some(DEPTH_MASKED_FS_ENTRY)),
+        Depth if alpha == Alpha::Blend => (SOURCE_VS_ENTRY, Some(BLENDED_DEPTH_FS_ENTRY)),
+        Depth => (DEPTH_VS_ENTRY, None),
+        GBuffer {
+            anisotropy: true, ..
+        } => (SOURCE_VS_ENTRY, Some(STABLE_FS_ENTRY)),
+        GBuffer {
+            anisotropy: false, ..
+        } => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
+        GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
+        Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
+        Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),
+        CaptureShadow if !unclipped_depth => {
+            (SHADOW_UNCLIPPED_VS_ENTRY, Some(SHADOW_UNCLIPPED_FS_ENTRY))
+        }
+        CaptureShadow | LocalShadow => (SHADOW_VS_ENTRY, None),
+        Blended {
+            temporal_masks: false,
+            ..
+        } => (SOURCE_VS_ENTRY, Some(BLENDED_FS_ENTRY)),
+        Blended {
+            temporal_masks: true,
+            ..
+        } => (SOURCE_VS_ENTRY, Some(BLENDED_MASKED_FS_ENTRY)),
+        Receivers | WaterReceiver => (SOURCE_VS_ENTRY, Some(RECEIVER_FS_ENTRY)),
+        TemporalComposition { .. } => (SOURCE_VS_ENTRY, Some(TEMPORAL_COMPOSITION_FS_ENTRY)),
+        PlanarCoverage => (SOURCE_VS_ENTRY, Some(PLANAR_COVERAGE_FS_ENTRY)),
+        VolumeEntry => (SOURCE_VS_ENTRY, Some(VOLUME_ENTRY_FS_ENTRY)),
+        VolumeExit => (SOURCE_VS_ENTRY, Some(VOLUME_EXIT_FS_ENTRY)),
+        VolumeSecondExit => (SOURCE_VS_ENTRY, Some(VOLUME_SECOND_EXIT_FS_ENTRY)),
+    }
+}

@@ -736,3 +736,58 @@ fn changing_alpha_tracking_spares_opaque_siblings_in_fsr() {
         assert_eq!(at(&marks, RIGHT), 102); // 40% covered
     }
 }
+
+// One position-only vertex field, two materials. The projection is
+// material-local and does not appear in the shader's own call graph.
+#[test]
+fn shader_displacement_marks_only_triplanar_users() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = renderer(&device, &queue, settings::Antialiasing::Taa) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut asset = card(LEFT, 0.5);
+    test_support::add_detail(&mut asset);
+    asset.materials.push(asset.materials[0].clone());
+    asset.materials[0].micro_detail.as_mut().unwrap().projection = crate::DetailProjection::Uv;
+    let mut right = square(RIGHT, 0.5);
+    right.material = 1;
+    asset.meshes.push(right);
+    let (ids, _) = test_support::add_static(&device, &queue, &mut scene, asset);
+    let [a, b] = test_support::field_buffers(&device, &mut scene);
+    let shader=scene.add_shader(crate::ShaderSource{
+        label:"position only".into(),
+        wgsl:r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.x+=shader_vertex_0(c,0u).x;
+ return out;
+}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface { return s; }
+"#.into()
+    }.with_resources([a])).unwrap();
+    for &id in &ids.materials {
+        test_support::set_shader(&mut scene, &queue, id, (shader, 0.25));
+    }
+    let mut draw = |scene: &mut Scene| frame(&device, &queue, &mut frames, scene);
+    draw(&mut scene);
+    scene.set_shader_resources(shader, &[b]).unwrap();
+    let mask = draw(&mut scene).unwrap();
+    assert_eq!(at(&mask, LEFT), 0);
+    assert_eq!(at(&mask, RIGHT), 255);
+    assert!(draw(&mut scene).is_none());
+    // An edit to the other material's detail must invalidate only that mesh.
+    let left = ids.materials[0];
+    let mut values = scene.material(left).unwrap();
+    values.micro_detail.as_mut().unwrap().strength = 0.;
+    scene.set_material(&queue, left, values).unwrap();
+    let mask = draw(&mut scene).unwrap();
+    assert_eq!(at(&mask, LEFT), 255);
+    assert_eq!(at(&mask, RIGHT), 0);
+    values.micro_detail = None;
+    scene.set_material(&queue, left, values).unwrap();
+    assert!(draw(&mut scene).is_none());
+}

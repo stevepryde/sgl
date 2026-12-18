@@ -178,6 +178,9 @@ pub(super) fn read_material(
         normal_texture,
         normal_scale: material.normal_texture().map_or(1.0, |t| t.scale()),
         normal_layers: None,
+        detail_image: None,
+        micro_detail: None,
+        wetness: None,
         bump_texture,
         // Authority: EXT_materials_bump's schema (KhronosGroup/glTF#2339):
         // bumpFactor in 0..100, default 1.

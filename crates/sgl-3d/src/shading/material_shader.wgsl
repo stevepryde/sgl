@@ -77,6 +77,15 @@ fn material_view(world:vec3<f32>)->vec3<f32> {
  let backward=vec3(view.view[0].z,view.view[1].z,view.view[2].z);
  return pbr_view(world,view.eye,backward,projection_perspective(view.projection));
 }
+// A fragment's position's screen derivatives under the view's mip bias, as
+// material samples follow their UVs': the footprint along which decals and
+// spot cookies select the decal atlas's level.
+fn raster_position_dx(world:vec3<f32>)->vec3<f32> {
+ return dpdx(world)*exp2(view.mip_bias);
+}
+fn raster_position_dy(world:vec3<f32>)->vec3<f32> {
+ return dpdy(world)*exp2(view.mip_bias);
+}
 // What the material's surface function evaluates a fragment of the instance
 // whose object record is at index `object` at (shader_contract.wgsl's
 // SurfaceContext): its render-frame position `world`, geometry normal on
@@ -87,5 +96,7 @@ fn material_view(world:vec3<f32>)->vec3<f32> {
 fn material_context(object:u32,world:vec3<f32>,geometry_normal:vec3<f32>,uv:vec2<f32>,color:vec4<f32>,custom:vec4<f32>,instance:vec4<f32>,front:bool,pixel:vec2<f32>)->SurfaceContext {
  let model=objects[object].model;
  let view_depth=-(view.view*vec4(world,1.)).z;
- return SurfaceContext(world,geometry_normal,material_view(world),uv,color,custom,instance,model,transmission_model_scale(model),frame.elapsed_seconds,frame.animation_phase,front,pixel,view_depth);
+ let dx=raster_position_dx(world);
+ let dy=raster_position_dy(world);
+ return SurfaceContext(world,geometry_normal,material_view(world),uv,color,custom,instance,model,transmission_model_scale(model),frame.elapsed_seconds,frame.animation_phase,front,pixel,view_depth,dx,dy,max(length(dx),length(dy)));
 }
