@@ -435,90 +435,90 @@ fn main_pass(
         let evaluated = evaluate_ao(best_coord, best_z, best_offset);
         textureStore(output_ao, q_half, vec4(evaluated.word, 0u, 0u, 0u));
         textureStore(output_bent, q_half, vec4(evaluated.bent, 0u, 0u, 0u));
-        return;
-    }
-    let tid = lid.y * 8u + lid.x;
-    if CHECKERBOARD {
-        let max_xy = vec2<i32>(p.size) - 1;
-        let tile_origin = vec2<i32>(i32(wid.x * 16u) - 1, i32(wid.y * 8u) - 1);
-        let i0 = tid;
-        main_depth_tile[i0] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i0 % 18u), i32(i0 / 18u)), vec2(0), max_xy), 0).x;
-        let i1 = tid + 64u;
-        main_depth_tile[i1] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i1 % 18u), i32(i1 / 18u)), vec2(0), max_xy), 0).x;
-        if tid < 52u {
-            let i2 = tid + 128u;
-            main_depth_tile[i2] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i2 % 18u), i32(i2 / 18u)), vec2(0), max_xy), 0).x;
-        }
     } else {
-        let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
-        let t0 = vec2<i32>(i32(tid % 10u), i32(tid / 10u));
-        main_depth_tile[tid] = depth_at(tile_origin + t0, 0u);
-        if tid < 36u {
-            let idx2 = tid + 64u;
-            let t1 = vec2<i32>(i32(idx2 % 10u), i32(idx2 / 10u));
-            main_depth_tile[idx2] = depth_at(tile_origin + t1, 0u);
+        let tid = lid.y * 8u + lid.x;
+        if CHECKERBOARD {
+            let max_xy = vec2<i32>(p.size) - 1;
+            let tile_origin = vec2<i32>(i32(wid.x * 16u) - 1, i32(wid.y * 8u) - 1);
+            let i0 = tid;
+            main_depth_tile[i0] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i0 % 18u), i32(i0 / 18u)), vec2(0), max_xy), 0).x;
+            let i1 = tid + 64u;
+            main_depth_tile[i1] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i1 % 18u), i32(i1 / 18u)), vec2(0), max_xy), 0).x;
+            if tid < 52u {
+                let i2 = tid + 128u;
+                main_depth_tile[i2] = textureLoad(input_depth, clamp(tile_origin + vec2<i32>(i32(i2 % 18u), i32(i2 / 18u)), vec2(0), max_xy), 0).x;
+            }
+        } else {
+            let tile_origin = vec2<i32>(wid.xy * 8u) - vec2(1, 1);
+            let t0 = vec2<i32>(i32(tid % 10u), i32(tid / 10u));
+            main_depth_tile[tid] = depth_at(tile_origin + t0, 0u);
+            if tid < 36u {
+                let idx2 = tid + 64u;
+                let t1 = vec2<i32>(i32(idx2 % 10u), i32(idx2 / 10u));
+                main_depth_tile[idx2] = depth_at(tile_origin + t1, 0u);
+            }
         }
-    }
-    // Every invocation loads the tile before out-of-bounds lanes can return.
-    workgroupBarrier();
-    if CHECKERBOARD {
-        let base_x = id.x * 2u;
-        let y = id.y;
-        if base_x >= p.size.x || y >= p.size.y { return; }
-        let left = (lid.y + 1u) * 18u + lid.x * 2u + 1u;
-        let depths = vec2(main_depth_tile[left], main_depth_tile[left + 1u]);
-        let edges = vec2(pair_edges(left, depths.x), pair_edges(left + 1u, depths.y));
-        let sky = depths >= vec2(SKY_VIEW_DEPTH);
-        // A disconnected receiver cannot borrow from its neighbours. Use the
-        // pair's one search there first, and never spend it on sky.
-        let priority = select(select(vec2(1u), vec2(2u), edges == vec2(0u)), vec2(0u), sky);
-        let alternate = (y + p.noise_index) & 1u;
-        let side = select(u32(priority.y > priority.x), alternate, priority.x == priority.y);
-        let parity = select(0u, side, base_x + 1u < p.size.x);
-        let skipped = 1u - parity;
-        let open_sky = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
-        let skip_word = select(pack_working(0u, edges[skipped]), open_sky, sky[skipped]);
-        var active_word = open_sky;
-        var active_bent = 0u;
-        if !sky[parity] {
-            let evaluated = evaluate_ao(vec2(base_x + parity, y), depths[parity], edges[parity]);
-            active_word = evaluated.word;
-            active_bent = evaluated.bent;
+        // Every invocation loads the tile before out-of-bounds lanes can return.
+        workgroupBarrier();
+        if CHECKERBOARD {
+            let base_x = id.x * 2u;
+            let y = id.y;
+            if base_x >= p.size.x || y >= p.size.y { return; }
+            let left = (lid.y + 1u) * 18u + lid.x * 2u + 1u;
+            let depths = vec2(main_depth_tile[left], main_depth_tile[left + 1u]);
+            let edges = vec2(pair_edges(left, depths.x), pair_edges(left + 1u, depths.y));
+            let sky = depths >= vec2(SKY_VIEW_DEPTH);
+            // A disconnected receiver cannot borrow from its neighbours. Use the
+            // pair's one search there first, and never spend it on sky.
+            let priority = select(select(vec2(1u), vec2(2u), edges == vec2(0u)), vec2(0u), sky);
+            let alternate = (y + p.noise_index) & 1u;
+            let side = select(u32(priority.y > priority.x), alternate, priority.x == priority.y);
+            let parity = select(0u, side, base_x + 1u < p.size.x);
+            let skipped = 1u - parity;
+            let open_sky = pack_working(working_visibility(1.0), 0u) | WORKING_SKY;
+            let skip_word = select(pack_working(0u, edges[skipped]), open_sky, sky[skipped]);
+            var active_word = open_sky;
+            var active_bent = 0u;
+            if !sky[parity] {
+                let evaluated = evaluate_ao(vec2(base_x + parity, y), depths[parity], edges[parity]);
+                active_word = evaluated.word;
+                active_bent = evaluated.bent;
+            }
+            // Pack both pixels of the horizontal pair into one coalesced R32Uint
+            // store at `(id.x, y)`, halving `working` write and read bandwidth.
+            let pair_word = pack_checker_pair(active_word, skip_word, parity);
+            textureStore(output_ao, vec2<i32>(i32(id.x), i32(y)), vec4(pair_word, 0u, 0u, 0u));
+            // The pair's one bent normal, its active pixel's.
+            textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
+            return;
         }
-        // Pack both pixels of the horizontal pair into one coalesced R32Uint
-        // store at `(id.x, y)`, halving `working` write and read bandwidth.
-        let pair_word = pack_checker_pair(active_word, skip_word, parity);
-        textureStore(output_ao, vec2<i32>(i32(id.x), i32(y)), vec4(pair_word, 0u, 0u, 0u));
-        // The pair's one bent normal, its active pixel's.
-        textureStore(output_bent, vec2<i32>(i32(id.x), i32(y)), vec4(active_bent, 0u, 0u, 0u));
-        return;
+        if any(id.xy >= p.size) { return; }
+        let q = vec2<i32>(id.xy);
+        let center_idx = (lid.y + 1u) * 10u + (lid.x + 1u);
+        let z = main_depth_tile[center_idx];
+        // Nothing at the sky is occluded: it takes full visibility without a
+        // search, and no edges, as DiligentFX's SSAO skips background pixels
+        // (ambient_occlusion/README.md). Its mark keeps the denoiser from
+        // blending it into a surface.
+        if z >= SKY_VIEW_DEPTH {
+            textureStore(output_ao, q, vec4(pack_working(working_visibility(1.0), 0u) | WORKING_SKY, 0u, 0u, 0u));
+            textureStore(output_bent, q, vec4(0u));
+            return;
+        }
+        let edges = xegtao_edges(
+            z,
+            vec4(
+                main_depth_tile[center_idx - 1u],
+                main_depth_tile[center_idx + 1u],
+                main_depth_tile[center_idx - 10u],
+                main_depth_tile[center_idx + 10u],
+            ),
+        );
+        let packed = xegtao_pack_edges(edges);
+        let evaluated = evaluate_ao(id.xy, z, packed);
+        textureStore(output_ao, q, vec4(evaluated.word, 0u, 0u, 0u));
+        textureStore(output_bent, q, vec4(evaluated.bent, 0u, 0u, 0u));
     }
-    if any(id.xy >= p.size) { return; }
-    let q = vec2<i32>(id.xy);
-    let center_idx = (lid.y + 1u) * 10u + (lid.x + 1u);
-    let z = main_depth_tile[center_idx];
-    // Nothing at the sky is occluded: it takes full visibility without a
-    // search, and no edges, as DiligentFX's SSAO skips background pixels
-    // (ambient_occlusion/README.md). Its mark keeps the denoiser from
-    // blending it into a surface.
-    if z >= SKY_VIEW_DEPTH {
-        textureStore(output_ao, q, vec4(pack_working(working_visibility(1.0), 0u) | WORKING_SKY, 0u, 0u, 0u));
-        textureStore(output_bent, q, vec4(0u));
-        return;
-    }
-    let edges = xegtao_edges(
-        z,
-        vec4(
-            main_depth_tile[center_idx - 1u],
-            main_depth_tile[center_idx + 1u],
-            main_depth_tile[center_idx - 10u],
-            main_depth_tile[center_idx + 10u],
-        ),
-    );
-    let packed = xegtao_pack_edges(edges);
-    let evaluated = evaluate_ao(id.xy, z, packed);
-    textureStore(output_ao, q, vec4(evaluated.word, 0u, 0u, 0u));
-    textureStore(output_bent, q, vec4(evaluated.bent, 0u, 0u, 0u));
 }
 fn working_at(q: vec2<i32>) -> u32 {
     let c = bounded(q, p.size);
