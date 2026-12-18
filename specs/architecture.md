@@ -80,7 +80,8 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-core` — deterministic grid, hash, time, animation, prediction,
      session replay, math, and RNG helpers
    - `sgl-capture` — zero-dependency offline fixed-rate video writer
-     (`VideoWriter` via `ffmpeg` natively; shared config/error types on
+     (`VideoWriter` via `ffmpeg` natively, optionally muxing a supplied WAV
+     as AAC for the duration of the video, with shared config/error types on
      `wasm32`)
 4. Native client, browser client, and headless server are all valid consumers.
    A server must be able to depend on `sgl-net`, `sgl-core`, `sgl-physics`, and

@@ -865,8 +865,11 @@ scene.step_particles(1. / 60., Some(ParticleBurst {
   `obstructed_distance`.
 - [**Offline stills and video**](README.md#offline-stills-and-video) —
   `CaptureSession` integrates subpixel, shutter and lens samples in linear
-  HDR. Use the resolved texture, read floating-point RGB or export the
-  finished display frame.
+  HDR. `warmup` settles probes and simulations at a preview size. Step game
+  simulation on `sample.is_first()` or evaluate at `sample.seconds`. SGL commits
+  persistent state once on `sample.is_last()`. Use the resolved texture, read
+  floating-point RGB or export the finished display frame with optional WAV
+  audio via `sgl-capture` on native.
 - **Output readback**: `read_output_texture_async` (and natively
   `read_output_texture` and `capture_output_texture`) for `View::new` offscreen
   textures, plus transfer-aware `View::read_output_async` (`View::read_output`,

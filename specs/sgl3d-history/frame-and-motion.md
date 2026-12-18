@@ -43,6 +43,8 @@ from the mean. Only submission of the final sample finishes the private frame.
 A callback error or dropped request leaves the display untouched and discards
 private GI if an intermediate submission updated it in place. The next request
 starts a new mean at sample zero, even after a cut or resize.
+Each warmup step is a separate finished frame. Restoring the output size
+resets size-dependent history and preserves committed dynamic GI.
 No capture borrows the interactive scene, renderer or view.
 Guard: `video_capture` compares cancellation with uninterrupted rendering.
 

@@ -8,6 +8,9 @@ use crate::stages::accumulate::Accumulation;
 use crate::timing::GpuTiming;
 use crate::{CaptureRequest, CaptureSample, FrameInput, Scene};
 
+// Limit outstanding command buffers between GPU waits on long shots and warmups.
+const SUBMISSION_BATCH: usize = 4;
+
 /// Reusable offline view. Move a dedicated scene here, or create a fresh
 /// one and populate it through [Self::scene]. Drop to end capture.
 pub struct CaptureSession {
@@ -34,6 +37,48 @@ impl Drop for CaptureAttempt<'_> {
         if self.submitted {
             self.renderer.shared.dynamic_gi.abandon_capture();
         }
+    }
+}
+
+/// A warmup failed before submitting the affected step.
+#[derive(Debug)]
+pub enum WarmupError<E> {
+    /// Preview dimensions were zero or exceeded the device's 2D texture limit.
+    InvalidSize([u32; 2]),
+    /// The game stopped evaluation.
+    Evaluate(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for WarmupError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSize(size) => write!(
+                f,
+                "warmup needs nonzero dimensions within device limits, got {size:?}"
+            ),
+            Self::Evaluate(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for WarmupError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSize(_) => None,
+            Self::Evaluate(error) => Some(error),
+        }
+    }
+}
+
+// Keep restoration live across WebGPU waits, including cancellation.
+struct Preview<'a> {
+    session: &'a mut CaptureSession,
+    original: [u32; 2],
+}
+
+impl Drop for Preview<'_> {
+    fn drop(&mut self) {
+        self.session.resize(self.original);
     }
 }
 
@@ -87,6 +132,65 @@ impl CaptureSession {
         }
     }
 
+    /// Settle dynamic GI and persistent simulations before recording. Each
+    /// time in seconds is one complete single-sample frame, in slice order.
+    /// The temporary output uses the session format. Empty input does nothing.
+    ///
+    /// Both preview dimensions must be nonzero for a nonempty run. On return
+    /// or cancellation the previous size is restored. Completed steps and
+    /// callback edits remain in the private scene.
+    pub async fn warmup<E>(
+        &mut self,
+        times: &[f64],
+        preview_size: [u32; 2],
+        mut evaluate: impl FnMut(&mut Scene, CaptureSample) -> Result<FrameInput, E>,
+    ) -> Result<(), WarmupError<E>> {
+        if times.is_empty() {
+            return Ok(());
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if preview_size.contains(&0) || preview_size[0] > max_dim || preview_size[1] > max_dim {
+            return Err(WarmupError::InvalidSize(preview_size));
+        }
+        let output = self
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture warmup"),
+                size: wgpu::Extent3d {
+                    width: preview_size[0],
+                    height: preview_size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.view.output_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let preview = Preview {
+            original: self.view.sizes.output,
+            session: self,
+        };
+        preview.session.resize(preview_size);
+        for (index, &seconds) in times.iter().enumerate() {
+            let step = CaptureRequest::still(index as u64, seconds, std::num::NonZeroU16::MIN);
+            preview
+                .session
+                .capture(step, &output, None, &mut evaluate)
+                .await
+                .map_err(WarmupError::Evaluate)?;
+            if (index + 1).is_multiple_of(SUBMISSION_BATCH) && index + 1 < times.len() {
+                #[cfg(not(target_arch = "wasm32"))]
+                wait(&preview.session.device);
+                #[cfg(target_arch = "wasm32")]
+                wait(&preview.session.queue, &mut preview.session.pace).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Plan the same scene and display passes as a finished sample.
     /// Run jobs as for [Renderer::compile]. Newly revealed content can
     /// request additional variants, just as on an interactive frame.
@@ -118,6 +222,12 @@ impl CaptureSession {
     /// Evaluate one scene state at each requested time. Return an error to
     /// cancel before that draw. Only the last submission touches `output`
     /// and commits a frame. The callback's scene edits remain private.
+    ///
+    /// Step game simulation or enqueue per-frame GPU work only on
+    /// `sample.is_first()`, or evaluate directly at `sample.seconds`. GI is
+    /// updated on the first sample and shared across the shutter. SGL commits
+    /// persistent state (WaterField, ParticlePool and dynamic GI) once, after
+    /// submitting `sample.is_last()`. A single sample satisfies both tests.
     ///
     /// Timings cover the final sample (including `capture resolve`) so large
     /// shots and reflected views stay within the 128-pass timestamp window.
@@ -171,12 +281,10 @@ impl CaptureSession {
                 shot.renderer.rendered = Some((attempt, finished));
                 shot.renderer.finish_frame(&mut self.scene);
                 shot.submitted = false;
-            } else if (index + 1).is_multiple_of(4) {
+            } else if (index as usize + 1).is_multiple_of(SUBMISSION_BATCH) {
                 // Bound in-flight command buffers as well as the running mean.
                 #[cfg(not(target_arch = "wasm32"))]
-                device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .expect("capture GPU wait");
+                wait(device);
                 #[cfg(target_arch = "wasm32")]
                 wait(queue, &mut self.pace).await;
             }
@@ -187,6 +295,13 @@ impl CaptureSession {
             hdr: &self.stage.resolved,
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait(device: &wgpu::Device) {
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("capture GPU wait");
 }
 
 #[cfg(target_arch = "wasm32")]

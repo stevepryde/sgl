@@ -2080,6 +2080,92 @@ fn floor_scene(
     (scene, input, (instance, state))
 }
 
+// Compare the committed probe atlas against the same game clock run as
+// ordinary one-sample frames, including the transition out of preview.
+#[test]
+fn capture_warmup_preserves_probe_progress_and_restores_output() {
+    use crate::{CaptureRequest, CaptureSession, WarmupError};
+    use pollster::block_on;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let preview = [32, 32];
+    let make = |size| {
+        let (scene, input, _) = floor_scene(&device, &queue);
+        let session = CaptureSession::new(
+            &device,
+            &queue,
+            scene,
+            gbuffer::COLOR,
+            size,
+            &settings(DynamicGiQuality::High),
+        )
+        .unwrap();
+        (session, input)
+    };
+    let probes =
+        |session: &CaptureSession| test_support::read(&device, &queue, session.test_probes(), 8);
+    let output = crate::view::targets::target(&device, "record", SIZE, gbuffer::COLOR);
+    let (mut session, input) = make(SIZE);
+    let record = |session: &mut CaptureSession| {
+        let frame = block_on(session.capture(
+            CaptureRequest::still(0, 0., std::num::NonZeroU16::MIN),
+            &output,
+            None,
+            |_, _| Ok::<_, ()>(input),
+        ))
+        .unwrap()
+        .read_hdr()
+        .unwrap();
+        assert_eq!([frame.width, frame.height], SIZE);
+    };
+    block_on(session.warmup(&[], [0, 0], |_, _| Err("unexpected step"))).unwrap();
+    assert!(matches!(
+        block_on(session.warmup(&[0.], [0, 32], |_, _| Err("unexpected step"))),
+        Err(WarmupError::InvalidSize(_))
+    ));
+    let oversized = device.limits().max_texture_dimension_2d + 1;
+    assert!(matches!(
+        block_on(session.warmup(&[0.], [oversized, 32], |_, _| Err("unexpected step"))),
+        Err(WarmupError::InvalidSize(_))
+    ));
+    let times = [0., 0.02, 0.04];
+    let mut observed = Vec::new();
+    block_on(session.warmup(&times, preview, |_, sample| {
+        observed.push(sample.seconds);
+        Ok::<_, ()>(input)
+    }))
+    .unwrap();
+    assert_eq!(observed, times);
+    let (mut reference, reference_input) = make(preview);
+    let scratch = crate::view::targets::target(&device, "reference", preview, gbuffer::COLOR);
+    for (i, seconds) in times.into_iter().enumerate() {
+        let step = CaptureRequest::still(i as u64, seconds, std::num::NonZeroU16::MIN);
+        block_on(reference.capture(step, &scratch, None, |_, _| Ok::<_, ()>(reference_input)))
+            .unwrap();
+        if i == 0 {
+            assert!(
+                probes(&reference) != probes(&session),
+                "warmup stopped after one step"
+            );
+        }
+    }
+    assert!(
+        probes(&reference) == probes(&session),
+        "warmup lost probe updates"
+    );
+    record(&mut session);
+    let result = block_on(session.warmup(&[1., 2.], preview, |_, sample| {
+        if sample.seconds == 2. {
+            Err("stop")
+        } else {
+            Ok(input)
+        }
+    }));
+    assert!(matches!(result, Err(WarmupError::Evaluate("stop"))));
+    record(&mut session);
+}
+
 // An intermediate submission overwrites a warmed stack in place. The
 // aborted flash must leave the retry with the same probe texture and HDR
 // pixels as an uninterrupted capture starting with fresh probes (F-18).

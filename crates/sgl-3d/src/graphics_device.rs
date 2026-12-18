@@ -4,6 +4,28 @@ pub use crate::shading::bind::group2::BindingTier;
 
 use crate::shading::bind::ray_maps;
 
+/// Recommended SGL3D device request, including available FSR and texture
+/// compression features. Pass `wgpu::ExperimentalFeatures::disabled()` for
+/// software traversal. An enabled token also requests supported ray queries
+/// (see [ray_tracing_features]). The game still selects hardware tracing in
+/// settings and adds any extra features such as timestamp queries.
+pub fn device_descriptor(
+    adapter: &wgpu::Adapter,
+    experimental_features: wgpu::ExperimentalFeatures,
+) -> wgpu::DeviceDescriptor<'static> {
+    let mut required_features =
+        features(adapter) | fsr_features(adapter) | texture_compression_features(adapter);
+    if experimental_features.is_enabled() {
+        required_features |= ray_tracing_features(adapter);
+    }
+    wgpu::DeviceDescriptor {
+        required_features,
+        required_limits: limits(adapter),
+        experimental_features,
+        ..Default::default()
+    }
+}
+
 /// Renderer limits sized to the selected adapter: its sampled textures per
 /// shader stage, which choose the device's `BindingTier`
 /// (`Renderer::binding_tier`), the native arrays for ray-hit sampling,
@@ -96,14 +118,11 @@ pub fn fsr_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// ```no_run
 /// # async fn device(adapter: wgpu::Adapter) -> Result<(), wgpu::RequestDeviceError> {
 /// let (device, queue) = adapter
-///     .request_device(&wgpu::DeviceDescriptor {
-///         required_features: sgl_3d::graphics_device::features(&adapter)
-///             | sgl_3d::graphics_device::ray_tracing_features(&adapter),
-///         required_limits: sgl_3d::graphics_device::limits(&adapter),
+///     .request_device(&sgl_3d::graphics_device::device_descriptor(
+///         &adapter,
 ///         // SAFETY: the game accepts wgpu's experimental ray queries.
-///         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-///         ..Default::default()
-///     })
+///         unsafe { wgpu::ExperimentalFeatures::enabled() },
+///     ))
 ///     .await?;
 /// # Ok(()) }
 /// ```
@@ -136,4 +155,37 @@ pub fn texture_compression_features(adapter: &wgpu::Adapter) -> wgpu::Features {
         & (wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn recommended_device_uses_available_formats_and_limits_without_experimental_access() {
+    let Some(adapter) = crate::test_support::adapter() else {
+        return;
+    };
+    let descriptor = device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled());
+    let (device, _) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+    let supported = adapter.features();
+    for feature in [
+        wgpu::Features::TEXTURE_COMPRESSION_BC,
+        wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        wgpu::Features::FLOAT32_FILTERABLE,
+        wgpu::Features::DEPTH_CLIP_CONTROL,
+    ] {
+        assert_eq!(
+            device.features().contains(feature),
+            supported.contains(feature),
+            "{feature:?}"
+        );
+    }
+    assert!(
+        !device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    );
+    assert_eq!(
+        device.limits().max_sampled_textures_per_shader_stage,
+        adapter.limits().max_sampled_textures_per_shader_stage
+    );
 }

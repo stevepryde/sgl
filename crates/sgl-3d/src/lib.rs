@@ -58,7 +58,7 @@ pub use glam;
 pub use readback::{OutputFrame, ReadbackError, read_output_texture_async};
 #[cfg(not(target_arch = "wasm32"))]
 pub use readback::{capture_output_texture, read_output_texture};
-pub use renderer::capture::{CaptureSession, CapturedFrame};
+pub use renderer::capture::{CaptureSession, CapturedFrame, WarmupError};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use renderer::test_frame::TestRenderer;
 pub use renderer::{

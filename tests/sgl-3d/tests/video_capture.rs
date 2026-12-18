@@ -32,13 +32,18 @@ use std::process::Command;
 use std::time::Duration;
 
 fn shared_gpu() -> Option<Gpu> {
+    gpu_with(|adapter| {
+        sgl_3d::graphics_device::device_descriptor(adapter, wgpu::ExperimentalFeatures::disabled())
+    })
+}
+
+fn gpu_with(
+    request: impl FnOnce(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+) -> Option<Gpu> {
     let required = std::env::var("SGL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
-    match Gpu::headless_with(|adapter| wgpu::DeviceDescriptor {
-        required_features: sgl_3d::graphics_device::features(adapter),
-        required_limits: sgl_3d::graphics_device::limits(adapter),
-        ..Default::default()
-    }) {
+    match Gpu::headless_with(request) {
         Ok(gpu) => Some(gpu),
+        Err(sgl_2d::canvas::GpuError::NoDevice(error)) => panic!("device request failed: {error}"),
         Err(error) => {
             assert!(
                 !required,
@@ -48,6 +53,28 @@ fn shared_gpu() -> Option<Gpu> {
             None
         }
     }
+}
+
+#[test]
+fn graphics_device_requests_supported_ray_queries_with_explicit_consent() {
+    let mut available = false;
+    let Some(gpu) = gpu_with(|adapter| {
+        available = adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        // SAFETY: this test opts in to wgpu's experimental ray queries.
+        sgl_3d::graphics_device::device_descriptor(adapter, unsafe {
+            wgpu::ExperimentalFeatures::enabled()
+        })
+    }) else {
+        return;
+    };
+    assert_eq!(
+        gpu.device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+        available
+    );
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -1011,10 +1038,22 @@ fn shutter_samples_do_not_change_encoded_duration() {
                 shutter: Some(Duration::from_secs_f64(1. / 48.)),
                 ..shot(samples)
             };
+            let mut evaluations = Vec::new();
             block_on(session.capture(request, &output, None, |_, sample| {
+                evaluations.push(sample);
                 Ok::<_, ()>(camera([sample.seconds as f32; 3]))
             }))
             .unwrap();
+            assert_eq!(evaluations.len(), usize::from(samples));
+            let (first, rest) = evaluations.split_first().unwrap();
+            let (last, earlier) = evaluations.split_last().unwrap();
+            assert!(first.is_first() && !rest.iter().any(|s| s.is_first()));
+            assert!(last.is_last() && !earlier.iter().any(|s| s.is_last()));
+            assert!(
+                evaluations
+                    .iter()
+                    .all(|s| s.count() as usize == evaluations.len())
+            );
             writer.write_frame(&display(&gpu, &output)).unwrap();
         }
         writer.finish().unwrap();

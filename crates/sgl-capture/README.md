@@ -20,6 +20,19 @@ of how long each frame took to render.
   asynchronously with `sgl_3d::read_output_texture_async` or
   `sgl_2d::canvas::Renderer::read_scene_async`.
 
+## Soundtrack
+
+For a native MP4 with audio, use
+`VideoWriter::open_with_audio(config, "soundtrack.wav")?` in place of
+`VideoWriter::open(config)?`. Keep the complete WAV available through
+`finish()`. The same FFmpeg process encodes AAC from frame zero, pads short
+audio with silence and trims long audio to the video. The MP4 retains
+`+faststart`. No temporary files are needed.
+
+Empty, missing and directory inputs return `VideoError::InvalidConfig`.
+FFmpeg reports malformed WAV data through `write_frame` or `finish`.
+Dropping the writer stops encoding and can leave an incomplete destination.
+
 ## Quality tiers
 
 Games choose a [`VideoQuality`] tier rather than raw codec flags (`S3D-6`):

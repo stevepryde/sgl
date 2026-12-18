@@ -35,15 +35,13 @@ draw that needs each variant. Loading a level, entering a new geometry pass
 or capturing a probe can therefore incur first-use compilation. Views and
 captures on the same renderer reuse the cached pipelines.
 
-1. Device: request `graphics_device::limits(&adapter)`,
-   `graphics_device::features(&adapter)` and
-   `graphics_device::fsr_features(&adapter)`, plus `TEXTURE_COMPRESSION_BC`
-   for compressed specular probes and material textures and `TIMESTAMP_QUERY` for GPU timing.
-   Hardware ray tracing is optional and opt-in: a game that takes it, so
-   that the scene's rays trace its acceleration structures, also requests
-   `graphics_device::ray_tracing_features(&adapter)` with
-   `experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() }`
-   and turns `Settings::hardware_ray_tracing` on, and
+1. Start with `graphics_device::device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled())`.
+   This requests the renderer limits and available renderer, FSR and texture
+   compression features. Add `TIMESTAMP_QUERY` when supported for GPU timing.
+   To request supported hardware ray queries, pass
+   `unsafe { wgpu::ExperimentalFeatures::enabled() }` as the second argument
+   if the game accepts wgpu's experimental API risks. Turn on
+   `Settings::hardware_ray_tracing` and
    `Settings::ray_traced_shadows` too for ray-traced shadows
    ([hardware ray tracing](../README.md#hardware-ray-tracing)).
    In the browser the device is the page's WebGPU one, requested the same way
@@ -349,14 +347,26 @@ and an asynchronous readback.
 Give `CaptureSession::new` a dedicated `Scene`, an offscreen format, size and
 settings. Use `scene()` for edits between shots and `compile` to plan jobs.
 [The video example](../../../examples/sgl-3d/examples/video_capture.rs)
-integrates a half-frame shutter at `--samples 16` with optional `--aperture 0.06`.
+integrates a half-frame shutter at `--samples 16` with optional `--aperture 0.06`
+and `--audio soundtrack.wav`.
+
+To settle probes and simulations, await
+`session.warmup(&times, [320, 180], evaluate)` before recording. Supply game
+times in seconds, in order. Each step commits one single-sample preview frame.
+An empty slice does nothing. A nonempty run rejects zero dimensions with
+`WarmupError::InvalidSize`. On success, callback error or cancellation the
+session releases its preview output and restores its prior size. Completed
+steps and callback edits persist.
 
 1. Use `CaptureRequest::still(frame, seconds, samples)` for a fixed instant.
    Set `shutter` to integrate from that time for a duration. An `Aperture`
    takes a perspective camera, pupil radius and axial focus distance in metres.
 2. Await `capture` once per output. In its callback evaluate the scene and
-   return a `FrameInput` at `sample.seconds`. Advance simulation only on the
-   game's clock. Keep GI placement, exposure and look fixed across the shutter.
+   return a `FrameInput` at `sample.seconds`. Evaluate from time alone or guard
+   per-frame CPU steps and GPU work with `sample.is_first()`. SGL commits
+   `WaterField`, `ParticlePool` and dynamic GI once after `sample.is_last()`.
+   When `sample.count() == 1`, both predicates are true.
+   Keep GI placement, exposure and look fixed across the shutter.
    Each sample uses full resolution and base geometry. Sampling replaces
    antialiasing and velocity blur. A lens replaces screen-space depth of field.
 3. The first sample updates GI. Automatic exposure meters the mean once,
@@ -370,8 +380,7 @@ integrates a half-frame shutter at `--samples 16` with optional `--aperture 0.06
    it updates probes restarts private GI. Use `resize` between requests and
    drop the session to release it. Ordinary views need no setup.
 
-GPU timing covers the first and last samples only. The span includes work
-between them. The last sample reports `capture resolve` even on long shots.
+GPU timing covers the final sample, including `capture resolve`.
 
 ## Where to look
 

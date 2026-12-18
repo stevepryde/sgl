@@ -11,6 +11,7 @@
 //! - `--samples N` (default 4) integrates a half-frame shutter per output
 //! - `--aperture R` samples a circular lens of radius R metres focused on the actor
 //! - `--quality low|standard|high|lossless` (default `standard`)
+//! - `--audio path.wav` adds a soundtrack at frame zero
 //! - `--output path.mp4` (default `target/video_capture.mp4`)
 //! - `--direct` renders straight to an `sgl-3d` output texture and reads back
 //!   with `sgl_3d::read_output_texture` instead of composing an `sgl-2d` HUD.
@@ -46,6 +47,7 @@ mod native {
         pub samples: std::num::NonZeroU16,
         pub aperture: Option<f32>,
         pub quality: VideoQuality,
+        pub audio: Option<PathBuf>,
         pub output: PathBuf,
         pub direct: bool,
     }
@@ -60,6 +62,7 @@ mod native {
                 samples: 4.try_into().unwrap(),
                 aperture: None,
                 quality: VideoQuality::Standard,
+                audio: None,
                 output: PathBuf::from("target/video_capture.mp4"),
                 direct: false,
             };
@@ -103,6 +106,11 @@ mod native {
                             _ => return Err(format!("unknown quality tier {raw}").into()),
                         };
                     }
+                    "--audio" => {
+                        options.audio = Some(PathBuf::from(
+                            args.next().ok_or("--audio requires a WAV path")?,
+                        ));
+                    }
                     "--output" => {
                         options.output =
                             PathBuf::from(args.next().ok_or("--output requires a path")?);
@@ -110,7 +118,7 @@ mod native {
                     "--direct" => options.direct = true,
                     "--help" | "-h" => {
                         println!(
-                            "video_capture [--size WxH] [--frames N] [--fps N] [--samples N] [--aperture R] [--quality low|standard|high|lossless] [--output path.mp4] [--direct]"
+                            "video_capture [--size WxH] [--frames N] [--fps N] [--samples N] [--aperture R] [--quality low|standard|high|lossless] [--audio path.wav] [--output path.mp4] [--direct]"
                         );
                         std::process::exit(0);
                     }
@@ -229,11 +237,13 @@ mod native {
         let recording = Recording::<i8>::from_bytes(&replay_bytes)?;
         let mut replayer = Replayer::new(recording, REPLAY_VERSION)?;
 
-        let gpu = Gpu::headless_with(|adapter| wgpu::DeviceDescriptor {
-            required_features: sgl_3d::graphics_device::features(adapter)
-                | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY),
-            required_limits: sgl_3d::graphics_device::limits(adapter),
-            ..Default::default()
+        let gpu = Gpu::headless_with(|adapter| {
+            let mut descriptor = sgl_3d::graphics_device::device_descriptor(
+                adapter,
+                wgpu::ExperimentalFeatures::disabled(),
+            );
+            descriptor.required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+            descriptor
         })?;
         let (device, queue) = (&gpu.device, &gpu.queue);
 
@@ -398,7 +408,10 @@ mod native {
         let mut video_config =
             VideoConfig::new(options.width, options.height, options.fps, &options.output);
         video_config.quality = options.quality;
-        let mut writer = VideoWriter::open(video_config)?;
+        let mut writer = match &options.audio {
+            Some(wav) => VideoWriter::open_with_audio(video_config, wav)?,
+            None => VideoWriter::open(video_config)?,
+        };
 
         let mut clock = FixedClock::with_hz(options.fps as f32);
         let mut sim = DemoSim::new(replayer.header().seed);
@@ -516,7 +529,7 @@ mod native {
             );
             for (name, times) in passes {
                 println!(
-                    "  GPU {name} (first and last samples) median {:.3} ms, p95 {:.3} ms",
+                    "  GPU {name} (final sample) median {:.3} ms, p95 {:.3} ms",
                     median(&times),
                     p95(&times)
                 );

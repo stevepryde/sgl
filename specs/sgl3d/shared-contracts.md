@@ -1172,10 +1172,20 @@ from becoming NaN and whose result the readers after it bound, and the frame pro
 classifies non-finite values. The contract bounds infinity only: a NaN texel is a defect of
 the pass that wrote it, which no single value would correct.
 
+## Device requests
+
+`graphics_device::device_descriptor` combines the adapter's renderer limits
+and features with supported FSR and texture compression features. It requests
+supported ray queries only with an enabled experimental token supplied by the
+game. The game still selects hardware tracing in settings.
+
 ## Offline sample and resolve
 
 `CaptureRequest` names an output frame, a nonzero sample count, a game time
 and optionally a shutter duration starting there and a circular aperture.
+Each callback receives a `CaptureSample` with zero-based index, seconds,
+`count()`, `is_first()` and `is_last()`. A single sample is both first and last.
+The game advances per-frame simulation before capture or on the first sample.
 `view` owns deterministic subpixel and disk offsets, stratified shutter times,
 and the stochastic lighting seed. A lens shift translates the eye parallel
 to the sensor and shifts the projection back by the projected displacement

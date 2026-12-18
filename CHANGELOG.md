@@ -15,6 +15,11 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::CaptureSession::warmup` adds temporary preview frames. No game-code changes are needed.
+- `sgl-3d::CaptureSample` gains `count()`, `is_first()` and `is_last()`. Use callback samples instead of literals and add `..` to field patterns.
+- `sgl-3d::graphics_device::device_descriptor` combines feature and limit requests. No game-code changes are needed.
+- `sgl-capture::VideoWriter::open_with_audio` adds optional WAV-to-AAC muxing. No game-code changes are needed.
+
 - `sgl-3d` rays use rest positions unless opted into `Scene::set_instance_ray_positions`.
   Add `InvalidRayDisplacement` to exhaustive `SceneError` matches.
 - `sgl-3d::Scene::set_water_caustics` adds optional directional focusing

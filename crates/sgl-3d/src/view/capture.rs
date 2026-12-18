@@ -59,7 +59,11 @@ impl CaptureRequest {
         let count = f64::from(self.samples.get());
         let fraction = (f64::from(index) + 0.5) / count;
         let seconds = self.seconds + self.shutter.unwrap_or_default().as_secs_f64() * fraction;
-        CaptureSample { index, seconds }
+        CaptureSample {
+            index,
+            seconds,
+            count: self.samples,
+        }
     }
 
     pub(crate) fn prepare(
@@ -69,7 +73,7 @@ impl CaptureRequest {
         size: [u32; 2],
     ) -> (FrameInput, Phase) {
         let index = sample.index;
-        let count = u32::from(self.samples.get());
+        let count = sample.count();
         let scramble = mix(self.frame as u32 ^ mix((self.frame >> 32) as u32));
         // Digital shifts preserve Sobol strata. Center the strata for dyadic
         // budgets, including the pinhole pixel centre for one sample.
@@ -108,7 +112,7 @@ impl CaptureRequest {
             input,
             Phase {
                 index,
-                last: index + 1 == count,
+                last: sample.is_last(),
                 seed: scramble.wrapping_add(index),
             },
         )
@@ -145,11 +149,33 @@ fn mix(mut v: u32) -> u32 {
     v ^ (v >> 16)
 }
 
-/// Evaluate the scene at this time without stepping the simulation.
+/// One evaluation within an output frame. Advance per-frame simulation only
+/// on [Self::is_first], or evaluate directly at [Self::seconds]. SGL commits
+/// persistent water, particle and dynamic GI state once on [Self::is_last].
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureSample {
+    /// Zero-based sample index.
     pub index: u32,
+    /// Game time at the sample, in seconds.
     pub seconds: f64,
+    count: NonZeroU16,
+}
+
+impl CaptureSample {
+    /// Total evaluations requested for this frame.
+    pub fn count(&self) -> u32 {
+        u32::from(self.count.get())
+    }
+
+    /// True for the first evaluation, including a single-sample frame.
+    pub fn is_first(&self) -> bool {
+        self.index == 0
+    }
+
+    /// True for the evaluation whose submission finishes the frame.
+    pub fn is_last(&self) -> bool {
+        self.index == self.count() - 1
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -159,15 +159,42 @@ mod native {
     /// on a full OS pipe buffer while `write_frame` writes to `stdin`.
     const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-    /// Prefixes relative paths beginning with `'-'` with `./` so `ffmpeg`
-    /// (which has no `--` option terminator) never treats an output filename as
-    /// a CLI flag or `stdout` (`"-"`).
-    pub(crate) fn ffmpeg_output_path(path: &Path) -> Cow<'_, Path> {
-        if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+    /// Prefixes relative paths beginning with `'-'` or containing `':'` before
+    /// any path separator with `./` so `ffmpeg` (which has no `--` option
+    /// terminator) never treats a filename as a CLI flag, `stdout` (`"-"`), or
+    /// a protocol URL (`"file:..."`, `"http:..."`).
+    pub(crate) fn ffmpeg_path(path: &Path) -> Cow<'_, Path> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let needs_prefix = path.is_relative()
+            && (bytes.starts_with(b"-")
+                || bytes
+                    .iter()
+                    .take_while(|&&b| b != b'/' && b != b'\\')
+                    .any(|&b| b == b':'));
+        if needs_prefix {
             Cow::Owned(Path::new(".").join(path))
         } else {
             Cow::Borrowed(path)
         }
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if a.canonicalize()
+            .is_ok_and(|ca| b.canonicalize().is_ok_and(|cb| ca == cb))
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+                return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+            }
+        }
+        false
     }
 
     /// Streams tightly packed RGBA8 frames into an offline fixed-rate MP4 file
@@ -187,14 +214,39 @@ mod native {
     impl VideoWriter {
         /// Probes `ffmpeg` on `PATH` and opens a new video file for writing.
         pub fn open(config: VideoConfig) -> Result<Self, VideoError> {
-            Self::open_with_program(config, OsStr::new("ffmpeg"))
+            Self::open_with_program(config, OsStr::new("ffmpeg"), None)
+        }
+
+        /// Encode a WAV soundtrack alongside the video in the same process.
+        /// Supply a complete local file and keep it available until [`Self::finish`].
+        /// AAC starts at frame zero, padded with silence or trimmed to the video.
+        /// No temporary files are created.
+        pub fn open_with_audio(
+            config: VideoConfig,
+            wav: impl AsRef<Path>,
+        ) -> Result<Self, VideoError> {
+            Self::open_with_program(config, OsStr::new("ffmpeg"), Some(wav.as_ref()))
         }
 
         pub(crate) fn open_with_program(
             config: VideoConfig,
             program: &OsStr,
+            wav: Option<&Path>,
         ) -> Result<Self, VideoError> {
             let expected_frame_bytes = config.expected_frame_bytes()?;
+            if let Some(path) = wav {
+                if path.as_os_str().is_empty() || !path.is_file() {
+                    return Err(VideoError::InvalidConfig(format!(
+                        "audio input must name an existing WAV file, got '{}'",
+                        path.display()
+                    )));
+                }
+                if same_file(&config.path, path) {
+                    return Err(VideoError::InvalidConfig(
+                        "audio input and video output must be different files".to_owned(),
+                    ));
+                }
+            }
 
             match Command::new(program)
                 .arg("-version")
@@ -237,38 +289,7 @@ mod native {
                 })?;
             }
 
-            let video_size = format!("{}x{}", config.width, config.height);
-            let fps = config.fps.to_string();
-            let quality_args = config.quality.ffmpeg_args();
-            let output_arg = ffmpeg_output_path(&config.path);
-
-            let mut command = Command::new(program);
-            command
-                .args([
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "rawvideo",
-                    "-pixel_format",
-                    "rgba",
-                    "-video_size",
-                    &video_size,
-                    "-framerate",
-                    &fps,
-                    "-i",
-                    "pipe:0",
-                    "-an",
-                    "-c:v",
-                    "libx264",
-                ])
-                .args(quality_args)
-                .args(["-movflags", "+faststart"])
-                .arg(output_arg.as_os_str())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-
+            let mut command = encoder_command(program, &config, wav);
             let mut child = command.spawn().map_err(|error| {
                 if error.kind() == ErrorKind::NotFound {
                     VideoError::EncoderNotFound(format!("{} was not found", program.display()))
@@ -385,6 +406,58 @@ mod native {
         }
     }
 
+    fn encoder_command(program: &OsStr, config: &VideoConfig, wav: Option<&Path>) -> Command {
+        let video_size = format!("{}x{}", config.width, config.height);
+        let fps = config.fps.to_string();
+        let quality_args = config.quality.ffmpeg_args();
+        let output_arg = ffmpeg_path(&config.path);
+
+        let mut command = Command::new(program);
+        command.args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "rgba",
+            "-video_size",
+            &video_size,
+            "-framerate",
+            &fps,
+            "-i",
+            "pipe:0",
+        ]);
+        if let Some(path) = wav {
+            command
+                .arg("-xerror")
+                .args(["-f", "wav", "-i"])
+                .arg(ffmpeg_path(path).as_os_str())
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:a",
+                    "aac",
+                    "-af",
+                    "apad",
+                    "-shortest",
+                ]);
+        } else {
+            command.arg("-an");
+        }
+        command
+            .args(["-c:v", "libx264"])
+            .args(quality_args)
+            .args(["-movflags", "+faststart"])
+            .arg(output_arg.as_os_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
     fn spawn_stderr_drain(stderr: Option<ChildStderr>) -> Option<JoinHandle<String>> {
         let mut stderr = stderr?;
         Some(std::thread::spawn(move || {
@@ -427,6 +500,24 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::VideoWriter;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod audio_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn media_tools_available() -> bool {
+    for tool in ["ffmpeg", "ffprobe"] {
+        if std::process::Command::new(tool)
+            .arg("-version")
+            .output()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!("skipping media test: {tool} not found");
+            return false;
+        }
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -473,6 +564,7 @@ mod tests {
         let err = VideoWriter::open_with_program(
             config,
             std::ffi::OsStr::new("__nonexistent_sgl_ffmpeg__"),
+            None,
         )
         .err()
         .expect("missing binary must fail");
@@ -484,6 +576,9 @@ mod tests {
     fn wrong_frame_size_and_moving_marker_round_trip() {
         use std::process::Command;
 
+        if !super::media_tools_available() {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("sgl-capture-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("marker.mp4");
@@ -575,23 +670,31 @@ mod tests {
         use std::path::Path;
 
         assert_eq!(
-            native::ffmpeg_output_path(Path::new("-clip.mp4")).as_ref(),
+            native::ffmpeg_path(Path::new("-clip.mp4")).as_ref(),
             Path::new("./-clip.mp4")
         );
         assert_eq!(
-            native::ffmpeg_output_path(Path::new("-")).as_ref(),
+            native::ffmpeg_path(Path::new("-")).as_ref(),
             Path::new("./-")
         );
         assert_eq!(
-            native::ffmpeg_output_path(Path::new("-dir/clip.mp4")).as_ref(),
+            native::ffmpeg_path(Path::new("-dir/clip.mp4")).as_ref(),
             Path::new("./-dir/clip.mp4")
         );
         assert_eq!(
-            native::ffmpeg_output_path(Path::new("clip.mp4")).as_ref(),
+            native::ffmpeg_path(Path::new("file:clip.wav")).as_ref(),
+            Path::new("./file:clip.wav")
+        );
+        assert_eq!(
+            native::ffmpeg_path(Path::new("dir/file:clip.wav")).as_ref(),
+            Path::new("dir/file:clip.wav")
+        );
+        assert_eq!(
+            native::ffmpeg_path(Path::new("clip.mp4")).as_ref(),
             Path::new("clip.mp4")
         );
         let abs = std::env::temp_dir().join("-clip.mp4");
-        assert_eq!(native::ffmpeg_output_path(&abs).as_ref(), abs.as_path());
+        assert_eq!(native::ffmpeg_path(&abs).as_ref(), abs.as_path());
     }
 
     #[cfg(unix)]
@@ -625,8 +728,8 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let config = VideoConfig::new(64, 32, 30, "-dash.mp4");
-        let mut writer =
-            VideoWriter::open_with_program(config, script.as_os_str()).expect("open mock encoder");
+        let mut writer = VideoWriter::open_with_program(config, script.as_os_str(), None)
+            .expect("open mock encoder");
         let frame = vec![128u8; 64 * 32 * 4];
         for _ in 0..8 {
             // The mock encoder may still be flooding stderr before consuming stdin;

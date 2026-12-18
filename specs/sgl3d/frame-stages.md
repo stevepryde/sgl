@@ -29,6 +29,14 @@ RGBA32F targets. The last sample writes the finite mean directly to RGBA16F.
 Item 10 meters that resolve once. Items 12–16 run once using the last sample's
 depth, camera, look and selection. No velocity blur runs, and aperture sampling
 replaces screen-space depth of field. The game adds its HUD after the submission.
+Only the final sample commits persistent state (water, particles and dynamic
+GI). The first sample updates GI for the whole request.
+
+`CaptureSession::warmup` runs one single-sample still per supplied time, in
+order, into one temporary attachment at the nonzero preview size in the
+session format. Empty input does nothing. Success, callback failure and
+cancellation all release the attachment and restore the prior size. Completed
+steps and scene edits survive. Warmup adds no stage or idle resources.
 Dropping the session releases the view, programs, targets and private scene.
 
 **Views of one frame.** Every view of a frame draws the same scene and measures motion from

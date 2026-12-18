@@ -47,11 +47,11 @@ pipelines, bind-group layouts, mip chains, deform, and dynamic GI), one `View`
 per camera image (targets, stages, and screen-space histories), and
 `settings::Settings`:
 
-1. **Device:** request `graphics_device::limits(&adapter)`,
-   `graphics_device::features(&adapter)`, `graphics_device::fsr_features(&adapter)`,
-   `graphics_device::texture_compression_features(&adapter)` as needed, and
-   `Features::TIMESTAMP_QUERY` for `GpuTiming`. Use `sgl_webgpu::instance` on
-   `wasm32`.
+1. **Device** — start with
+   `graphics_device::device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled())`
+   for renderer limits, FSR and supported texture compression. Add supported
+   `Features::TIMESTAMP_QUERY` for `GpuTiming`. See [hardware ray tracing](#hardware-ray-tracing)
+   for experimental ray queries. Use `sgl_webgpu::instance` on `wasm32`.
 2. **Content:** populate `Scene::new()` (or
    `Scene::with_options(SceneOptions { ray_data: RayData::Disabled })` when no
    world-space ray features are used) between frames via `asset::load*`,
