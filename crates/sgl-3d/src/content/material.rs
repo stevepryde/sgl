@@ -17,7 +17,7 @@ pub enum AlphaMode {
     Mask { cutoff: f32 },
     /// Blended over what lies behind it, sorted back to front by each mesh's
     /// bounds centre (glTF `BLEND`, which loads with both fields false). It
-    /// casts no shadow, and rays pass through it. Unmarked, it writes no
+    /// casts no raster shadow. Rays pass through by default. Unmarked, it writes no
     /// depth or motion. Marked `receives_screen_space_reflections`, it is the
     /// surface the frame's screen-space reflections trace and its temporal
     /// effects reproject at the pixels where it is the nearest receiver:
@@ -109,9 +109,9 @@ pub struct MaterialOverride {
     pub tint: [f32; 3],
     /// Multiplier of their alpha, clamped to `0..=1`. Below `0.999` it fades
     /// the instance: its opaque materials are drawn blended by their alpha,
-    /// cast no shadow and stop no ray, as blended materials do. A masked
-    /// material stays masked and cuts out by the product; a blended one
-    /// blends by it. Must be finite.
+    /// cast no shadow and stop no ray. A masked material stays masked and
+    /// cuts out by the product. A blended one blends by it and tests it
+    /// against any ray cutoff. Must be finite.
     pub alpha: f32,
     /// Linear RGB added to the light each of its meshes emits, after the
     /// material's emission and emission map. Each channel must be finite and
@@ -304,6 +304,10 @@ pub struct SurfaceMaterial {
     /// Whether both sides of each triangle are drawn.
     pub double_sided: bool,
     pub alpha: AlphaMode,
+    /// For non-transmitting Blend, test authored coverage against this
+    /// cutoff (0..=1) on rays. None keeps the surface transparent to rays.
+    /// Directional shadow rays still respect the authored caster flag.
+    pub ray_alpha_cutoff: Option<f32>,
     /// The game's shader (`Scene::add_shader`) its surfaces are evaluated
     /// through, which a game names with `Scene::set_material` after adding
     /// the material (an authored material has none): its vertex function
@@ -363,6 +367,11 @@ impl Default for SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
+    pub(crate) fn blend_ray_mask(&self) -> Option<f32> {
+        self.ray_alpha_cutoff
+            .filter(|_| matches!(self.alpha, AlphaMode::Blend { .. }) && !self.transmissive())
+    }
+
     pub(crate) fn active_detail(&self) -> Option<MicroDetail> {
         self.micro_detail.filter(|d| d.strength > 0.)
     }
@@ -410,6 +419,7 @@ impl SurfaceMaterial {
             emits_into_gi: m.emits_into_gi,
             double_sided: m.double_sided,
             alpha: m.alpha,
+            ray_alpha_cutoff: None,
             shader: None,
             emission_render_texture: None,
             planar_reflector: None,

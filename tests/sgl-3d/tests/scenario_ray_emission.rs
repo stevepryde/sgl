@@ -726,3 +726,91 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     let occluded = settled(&mut r, 1536);
     assert!(occluded[0][2] < 0.01 && occluded[2][2] < 0.01);
 }
+
+// The same unsplit panel has an opaque core over the first mirror sample
+// and a translucent fringe over the second. No light reaches the wall
+// except via the panel's secondary hits.
+fn procedural(gpu: Gpu, hardware: bool) {
+    let mut r = room(&gpu, hardware, 0.045, true);
+    let alpha = image::RgbaImage::from_fn(32, 32, |x, _| {
+        image::Rgba([255, 255, 255, if (4..8).contains(&x) { 255 } else { 32 }])
+    });
+    let material = panel(
+        &mut r,
+        [-3., 3.],
+        1.,
+        1.,
+        Material {
+            alpha: sgl_3d::AlphaMode::Blend {
+                receives_screen_space_reflections: false,
+                keeps_specular: false,
+            },
+            casts_directional_shadow: false,
+            base_texture: Some(MaterialTexture::new(0)),
+            ..black()
+        },
+        Some(alpha),
+    );
+    let bake = r
+        .scene
+        .add_ray_emission_shader(
+            "struct RayEmissionParams { color:vec4f }
+fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {
+ return select(p.color.rgb,p.color.bgr,c.time>=2.)*select(0.,1.,uv.x<0.5);
+}",
+            [32, 9],
+        )
+        .unwrap();
+    r.scene
+        .set_procedural_ray_emission(&gpu.queue, material, Some(bake))
+        .unwrap();
+    let set = |r: &mut Rig, rgb: [f32; 4]| {
+        r.scene
+            .set_ray_emission_parameters(&gpu.queue, bake, bytemuck::bytes_of(&rgb))
+            .unwrap()
+    };
+    set(&mut r, [8., 0., 0., 0.]);
+    r.render(0);
+    let dark = sample(&r.read(DiagnosticTarget::Composite));
+    assert!(dark[0][0] < 0.1 && dark[2][0] < 0.01);
+    let mut values = r.scene.material(material).unwrap();
+    values.ray_alpha_cutoff = Some(0.5);
+    r.scene.set_material(&gpu.queue, material, values).unwrap();
+    r.render_unsubmitted(1);
+    for (start, channel) in [(1, 0), (120, 2), (240, 1)] {
+        if channel == 1 {
+            set(&mut r, [0., 8., 0., 0.]);
+        }
+        for frame in start..start + 6 {
+            r.render(frame);
+        }
+        let lit = sample(&r.read(DiagnosticTarget::Composite));
+        eprintln!("receivers {lit:?}");
+        assert!(lit[0][channel] > 5. && lit[1][channel] < 0.1 && lit[2][channel] > 0.01);
+        if hardware {
+            assert!(r.renderer.ray_tracing_stats().hardware > 0);
+        }
+    }
+    r.scene
+        .set_procedural_ray_emission(&gpu.queue, material, None)
+        .unwrap();
+    r.scene.remove_ray_emission_shader(bake).unwrap();
+}
+
+#[test]
+fn procedural_blend_on_basic() {
+    if let Some(gpu) = rig::floor_gpu() {
+        procedural(gpu, false);
+    }
+}
+#[test]
+fn procedural_blend_on_hardware() {
+    if let Some(gpu) = rig::ray_gpu()
+        && gpu
+            .device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        procedural(gpu, true);
+    }
+}

@@ -1260,7 +1260,13 @@ fn deferred_gi() -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &["dynamic GI rays", "reflection source completion"],
+        reaches: &[
+            "dynamic GI rays",
+            "reflection source completion",
+            "ray emission bake",
+            "ray material vertices",
+            "ray displaced triangles",
+        ],
     }
 }
 
@@ -1302,6 +1308,11 @@ impl Level {
         let mut level = Self::on(stages.gpu, test_support::cube())?;
         let (device, queue) = (&level.device, &level.queue);
         let scene = &mut level.scene;
+        if stages.settings.dynamic_gi == crate::settings::DynamicGiQuality::Ultra
+            && !stages.settings.hardware_ray_tracing
+        {
+            test_support::ray_producers(device, queue, scene, level.cubes[0]);
+        }
         let field = test_support::fog_field(device, scene);
         scene.update_fog_fields(&[field]).unwrap();
         let place = |scene: &mut Scene, instance, at: Vec3| {
@@ -3758,4 +3769,35 @@ fn every_stage_compiles_in_jobs_only_for_active_material_modifiers() {
     assert_eq!(restored.textures, initial.textures);
     assert_eq!(restored.buffers, initial.buffers);
     assert_eq!(restored.render_pipelines, live.render_pipelines);
+}
+
+// A hybrid reflection can no longer reach the cube when the camera
+// moves far behind it. Keep reflection tracing enabled throughout.
+#[test]
+fn displaced_ray_emission_follows_finite_reflection_reach() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let id = level.cubes[0];
+    test_support::ray_producers(&level.device, &level.queue, &mut level.scene, id);
+    level.settings = fewer_passes();
+    let mut input = Level::input(0.);
+    let near = input.camera;
+    level.render(&input);
+    let live = level.scene.diagnostic_resources().ray_source_live;
+    let reach = crate::settings::WorldSpaceReflections::All;
+    assert!(level.scene.ray_emission.reflects(reach));
+    input.camera.eye = -Vec3::Z * 2000.;
+    input.camera.view = Mat4::from_translation(-input.camera.eye);
+    level.render(&input);
+    assert_eq!(
+        level.scene.ray_displacement(id).unwrap(),
+        crate::RayDisplacement::Inactive
+    );
+    assert!(!level.scene.ray_emission.reflects(reach));
+    assert!(level.scene.diagnostic_resources().ray_source_live < live);
+    input.camera = near;
+    level.render(&input);
+    assert!(level.scene.ray_emission.reflects(reach));
+    assert_eq!(level.scene.diagnostic_resources().ray_source_live, live);
 }

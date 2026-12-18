@@ -10,6 +10,7 @@ pub(in crate::scene) struct Program {
     pub source: crate::ShaderSource,
     pub layout: ShaderParamsLayout,
     pub reads_time: bool,
+    pub vertex_reads_time: bool,
     pub may_coat: bool,
     pub reads_volume_path: bool,
     pub inputs: Option<Box<Inputs>>,

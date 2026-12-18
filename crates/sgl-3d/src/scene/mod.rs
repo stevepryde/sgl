@@ -474,7 +474,7 @@ impl Scene {
                 return None;
             }
             let model = self.drawn_model(instance.state.model);
-            if model.ray.bvh_root == 0 || instance.ray_inactive() {
+            if model.ray.bvh_root == 0 {
                 return None;
             }
             if let Some(tlas) = tlas

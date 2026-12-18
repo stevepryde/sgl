@@ -452,13 +452,31 @@ fn frame(
     eye: Vec3,
     batches: &[Batch<'_>],
 ) -> Vec<Vec<[u32; 8]>> {
+    trace_frame(
+        (device, queue),
+        scene,
+        (query, deform, Some(form)),
+        eye,
+        batches,
+    )
+}
+
+fn trace_frame(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    scene: &mut Scene,
+    (query, deform, form): (&Query, &mut Deform, Option<RayQueryForm>),
+    eye: Vec3,
+    batches: &[Batch<'_>],
+) -> Vec<Vec<[u32; 8]>> {
     scene.begin_frame(device, queue);
-    scene.prepare_displacements(device, queue, 0, true, |_, _| true);
-    scene
-        .prepare_acceleration_structures(device, queue, eye, form)
-        .expect("the device holds a TLAS");
-    scene.finish_displacements(device, queue, true);
-    scene.update_rays(queue, 0, true);
+    scene.prepare_displacements(device, queue, 0, 0., true, |_, _| true);
+    if let Some(form) = form {
+        scene
+            .prepare_acceleration_structures(device, queue, eye, form)
+            .expect("the device holds a TLAS");
+    }
+    scene.finish_displacements(device, queue, form.is_some());
+    scene.update_rays(queue, 0, form.is_some());
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     deform.dispatch(
@@ -468,12 +486,19 @@ fn frame(
         scene,
         None,
     );
-    scene.encode_acceleration_structures(&mut encoder);
-    let tlas = &scene
-        .acceleration_structures()
-        .expect("structures were built")
-        .tlas()
-        .raw;
+    if !scene.instances.displaced.is_empty() {
+        crate::stages::ray_producers::RayProducers::default().encode(
+            &crate::view::compile::Compiler::new(device),
+            (device, queue, &mut encoder),
+            scene,
+            0.,
+            None,
+        );
+    }
+    if form.is_some() {
+        scene.encode_acceleration_structures(&mut encoder);
+    }
+    let tlas = scene.acceleration_structures().map(|a| &a.tlas().raw);
     let readbacks: Vec<_> = batches
         .iter()
         .map(|batch| {
@@ -499,7 +524,7 @@ fn frame(
                 device,
                 (&rays, &hits),
                 (batch.function, batch.sides, batch.receiver),
-                Some(tlas),
+                tlas,
             );
             query.trace(
                 &mut encoder,
@@ -2017,5 +2042,190 @@ fn displaced_rays_build_only_the_admitted_blas() {
         }
         assert_eq!(cost.deformed_blas_builds, 1);
         assert_eq!(cost.step(crate::counters::BuildStep::RayBvh).calls, 1);
+    }
+}
+
+// Vertical motion moves the cutout cube clear of the original ray. The
+// right-hand ray through the new silhouette sees opaque coverage, the
+// left-hand ray sees the cutout. Neither blocks the sun without permission.
+fn blend_displacement(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    form: Option<RayQueryForm>,
+    casts: bool,
+) {
+    let mut scene = Scene::new(device, queue);
+    let mut cube = test_support::masked(test_support::cube(), 0.5);
+    cube.materials[0].alpha = blended().alpha;
+    cube.materials[0].casts_directional_shadow = casts;
+    let (ids, id) = test_support::add_static(device, queue, &mut scene, cube);
+    let m = ids.materials[0];
+    let mut values = scene.material(m).unwrap();
+    values.ray_alpha_cutoff = Some(0.5);
+    scene.set_material(queue, m, values).unwrap();
+    test_support::ray_producers(device, queue, &mut scene, id);
+    let rays = [
+        [0.2, 0.4, 3., 0., 0., 0., -1., 6.],
+        [-0.2, 0.4, 3., 0., 0., 0., -1., 6.],
+        [0.2, -0.4, 3., 0., 0., 0., -1., 6.],
+    ];
+    let mut deform = Deform::new(device);
+    let query = Query::with_path(device, form);
+    let batches = [AS_RASTER, BOTH, DIRECTIONAL_BOTH].map(|sides| Batch {
+        function: Function::Nearest,
+        sides,
+        receiver: [0; 2],
+        rays: &rays,
+    });
+    for shift in [0.3f32, -0.3] {
+        scene
+            .set_shader_parameters(queue, m, bytemuck::bytes_of(&[shift, 0., 0., 0.]))
+            .unwrap();
+        let hit = trace_frame(
+            (device, queue),
+            &mut scene,
+            (&query, &mut deform, form),
+            Vec3::Z * 3.,
+            &batches,
+        );
+        for (index, batch) in hit.iter().enumerate() {
+            let blocked = index < 2 || casts;
+            let actual: Vec<_> = batch.iter().map(|h| h[0] != 0).collect();
+            assert_eq!(
+                actual,
+                [blocked && shift > 0., false, blocked && shift < 0.],
+                "{form:?} {index} {shift}"
+            );
+        }
+    }
+    // Both overrides fade the instance, but only the lower alpha
+    // punches through the otherwise solid half of the ray mask.
+    for (alpha, covered) in [(0.49, false), (0.51, true)] {
+        scene
+            .set_instance_material_override(
+                queue,
+                id,
+                Some(crate::MaterialOverride {
+                    alpha,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let hits = trace_frame(
+            (device, queue),
+            &mut scene,
+            (&query, &mut deform, form),
+            Vec3::Z * 3.,
+            &batches,
+        );
+        for (index, batch) in hits.iter().enumerate() {
+            assert_eq!(
+                batch[2][0] != 0,
+                covered && (index < 2 || casts),
+                "{form:?} {alpha} {index}"
+            );
+            assert_eq!(batch[1][0], 0);
+        }
+    }
+    scene
+        .set_instance_material_override(queue, id, None)
+        .unwrap();
+    // Removing the material shader restores both rest positions. There
+    // must be neither a ghost shifted cube nor a hole in ray coverage.
+    scene.set_material(queue, m, values).unwrap();
+    let rest = trace_frame(
+        (device, queue),
+        &mut scene,
+        (&query, &mut deform, form),
+        Vec3::Z * 3.,
+        &batches,
+    );
+    assert_ne!(rest[0][0][0], 0);
+    assert_ne!(rest[0][2][0], 0);
+}
+
+#[test]
+fn displaced_blend_portable_directional_coverage() {
+    if let Some((device, queue)) = test_support::device() {
+        for casts in [false, true] {
+            blend_displacement(&device, &queue, None, casts);
+        }
+    }
+}
+#[test]
+fn displaced_blend_hardware_directional_coverage() {
+    if let Some((device, queue)) = test_support::ray_tracing_device(|l| l) {
+        for form in forms(&device) {
+            for casts in [false, true] {
+                blend_displacement(&device, &queue, Some(form), casts);
+            }
+        }
+    }
+}
+
+// Use an opaque cube so even Baseline must intersect the displaced BLAS.
+// At t=0 the shader only translates Y by its parameter. A ray at y=0.7
+// reaches only the translated cube, y=-0.4 reaches only the rest cube.
+fn displaced_inputs(device: &wgpu::Device, queue: &wgpu::Queue, form: Option<RayQueryForm>) {
+    let mut scene = Scene::new(device, queue);
+    let (ids, id) = test_support::add_static(device, queue, &mut scene, test_support::cube());
+    let material = ids.materials[0];
+    let plain = scene.material(material).unwrap();
+    test_support::ray_producers(device, queue, &mut scene, id);
+    let shaded = scene.material(material).unwrap();
+    let mut deform = Deform::new(device);
+    let query = Query::with_path(device, form);
+    let rays = [-0.4, 0.7, 0.].map(|y| [0.2, y, 3., 0., 0., 0., -1., 6.]);
+    let mut trace = |scene: &mut Scene| {
+        let hits = trace_frame(
+            (device, queue),
+            scene,
+            (&query, &mut deform, form),
+            Vec3::Z * 3.,
+            &[Batch {
+                function: Function::Nearest,
+                sides: AS_RASTER,
+                receiver: [0; 2],
+                rays: &rays,
+            }],
+        );
+        if form.is_some() {
+            assert!(scene.acceleration_structures().unwrap().holds(id.index()));
+        }
+        let hit = &hits[0];
+        assert_ne!(hit[2][0], 0);
+        assert!((f32::from_bits(hit[2][4]) - 2.5).abs() < 1e-5);
+        [hit[0][0] != 0, hit[1][0] != 0]
+    };
+    let lift = |scene: &mut Scene, dy: f32| {
+        scene
+            .set_shader_parameters(queue, material, bytemuck::bytes_of(&[dy, 0., 0., 0.]))
+            .unwrap();
+    };
+    lift(&mut scene, 0.3);
+    assert_eq!(trace(&mut scene), [false, true], "{form:?}");
+    // No intervening frame, clock change or explicit parameter write.
+    scene.set_material(queue, material, plain).unwrap();
+    scene.set_material(queue, material, shaded).unwrap();
+    assert_eq!(trace(&mut scene), [true, false], "reset {form:?}");
+    for invalid in [f32::NAN, f32::INFINITY, 0.6, -0.6] {
+        lift(&mut scene, invalid);
+        assert_eq!(trace(&mut scene), [true, false], "{invalid} {form:?}");
+    }
+}
+
+#[test]
+fn displaced_shader_reset_and_invalid_outputs_portable() {
+    if let Some((device, queue)) = test_support::device() {
+        displaced_inputs(&device, &queue, None);
+    }
+}
+
+#[test]
+fn displaced_shader_reset_and_invalid_outputs_hardware() {
+    if let Some((device, queue)) = test_support::ray_tracing_device(|l| l) {
+        for form in forms(&device) {
+            displaced_inputs(&device, &queue, Some(form));
+        }
     }
 }

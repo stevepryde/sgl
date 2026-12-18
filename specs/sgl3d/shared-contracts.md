@@ -900,7 +900,7 @@ hardware-traced frame those the TLAS does not hold alone ([Hardware ray
 tracing](../sgl3d-architecture.md#designs-that-span-stages)); a leaf names entries. A traversal walks the BVH of the
 kind it wants, both for all, with the world-space ray, and at a leaf each instance's model
 BVH with the ray in that model's space, the one acceptance predicate (visibility group,
-alpha mode and transmission, rays passing blended and transmissive surfaces, side under the
+alpha mode and transmission, rays passing ordinary blends and transmissive surfaces, side under the
 ray's side policy, whether its material casts the directional shadow where the ray is a
 directional light's shadow ray or dynamic GI visibility ray, cut-out texels, the receiver's
 own triangle and an open end of the interval) deciding each candidate; nothing tests a kind
@@ -1576,3 +1576,11 @@ shader file holds its entry points and its stage's own
 code; it does not redeclare a struct, binding or function another module owns.
 A game's shader module is no named module: `shading::programs` appends it
 last, after everything it may use, and refuses a directive in it.
+
+### Ray emission shader
+
+Define `RayEmissionParams` under the material parameter size and layout
+rules and `ray_emission(uv: vec2<f32>, ctx: RayEmissionContext, params:
+RayEmissionParams) -> vec3<f32>`. UV is the texel centre. Context supplies
+primary time and phase. The counted shader loop budget applies. Non-finite
+components become zero and finite components saturate to [0, 65504].

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds procedural ray emission, blended ray coverage and GPU material displacement. Add `ray_alpha_cutoff: None` to full `SurfaceMaterial` literals. New timings are `ray emission bake`, `ray material vertices` and `ray displaced triangles`.
+
 - `sgl-3d` adds optional detail normals and wetness, plus `SurfaceContext` pixel footprints and `sgl_filter_roughness`. Add `micro_detail: None` and `wetness: None` to full material literals and `detail_image: None` to full `asset::Material` literals.
 
 - `sgl-3d::ParticlePool` adds independent fading orbs or sprite images, `particle simulation` and `particle culling` timings. Extend exhaustive `SceneError` matches for particle errors.

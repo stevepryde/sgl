@@ -96,6 +96,17 @@ fn fixture(
     raised: bool,
     strips: u32,
 ) -> (Rig, InstanceId) {
+    let (rig, id, _) = surface_fixture(gpu, hardware, shadow, raised, strips);
+    (rig, id)
+}
+
+fn surface_fixture(
+    gpu: &Gpu,
+    hardware: bool,
+    shadow: bool,
+    raised: bool,
+    strips: u32,
+) -> (Rig, InstanceId, sgl_3d::MaterialId) {
     let mut rig = Rig::new(gpu, LENS, Antialiasing::Off, 0.);
     let view = &mut rig.views[0];
     view.settings.hardware_ray_tracing = hardware;
@@ -133,7 +144,7 @@ fn fixture(
     let indices = (0..strips)
         .flat_map(|i| [0, 2, 3, 0, 3, 1].map(|v| v + 2 * i))
         .collect();
-    let id = install(
+    let (id, material) = install_mesh(
         &mut rig,
         &wedge(raised, strips),
         indices,
@@ -152,7 +163,7 @@ fn fixture(
         },
         !raised,
     );
-    (rig, id)
+    (rig, id, material)
 }
 
 fn frame(rig: &mut Rig) -> Image {
@@ -508,3 +519,72 @@ fn blended_receivers_keep_hardware_reflection_reach_finite() {
 
 #[path = "scenario_displaced_rays/grazing.rs"]
 mod grazing;
+
+fn animate_material(gpu: Gpu, hardware: bool, shadow: bool) {
+    let (mut rig, id, m) = surface_fixture(&gpu, hardware, shadow, false, 8);
+    let (mut reference, _) = fixture(&gpu, hardware, shadow, true, 8);
+    reference.views[0].input.camera_cut = true;
+    reference.render(60);
+    let raised = reference.read(DiagnosticTarget::Composite);
+    let rest = frame(&mut rig);
+    let shader = rig
+        .scene
+        .add_shader(sgl_3d::ShaderSource {
+            label: "moving wedge".into(),
+            wgsl:
+                "struct ShaderParams { lift:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.y+=min(c.time,1.)*(p.lift.x+c.instance.x*v.position.x);
+ return out;
+}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}"
+                    .into(),
+        })
+        .unwrap();
+    let mut material = rig.scene.material(m).unwrap();
+    material.shader = Some(sgl_3d::MaterialShader {
+        shader,
+        displacement_bound: 5.,
+    });
+    rig.scene.set_material(&gpu.queue, m, material).unwrap();
+    rig.scene
+        .set_shader_parameters(&gpu.queue, m, bytemuck::bytes_of(&[4.5f32, 0., 0., 0.]))
+        .unwrap();
+    rig.scene
+        .set_instance_shader_data(&gpu.queue, id, [0.125, 0., 0., 0.])
+        .unwrap();
+    rig.scene.use_material_ray_displacement(id).unwrap();
+    same(&frame(&mut rig), &rest);
+    let before = counters();
+    rig.render_unsubmitted(60);
+    rig.views[0].input.camera_cut = true;
+    rig.render(60);
+    let actual = rig.read(DiagnosticTarget::Composite);
+    assert!((actual.value([48, 23]) - rest.value([48, 23])).abs() > 0.25);
+    same(&actual, &raised);
+    assert_eq!(counters().since(&before).step(BuildStep::RayBvh).calls, 0);
+    if hardware {
+        assert!(rig.renderer.ray_tracing_stats().hardware > 0);
+    }
+    same(&frame(&mut rig), &rest);
+}
+
+#[test]
+fn gpu_displaced_portable_mirror() {
+    if let Some(gpu) = rig::floor_gpu() {
+        animate_material(gpu, false, false);
+    }
+}
+#[test]
+fn gpu_displaced_hardware_mirror() {
+    if let Some(gpu) = hardware() {
+        animate_material(gpu, true, false);
+    }
+}
+#[test]
+fn gpu_displaced_hardware_sun() {
+    if let Some(gpu) = hardware() {
+        animate_material(gpu, true, true);
+    }
+}

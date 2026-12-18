@@ -63,10 +63,8 @@ impl DynamicGiChanges {
 impl Inputs {
     pub fn of(ctx: &FrameContext<'_>, max_rays: u32, sources: super::emitters::Emitters) -> Self {
         let mut frame = ctx.values.frame;
-        // The camera's cascades, which probe hits do not use, and the
-        // clock, but for the phase of an opaque or masked surface whose
-        // record's shading it moves (`Material::record_moves`; rays see no
-        // shader); the rays pass through blended ones.
+        // Probe hits ignore camera cascades and the clock except for
+        // animated ray records, including blends with a ray alpha cutoff.
         frame.shadow_cascades = bytemuck::Zeroable::zeroed();
         // Grid changes are local radiance edits in the scene journal.
         // A render-origin shift translates the grid without changing its light.

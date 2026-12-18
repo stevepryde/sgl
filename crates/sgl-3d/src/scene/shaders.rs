@@ -23,6 +23,7 @@ pub(crate) struct Shader {
     /// One of its functions reads the frame's time from a context, so what
     /// its materials cast may change from frame to frame.
     pub reads_time: bool,
+    pub vertex_reads_time: bool,
     /// The surface may raise coat strength above the material record's.
     pub may_coat: bool,
     /// The materials that name it.
@@ -89,6 +90,7 @@ impl Scene {
             layout: validated.layout,
             reads_volume_path: validated.reads_volume_path,
             reads_time: validated.reads_time,
+            vertex_reads_time: validated.vertex_reads_time,
             may_coat: validated.may_coat,
             users: 0,
         }))

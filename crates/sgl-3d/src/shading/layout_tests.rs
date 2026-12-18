@@ -279,6 +279,12 @@ fn programs() -> Vec<(&'static str, String)> {
             .chain(hardware_programs())
             .map(|(label, source, _)| (label, source)),
     );
+    programs.extend([
+        ("ray_vertices", super::shader::displacement_program(Some(super::shader::SHADER_DEFAULT.source))),
+        ("ray_leaves", super::shader::displacement_program(None)),
+        ("ray_bake", super::shader::emission_program("struct RayEmissionParams { value:f32 }
+            fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f { return vec3f(uv,c.time) * p.value; }")),
+    ]);
     programs.push(("lit_compute_library", crate::shading::lit_compute_library()));
     #[cfg(feature = "diagnostics")]
     programs.extend([
@@ -750,6 +756,11 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![FULLSCREEN_VS_ENTRY, local::COPY_FS_ENTRY],
         ),
     ];
+    entries.extend([
+        ("ray_vertices", vec!["sgl_displace"]),
+        ("ray_leaves", vec!["sgl_leaves"]),
+        ("ray_bake", vec!["sgl_bake"]),
+    ]);
     entries.extend(
         velvet::PROGRAMS
             .iter()
@@ -1236,6 +1247,7 @@ fn rust_mirrors_match_wgsl_layouts() {
     ])
     .chain(crate::shading::deformation::mirrors())
     .chain(crate::scene::probes::mirrors())
+    .chain(crate::stages::ray_producers::mirrors())
     .chain(crate::stages::reflections::source::mirrors())
     .chain([crate::stages::transparent::waterline::mirror()])
     .chain(crate::stages::reflections::probe_culling::mirrors())

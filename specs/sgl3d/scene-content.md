@@ -147,13 +147,18 @@ records](shared-contracts.md)).
 - **`set_…` replaces:** Its state; its deformation (`set_instance_deformation`); its material override (`set_instance_material_override`).
 
 `PreparedModel::with_ray_displacement` retains one CPU template for a
-single rigid, ray-enabled mesh with triangles. An opaque or masked instance
+single rigid, ray-enabled mesh with triangles. A ray-visible instance
 can supply `Scene::set_instance_ray_positions` with shared, finite model-space
 positions in the original vertex order. Identical positions are a no-op.
 None, removal or model replacement releases the registration. This does
 not change raster positions, motion, shader inputs or emission. The game
 updates its vertex shader and displacement bound as usual. Those inputs
 continue to invalidate local shadow maps. Changed ray bounds notify GI.
+
+Alternatively, `Scene::use_material_ray_displacement` selects that mesh's
+resource-free material vertex shader and its positive displacement bound.
+Replacing the shader restores ordinary geometry until the registered
+shader returns or a new one is selected. A CPU position edit replaces this choice, including None to clear.
 
 ### Light
 
@@ -212,6 +217,14 @@ shader is. It cannot be removed while a material names it.
 - **`set_…` replaces:** Its size: a new texture, black until a view draws into it.
 
 ### Ray emission
+
+`Scene::add_ray_emission_shader` registers a validated WGSL bake with a
+1–512 texel extent per axis and a zeroed parameter block. Attach its handle
+with `set_procedural_ray_emission`, update parameters by layout and release
+it after detaching. Registration retains the source, extent and parameter bytes on
+the CPU. Only changed bytes invalidate the bake. The scene owns mip zero
+and its uniforms and bindings only while a reachable consumer needs the
+mip chain. Reactivation bakes from the retained parameters.
 
 `Scene::set_ray_emission(queue, material, Some(resource))` selects the
 completed mip zero of a registered `ShaderResource::Texture2d` as absolute

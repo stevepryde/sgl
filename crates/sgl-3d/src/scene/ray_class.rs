@@ -4,14 +4,23 @@ use super::materials::Materials;
 use super::models::{Model, Models};
 use super::rays::SceneRays;
 use crate::content::identity::ModelId;
-use crate::content::material::AlphaMode;
+use crate::content::material::{AlphaMode, SurfaceMaterial};
 use crate::shading::RayQueryForm;
+
+impl super::instances::Instance {
+    pub(crate) fn ray_visible(&self, material: &SurfaceMaterial) -> bool {
+        !self.draws_blended(material) || material.blend_ray_mask().is_some()
+    }
+
+    pub(super) fn portable_ray_candidate(&self) -> bool {
+        self.state.capture_visible && self.deformation.is_none() && !self.ray_inactive()
+    }
+}
 
 /// What rays see of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RayClass {
-    /// Nothing a ray stops at: every mesh with triangles is blended or
-    /// transmissive, or it has none. Rays pass through it.
+    /// No triangles with opaque or masked ray coverage.
     None,
     /// A masked mesh, whose cut-out texels a committed hit cannot judge
     /// cheaply: under the baseline form its instances that do not deform are
@@ -57,9 +66,12 @@ impl Model {
                 .get(mesh.material)
                 .expect("a mesh's material lives");
             let values = &material.values;
-            let class = if mesh.count < 3 || values.blended() {
+            let class = if mesh.count < 3 || (values.blended() && values.blend_ray_mask().is_none())
+            {
                 RayClass::None
-            } else if matches!(values.alpha, AlphaMode::Mask { .. }) {
+            } else if values.blend_ray_mask().is_some()
+                || matches!(values.alpha, AlphaMode::Mask { .. })
+            {
                 RayClass::Masked
             } else {
                 RayClass::Opaque

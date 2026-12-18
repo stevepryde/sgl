@@ -143,3 +143,12 @@ const SCENE_TEXTURE_THICKNESS:u32=15u;
 const SCENE_TEXTURE_OCCLUSION:u32=16u;
 const SCENE_TEXTURE_SPECULAR:u32=17u;
 const SCENE_TEXTURE_SPECULAR_COLOR:u32=18u;
+// A leaf primitive's inline geometry and identity: precomputed (v0, e1, e2)
+// in model space plus (mesh, triangle), eliminating dependent index/vertex
+// pointer chases during traversal.
+const SCENE_BVH_PRIMITIVE_WORDS:u32=11u;
+const SCENE_BVH_PRIMITIVE_V0:u32=0u;
+const SCENE_BVH_PRIMITIVE_MESH:u32=3u;
+const SCENE_BVH_PRIMITIVE_E1:u32=4u;
+const SCENE_BVH_PRIMITIVE_TRIANGLE:u32=7u;
+const SCENE_BVH_PRIMITIVE_E2:u32=8u;

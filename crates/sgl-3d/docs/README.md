@@ -25,6 +25,10 @@ SGL3D keeps GPU resources and encodes each frame into the game's command
 encoder. It is not an engine: there is no ECS, editor, scene graph, scripting
 or asset pipeline, and none should be added around it.
 
+For custom surfaces, choose [ray emission](../README.md#ray-emission),
+[blended coverage or GPU displacement](../README.md#displaced-ray-geometry)
+independently. Both binding tiers support these inputs.
+
 ## A frame
 
 A game holds a `Scene` (content), a `Renderer` (what its views share: the

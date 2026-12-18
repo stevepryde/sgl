@@ -6,13 +6,7 @@ use crate::content::material::SurfaceMaterial;
 
 #[derive(Default)]
 pub(crate) struct Counts {
-    /// How many of its blended materials receive screen-space
-    /// reflections, how many opaque or masked
-    /// ones' surfaces may move from frame to frame (their records move, they
-    /// have a shader or they name a render texture: `Scene::shading_changes`)
-    /// and of those how many
-    /// records do (`Material::record_moves`), and how many have an
-    /// iridescent film.
+    /// Raster receivers and moving surfaces are independent of ray motion.
     receivers: usize,
     moving: usize,
     moving_records: usize,
@@ -41,8 +35,7 @@ impl Counts {
         self.moving > 0
     }
 
-    /// Whether an opaque or masked material's record moves
-    /// (`Material::record_moves`), as rays see it.
+    /// Whether a ray-visible record moves, including opted-in blends.
     pub fn holds_moving_records(&self) -> bool {
         self.moving_records > 0
     }
@@ -104,13 +97,7 @@ impl Counts {
         self.occlusion_specular > 0
     }
 
-    /// Counts `by` more materials of `values` whose record moves or not
-    /// (`record_moves`): one with an iridescent film among the films, one
-    /// with a sheen among the sheens, one that passes diffuse light through
-    /// among those; a blended one among the receivers where it is one, else
-    /// one
-    /// whose surface moves (its record, with a shader or naming a render
-    /// texture) among the moving and one whose record moves among those.
+    /// Count raster features and ray animation separately.
     pub(super) fn count(&mut self, values: &SurfaceMaterial, record_moves: bool, by: isize) {
         let add = |count: &mut usize| *count = count.checked_add_signed(by).unwrap();
         if values.iridescence > 0. {
@@ -131,6 +118,9 @@ impl Counts {
         if values.transmissive() {
             add(&mut self.transmissive);
         }
+        if record_moves && (!values.blended() || values.blend_ray_mask().is_some()) {
+            add(&mut self.moving_records);
+        }
         if values.blended() {
             if values.receives_screen_space_reflections() {
                 add(&mut self.receivers);
@@ -139,9 +129,6 @@ impl Counts {
         }
         if record_moves || values.shader.is_some() || values.emission_render_texture.is_some() {
             add(&mut self.moving);
-        }
-        if record_moves {
-            add(&mut self.moving_records);
         }
     }
 

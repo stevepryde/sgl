@@ -4315,16 +4315,8 @@ fn reports_number_their_frames_and_count_those_skipped() {
     );
 }
 
-// Plausible defect: the probes' inputs take the frame's animation phase for
-// a material whose surface does not move, so a scene whose only layered
-// material stands still, is unlit or is blended changes them every frame and
-// its volume never pauses; or they leave it out for one that moves, so the
-// volume pauses on light that has moved on. The oracle is the material
-// definition (`Material::record_moves`, the README's scrolling normal
-// layers): a lit material with a layer moving at least a repeat of its map
-// an hour, which the rays meet unless it is blended, since they pass
-// through blended surfaces. A frame one second after the first reports the
-// frame's data changed for such a material alone, and nothing else changed.
+// A scrolling normal layer must wake GI only when a lit ray hit can
+// sample it. Compare consecutive frames with only the clock changed.
 #[cfg(feature = "diagnostics")]
 #[test]
 fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
@@ -4356,18 +4348,24 @@ fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
         receives_screen_space_reflections: false,
         keeps_specular: false,
     };
-    // Each case's layers, whether its material is unlit, its alpha mode
-    // and whether its surface moves.
     let cases = [
-        ("still layers", STILL, false, opaque, false),
-        ("unlit moving layers", MOVING, true, opaque, false),
-        ("blended moving layers", MOVING, false, blend, false),
-        ("lit moving layers", MOVING, false, opaque, true),
+        ("still layers", STILL, false, opaque, None, false),
+        ("unlit moving layers", MOVING, true, opaque, None, false),
+        ("blended moving layers", MOVING, false, blend, None, false),
+        (
+            "ray-visible blended layers",
+            MOVING,
+            false,
+            blend,
+            Some(0.5),
+            true,
+        ),
+        ("lit moving layers", MOVING, false, opaque, None, true),
     ];
     let mut settings = settings(DynamicGiQuality::High);
     settings.diagnostics.dynamic_gi = true;
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
-    let changes = cases.map(|(case, layers, unlit, alpha, _)| {
+    let changes = cases.map(|(case, layers, unlit, alpha, cutoff, _)| {
         let mut scene = Scene::new(&device, &queue);
         let environment = uniform_environment(&device, &queue, &mut scene, [0.5; 3]);
         let mut cube = test_support::cube();
@@ -4378,7 +4376,13 @@ fn the_clock_changes_the_probes_inputs_only_where_a_surface_moves() {
         material.normal_layers = Some(layers);
         material.unlit = unlit;
         material.alpha = alpha;
-        test_support::add_static(&device, &queue, &mut scene, cube);
+        let (ids, _) = test_support::add_static(&device, &queue, &mut scene, cube);
+        if let Some(cutoff) = cutoff {
+            let id = ids.materials[0];
+            let mut surface = scene.material(id).unwrap();
+            surface.ray_alpha_cutoff = Some(cutoff);
+            scene.set_material(&queue, id, surface).unwrap();
+        }
         scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
         let mut input = input(Vec3::new(0., 0., 8.));
         input.environment = crate::FrameEnvironment::Map(environment);
@@ -5429,7 +5433,7 @@ fn displaced_emitter_shadow_and_moving_receiver_follow_the_raised_panel() {
     scene
         .set_instance_ray_positions(id, Some(points.map(|[x, _, z]| [x, 10., z]).into()))
         .unwrap();
-    scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
     scene.finish_displacements(&device, &queue, false);
     let mut moving = frame::MovingBounds::default();
     let placement = DynamicGiVolume {

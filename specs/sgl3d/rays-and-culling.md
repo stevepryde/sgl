@@ -23,6 +23,13 @@ together, bounded by the registered vertex and triangle counts and the
 scene allocation limits. The instance reports its selection through
 `Scene::ray_displacement`. A refused allocation leaves rest geometry.
 
+For material displacement, evaluate the current vertex function over packed
+rest vertices before the BLAS build. Bound each portable triangle once by
+its rest box plus the declared displacement in all directions. Update its
+inline origin and edges on the GPU from the same positions as hardware.
+This trades looser traversal boxes for no bottom-up quantization or readback.
+Keep rest attributes and triangle identities. Journal active motion for GI.
+
 Use the existing per-instance fast-build BLAS cache, without pose deferral
 or snapshot copies. Only portable coverage requires a private EqualCounts
 triangle BVH. Reuse both until geometry changes. Queue writes survive
@@ -245,8 +252,8 @@ which restricts the walk to these instances, measures on the streaming
 example. Every ray then takes the nearer of its two results,
 hardware and portable (a visibility ray is occluded by either), and the
 walk keeps its one shared visit budget. An instance whose model has only
-blended or transmissive meshes is in neither: rays pass through blended
-and transmissive surfaces. An instance its material override fades
+ordinary blended or transmissive meshes is in neither. A non-transmitting
+blend with a ray cutoff counts as masked in both forms. An instance its material override fades
 (Scene records) keeps its model's ray class and its place in the TLAS or
 the walk: the shared predicate rejects its opaque meshes' triangles by
 its record's flag. A fade never changes BLAS membership.
@@ -299,8 +306,8 @@ that measure. The candidate form's were counted on Metal (#211), the
 worst 84 steps, through dense cut-out foliage; the cap stays 256, its
 evidence beside `SCENE_MOST_HARDWARE_STEPS`.
 *Geometry selection (#1121).* Both forms include only meshes with at
-least one whole triangle and an opaque or masked, non-transmissive
-material. When a mesh enters or leaves this set or changes opacity
+least one whole triangle and non-transmitting opaque or masked ray
+coverage, including blends with a ray cutoff. When a mesh enters or leaves this set or changes opacity
 class, the material's use list identifies the affected models, even
 when their overall class stays the same. Rebuild a previously built
 model outside the budget before the next traced frame and recreate

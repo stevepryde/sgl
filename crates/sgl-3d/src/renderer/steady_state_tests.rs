@@ -1430,7 +1430,7 @@ fn displaced_rays_reuse_geometry_and_scratch() {
             scene
                 .set_instance_ray_positions(id, Some(positions.clone()))
                 .unwrap();
-            scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+            scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
             scene.finish_displacements(&device, &queue, false);
             scene.update_rays(&queue, !0, false);
             queue.submit([]);
@@ -1475,7 +1475,7 @@ fn displaced_rays_reuse_hardware_build_storage() {
             .set_instance_ray_positions(id, Some(poses[i % 2].clone()))
             .unwrap();
         let attempt = scene.begin_frame(&device, &queue);
-        scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
+        scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
         let start = crate::counters::snapshot();
         let mut allocations = test_support::allocations(|| {
             scene
@@ -1578,7 +1578,7 @@ fn displaced_camera_cycle(swap: bool) {
             shared.prepare.reach.displacements(
                 (&device, &queue),
                 &mut scene,
-                !0,
+                &input,
                 true,
                 std::iter::once((effective, &input, SIZE)),
             );
@@ -1674,7 +1674,7 @@ fn displaced_hardware_fallback_narrows_direct_reflection_reach() {
     shared.prepare.reach.displacements(
         (&device, &queue),
         &mut scene,
-        !0,
+        &input,
         true,
         std::iter::once((effective, &input, SIZE)),
     );
@@ -2145,4 +2145,80 @@ fn shader_modifiers_reuse_warm_bindings_while_wetness_changes() {
     }
     drop((h, instance));
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+// Warm a real animated bake, vertex and portable leaf update. Observe
+// allocations in SGL selection separately from wgpu's staging and encoding.
+#[test]
+fn ray_producers_reuse_warm_geometry_and_groups() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-producer-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let (_, id) = test_support::add_static(&device, &queue, &mut scene, test_support::cube());
+    test_support::ray_producers(&device, &queue, &mut scene, id);
+    let compiler = crate::view::compile::Compiler::new(&device);
+    let mut stage = crate::stages::ray_producers::RayProducers::default();
+    let mut mips = crate::stages::mip_chains::MipChains::default();
+    let mut run = |time: f64, active: bool| {
+        let attempt = scene.begin_frame(&device, &queue);
+        let mut refresh = false;
+        let allocations = test_support::allocations(|| {
+            scene.prepare_displacements(&device, &queue, !0, time, active, |_, _| true);
+            if active {
+                scene.finish_displacements(&device, &queue, false);
+            }
+            scene.ray_emission.clock(time);
+            refresh = scene.prepare_emission(
+                &device,
+                &queue,
+                active,
+                settings::WorldSpaceReflections::Off,
+            );
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        stage.encode(
+            &compiler,
+            (&device, &queue, &mut encoder),
+            &mut scene,
+            time,
+            None,
+        );
+        if refresh {
+            mips.refresh_emission(&compiler, &device, &mut encoder, &mut scene, None);
+        }
+        queue.submit([encoder.finish()]);
+        scene.finish_frame(attempt);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        allocations
+    };
+    let start = trace().len();
+    run(0., false);
+    let idle = trace();
+    assert_eq!(count(&idle[start..], "DispatchWorkgroups"), 0);
+    run(1., true);
+    let start = trace().len();
+    let before = crate::counters::snapshot();
+    assert_eq!(run(2., true), 0);
+    // The cube's 24 packed vertices alone would exceed this budget.
+    assert!(crate::counters::snapshot().since(&before).uploaded_bytes() < 256);
+    let warm = trace();
+    assert!(count(&warm[start..], "DispatchWorkgroups") > 0);
+    for operation in [
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+        "CreateBindGroup",
+        "CreateComputePipeline",
+        "CreateShaderModule",
+    ] {
+        assert_eq!(count(&warm[start..], operation), 0, "{operation}");
+    }
+    drop((stage, mips, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
 }

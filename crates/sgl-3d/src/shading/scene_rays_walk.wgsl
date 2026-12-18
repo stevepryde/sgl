@@ -27,15 +27,6 @@ const SCENE_BVH_NODE_ESCAPE:u32=7u;
 const SCENE_BVH_NODE_QMAX:u32=8u;
 const SCENE_BVH_NODE_CHILDREN:u32=12u;
 const SCENE_BVH_LEAF_BIT:u32=0x80000000u;
-// A leaf primitive's inline geometry and identity: precomputed (v0, e1, e2)
-// in model space plus (mesh, triangle), eliminating dependent index/vertex
-// pointer chases during traversal.
-const SCENE_BVH_PRIMITIVE_WORDS:u32=11u;
-const SCENE_BVH_PRIMITIVE_V0:u32=0u;
-const SCENE_BVH_PRIMITIVE_MESH:u32=3u;
-const SCENE_BVH_PRIMITIVE_E1:u32=4u;
-const SCENE_BVH_PRIMITIVE_TRIANGLE:u32=7u;
-const SCENE_BVH_PRIMITIVE_E2:u32=8u;
 // An instance BVH leaf's: the index of the instance entry it names.
 const SCENE_BVH_INSTANCE_WORDS:u32=1u;
 // The most records a leaf names, in either kind of BVH

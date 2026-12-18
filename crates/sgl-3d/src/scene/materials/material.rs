@@ -199,6 +199,10 @@ impl Material {
     pub fn casts_directional_shadows(&self) -> bool {
         self.casts_directional_shadow
     }
+    pub fn shader_params(&self) -> &wgpu::Buffer {
+        &self.params.as_ref().unwrap().current
+    }
+
     /// Group 2's values uniform.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn uniform_buffer(&self) -> &wgpu::Buffer {

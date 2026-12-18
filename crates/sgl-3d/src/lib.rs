@@ -70,6 +70,7 @@ pub use renderer::{
 };
 pub use scene::caustics::WaterCaustics;
 pub use scene::light_grid::PreparedLightRegion;
+pub use scene::ray_emission::bake::RayEmissionId;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::rays::displaced::RayDisplacement;
 pub use scene::shader_resources::ShaderResource;

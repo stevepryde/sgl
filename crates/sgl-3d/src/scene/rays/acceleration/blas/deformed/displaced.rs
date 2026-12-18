@@ -1,4 +1,4 @@
-//! Direct CPU geometry builds after TLAS admission. No skinning snapshot
+//! Direct packed geometry builds after TLAS admission. No skinning snapshot
 //! or recurring pose budget applies to these entries.
 use super::*;
 
@@ -16,7 +16,7 @@ impl DeformedBlases {
     }
 
     /// As with a pose without snapshot storage, rebuild in place on edits.
-    /// The same CPU revision also names the portable inline triangles, so
+    /// The same input revision also names the portable inline triangles, so
     /// never defer it independently or spend a skinning snapshot on it.
     pub fn displaced(
         &mut self,

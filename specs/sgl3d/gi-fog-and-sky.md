@@ -641,9 +641,8 @@ cube publication, do not count because diffuse probe hits skip specular.
 Transient effects and unchanged values do not count either. Deforming instances' structural changes and adopted hardware ray-geometry
 updates count only on the hardware path, whose rays see them; a deferred
 pose change wakes convergence when its BLAS update is adopted. The other inputs are the frame's data but for the camera's cascades and
-the clock (whose animation phase counts while an opaque or masked
-material's record moves, `Material::record_moves`, which the scene's
-materials count; the rays pass through blended ones), the
+the clock (whose phase counts when a ray-visible material record moves,
+including a blended surface with a ray alpha cutoff), the
 environment bound, the quality, whether the probe hits' light list takes
 the scene's lights (a diagnostic setting) and the placement. Improved on
 RTXGI (RD-2), whose sample pauses below a threshold each scene sets,

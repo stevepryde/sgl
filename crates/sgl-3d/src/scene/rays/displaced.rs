@@ -1,7 +1,7 @@
 //! Ray-only displacement reuses the model's index addresses (including
 //! receiver identity), material, and packed shading attributes. In contrast
-//! to skinning there is no GPU pose to read back. The submitted CPU positions
-//! feed the packed block and, only for portable coverage, its inline leaves.
+//! to skinning, CPU positions or a material shader feed a private packed
+//! block and, only for portable coverage, its inline leaves.
 use super::bvh::DisplacedBuild;
 use super::model::{MESH_WORDS, MeshRecord};
 use super::{SceneRays, VERTEX_WORDS};
@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// Selection at the last Prepare, or Inactive until a new request runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RayDisplacement {
-    /// No positions registered. Rays use the ordinary model.
+    /// No positions registered or the selected shader is absent. Rays use the ordinary model.
     Rest,
     /// Waiting for a tracing view in reach with the material enabled.
     Inactive,
@@ -52,8 +52,25 @@ impl Template {
 // section table. Leave padding *before* the mesh record for BLAS alignment.
 const PREFIX: u32 = (MESH_WORDS as u32).next_multiple_of(VERTEX_WORDS);
 
+enum Source {
+    Cpu(Arc<[[f32; 3]]>),
+    Material {
+        shader: crate::ShaderId,
+        margin: f32,
+        inputs: Option<Inputs>,
+    },
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    time: f64,
+    pose: glam::Mat4,
+    data: [f32; 4],
+    parameters: u64,
+}
+
 pub(crate) struct Positions {
-    positions: Arc<[[f32; 3]]>,
+    source: Source,
     pub revision: u64,
     bounds: [Vec3; 2],
     selection: RayDisplacement,
@@ -66,6 +83,27 @@ pub(crate) struct Positions {
 }
 
 impl Positions {
+    pub fn gpu(&self) -> bool {
+        matches!(self.source, Source::Material { .. })
+    }
+
+    fn capacity(&self, template: &Template) -> usize {
+        DisplacedBuild::capacity(&template.indices)
+            + if self.gpu() {
+                template.indices.len() / 3
+            } else {
+                0
+            }
+    }
+
+    pub fn leaf_table(&self, triangles: u32) -> u32 {
+        if self.root == 0 {
+            0
+        } else {
+            self.bvh.end - triangles
+        }
+    }
+
     pub fn vertices(&self) -> u32 {
         self.geometry.start + PREFIX
     }
@@ -90,7 +128,7 @@ impl Positions {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         rays: &mut SceneRays,
-        template: &mut Template,
+        template: &Template,
     ) -> Result<(), SceneError> {
         if self.geometry.is_empty() {
             let len = PREFIX as usize + template.vertices.len() * VERTEX_WORDS as usize;
@@ -108,14 +146,22 @@ impl Positions {
             );
         }
         if self.dirty {
-            for (vertex, &position) in template.vertices.iter_mut().zip(self.positions.iter()) {
-                vertex.position = position;
+            if let Source::Cpu(positions) = &self.source {
+                let scratch = rays.displacement_scratch.get_or_insert_with(Box::default);
+                scratch.upload.clear();
+                scratch.upload.extend(
+                    template
+                        .vertices
+                        .iter()
+                        .zip(positions.iter())
+                        .map(|(v, &position)| PackedVertex { position, ..*v }),
+                );
+                rays.source.write(
+                    queue,
+                    self.vertices(),
+                    bytemuck::cast_slice(&scratch.upload),
+                );
             }
-            rays.write(
-                queue,
-                self.vertices(),
-                bytemuck::cast_slice(&template.vertices),
-            );
             self.dirty = false;
             self.root = 0;
         }
@@ -125,9 +171,18 @@ impl Positions {
     fn portable(&mut self, queue: &wgpu::Queue, rays: &mut SceneRays, template: &Template) {
         if self.root == 0 {
             let build = rays.displacement_scratch.get_or_insert_with(Box::default);
-            self.root = crate::counters::step(crate::counters::BuildStep::RayBvh, || {
-                build.build(&self.positions, &template.indices, self.bvh.start)
-            });
+            self.root =
+                crate::counters::step(crate::counters::BuildStep::RayBvh, || match &self.source {
+                    Source::Cpu(positions) => {
+                        build.build(positions, &template.indices, self.bvh.start)
+                    }
+                    Source::Material { margin, .. } => build.build_positions(
+                        |i| template.vertices[i].position,
+                        &template.indices,
+                        self.bvh.start,
+                        *margin,
+                    ),
+                });
             rays.instances
                 .as_ref()
                 .unwrap()
@@ -166,139 +221,15 @@ fn registered(slots: &mut Slots<InstanceId, Instance>, id: InstanceId) -> &mut P
     slots.get_mut(id).unwrap().displaced.as_deref_mut().unwrap()
 }
 
+mod registration;
+
 impl Scene {
-    /// Replace one rigid mesh's ray positions in model space, in vertex
-    /// order. Share the array across instances or alternate two arrays for
-    /// animation. None restores the ordinary mesh. Raster displacement and
-    /// its conservative shader bound remain the game's responsibility.
-    pub fn set_instance_ray_positions(
-        &mut self,
-        id: InstanceId,
-        positions: Option<Arc<[[f32; 3]]>>,
-    ) -> Result<(), SceneError> {
-        let instance = self.instances.get(id)?;
-        let Some(positions) = positions else {
-            self.clear_ray_positions(id);
-            return Ok(());
-        };
-        let model = self.models.get(instance.state.model)?;
-        if model.ray_class == RayClass::None
-            || model
-                .ray_template
-                .as_ref()
-                .is_none_or(|t| t.vertices.len() != positions.len())
-        {
-            return Err(SceneError::InvalidRayDisplacement);
-        }
-        if let Some(prev) = &instance.displaced
-            && (Arc::ptr_eq(&prev.positions, &positions) || prev.positions == positions)
-        {
-            return Ok(());
-        }
-        let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
-        for &position in positions.iter() {
-            let p = Vec3::from_array(position);
-            if !p.is_finite() {
-                return Err(SceneError::NonFiniteGeometry);
-            }
-            bounds = [bounds[0].min(p), bounds[1].max(p)];
-        }
-        let before = instance
-            .displaced
-            .as_ref()
-            .map_or(model.bounds, |p| p.bounds);
-        let pose = instance.state.pose;
-        if instance.state.capture_visible {
-            self.gi_edits
-                .mover(posed_bounds(before, pose), posed_bounds(bounds, pose));
-        }
-        if instance.mobility == Mobility::Static
-            && before != bounds
-            && instance.displaced().is_some()
-            && !self
-                .acceleration
-                .as_ref()
-                .is_some_and(|a| a.holds(id.index()))
-        {
-            self.ray_instances.rebuild_statics();
-        }
-        let instance = self.instances.slots.get_mut(id).unwrap();
-        if let Some(p) = &mut instance.displaced {
-            p.positions = positions;
-            p.bounds = bounds;
-            p.revision = next_generation();
-            if p.selection == RayDisplacement::DeviceLimit {
-                p.selection = RayDisplacement::Inactive;
-            }
-            p.dirty = true;
-        } else {
-            self.instances.displaced.push(id);
-            instance.displaced = Some(Box::new(Positions {
-                positions,
-                bounds,
-                revision: next_generation(),
-                dirty: true,
-                upload_limited: false,
-                geometry: 0..0,
-                bvh: 0..0,
-                root: 0,
-                selection: RayDisplacement::Inactive,
-                previous: RayDisplacement::Inactive,
-            }));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn clear_ray_positions(&mut self, id: InstanceId) {
-        let instance = self.instances.slots.get_mut(id).unwrap();
-        let Some(mut p) = instance.displaced.take() else {
-            return;
-        };
-        p.free(&mut self.rays);
-        self.instances.displaced.retain(|&other| other != id);
-        if self.instances.displaced.is_empty() {
-            self.rays.displacement_scratch = None;
-        }
-        let model = self.models.get(instance.state.model).unwrap();
-        let pose = instance.state.pose;
-        self.ray_instances.set(id.index(), model.ray, pose);
-        if instance.mobility == Mobility::Static
-            && !self
-                .acceleration
-                .as_ref()
-                .is_some_and(|a| a.holds(id.index()))
-        {
-            self.ray_instances.rebuild_statics();
-        }
-        if instance.state.capture_visible {
-            self.gi_edits.mover(
-                posed_bounds(p.bounds, pose),
-                posed_bounds(model.bounds, pose),
-            );
-        }
-    }
-
-    /// Whether the last Prepare used the requested geometry or fell back.
-    pub fn ray_displacement(&self, id: InstanceId) -> Result<RayDisplacement, SceneError> {
-        Ok(self
-            .instances
-            .get(id)?
-            .displaced
-            .as_ref()
-            .map_or(RayDisplacement::Rest, |p| {
-                if p.dirty && p.selection != RayDisplacement::DeviceLimit {
-                    RayDisplacement::Inactive
-                } else {
-                    p.selection
-                }
-            }))
-    }
-
     pub(crate) fn prepare_displacements(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mask: u32,
+        time: f64,
         traced: bool,
         reaches: impl Fn([Vec3; 2], bool) -> bool,
     ) {
@@ -312,10 +243,31 @@ impl Scene {
             let instance = self.instances.slots.get_mut(id).unwrap();
             let model = self.models.get(instance.state.model).unwrap();
             let material = self.materials.get(model.meshes[0].material).unwrap();
-            let eligible = traced
+            let p = instance.displaced.as_mut().unwrap();
+            let mut valid = true;
+            if let Source::Material {
+                shader,
+                margin,
+                inputs,
+            } = &mut p.source
+            {
+                valid = material
+                    .values
+                    .shader
+                    .is_some_and(|s| s.shader == *shader && s.displacement_bound > 0.);
+                if valid && *margin != material.displacement_bound() {
+                    *margin = material.displacement_bound();
+                    p.bounds = crate::scene::static_edits::grown(model.bounds, *margin);
+                    *inputs = None;
+                    p.root = 0;
+                    self.ray_instances.rebuild_statics();
+                }
+            }
+            let eligible = valid
+                && traced
                 && instance.state.capture_visible
                 && material.enabled(Some(mask))
-                && !instance.draws_blended(&material.values);
+                && instance.ray_visible(&material.values);
             let bounds = instance.ray_edit_bounds(model.bounds);
             let p = instance.displaced.as_mut().unwrap();
             p.previous = p.selection;
@@ -325,12 +277,38 @@ impl Scene {
                     posed_bounds(bounds, instance.state.pose),
                     model.ray_directional_caster,
                 ) {
+                if let Source::Material { shader, inputs, .. } = &mut p.source {
+                    let current = Inputs {
+                        time: if self.shaders.get(*shader).unwrap().vertex_reads_time {
+                            time
+                        } else {
+                            0.
+                        },
+                        pose: instance.state.pose,
+                        data: instance.shader_data,
+                        parameters: material.parameters,
+                    };
+                    if inputs.as_ref() != Some(&current) || p.dirty {
+                        *inputs = Some(current);
+                        p.revision = next_generation();
+                        if p.previous == RayDisplacement::Active {
+                            self.gi_edits
+                                .record(posed_bounds(p.bounds, instance.state.pose), true);
+                        }
+                    }
+                }
                 RayDisplacement::Active
             } else {
                 if !eligible {
                     p.free(&mut self.rays);
                 }
-                RayDisplacement::Inactive
+                // A replaced shader no longer describes this surface. Keep
+                // the ordinary model in ray coverage until re-registration.
+                if valid {
+                    RayDisplacement::Inactive
+                } else {
+                    RayDisplacement::Rest
+                }
             };
         }
         let mut idle = self.instances.displaced.iter();
@@ -341,12 +319,12 @@ impl Scene {
                 if p.selection != RayDisplacement::Active {
                     break;
                 }
-                let model = self.models.get_mut(instance.state.model).unwrap();
+                let model = self.models.get(instance.state.model).unwrap();
                 if p.upload(
                     device,
                     queue,
                     &mut self.rays,
-                    model.ray_template.as_mut().unwrap(),
+                    model.ray_template.as_ref().unwrap(),
                 )
                 .is_ok()
                 {
@@ -387,7 +365,10 @@ impl Scene {
             let model = self.models.get(instance.state.model).unwrap();
             let bounds = instance.ray_edit_bounds(model.bounds);
             let p = instance.displaced.as_mut().unwrap();
-            if p.selection == RayDisplacement::Inactive {
+            if matches!(
+                p.selection,
+                RayDisplacement::Inactive | RayDisplacement::Rest
+            ) {
                 if !portable_traces {
                     p.free(&mut self.rays);
                 }
@@ -427,7 +408,10 @@ impl Scene {
                 return 0;
             }
             let model = self.models.get(instance.state.model).unwrap();
-            DisplacedBuild::capacity(&model.ray_template.as_ref().unwrap().indices)
+            instance
+                .displaced()
+                .unwrap()
+                .capacity(model.ray_template.as_ref().unwrap())
         };
         let mut demand = self
             .instances
@@ -505,12 +489,12 @@ impl Scene {
                 let uploaded = loop {
                     let instance = self.instances.slots.get_mut(id).unwrap();
                     let p = instance.displaced.as_mut().unwrap();
-                    let model = self.models.get_mut(instance.state.model).unwrap();
+                    let model = self.models.get(instance.state.model).unwrap();
                     if p.upload(
                         device,
                         queue,
                         &mut self.rays,
-                        model.ray_template.as_mut().unwrap(),
+                        model.ray_template.as_ref().unwrap(),
                     )
                     .is_ok()
                     {
@@ -535,7 +519,8 @@ impl Scene {
                     .models
                     .get(self.instances.slots.get(id).unwrap().state.model)
                     .unwrap();
-                let len = DisplacedBuild::capacity(&model.ray_template.as_ref().unwrap().indices);
+                let len = registered(&mut self.instances.slots, id)
+                    .capacity(model.ray_template.as_ref().unwrap());
                 let reserved = loop {
                     if let Ok(range) = self.rays.allocate_bvh(device, queue, len) {
                         let p = registered(&mut self.instances.slots, id);
@@ -603,89 +588,4 @@ impl Scene {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::content::asset::{Material, Vertex};
-    use crate::content::model::ModelMesh;
-    use crate::{InstanceState, PreparedModel, test_support};
-
-    fn displaced_mesh(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &mut Scene,
-        vertices: &[[f32; 3]],
-        indices: &[u32],
-    ) -> InstanceId {
-        let verts: Vec<_> = vertices
-            .iter()
-            .map(|&position| Vertex {
-                position,
-                normal: [0., 0., 1.],
-                uv: [0., 0.],
-                uv1: [0., 0.],
-                color: [1.; 4],
-                tangent: [0.; 4],
-            })
-            .collect();
-        let mat = scene
-            .add_materials(device, queue, &[Material::default()], &[])
-            .unwrap()[0];
-        let mesh = ModelMesh {
-            vertices: verts,
-            indices: indices.to_vec(),
-            material: mat,
-            deformation: Default::default(),
-        };
-        let prepared = PreparedModel::new(vec![mesh])
-            .unwrap()
-            .with_ray_displacement()
-            .unwrap();
-        let model = scene.add_model(device, queue, prepared).unwrap();
-        scene
-            .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
-            .unwrap()
-    }
-
-    #[test]
-    fn failed_bvh_reservation_releases_source_for_later_registration() {
-        let Some((device, queue)) = test_support::device() else {
-            return;
-        };
-        let mut scene = Scene::new(&device, &queue);
-        let quad_verts = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
-        let tri_verts = [[2., -1., 0.], [3., -1., 0.], [2., 1., 0.]];
-        let quad = displaced_mesh(
-            &device,
-            &queue,
-            &mut scene,
-            &quad_verts,
-            &[0, 1, 2, 0, 2, 3],
-        );
-        let tri = displaced_mesh(&device, &queue, &mut scene, &tri_verts, &[0, 1, 2]);
-        scene
-            .set_instance_ray_positions(
-                quad,
-                Some(quad_verts.map(|[x, y, z]| [x, y, z + 0.1]).into()),
-            )
-            .unwrap();
-        scene
-            .set_instance_ray_positions(
-                tri,
-                Some(tri_verts.map(|[x, y, z]| [x, y, z + 0.1]).into()),
-            )
-            .unwrap();
-        // 42 aligned source words fit the quad (42) or triangle (35), while
-        // 12 BVH words fit only the triangle (12) and reject the quad (23).
-        scene.rays.cap_displaced_storage(42, 12);
-        scene.prepare_displacements(&device, &queue, !0, true, |_, _| true);
-        scene.finish_displacements(&device, &queue, false);
-        assert_eq!(
-            scene.ray_displacement(quad).unwrap(),
-            RayDisplacement::DeviceLimit
-        );
-        assert_eq!(
-            scene.ray_displacement(tri).unwrap(),
-            RayDisplacement::Active
-        );
-    }
-}
+mod tests;

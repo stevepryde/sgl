@@ -184,6 +184,30 @@ program, ray emitter or pending vertex history needs the handle. See
 
 ### Ray emission
 
+For a procedural source, give the scene a WGSL module and image size.
+This moving stripe bakes once per changed time while rays need it.
+
+```rust,ignore
+let bake = scene.add_ray_emission_shader(r#"
+struct RayEmissionParams { color: vec4f }
+fn ray_emission(uv: vec2f, ctx: RayEmissionContext, p: RayEmissionParams) -> vec3f {
+    let x = 0.5 + 0.35 * sin(ctx.time);
+    return p.color.rgb * max(0., 1. - 12. * abs(uv.x - x));
+}
+"#, [128, 1])?;
+scene.set_ray_emission_parameters(queue, bake, bytemuck::bytes_of(&[8.0f32, 2., 0., 0.]))?;
+scene.set_procedural_ray_emission(queue, material, Some(bake))?;
+```
+
+UVs are texel centres. `time` and `phase` follow the primary view's
+material clock. Use `ray_emission_parameters_layout` for the initially
+zeroed block. The material loop and parameter budgets apply. SGL clamps
+RGB to 0–65504, replaces non-finite components with zero and builds the
+mips. Share a bake across materials. Detach with `None` before calling
+`remove_ray_emission_shader`. No write notification is needed.
+
+For an existing texture, follow the external producer workflow below.
+
 Use `scene.set_ray_emission(queue, material, Some(field))?` to share a
 game-generated glow with world reflections and dynamic GI. Raster can read
 the same field through a shader input. Rays read the image directly.
@@ -207,9 +231,27 @@ for a moving panel and its reflection. See [the shared texture](../../examples/s
 ### Displaced ray geometry
 
 World reflections, dynamic GI and traced shadows normally intersect the
-rest mesh. For a rigid opaque or masked surface, call
+rest mesh. Non-transmitting `AlphaMode::Blend` surfaces normally let rays
+through. Set `SurfaceMaterial::ray_alpha_cutoff = Some(0.5)` to keep the
+core of a blended mesh in reflections and GI. Rays test base, vertex,
+texture and instance alpha before any custom surface shading. Set the
+authored `casts_directional_shadow` to false to let sunlight through.
+Raster blending and shadow maps stay unchanged.
+
+For a rigid ray-visible surface, call
 `PreparedModel::new(meshes)?.with_ray_displacement()?` before adding the
-model. Use one indexed triangle mesh with ray data enabled. Before rendering,
+model. Use one indexed triangle mesh with ray data enabled.
+
+For GPU motion, set a material shader without external resource bindings
+and a positive conservative `displacement_bound`, then call
+`scene.use_material_ray_displacement(id)?`. SGL runs the same
+`material_vertex` on packed rest data with the pose, instance data,
+current parameters and primary clock. Only positions change. The portable
+tree expands its boxes by the bound once and updates inline triangles on
+the GPU. Hardware builds from the displaced vertices. Replacing the shader
+returns rays to the rest mesh. Call the method again to select the new shader.
+
+For CPU motion, including when the shader reads external resources,
 call `scene.set_instance_ray_positions(id, Some(positions))?` with an
 `Arc<[[f32; 3]]>` of finite model-space positions in original vertex order.
 Share the array across instances. Only changes need submitting.
@@ -519,6 +561,7 @@ consecutive compute dispatches within volumetric fog, Velvet, dynamic GI,
 ray-traced shadows, and world-space reflections. Timing groups by stage:
 
 - **Prepare & sky:** `particle simulation`, `deform`, `cull`; `sky transmittance`, `sky multiscattering`, `sky view`, `aerial perspective`, `sky environment`
+- **Ray inputs** include `ray emission bake`, `ray emission mips`, `ray material vertices` and `ray displaced triangles`.
 - **GI, shadows & probes:** `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI blend`; `directional shadow cascade 0..3`, `local shadow layers`, `local shadows`; `probe refresh shadows`, `probe refresh faces`, `probe refresh filter`
 - **Opaque, RT/contact shadows & fog:** `depth prepass`, `opaque geometry + lighting` (or `geometry` + `opaque lighting`), `depth pyramid`, `cull late`, `depth prepass late` (`geometry late`), `ambient occlusion`; `ray-traced shadow rays`, `ray-traced shadow tile classification`, `ray-traced shadow filter`, `ray-traced shadow upsample`; `contact shadows`; `fog injection`, `fog filter`, `fog integration`
 - **Reflections & transparent:** `probe culling`, `reflection source completion`, Crystal `SSR` groups, Velvet `Godot SSR` groups, `world reflection classify`, `world reflection rays`, `world reflection denoise`, `reflection composition`; `receivers`, `volume layers`, `transmission copy`, `particle culling`, `transparent` (including GPU particles), `heat distortion`

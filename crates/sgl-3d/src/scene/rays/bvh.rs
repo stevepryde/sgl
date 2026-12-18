@@ -313,66 +313,8 @@ impl LeafPrimitive {
     }
 }
 
-/// One scene-wide builder for changing single-mesh positions. EqualCounts
-/// has a fixed storage requirement for the life of the topology.
-#[derive(Default)]
-pub(super) struct DisplacedBuild {
-    triangles: Vec<Primitive<LeafPrimitive>>,
-    leaves: Vec<u32>,
-    pub words: Vec<u32>,
-}
-
-impl DisplacedBuild {
-    pub fn capacity(indices: &[u32]) -> usize {
-        words::<LeafPrimitive>(indices.len() / 3)
-    }
-
-    pub fn build(&mut self, positions: &[[f32; 3]], indices: &[u32], base: u32) -> u32 {
-        self.triangles.clear();
-        self.triangles.extend(
-            indices
-                .chunks_exact(3)
-                .enumerate()
-                .map(|(triangle, indices)| {
-                    let p = [0, 1, 2].map(|i| Vec3::from_array(positions[indices[i] as usize]));
-                    Primitive::new(
-                        p[0].min(p[1]).min(p[2]),
-                        p[0].max(p[1]).max(p[2]),
-                        LeafPrimitive::new(0, triangle as u32, p),
-                    )
-                }),
-        );
-        self.words.clear();
-        append_primitives(
-            &mut self.triangles,
-            Split::EqualCounts,
-            &mut self.words,
-            &mut self.leaves,
-            base,
-        )
-        .rebased_root(0)
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-fn displaced_rays_reuse_portable_tree_storage() {
-    let mut positions: Vec<_> = (0..768)
-        .map(|i| [(i % 16) as f32, (i / 16) as f32, 0.])
-        .collect();
-    let indices: Vec<_> = (0..768).collect();
-    let mut build = DisplacedBuild::default();
-    build.build(&positions, &indices, 10);
-    for (i, point) in positions.iter_mut().enumerate() {
-        point[2] = (i % 17) as f32;
-    }
-    assert_eq!(
-        crate::test_support::allocations(|| {
-            build.build(&positions, &indices, 10);
-        }),
-        0
-    );
-}
+mod displaced;
+pub(super) use displaced::DisplacedBuild;
 
 /// Compact handle carried during SAH partitioning before writing inline
 /// `LeafPrimitive` records once each leaf is finalized.

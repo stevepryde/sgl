@@ -1375,3 +1375,10 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   shaders these modifiers leave secondary hits on the authored material.
   This keeps ray records and mixed-scene draws unchanged. Apply wetness
   before filtering so a smooth film cannot erase subpixel normal variance.
+
+- **D-240 — Ray inputs for programmable surfaces (#1144).** Reuse the
+  existing masked predicate and HDR chain. Following the GPU deformation
+  before acceleration build order of D-226, run the material vertex function
+  itself for rigid meshes without external shader fields. Conservative
+  expanded QBVH4 nodes avoid per-level GPU refits at the cost of more
+  overlap for large bounds. Only private leaf positions change per frame.

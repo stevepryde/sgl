@@ -922,3 +922,10 @@ only through the shared contracts below and the values the renderer passes
 between them; no stage imports another. What two stages share (a port's
 context, the geometry pipeline cache, shared targets, group 0) is owned by the
 renderer and lent to them.
+
+### Optional ray producers
+
+After Prepare finalizes residency, record one material displacement per
+active instance before acceleration builds and one procedural bake per dirty
+resident source before ray emission mip refresh. Both precede GI and all views.
+Planning queues their programs and cannot commit either result.

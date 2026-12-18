@@ -577,20 +577,46 @@ fn reading_the_time_is_recorded() {
         )
     };
     let wave = "fn wave(ctx:VertexContext)->f32 { return sin(ctx.time); }";
-    for (helpers, vertex, surface, reads) in [
-        ("", "out.position.y+=ctx.time;", "", true),
-        ("", "", "out.roughness=fract(ctx.phase);", true),
-        (wave, "out.position.y+=wave(ctx);", "", true),
-        ("", "var held=ctx; out.position.y+=held.time;", "", true),
+    for (helpers, vertex, surface, reads, vertex_reads) in [
+        ("", "out.position.y+=ctx.time;", "", true, true),
+        (wave, "", "out.roughness=fract(ctx.phase);", true, false),
+        (wave, "out.position.y+=wave(ctx);", "", true, true),
+        (
+            "",
+            "var held=ctx; out.position.y+=held.time;",
+            "",
+            true,
+            true,
+        ),
         (
             "",
             "out.position.y+=ctx.instance.x;",
             "out.roughness=ctx.uv.x;",
+            false,
             false,
         ),
     ] {
         let source = module(helpers, vertex, surface);
         let validated = validated(&source).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(validated.reads_time, reads, "{source}");
+        assert_eq!(validated.vertex_reads_time, vertex_reads, "{source}");
     }
+}
+
+#[test]
+fn ray_emission_rejects_excessive_nested_work() {
+    let source = "struct RayEmissionParams { gain:f32 }
+fn ray_emission(uv:vec2f,ctx:RayEmissionContext,p:RayEmissionParams)->vec3f {
+ var sum=0.;
+ for(var i=0u;i<17u;i++){
+  for(var j=0u;j<16u;j++){
+   sum+=p.gain;
+  }
+ }
+ return vec3f(sum);
+}";
+    assert!(matches!(
+        super::validate_emission(source),
+        Err(crate::shader::ShaderError::LoopBudget { .. })
+    ));
 }

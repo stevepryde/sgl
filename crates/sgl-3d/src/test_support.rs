@@ -1478,3 +1478,47 @@ pub(crate) fn add_detail(asset: &mut crate::asset::Asset) {
         fade_end: 20.,
     });
 }
+
+pub(crate) fn ray_producers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &mut crate::Scene,
+    id: crate::InstanceId,
+) {
+    ray_cube(device, queue, scene, id);
+    let model = scene.instance(id).unwrap().model;
+    let m = scene.drawn_model(model).meshes[0].material;
+    let shader = scene
+        .add_shader(crate::ShaderSource {
+            label: "lift".into(),
+            wgsl:
+                "struct ShaderParams { lift:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {
+ var result=v;
+ result.position.y+=0.1*sin(c.time)+p.lift.x;
+ return result;
+}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}"
+                    .into(),
+        })
+        .unwrap();
+    let mut material = scene.material(m).unwrap();
+    material.shader = Some(crate::MaterialShader {
+        shader,
+        displacement_bound: 0.5,
+    });
+    scene.set_material(queue, m, material).unwrap();
+    scene.use_material_ray_displacement(id).unwrap();
+    let bake = scene
+        .add_ray_emission_shader(
+            "struct RayEmissionParams { gain:vec4f }
+fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {
+ return vec3f(uv,c.phase)+p.gain.rgb;
+}",
+            [17, 9],
+        )
+        .unwrap();
+    scene
+        .set_procedural_ray_emission(queue, m, Some(bake))
+        .unwrap();
+}

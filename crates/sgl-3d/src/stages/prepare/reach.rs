@@ -68,7 +68,7 @@ impl Reach {
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
         scene: &mut Scene,
-        mask: u32,
+        primary: &FrameInput,
         traced: bool,
         views: impl Iterator<Item = (Effective, &'a FrameInput, [u32; 2])>,
     ) {
@@ -144,9 +144,14 @@ impl Reach {
             }
         }
         let hardware = self.hardware_requested;
-        scene.prepare_displacements(gpu.0, gpu.1, mask, traced, |bounds, caster| {
-            self.reaches(bounds, caster, hardware)
-        });
+        scene.prepare_displacements(
+            gpu.0,
+            gpu.1,
+            primary.visibility_mask,
+            primary.elapsed_seconds,
+            traced,
+            |bounds, caster| self.reaches(bounds, caster, hardware),
+        );
     }
 
     /// Narrow reach after a requested hardware TLAS build falls back to portable.

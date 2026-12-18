@@ -1,6 +1,6 @@
-//! The two contracts a game's module is validated against
+//! The contracts a game's module is validated against
 //! (`validate`): a material shader's (the shader contract) and an HDR
-//! effect's, each what the module defines, the functions it may call, its
+//! effect's or a ray emission shader's. Each specifies the functions, its
 //! parameter limit, what it is parsed against and composed into, and the
 //! names it may not take.
 use super::super::bind::BindingTier;
@@ -29,7 +29,7 @@ pub(super) enum Type {
     Named(&'static str),
     /// The module's parameter block.
     Params,
-    /// `vec3<f32>`.
+    Vec2F32,
     Vec3F32,
 }
 
@@ -239,3 +239,52 @@ fn module_names(module: &naga::Module) -> HashSet<String> {
     names.extend(module.entry_points.iter().map(|entry| entry.name.clone()));
     names
 }
+
+static EMISSION_CONTEXT: super::super::Module = super::super::Module {
+    name: "ray_emission_context",
+    source: "struct RayEmissionContext { time:f32, phase:f32, }",
+    deps: &[],
+};
+
+pub(crate) fn emission_program(source: &str) -> String {
+    format!(
+        "{}\n{source}\n{}",
+        EMISSION_CONTEXT.source,
+        sgl_post_fx::embed_wgsl!("ray_emission.wgsl")
+    )
+}
+
+pub(super) static EMISSION: Contract = Contract {
+    names: &["RayEmissionParams", "ray_emission"],
+    params_expected: "struct RayEmissionParams { ... }",
+    provided: &[],
+    functions: &[Function {
+        name: "ray_emission",
+        arguments: [
+            Type::Vec2F32,
+            Type::Named("RayEmissionContext"),
+            Type::Params,
+        ],
+        result: Type::Vec3F32,
+        expected: "fn ray_emission(uv: vec2<f32>, ctx: RayEmissionContext, params: RayEmissionParams) -> vec3<f32>",
+    }],
+    max_params: SHADER_PARAMS_MAX_BYTES,
+    context: &[&EMISSION_CONTEXT],
+    programs: |_, source| vec![("ray emission".into(), emission_program(source))],
+    reserved: || {
+        static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+        NAMES.get_or_init(|| {
+            let program = emission_program(
+                "struct RayEmissionParams { value: f32 }
+                 fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {
+                     return vec3f(0.);
+                 }",
+            );
+            let mut names = module_names(&naga::front::wgsl::parse_str(&program).unwrap());
+            for name in EMISSION.names {
+                names.remove(*name);
+            }
+            names
+        })
+    },
+};

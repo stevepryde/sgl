@@ -488,12 +488,19 @@ impl Materials {
             material.values = values;
             let uniform = material.uniform();
             crate::counters::write_buffer(queue, &material.buffer, 0, bytemuck::bytes_of(&uniform));
-            rays.write_material(queue, material.word(), &uniform);
+            let mut ray = uniform;
+            if let Some(cutoff) = values.blend_ray_mask() {
+                use crate::shading::material::{MATERIAL_ALPHA_BLEND, MATERIAL_ALPHA_MASK};
+                ray.flags = (ray.flags & !MATERIAL_ALPHA_BLEND) | MATERIAL_ALPHA_MASK;
+                ray.alpha_cutoff = cutoff;
+            }
+            rays.write_material(queue, material.word(), &ray);
             let shader = |values: &SurfaceMaterial| values.shader.map(|shader| shader.shader);
             let device = &self.groups.device.clone();
             let reshaded = shader(&old.0) != shader(&values);
             if reshaded {
                 material.params = ParamBlock::of_shader(device, shaders, &values);
+                material.parameters = super::next_generation();
                 if !self.moving_params.contains(&id) {
                     self.moving_params.push(id);
                 }

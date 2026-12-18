@@ -71,10 +71,9 @@ struct SceneCandidate {
 // record is at `mesh`, of instance `index`: not the receiver's own triangle
 // (a surface-origin straight ray cannot re-intersect it; the caller
 // supplies the raster identity, not a distance epsilon), in a visible
-// group, and neither blended nor transmissive (rays pass through the
-// surfaces the transparent stage draws, which write no depth and cast no
-// shadow): blended as raster draws it (material_blends), so an opaque mesh
-// of an instance its material override fades is passed through too.
+// group, with opted-in blends encoded as masks in the ray record,
+// and neither ordinary blended nor transmissive. Faded opaque meshes
+// pass through too. Ray masks test override alpha at the solved hit.
 fn scene_accepts_triangle(index:u32,mesh:u32,primitive_id:u32,receiver:vec2<u32>)->bool {
  if receiver.x!=0u && receiver.x==index+1u && receiver.y==scene_source[mesh+SCENE_MESH_INDICES]+primitive_id*3u {
   return false;

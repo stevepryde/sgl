@@ -246,6 +246,7 @@ fn material_normal_oracle(
     }
     let material = MaterialUniform::new(
         &crate::SurfaceMaterial {
+            ray_alpha_cutoff: None,
             base: [1.; 4],
             emission: [0.; 3],
             metallic: 0.,

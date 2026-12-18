@@ -370,7 +370,7 @@ fn frame(
         shared.prepare.reach.displacements(
             (device, queue),
             scene,
-            views[0].input.visibility_mask,
+            views[0].input,
             traced,
             listed.chain(reflected),
         );
@@ -383,7 +383,10 @@ fn frame(
         // A planning pass's commands are never submitted.
         (traced, views[0].timing.filter(|_| !planning)),
     );
-    if !scene.ray_emission.is_empty() {
+    let time = views[0].input.elapsed_seconds;
+    let timing = views[0].timing.filter(|_| !planning);
+    scene.ray_emission.clock(time);
+    let refresh = if !scene.ray_emission.is_empty() {
         // All ray consumers share the scene visibility mask installed by run_scene.
         use crate::settings::WorldSpaceReflections::{All, Moving, Off};
         let scope = effectives.fold(Off, |scope, e| match e.world_space {
@@ -392,15 +395,21 @@ fn frame(
             _ => scope,
         });
         let gi = primary_effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some();
-        if scene.prepare_emission(device, queue, gi, scope) {
-            shared.mip_chains.refresh_emission(
-                &shared.compiler,
-                device,
-                encoder,
-                scene,
-                views[0].timing.filter(|_| !planning),
-            );
-        }
+        scene.prepare_emission(device, queue, gi, scope)
+    } else {
+        false
+    };
+    shared.ray_producers.encode(
+        &shared.compiler,
+        (device, queue, encoder),
+        scene,
+        time,
+        timing,
+    );
+    if refresh {
+        shared
+            .mip_chains
+            .refresh_emission(&shared.compiler, device, encoder, scene, timing);
     }
     // The render textures the frame's views draw into, whose pictures
     // change with it.

@@ -117,7 +117,10 @@ impl Scene {
             .count(values.emission_render_texture, 1);
         self.planar_reflectors.count(old.planar_reflector, -1);
         self.planar_reflectors.count(values.planar_reflector, 1);
-        if blending || std::mem::discriminant(&old.alpha) != std::mem::discriminant(&values.alpha) {
+        if blending
+            || old.blend_ray_mask().is_some() != values.blend_ray_mask().is_some()
+            || std::mem::discriminant(&old.alpha) != std::mem::discriminant(&values.alpha)
+        {
             self.models
                 .classify_users(&users, &self.materials, &self.rays, queue);
             // What rays stop at changed, and so which static instances the

@@ -6,10 +6,20 @@ use crate::content::identity::Identity;
 use crate::{MaterialId, Mobility, ShaderResourceId, settings::WorldSpaceReflections};
 use std::ops::Range;
 
+pub(crate) mod bake;
+use bake::RayEmissionId;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    External(ShaderResourceId),
+    Managed(RayEmissionId),
+}
+
 const MAX_SPARE: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Emission {
+    pub(crate) bakes: Vec<bake::Bake>,
     images: Vec<Image>,
     // Detached images kept for same-frame chain reuse (e.g. multiple
     // materials switching together from A to B) and user-vector capacity
@@ -34,7 +44,9 @@ impl Consumers {
 }
 
 struct Image {
-    id: ShaderResourceId,
+    id: Source,
+    size: [u32; 2],
+    target: Option<bake::Target>,
     users: Vec<MaterialId>,
     chain: Option<Chain>,
     wanted: Consumers,
@@ -50,14 +62,14 @@ pub(crate) struct Chain {
     pub first: u32,
     pub params: Option<wgpu::Buffer>,
     // Bounded inline cache of refresh bind groups sharing this destination.
-    groups: [Option<(ShaderResourceId, wgpu::BindGroup)>; 4],
+    groups: [Option<(Source, wgpu::BindGroup)>; 4],
     next_slot: usize,
 }
 
 impl Chain {
     pub(crate) fn group_for(
         &mut self,
-        id: ShaderResourceId,
+        id: Source,
         make_params: impl FnOnce() -> wgpu::Buffer,
         make_group: impl FnOnce(&wgpu::Buffer) -> wgpu::BindGroup,
     ) -> &wgpu::BindGroup {
@@ -87,7 +99,7 @@ impl Chain {
         self.next_slot = 0;
     }
 
-    fn evict(&mut self, id: ShaderResourceId) {
+    fn evict(&mut self, id: Source) {
         for slot in &mut self.groups {
             if slot.as_ref().is_some_and(|(other, _)| *other == id) {
                 *slot = None;
@@ -96,9 +108,31 @@ impl Chain {
     }
 }
 
+impl Image {
+    // A reused mip chain must never pin a private producer texture.
+    fn release_target(&mut self) {
+        if self.target.take().is_some()
+            && let Some(chain) = &mut self.chain
+        {
+            chain.evict(self.id);
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.encoded = None;
+        self.gi_dirty = true;
+        self.gi_encoded = None;
+    }
+}
+
 impl Emission {
     pub fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.changes.is_empty()
+        // Removing the last material also removes its pending GI edit.
+        // Prepare must still reclaim any unclaimed chain.
+        self.images.is_empty()
+            && self.changes.is_empty()
+            && self.spare.iter().all(|i| i.chain.is_none())
     }
 
     pub fn gi(&self) -> bool {
@@ -123,11 +157,11 @@ impl Emission {
             .chain(self.spare.iter_mut())
             .filter_map(|i| i.chain.as_mut())
         {
-            chain.evict(id);
+            chain.evict(Source::External(id));
         }
         let mut i = 0;
         while i < self.spare.len() {
-            if self.spare[i].id == id {
+            if self.spare[i].id == Source::External(id) {
                 if let Some(chain) = self.spare.swap_remove(i).chain {
                     rays.free(chain.range);
                 }
@@ -150,15 +184,19 @@ impl Emission {
     }
 
     pub(super) fn resources(&self) -> impl Iterator<Item = ShaderResourceId> + '_ {
-        self.images.iter().map(|i| i.id)
+        self.images.iter().filter_map(|i| match i.id {
+            Source::External(id) => Some(id),
+            Source::Managed(_) => None,
+        })
     }
 
     pub(super) fn written(&mut self, id: ShaderResourceId) {
-        if let Some(image) = self.images.iter_mut().find(|i| i.id == id) {
-            image.dirty = true;
-            image.encoded = None;
-            image.gi_dirty = true;
-            image.gi_encoded = None;
+        if let Some(image) = self
+            .images
+            .iter_mut()
+            .find(|i| i.id == Source::External(id))
+        {
+            image.invalidate();
         }
     }
 
@@ -206,30 +244,40 @@ impl Scene {
         material: MaterialId,
         resource: Option<ShaderResourceId>,
     ) -> Result<(), SceneError> {
+        let source = match resource {
+            Some(id) => {
+                let t = self.fields.emission(id)?.texture();
+                Some((Source::External(id), [t.width(), t.height()]))
+            }
+            None => None,
+        };
+        self.bind_emission(queue, material, source)
+    }
+
+    fn bind_emission(
+        &mut self,
+        queue: &wgpu::Queue,
+        material: MaterialId,
+        resource: Option<(Source, [u32; 2])>,
+    ) -> Result<(), SceneError> {
         self.materials.get(material)?;
-        if let Some(id) = resource {
-            self.fields.emission(id)?;
-        }
         let images = &mut self.ray_emission.images;
         let previous = images.iter().position(|i| i.users.contains(&material));
-        if previous.map(|index| images[index].id) == resource {
+        if previous.map(|index| images[index].id) == resource.map(|(id, _)| id) {
             return Ok(());
         }
 
         // A sole user changing inputs at the same resolution keeps its
         // range, material word and user list. Never duplicate a shared image.
-        if let (Some(index), Some(id)) = (previous, resource)
+        if let (Some(index), Some((id, size))) = (previous, resource)
             && !images.iter().any(|image| image.id == id)
             && images[index].users.len() == 1
-            && self.fields.emission(images[index].id)?.texture().size()
-                == self.fields.emission(id)?.texture().size()
+            && images[index].size == size
         {
             let image = &mut images[index];
+            image.release_target();
             image.id = id;
-            image.dirty = true;
-            image.encoded = None;
-            image.gi_dirty = true;
-            image.gi_encoded = None;
+            image.invalidate();
             return Ok(());
         }
 
@@ -241,7 +289,7 @@ impl Scene {
             // Even an abandoned disable can already have freed the range.
             self.ray_emission.changed(material);
         }
-        if let Some(id) = resource {
+        if let Some((id, size)) = resource {
             let mut bound_start = None;
             {
                 let emission = &mut self.ray_emission;
@@ -264,6 +312,8 @@ impl Scene {
                     } else {
                         Image {
                             id,
+                            size,
+                            target: None,
                             users: Vec::new(),
                             chain: None,
                             wanted: Consumers::default(),
@@ -273,13 +323,11 @@ impl Scene {
                             gi_encoded: None,
                         }
                     };
+                    image.size = size;
                     image.users.clear();
                     image.users.push(material);
                     image.wanted = Consumers::default();
-                    image.dirty = true;
-                    image.encoded = None;
-                    image.gi_dirty = true;
-                    image.gi_encoded = None;
+                    image.invalidate();
                     if let Some(chain) = &image.chain {
                         bound_start = Some(chain.range.start);
                         emission.changed(material);
@@ -330,6 +378,7 @@ impl Scene {
         image.users.retain(|&m| m != material);
         let bound = image.chain.is_some();
         if image.users.is_empty() {
+            image.release_target();
             let detached = emission.images.swap_remove(index);
             if emission.spare.len() < MAX_SPARE {
                 emission.spare.push(detached);
@@ -364,7 +413,7 @@ impl Scene {
                         .acceleration
                         .as_ref()
                         .is_some_and(|t| t.holds(id.index())))
-                    || i.draws_blended(&m.values)
+                    || !i.ray_visible(&m.values)
                 {
                     continue;
                 }
@@ -381,7 +430,7 @@ impl Scene {
                     wanted.all |= reflections == WorldSpaceReflections::All;
                     if contributes && mark {
                         let bounds = i.mesh_bounds(meshes, index).unwrap_or(meshes.bounds);
-                        let [min, max] = posed_bounds(bounds, i.state.pose);
+                        let [min, max] = posed_bounds(i.ray_edit_bounds(bounds), i.state.pose);
                         // A large luminous panel can fill the hemisphere
                         // well beyond the probe's stored depth range.
                         let center = min * 0.5 + max * 0.5;
@@ -430,6 +479,7 @@ impl Scene {
                 }
             }
             if !image.wanted.any() {
+                image.target = None;
                 if let Some(chain) = image.chain.take() {
                     self.rays.free(chain.range);
                 }
@@ -444,8 +494,7 @@ impl Scene {
             if image.chain.is_some() {
                 continue;
             }
-            let source = self.fields.emission(image.id).unwrap().texture();
-            let size = [source.width(), source.height()];
+            let size = image.size;
             if let Some(spare) = emission
                 .spare
                 .iter_mut()
@@ -483,8 +532,7 @@ impl Scene {
         let mut allocated = false;
         for image in emission.images.iter_mut().filter(|i| i.wanted.any()) {
             if image.chain.is_none() {
-                let source = self.fields.emission(image.id).unwrap().texture();
-                let size = [source.width(), source.height()];
+                let size = image.size;
                 // Leave the authored image in place on devices without room.
                 let Ok((range, first)) = self.rays.add_hdr_image(device, queue, size) else {
                     for &m in &image.users {
@@ -523,6 +571,12 @@ impl Scene {
                     self.sync_emission_map(queue, m, Some(start));
                 }
             }
+            if let Source::Managed(id) = image.id
+                && image.target.is_none()
+            {
+                let bake = emission.bakes.iter().find(|b| b.id == id).unwrap();
+                image.target = Some(bake.target(device, queue));
+            }
             refresh |= image.dirty;
         }
         self.ray_emission = emission;
@@ -534,14 +588,7 @@ impl Scene {
 
     pub(crate) fn emission_updates(
         &mut self,
-    ) -> impl Iterator<
-        Item = (
-            ShaderResourceId,
-            &wgpu::TextureView,
-            &wgpu::Buffer,
-            &mut Chain,
-        ),
-    > {
+    ) -> impl Iterator<Item = (Source, &wgpu::TextureView, &wgpu::Buffer, &mut Chain)> {
         let attempt = self.frame.open;
         let fields = &self.fields;
         let buffer = self.rays.source();
@@ -554,54 +601,14 @@ impl Scene {
                     return None;
                 }
                 image.encoded = attempt;
-                Some((image.id, fields.emission(image.id).unwrap(), buffer, chain))
+                let view = match image.id {
+                    Source::External(id) => fields.emission(id).unwrap(),
+                    Source::Managed(_) => &image.target.as_ref().unwrap().output,
+                };
+                Some((image.id, view, buffer, chain))
             })
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::{InstanceState, deformation::Influence, test_support};
-
-    #[test]
-    fn portable_rays_skip_deforming_emitters() {
-        let Some((device, queue)) = test_support::device() else {
-            return;
-        };
-        let mut scene = Scene::new(&device, &queue);
-        let mut asset = test_support::cube();
-        for mesh in &mut asset.meshes {
-            mesh.deformation.influences = vec![
-                Influence {
-                    joints: [0; 4],
-                    weights: [1., 0., 0., 0.]
-                };
-                mesh.vertices.len()
-            ];
-        }
-        let ids = scene.add_asset(&device, &queue, asset).unwrap();
-        scene
-            .add_instance(
-                &device,
-                &queue,
-                InstanceState::new(ids.model),
-                Mobility::Moving,
-            )
-            .unwrap();
-        let (field, _) = test_support::emission_field(&device, [17, 9], &mut scene);
-        scene
-            .set_ray_emission(&queue, ids.materials[0], Some(field))
-            .unwrap();
-        scene.begin_frame(&device, &queue);
-        scene.update_rays(&queue, u32::MAX, false);
-        let live = scene.diagnostic_resources().ray_source_live;
-        let before = scene.gi_edits.revision();
-        for _ in 0..2 {
-            scene.shader_resource_written(field).unwrap();
-            assert!(!scene.prepare_emission(&device, &queue, true, WorldSpaceReflections::All));
-            assert_eq!(scene.diagnostic_resources().ray_source_live, live);
-            assert_eq!(scene.gi_edits.revision(), before);
-        }
-    }
-}
+mod tests;

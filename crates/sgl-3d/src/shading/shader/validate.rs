@@ -10,9 +10,8 @@
 //! (`derivatives`) and parameters within the contract's limit; and that
 //! every program the device's tier composes it into (`programs`) parses
 //! and validates with the naga wgpu creates its modules with. One validator
-//! for both contracts (`Contract`): a material shader's (the shader
-//! contract) and an HDR effect's (the HDR effect contract), the first with
-//! the rules of its own a material's passes need. Bevy 9d12036 validates a
+//! for material shaders, HDR effects and procedural ray emission
+//! (`Contract`). Bevy 9d12036 validates a
 //! material's shader only when wgpu creates its module and logs the error
 //! (crates/bevy_render/src/render_resource/pipeline_cache.rs 133–180);
 //! validating at the add returns it to the game instead.
@@ -40,6 +39,7 @@ pub(crate) struct ValidatedShader {
     /// One of its functions reads the frame's time from a context
     /// (`reads_time`), so what it does may change from frame to frame.
     pub reads_time: bool,
+    pub vertex_reads_time: bool,
 }
 
 /// The four fragment-only depth functions followed by the pure filter.
@@ -147,7 +147,9 @@ pub(crate) fn validate(
             && changes_output(&module, "material_surface", |field| field == "clearcoat"),
         reads_volume_path: usage != Usage::Effect
             && reaches(&module, "material_surface", &[VOLUME_PATH]).is_some(),
-        reads_time: usage != Usage::Effect && reads_time(&module, &info),
+        reads_time: usage != Usage::Effect && reads_time(&module, &info, None),
+        vertex_reads_time: usage != Usage::Effect
+            && reads_time(&module, &info, Some("material_vertex")),
     })
 }
 
@@ -242,12 +244,13 @@ fn finish(
 
 /// Whether a function of `module`, the game's or the contract's, reads the
 /// `time` or `phase` member of a `VertexContext` or `SurfaceContext`, by
-/// value or through a pointer, whether or not its material functions reach
-/// it: a conservative test, as Godot b130438 marks a material animated where
+/// value or through a pointer. Displacement restricts the search to the
+/// vertex call graph. Raster keeps the conservative test, as Godot b130438
+/// marks a material animated where
 /// its code reads TIME (`is_animated()`, scene_shader_forward_clustered.cpp
 /// 250–252). Every read of a struct member is an access by constant index.
-fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
-    reads_context(module, info, None, |context, member| {
+fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo, root: Option<&str>) -> bool {
+    reads_context(module, info, root, |context, member| {
         matches!(context, "VertexContext" | "SurfaceContext") && matches!(member, "time" | "phase")
     })
 }
@@ -391,14 +394,18 @@ fn signatures(
     let of = |ty: Type| match ty {
         Type::Named(name) => named_type(module, name),
         Type::Params => Some(params),
-        Type::Vec3F32 => module
+        vector @ (Type::Vec2F32 | Type::Vec3F32) => module
             .types
             .iter()
             .find(|(_, ty)| {
                 ty.name.is_none()
                     && ty.inner
                         == naga::TypeInner::Vector {
-                            size: naga::VectorSize::Tri,
+                            size: if matches!(vector, Type::Vec2F32) {
+                                naga::VectorSize::Bi
+                            } else {
+                                naga::VectorSize::Tri
+                            },
                             scalar: naga::Scalar::F32,
                         }
             })
@@ -553,4 +560,20 @@ fn params_layout(
             })
             .collect(),
     })
+}
+
+pub(crate) fn validate_emission(source: &str) -> Result<(ShaderParamsLayout, bool), ShaderError> {
+    let contract = &super::contracts::EMISSION;
+    let parsed = parse_checked(contract, source, "")?;
+    let animated = reads_context(&parsed.module, &parsed.info, None, |context, _| {
+        context == "RayEmissionContext"
+    });
+    let layout = finish(
+        contract,
+        source,
+        BindingTier::Basic,
+        &parsed.module,
+        parsed.params,
+    )?;
+    Ok((layout, animated))
 }

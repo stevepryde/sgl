@@ -93,8 +93,8 @@ which in `fade` departs from Filament, whose fade adds its in-scatter
 whole (`surface_main.fs` 83–84), and keeps SGL3D's coverage blend as it
 was.
 The premultiplied state is the geometry `Blended` passes' alone: mist and
-additive effects keep their own blending. They cast no shadow
-and rays pass through them, as Godot leaves alpha-pass materials out of its
+additive effects keep their own blending. They cast no raster shadow
+and rays pass through them by default, as Godot leaves alpha-pass materials out of its
 shadow passes; probe captures, which run the opaque stage, do not show
 them.
 *Transmission.* A material with transmission (`KHR_materials_transmission`,
@@ -1278,3 +1278,10 @@ resolution, dropping emission maps or blended surfaces' screen-space reflections
 on `Basic`, repacking a material's
 images at load, which costs time and memory and needs matching sizes
 and UVs; and bindless binding arrays, which only native ray passes use.
+
+### Blended ray coverage
+
+`SurfaceMaterial::ray_alpha_cutoff` defaults to None. On non-transmitting
+Blend, a cutoff in [0, 1] selects the ordinary mask test on authored base,
+vertex, map and instance alpha in the ray record alone. Directional rays
+still honour the authored caster flag. Raster sorting and coverage stay intact.

@@ -241,7 +241,9 @@ them through unrefracted. A probe captured on an
 - **Alpha modes** (`AlphaMode`, glTF `alphaMode`): masked materials are cut
   out below their cutoff in every view, shadow and ray; blended ones are lit,
   fogged and drawn back to front over the frame, writing no depth or motion
-  unless marked to receive screen-space reflections, and casting no shadow.
+  unless marked to receive screen-space reflections. They cast no raster
+  shadow. Set `SurfaceMaterial::ray_alpha_cutoff` on non-transmitting blends
+  to test coverage on rays. Directional rays respect `casts_directional_shadow`.
   Alpha fades all of a blended surface's light, or with `keeps_specular`
   only its reflected and transmitted diffuse light and emission, its
   reflections staying full (glass).
@@ -317,9 +319,11 @@ them through unrefracted. A probe captured on an
 - **[Displaced ray geometry](../README.md#displaced-ray-geometry)** lets
   an instance supply model-space positions for world reflections, dynamic GI
   and traced shadows. Prepare updates reachable edits across all views,
-  including off-camera casters. A changed mesh costs a packed vertex upload
+  including off-camera casters. `Scene::use_material_ray_displacement` runs
+  the material vertex shader on the GPU without per-frame vertex uploads.
+  With CPU positions a changed mesh costs a packed vertex upload
   and either a portable triangle BVH rebuild or a hardware BLAS build.
-  Unchanged meshes reuse their geometry. Clear with
+  Unchanged CPU meshes reuse their geometry. Clear with
   `Scene::set_instance_ray_positions(id, None)`.
 - **[GPU inputs](../README.md#gpu-inputs-for-shaders-and-hdr-effects)** for
   either program accept float textures (2D, array, 3D) and read-only
@@ -330,7 +334,9 @@ them through unrefracted. A probe captured on an
   and retained vertex history.
 - **[Ray emission](../README.md#ray-emission)** (`Scene::set_ray_emission`)
   shares a completed linear HDR texture with world reflections and dynamic
-  GI, including offscreen hits. Report in-place updates before rendering
+  GI, including offscreen hits. For a scene-owned procedural bake, use
+  `Scene::add_ray_emission_shader` and `Scene::set_procedural_ray_emission`.
+  For an external texture, report in-place updates before rendering
   with `Scene::shader_resource_written`. Use `emits_into_gi = false` to keep
   a proxy-lit fixture visible in reflections. Clear with `None`.
 - **HDR effects** (`Scene::add_hdr_effect`, `FrameInput::hdr_effect`): the

@@ -66,10 +66,6 @@ struct Shown {
 }
 
 impl Instance {
-    pub(super) fn portable_ray_candidate(&self) -> bool {
-        self.state.capture_visible && self.deformation.is_none()
-    }
-
     fn new(
         state: InstanceState,
         mobility: Mobility,
@@ -129,12 +125,8 @@ impl Instance {
         self.material_override.is_some_and(|over| over.fades())
     }
 
-    /// Whether it draws a mesh with `material` among the blended surfaces,
-    /// which have no draw candidate, cast no shadow and stop no ray: a
-    /// blended or transmissive material's, and an opaque one's while its
-    /// override fades it (`material_blends` in material.wgsl gives a
-    /// fragment's coverage and a ray's acceptance by the same rule). A
-    /// masked material stays masked.
+    /// Raster blends include faded opaque surfaces. Masked surfaces stay
+    /// masked. Ray coverage separately admits blends with a ray cutoff.
     pub fn draws_blended(&self, material: &SurfaceMaterial) -> bool {
         material.blended() || (self.fades() && material.alpha == AlphaMode::Opaque)
     }
@@ -905,9 +897,10 @@ impl Scene {
     /// is the instance's own, kept in its record: no material, model or
     /// other instance changes, and overridden instances share their draws
     /// as plain ones do. The camera, shadow casters, probe captures and
-    /// rays all show it, so a faded instance casts no shadow and blocks no
-    /// ray, and a tinted or glowing one is so in reflections and global
-    /// illumination. It stays through `set_instance`, `set_material` and
+    /// rays all show it. Faded opaque meshes stop no rays. Masked meshes
+    /// and ray-visible blends test the multiplied alpha. Tint and added
+    /// emission appear in reflections and global illumination.
+    /// It stays through `set_instance`, `set_material` and
     /// `set_model`.
     ///
     /// `None` or an identity override restores the materials as they are.
@@ -957,7 +950,7 @@ impl Scene {
             instance.state.pose,
         );
         // Masked geometry can change coverage without crossing the
-        // override fade threshold. Rays and shadow maps see the same cutout.
+        // override fade threshold. Ray-visible blends also test this alpha.
         let coverage_changed = instance.cast_override(owner) != cast;
         if instance.mobility == Mobility::Static && coverage_changed {
             // Its local-light shadow caches hold what it cast.

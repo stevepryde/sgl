@@ -156,6 +156,12 @@ fn validate_anisotropy(values: &SurfaceMaterial, untangented: u32) -> Result<(),
 /// A masked material's cutoff, as glTF bounds `alphaCutoff`: finite and
 /// nonnegative. A NaN cutoff would cut out nothing.
 fn validate_alpha(values: &SurfaceMaterial) -> Result<(), SceneError> {
+    if values
+        .ray_alpha_cutoff
+        .is_some_and(|c| !(0.0..=1.0).contains(&c))
+    {
+        return Err(SceneError::InvalidAlphaCutoff);
+    }
     match values.alpha {
         AlphaMode::Mask { cutoff } if !(cutoff.is_finite() && cutoff >= 0.) => {
             Err(SceneError::InvalidAlphaCutoff)

@@ -12,7 +12,8 @@ mod loops;
 pub(crate) mod resources;
 mod tokens;
 mod validate;
-pub(crate) use validate::validate;
+pub(crate) use contracts::emission_program;
+pub(crate) use validate::{validate, validate_emission};
 
 /// The structs a game's module takes and returns.
 pub(crate) static SHADER_TYPES: Module = Module {
@@ -77,3 +78,37 @@ mod hdr_effect_tests;
 mod strip_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub(crate) fn displacement_program(source: Option<&str>) -> String {
+    let mut program = super::compose(&[
+        &super::PACKED_VERTEX,
+        &super::SCENE_SOURCE,
+        &SHADER_CONTRACT,
+        &SHADER_SCENE_DEPTH_NONE,
+    ]);
+    program.push_str(sgl_post_fx::embed_wgsl!("shader/displacement.wgsl"));
+    if let Some(source) = source {
+        program.push_str(source);
+        program.push('\n');
+        program.push_str(sgl_post_fx::embed_wgsl!("shader/displace_vertex.wgsl"));
+    } else {
+        program.push_str(sgl_post_fx::embed_wgsl!("shader/displace_leaves.wgsl"));
+    }
+    program
+}
+
+pub(crate) fn validate_displacement(source: &str) -> Result<(), crate::shader::ShaderError> {
+    use crate::shader::ShaderError;
+    let module =
+        naga::front::wgsl::parse_str(&displacement_program(Some(source))).map_err(|e| {
+            ShaderError::Validate {
+                message: e.to_string(),
+            }
+        })?;
+    validate::validator()
+        .validate(&module)
+        .map_err(|e| ShaderError::Validate {
+            message: e.to_string(),
+        })?;
+    Ok(())
+}

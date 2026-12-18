@@ -30,6 +30,7 @@ pub(super) struct Shared {
     /// Prepare's scene part: the frame's acceleration structures.
     pub prepare: Prepare,
     /// Builds the mip chains of the decoded images added since it last ran.
+    pub ray_producers: crate::stages::ray_producers::RayProducers,
     pub mip_chains: MipChains,
     pub ocean: crate::stages::ocean::Synthesis,
     pub water: crate::stages::water::Water,
@@ -82,6 +83,7 @@ impl Shared {
             pipelines,
             prepare: Prepare::default(),
             mip_chains: MipChains::default(),
+            ray_producers: Default::default(),
             ocean: Default::default(),
             water: Default::default(),
             deform: Deform::new(device),
