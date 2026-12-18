@@ -60,6 +60,8 @@ fn basin(gpu: &Gpu, aa: Antialiasing) -> Rig {
         .unwrap();
     r.scene
         .set_water_medium(Some(WaterMedium {
+            field_origin: None,
+            ocean: None,
             surface,
             bounds: [Vec3::splat(-8.), Vec3::new(8., 0., 8.)],
             extinction: Vec3::new(0.25, 0.5, 0.),
@@ -627,6 +629,33 @@ fn submerged_sprite_and_blended_mesh_end_the_water_path_at_the_fragment() {
     }
 }
 
+// The calibration quad samples the four field corners. Interior waves
+// in these scenarios are seen only through the clipped or uncovered top.
+fn attach_field(r: &mut Rig, m: WaterMedium, side: u32, bound: f32) {
+    let shader = r.scene.add_shader(sgl_3d::ShaderSource {
+        label: "water corners".into(),
+        wgsl: format!(r#"
+struct ShaderParams {{ unused:vec4f }}
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {{
+    var out=v;
+    let cell=vec2u(v.uv*{last}.);
+    out.position.z+=shader_vertex_0(ctx,cell.x+{side}u*cell.y).x;
+    return out;
+}}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {{return s;}}
+"#,last=side-1),
+    }.with_resources([m.field.unwrap()])).unwrap();
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.shader = Some(sgl_3d::MaterialShader {
+        shader,
+        displacement_bound: bound,
+    });
+    r.scene
+        .set_material(&r.gpu.queue, m.surface, surface)
+        .unwrap();
+    r.scene.set_water_medium(Some(m)).unwrap();
+}
+
 // A single cell centre rises 40 cm. The horizontal ray 20 cm above
 // still water crosses its two linear flanks at half height, 50 cm apart.
 fn isolated_crest(edge: bool, glass: bool, near: f32) {
@@ -647,8 +676,8 @@ fn isolated_crest(edge: bool, glass: bool, near: f32) {
     m.field = Some(field);
     m.extinction = Vec3::splat(1.);
     m.in_scattering = Vec3::ZERO;
-    r.scene.set_water_medium(Some(m)).unwrap();
-    let x = if edge { -7.9 } else { 0.25 };
+    attach_field(&mut r, m, 32, 0.5);
+    let x = if edge { 7.9 } else { 0.25 };
     r.look(Pose::at(Vec3::new(x, 0.2, 0.)));
     r.views[0].input.camera.projection = sgl_3d::perspective(LENS.fov_y, 1., near);
     r.scene
@@ -656,7 +685,7 @@ fn isolated_crest(edge: bool, glass: bool, near: f32) {
             field,
             0.01,
             &[sgl_3d::WaterImpulse {
-                center: [if edge { 0.25 } else { 8.25 }, 6.75],
+                center: [if edge { 15.75 } else { 8.25 }, 6.75],
                 height: 0.4,
                 radius: 0.1,
             }],
@@ -690,9 +719,18 @@ fn isolated_crest(edge: bool, glass: bool, near: f32) {
         (amount - (-0.5f32).exp()).abs() < 0.003,
         "crest transmission {amount}"
     );
+    if edge {
+        r.move_origin(Vec3::X * 0.1);
+        r.render(1);
+        let shifted = r.read(Target::Composite).value(CENTER);
+        assert!(
+            (shifted - amount).abs() < 0.003,
+            "closed wall after origin move {shifted}"
+        );
+    }
 }
 #[test]
-fn displaced_rim_reaches_the_basin_edge() {
+fn displaced_rim_reaches_the_closed_wall_across_fractional_origin_moves() {
     isolated_crest(true, false, 0.25);
 }
 #[test]
@@ -890,7 +928,7 @@ fn clamped_trough_before_near_leaves_half_a_metre_underwater() {
     m.field = Some(field);
     m.extinction = Vec3::ONE;
     m.in_scattering = Vec3::ZERO;
-    r.scene.set_water_medium(Some(m)).unwrap();
+    attach_field(&mut r, m, 32, 0.5);
     r.scene
         .advance_water(
             field,
@@ -1001,4 +1039,519 @@ fn abandoned_dry_departure_keeps_finished_wet_classifications() {
             "attempt {attempt}: abandoned dry departure broke TAA continuity (max_diff {max_diff})"
         );
     }
+}
+
+// Raster depth of a single grid is a ruler for a second frame in which
+// that entire grid lies before near. White backdrop, no Fresnel or fog:
+// the measured optical depth gives the height above the basin floor.
+#[test]
+fn lagoon_mesh_and_clipped_dive_agree_across_the_open_field_edges() {
+    use sgl_3d::{
+        MaterialShader, ModelMesh, PreparedModel, ShaderSource,
+        asset::{Material, Vertex},
+        settings::OceanQuality,
+    };
+    let Some(g) = floor_gpu() else { return };
+    let mut r = Rig::new(&g, LENS, Antialiasing::Off, 1.);
+    r.views[0].settings.ocean = OceanQuality::High;
+    let sea = sgl_3d::Ocean {
+        height: 0.4,
+        extent: 32.,
+        ..Default::default()
+    };
+    let ocean = r.scene.add_ocean(sea).unwrap();
+    let field = r
+        .scene
+        .add_water_field(
+            sgl_3d::WaterField {
+                resolution: 8,
+                extent: 4.,
+                displacement_bound: 3.,
+                ..Default::default()
+            },
+            &[false; 64],
+        )
+        .unwrap();
+    let shore = r.scene.water_shore(field).unwrap().unwrap();
+    let shader=r.scene.add_shader(ShaderSource{label:"lagoon gauge".into(),wgsl:r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+    let at=v.uv;
+    let cell=vec2u(clamp(at,vec2f(0.),vec2f(7.)));
+    let edge=min(at,8.-at);
+    let sample=shader_vertex_1(ctx,(ctx.model*vec4f(v.position,1.)).xyz,.5);
+    let wave=sgl_water_wave(shader_vertex_0(ctx,cell.x+8u*cell.y),vec4f(sample.displacement.y,-sample.slope,0.),min(edge.x,edge.y),shader_vertex_2(ctx,cell).x,.5);
+    var out=v;
+    out.position.y+=wave.x;
+    out.normal=vec3f(wave.y,1.,wave.z);
+    return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}
+"#.into()}.with_resources([field,ocean,shore])).unwrap();
+    let surface = r
+        .scene
+        .add_materials(
+            &g.device,
+            &g.queue,
+            &[Material {
+                double_sided: true,
+                ior: 1.,
+                ..Default::default()
+            }],
+            &[],
+        )
+        .unwrap()[0];
+    let mut values = r.scene.material(surface).unwrap();
+    values.shader = Some(MaterialShader {
+        shader,
+        displacement_bound: 3.8,
+    });
+    r.scene.set_material(&g.queue, surface, values).unwrap();
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for z in 0..24 {
+        for x in 0..24 {
+            let p = Vec2::new(x as f32, z as f32) * 0.5 - 5.75;
+            vertices.push(Vertex {
+                position: [p.x, 0., p.y],
+                normal: [0., 1., 0.],
+                tangent: [1., 0., 0., 1.],
+                uv: ((p + 2.) * 2.).to_array(),
+                uv1: [0.; 2],
+                color: [1.; 4],
+            });
+            if z < 23 && x < 23 {
+                let a = z * 24 + x;
+                indices.extend([a, a + 24, a + 1, a + 1, a + 24, a + 25]);
+            }
+        }
+    }
+    let model = r
+        .scene
+        .add_model(
+            &g.device,
+            &g.queue,
+            PreparedModel::new(vec![ModelMesh {
+                vertices,
+                indices,
+                material: surface,
+                deformation: Default::default(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    r.scene
+        .add_instance(
+            &g.device,
+            &g.queue,
+            InstanceState::new(model),
+            sgl_3d::Mobility::Static,
+        )
+        .unwrap();
+    let look = |r: &mut Rig, y: f32, near: f32, origin: Vec3| {
+        let c = &mut r.views[0].input.camera;
+        c.eye = Vec3::Y * y - origin;
+        c.view =
+            Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * Mat4::from_translation(-c.eye);
+        c.projection =
+            sgl_3d::glam::camera::rh::proj::directx::orthographic(-4., 4., -4., 4., 16., near);
+    };
+    look(&mut r, 3., 0.25, Vec3::ZERO);
+    r.render(0);
+    let calm = r.read(Target::Depth);
+    r.scene
+        .advance_water(
+            field,
+            0.01,
+            &[sgl_3d::WaterImpulse {
+                center: [3., 2.],
+                height: 0.4,
+                radius: 2.,
+            }],
+        )
+        .unwrap();
+    r.render(1);
+    let depth = r.read(Target::Depth);
+    let rise = |x| (depth.at([x, 64])[0] - calm.at([x, 64])[0]) * 15.75;
+    assert!(rise(80) > 0.1 && rise(95).abs() < 0.001 && rise(105).abs() < 0.001);
+    values.alpha = AlphaMode::Blend {
+        receives_screen_space_reflections: true,
+        keeps_specular: true,
+    };
+    values.transmission = 1.;
+    r.scene.set_material(&g.queue, surface, values).unwrap();
+    r.scene
+        .set_water_medium(Some(WaterMedium {
+            surface,
+            bounds: [Vec3::new(-6., -4., -6.), Vec3::new(6., 0., 6.)],
+            field: Some(field),
+            field_origin: Some(Vec2::splat(-2.)),
+            ocean: Some(ocean),
+            extinction: Vec3::splat(0.25),
+            in_scattering: Vec3::ZERO,
+        }))
+        .unwrap();
+    let shift = Vec3::new(32., 2., -17.);
+    for (i, y) in [3., -2., 3.].into_iter().enumerate() {
+        if i == 1 {
+            r.move_origin(shift);
+        }
+        look(
+            &mut r,
+            y,
+            if y > 0. { 4.5 } else { 0.25 },
+            if i == 0 { Vec3::ZERO } else { shift },
+        );
+        r.render(2 + i as u32);
+        let image = r.read(Target::Composite);
+        let mut offshore_peak = 0f32;
+        for x in 4..125 {
+            let height = 3. - (16. - 15.75 * depth.at([x, 64])[0]);
+            if x > 100 {
+                offshore_peak = offshore_peak.max(height.abs());
+            }
+            let length = 4. + height.min(y);
+            let measured = -4. * image.at([x, 64])[0].ln();
+            assert!(
+                (length - measured).abs() < 0.01,
+                "eye {y} x {x}, {measured} vs {length}"
+            );
+        }
+        assert!(offshore_peak > 0.01, "offshore mesh stayed flat");
+    }
+
+    // Looking up, the crest centre and its neighbour have local slopes
+    // 0 and 3. Halfway between them unit normals transmit the sky, while
+    // averaging slopes would put the ray beyond Snell's window.
+    r.scene.reset_water(field).unwrap();
+    r.scene
+        .advance_water(
+            field,
+            0.01,
+            &[sgl_3d::WaterImpulse {
+                center: [2.25, 2.25],
+                radius: 0.1,
+                height: 3.,
+            }],
+        )
+        .unwrap();
+    values.ior = 1.333;
+    r.scene.set_material(&g.queue, surface, values).unwrap();
+    let mut medium = r.scene.water_medium().unwrap();
+    medium.extinction = Vec3::ZERO;
+    r.scene.set_water_medium(Some(medium)).unwrap();
+    let [visible, clipped] = [0.25, 5.].map(|near| {
+        let c = &mut r.views[0].input.camera;
+        c.eye = Vec3::new(0., -1., 0.25) - shift;
+        c.view =
+            Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_translation(-c.eye);
+        let half = 129. / 32.;
+        c.projection = sgl_3d::glam::camera::rh::proj::directx::orthographic(
+            -half, half, -half, half, 16., near,
+        );
+        r.render(if near < 1. { 5 } else { 6 });
+        r.read(Target::Composite)
+    });
+    for image in [&visible, &clipped] {
+        assert!(
+            image.value([72, 64]) > 0.8 && image.value([76, 64]) < 0.001,
+            "transmission at midpoint {}, steep vertex {}",
+            image.value([72, 64]),
+            image.value([76, 64])
+        );
+    }
+    for x in 4..125 {
+        let a = visible.value([x, 64]);
+        let b = clipped.value([x, 64]);
+        assert!((a - b).abs() < 0.01, "x {x} raster {a}, clipped {b}");
+    }
+}
+
+// Blue exists only in the reflection map, red only in the backdrop.
+// A dry observer sees the blue grazing lobe. A wet lens must lose it
+// continuously, without transmitting the red sky as a false seabed.
+#[test]
+fn grazing_lens_enters_water_without_a_sky_flash() {
+    let Some(g) = gpu() else { return };
+    let mut r = basin(&g, Antialiasing::Off);
+    let sky = sgl_3d::environment::EnvironmentMap {
+        panorama: image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255])),
+        filtered: sgl_3d::environment::PmremAtlas {
+            width: 336,
+            height: 64,
+            rgba16: [0u16, 0, 0x3c00, 0x3c00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .cycle()
+                .take(336 * 64 * 8)
+                .collect(),
+        },
+    };
+    let env = r.scene.add_environment(&g.device, &g.queue, &sky).unwrap();
+    let input = &mut r.views[0].input;
+    input.environment = sgl_3d::FrameEnvironment::Map(env);
+    input.reflection_environment.intensity = 1.;
+    input.backdrop = sgl_3d::Backdrop::Color([1., 0., 0.]);
+    let mut m = r.scene.water_medium().unwrap();
+    // A broad impulse saturates the field at the authored 20 cm bound.
+    // Both the corner samples and the clipped grid put the crest at the lens.
+    let field = r
+        .scene
+        .add_water_field(
+            sgl_3d::WaterField {
+                extent: 16.,
+                resolution: 16,
+                displacement_bound: 0.2,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    r.scene
+        .advance_water(
+            field,
+            0.01,
+            &[sgl_3d::WaterImpulse {
+                center: [8., 8.],
+                radius: 32.,
+                height: 0.5,
+            }],
+        )
+        .unwrap();
+    m.field = Some(field);
+    m.extinction = Vec3::splat(2.);
+    m.in_scattering = Vec3::new(0., 0.3, 0.);
+    attach_field(&mut r, m, 16, 0.2);
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 1.333;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    let mut previous = 1.;
+    let mut intermediate = false;
+    // Row 65 intersects the near plane 3.88 mm below the eye.
+    for frame in 0..=20 {
+        let y = 0.008 - frame as f32 * 0.0005;
+        r.look(Pose::at(Vec3::Y * (0.2 + y)));
+        r.render(frame);
+        let [red, green, blue, _] = r.read(Target::Composite).at([64, 65]);
+        if frame == 0 {
+            assert!(blue > 0.8);
+        }
+        if y < 0.003 {
+            assert!(blue < 0.002 && (green - 0.3).abs() < 0.002);
+        }
+        intermediate |= (0.1..0.8).contains(&blue);
+        assert!(
+            blue <= previous + 0.002 && previous - blue < 0.35 && red < 0.002,
+            "eye {y} RGB {red} {green} {blue}, prior {previous}"
+        );
+        previous = blue;
+    }
+    assert!(intermediate);
+}
+
+// A head-on refracted ray misses all geometry. Its only source of light
+// below the interface is scatter, integrated exactly to the basin floor.
+#[test]
+fn refracted_miss_approaches_equilibrium_with_depth() {
+    let Some(g) = gpu() else { return };
+    let mut r = basin(&g, Antialiasing::Off);
+    let mut m = r.scene.water_medium().unwrap();
+    m.extinction = Vec3::splat(0.5);
+    m.in_scattering = Vec3::Y;
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 1.5;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    let c = &mut r.views[0].input.camera;
+    c.eye = Vec3::Y;
+    c.view = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * Mat4::from_translation(-c.eye);
+    for (frame, metres) in [0.25, 1., 2., 8.].into_iter().enumerate() {
+        m.bounds[0].y = -metres;
+        r.scene.set_water_medium(Some(m)).unwrap();
+        r.render(frame as u32);
+        let [red, green, _, _] = r.read(Target::Composite).at(CENTER);
+        let expected = 0.96 * (1. - (-0.5 * metres).exp());
+        assert!(
+            red < 0.002 && (green - expected).abs() < 0.002,
+            "{metres} m, red {red}, green {green}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn submerged_walk_budget_preserves_attenuation_without_internal_reflection() {
+    let Some(g) = gpu() else { return };
+    let mut r = pool(&g, Antialiasing::Off);
+    let mut m = r.scene.water_medium().unwrap();
+    // The continued millimetre grid has over 4,100 triangle spans before
+    // the white wall. A horizontal ray never meets the calm surface.
+    m.field = Some(
+        r.scene
+            .add_water_field(
+                sgl_3d::WaterField {
+                    resolution: 16,
+                    extent: 0.016,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .unwrap(),
+    );
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 1.333;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    attach_field(&mut r, m, 16, 0.5);
+    r.look(Pose::at(-0.1 * Vec3::Y));
+    r.render(0);
+    let [red, _, blue, _] = r.read(Target::Composite).at(CENTER);
+    assert!(
+        (0.35..0.9).contains(&red) && blue > 0.99,
+        "wall red {red}, blue {blue}"
+    );
+}
+
+#[test]
+fn shallow_dive_keeps_the_sky_out_when_the_floor_precedes_near() {
+    let Some(g) = gpu() else { return };
+    let mut r = basin(&g, Antialiasing::Off);
+    let mut m = r.scene.water_medium().unwrap();
+    m.bounds[0].y = -0.1;
+    m.in_scattering = Vec3::Y;
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 1.333;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    r.scene.set_water_medium(Some(m)).unwrap();
+    for (frame, y) in [0.001, -0.001].into_iter().enumerate() {
+        let c = &mut r.views[0].input.camera;
+        c.eye = Vec3::Y * y;
+        c.view =
+            Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * Mat4::from_translation(-c.eye);
+        r.render(frame as u32);
+        let [red, green, _, _] = r.read(Target::Composite).at(CENTER);
+        assert!(
+            red < 0.001 && (green - 0.049).abs() < 0.002,
+            "eye {y} red {red}, green {green}"
+        );
+    }
+}
+
+#[test]
+fn refraction_stops_at_the_steep_face_of_a_crest_before_the_wall() {
+    let Some(g) = gpu() else { return };
+    let mut r = basin(&g, Antialiasing::Off);
+    let mut m = r.scene.water_medium().unwrap();
+    m.extinction = Vec3::ONE;
+    m.in_scattering = Vec3::Y;
+    let field = r
+        .scene
+        .add_water_field(
+            sgl_3d::WaterField {
+                extent: 16.,
+                resolution: 32,
+                displacement_bound: 2.,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    m.field = Some(field);
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 4. / 3.;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    attach_field(&mut r, m, 32, 2.);
+    let peaks = [7.75, 8.25].map(|x| sgl_3d::WaterImpulse {
+        center: [x, 8.25],
+        radius: 0.1,
+        height: 1.5,
+    });
+    r.scene.advance_water(field, 0.01, &peaks).unwrap();
+
+    // Hit the horizontal midpoint of the plateau at x=0. Snell sends
+    // (0.8,-0.6) to (0.6,-0.8). At t=0.75 the ray has fallen 0.6 m,
+    // meeting the 3:1 downhill face 0.2 m beyond the lip at x=0.25.
+    let c = &mut r.views[0].input.camera;
+    let ray = Vec3::new(0.8, -0.6, 0.);
+    c.eye = Vec3::new(0., 1.5, 0.25) - 2. * ray;
+    c.view = sgl_3d::glam::camera::rh::view::look_to_mat4(c.eye, ray, Vec3::Y);
+    // Brewster incidence gives zero p reflectance and |r_s| = 0.28.
+    let fresnel = 0.5 * 0.28f32.powi(2);
+    let expected = (1. - fresnel) * (1. - (-0.75f32).exp());
+    let extended = r.renderer.binding_tier() == sgl_3d::graphics_device::BindingTier::Extended;
+    for frame in 0..2 {
+        if frame == 1 {
+            // A projected red target after the exit is no more credible
+            // than the original white sky miss.
+            let (wall, _) = r.add_emissive(Vec2::splat(12.), [1., 0., 0.], Pose::at(Vec3::ZERO));
+            let state = InstanceState {
+                pose: Mat4::from_rotation_translation(
+                    sgl_3d::glam::Quat::from_rotation_arc(Vec3::Z, -ray),
+                    Vec3::new(0., 1.5, 0.25) + 3. * ray,
+                ),
+                ..*r.scene.instance(wall).unwrap()
+            };
+            r.scene.set_instance(&g.queue, wall, state).unwrap();
+        }
+        r.render(frame);
+        let [red, green, _, _] = r.read(Target::Composite).at(CENTER);
+        if frame == 0 || extended {
+            assert!(
+                red < 0.002 && (green - expected).abs() < 0.003,
+                "frame {frame} red {red}, green {green}, expected {expected}"
+            );
+        } else {
+            // Basic tier does not project refracted hits; it samples the
+            // straight red target attenuated by water.
+            assert!(red > 0.01, "basic frame {frame} red {red}, green {green}");
+        }
+    }
+}
+
+#[test]
+fn clamped_trough_refracted_miss_scatters_to_the_floor() {
+    let Some(g) = gpu() else { return };
+    let mut r = basin(&g, Antialiasing::Off);
+    let field = r
+        .scene
+        .add_water_field(
+            sgl_3d::WaterField {
+                resolution: 32,
+                extent: 16.,
+                displacement_bound: 0.5,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    let mut m = r.scene.water_medium().unwrap();
+    m.field = Some(field);
+    m.bounds[0].y = -2.5;
+    m.extinction = Vec3::ONE;
+    m.in_scattering = Vec3::Y;
+    let mut surface = r.scene.material(m.surface).unwrap();
+    surface.ior = 1.5;
+    r.scene.set_material(&g.queue, m.surface, surface).unwrap();
+    attach_field(&mut r, m, 32, 0.5);
+    r.scene
+        .advance_water(
+            field,
+            0.01,
+            &[sgl_3d::WaterImpulse {
+                center: [8.25, 8.25],
+                radius: 0.1,
+                height: -0.5,
+            }],
+        )
+        .unwrap();
+    let c = &mut r.views[0].input.camera;
+    // Start inside the trough below the unsubdivided rest plane so the ray
+    // meets the clamped -0.5 m trough directly, 0.4 m ahead of the eye.
+    c.eye = Vec3::new(0.25, -0.1, 0.25);
+    c.view = sgl_3d::glam::camera::rh::view::look_to_mat4(c.eye, -Vec3::Y, -Vec3::Z);
+    r.render(0);
+    let [red, green, _, _] = r.read(Target::Composite).at(CENTER);
+    // Clamped trough at y = -0.5 leaves 2.0 m of water to the floor at y = -2.5.
+    let expected = 0.96 * (1. - (-2.0f32).exp());
+    assert!(
+        red < 0.002 && (green - expected).abs() < 0.003,
+        "clamped trough refraction red {red}, green {green}, expected {expected}"
+    );
 }

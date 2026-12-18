@@ -306,25 +306,46 @@ scene.set_water_medium(Some(sgl_3d::WaterMedium {
     extinction: Vec3::new(0.4, 0.16, 0.1),
     in_scattering: Vec3::new(0.01, 0.08, 0.11),
     field: None,
+    field_origin: None,
+    ocean: None,
 }))?;
 ```
 
-The top lies at maximum Y. Use `Some(field)` for a [local wave field](../README.md#local-water)
-spanning the square from minimum XZ. Displace the receiver at cell centres,
-with the diagonal joining the +X and +Z corners. Keep the maximum wave
-excursion smaller than the depth. Detach with `scene.set_water_medium(None)?`
-before removing the surface or the field.
+Maximum Y is still water. Set `field: Some(field)` for a [local field](../README.md#local-water)
+and `field_origin: Some(Vec2::new(x, z))` for its lower corner in render
+metres (default basin minimum). Keep the whole square inside the basin.
+Set `ocean: Some(sea_id)` and enable `settings.ocean` for vertical swell
+across the basin. Include the sum of both displacement bounds in the
+material shader bound and keep it below the depth, including on `set_ocean`.
+A material without a shader allows zero displacement.
+Origin moves translate both placements. Detach with
+`scene.set_water_medium(None)?` before removing the surface or wave sources.
+
+Use one grid of cell centres continued across the basin, diagonal from +X
+to +Z. Without a field use the ocean repeat length divided by 64 as spacing
+and anchor the grid at minimum XZ. Sample the ocean at the undisplaced
+world position with that spacing. With a local field, combine samples in
+the vertex shader as in [lagoon.wgsl](../../../examples/sgl-3d/examples/support/lagoon.wgsl).
+`sgl_water_wave(local, vec4f(sea.displacement.y, -sea.slope, sea.foam), edge, shore, spacing)`
+returns height, negative slopes and foam. Pass zero for an absent wave
+source, distance in cells to the nearest open edge for `edge` (negative
+outside, 3 if fully enclosed), and metres to shore or −1 without a mask.
+Use vertical displacement only. A reflector’s `clip_margin: Some(m)`
+sets the local retreat in metres while `None` allows the full displacement.
+A shared opaque mirror always clips at the plane.
 
 Extinction is per metre in RGB. In-scattering is the linear RGB light each
 channel approaches with depth. These replace the top's finite thickness,
 tint and ordinary blend. Leave the basin out of game-authored fog. Each
 camera sees the first continuous underwater interval per ray. Local waves
-extend from the outer cell centres to the basin walls. Blended surfaces,
+fade into open water and extend to adjoining basin walls. Blended surfaces,
 sprites, glow, particles and mist use the part of that interval in front
 of them. Total internal reflection blocks fragments beyond the interface
 in both perspective and orthographic views. A submerged camera can see
 out through Snell's window. Basic samples straight through the interface.
-Extended bends the sample where visible. Underwater reflections without a confirmed submerged hit fall
+Extended bends the sample where visible. Missing underwater hits fade to
+absorption and in-scattering. A wet lens softens grazing reflections.
+Underwater reflections without a confirmed submerged hit fall
 back to scattering along the reflected path.
 
 The examples live in the repository, not the published crate:

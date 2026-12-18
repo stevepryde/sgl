@@ -1023,7 +1023,29 @@ fn water_dispatches_only_for_steps_and_releases_its_storage() {
     let paused = render(&mut scene);
     assert_eq!(test_support::allocations(|| step(&mut scene)), 0);
     let warm = render(&mut scene);
+    let textures = || {
+        instance
+            .generate_report()
+            .unwrap()
+            .hub_report()
+            .textures
+            .num_allocated
+    };
+    let unmasked = textures();
+    let mut mask = vec![false; 128 * 128];
+    mask[89] = true;
+    scene.set_water_obstacles(id, &mask).unwrap();
+    let installed = render(&mut scene);
+    assert!(textures() > unmasked);
+    assert_eq!(count(&installed, "DispatchWorkgroups"), 2);
+    scene.set_water_obstacles(id, &mask).unwrap();
+    let unchanged = render(&mut scene);
+    assert_eq!(count(&unchanged, "DispatchWorkgroups"), 0);
+    mask[89] = false;
+    scene.set_water_obstacles(id, &mask).unwrap();
+    assert_eq!(count(&render(&mut scene), "DispatchWorkgroups"), 2);
     scene.remove_shader_resource(id).unwrap();
+    assert_eq!(textures(), unmasked);
     let removed = render(&mut scene);
     let after = held();
     assert!(active[0] > before[0] && active[1] > before[1] && active[2] > before[2]);
@@ -1857,7 +1879,15 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
     };
     let mut renderer = crate::Renderer::new(&device);
     let mut scene = Scene::new(&device, &queue);
-    let field = scene.add_water_field(Default::default(), &[]).unwrap();
+    let field = scene
+        .add_water_field(Default::default(), &vec![false; 128 * 128])
+        .unwrap();
+    let ocean = scene
+        .add_ocean(crate::Ocean {
+            height: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
     let ids = scene
         .add_asset(
             &device,
@@ -1902,7 +1932,11 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
             Mobility::Static,
         )
         .unwrap();
+    let shader = test_support::add_test_shader(&mut scene);
+    test_support::set_shader(&mut scene, &queue, ids.materials[0], (shader, 1.));
     let m = crate::WaterMedium {
+        field_origin: None,
+        ocean: Some(ocean),
         surface: ids.materials[0],
         bounds: [Vec3::new(-16., -2., -16.), Vec3::new(16., 0., 16.)],
         extinction: Vec3::ONE,
@@ -1911,6 +1945,7 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
     };
     let settings = Settings {
         preset: settings::RenderPreset::Low,
+        ocean: settings::OceanQuality::Low,
         antialiasing: settings::Antialiasing::Taa,
         screen_space_reflections: settings::ScreenSpaceReflections::Off,
         ..Default::default()

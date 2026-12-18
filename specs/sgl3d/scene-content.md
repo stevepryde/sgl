@@ -49,7 +49,9 @@ and solids close the flow. The field issues a shader resource handle. Games
 own placement, elapsed steps, local height impulses, interactions and
 gameplay. Foam is optional. Omitting steps pauses, removing the resource
 after detaching consumers releases the solver and both surfaces. Queueing
-no probes requires no query resources.
+no probes requires no query resources. A supplied mask owns a sampled
+shore texture. Replacing the mask resets the solver. Detach texture
+users before clearing the mask. Removing the field retires both.
 
 ### Water caustics
 
@@ -67,8 +69,12 @@ render coordinates. Its upper Y is the still surface. A lit, transmitting
 Blend receiver names its top by material identity and supplies the IOR.
 Use that material only for the upward-facing top. RGB extinction per metre
 and equilibrium radiance specify the homogeneous medium. An optional
-`WaterField` spans its XZ footprint from the minimum corner. Detach before
-removing either input. Origin moves translate the basin.
+`WaterField` starts at `field_origin` (default minimum XZ) and fits
+inside the footprint. Optional `ocean` names a registered sea across it.
+Keep their summed displacement bound below the basin depth and within
+the receiver shader bound (zero without a shader). Detach before removing
+inputs. Origin moves
+translate the basin and explicit field origin together.
 
 ### Sky layer
 

@@ -257,7 +257,11 @@ pub(super) fn shown(
         // An opaque mirror must still see what lies beyond a submerged
         // occluder. Rejecting that occluder's colour later cannot recover it.
         if !opaque {
-            clip.w += retreat.min(allowance);
+            clip.w += reflector
+                .description
+                .clip_margin
+                .unwrap_or(retreat)
+                .min(allowance);
         }
         if reflected_camera::oblique(reflected.projection, reflected.view, clip).is_none() {
             continue;

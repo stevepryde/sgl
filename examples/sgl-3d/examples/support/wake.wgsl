@@ -4,7 +4,9 @@ struct ShaderParams { grid:vec4f }
 
 fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
     let cell=vec2u(v.uv*p.grid.x);
-    let wave=shader_vertex_0(ctx,cell.y*u32(p.grid.x)+cell.x);
+    let local=shader_vertex_0(ctx,cell.y*u32(p.grid.x)+cell.x);
+    let shore=shader_vertex_1(ctx,cell).x;
+    let wave=sgl_water_wave(local,vec4f(0.),3.,shore,p.grid.y);
     var out=v;
     out.position.y+=wave.x;
     out.normal=normalize(vec3f(wave.y,1.,wave.z));

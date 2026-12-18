@@ -23,7 +23,13 @@ fn a_plane_needs_a_finite_origin_and_a_direction() {
         PlanarReflector::new(Vec3::new(f32::NAN, 0., 0.), Vec3::Y),
         PlanarReflector::new(Vec3::ZERO, Vec3::new(0., f32::INFINITY, 0.)),
     ];
-    for reflector in invalid {
+    for reflector in invalid
+        .into_iter()
+        .chain([-0.1, f32::NAN, f32::INFINITY].map(|m| PlanarReflector {
+            clip_margin: Some(m),
+            ..PlanarReflector::new(Vec3::ZERO, Vec3::Y)
+        }))
+    {
         assert!(
             matches!(
                 scene.add_planar_reflector(reflector),

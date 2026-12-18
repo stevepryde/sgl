@@ -8,7 +8,7 @@ pub(crate) use fog::FogGroups;
 const MAX_GROUPS: usize = 16;
 pub(crate) use inputs::Inputs;
 pub(super) use inputs::Program;
-use inputs::{Cached, Slot, select_field};
+use inputs::{Cached, Slot};
 
 use super::{Scene, SceneError, slots::Slots};
 use crate::shading::{
@@ -274,18 +274,26 @@ impl Scene {
     /// have let it go. Evicts any dormant alternating group that held it.
     pub fn remove_shader_resource(&mut self, id: Id) -> Result<(), SceneError> {
         self.fields.get(id)?;
-        if self.water_medium.is_some_and(|m| m.field == Some(id)) {
+        if self
+            .water_medium
+            .is_some_and(|m| m.field == Some(id) || m.ocean == Some(id))
+        {
             return Err(SceneError::ShaderResourceInUse);
         }
-        let water = self.water.iter().position(|f| f.ids[0] == id);
-        let ocean = self.oceans.iter().position(|f| f.ids[0] == id);
-        let ids: &[Id] = if let Some(i) = ocean {
-            &self.oceans[i].ids
-        } else if let Some(i) = water {
-            &self.water[i].ids
-        } else {
-            std::slice::from_ref(&id)
-        };
+        if self.remove_water_resources(id)? {
+            return Ok(());
+        }
+        if let Some(index) = self.oceans.iter().position(|f| f.ids[0] == id) {
+            let ids = self.oceans[index].ids;
+            self.remove_allocations(&ids)?;
+            self.oceans.swap_remove(index);
+            return Ok(());
+        }
+        self.remove_allocations(&[id])
+    }
+
+    // Check all consumers before releasing any part of an owned group.
+    pub(super) fn remove_allocations(&mut self, ids: &[Id]) -> Result<(), SceneError> {
         if self
             .caustics
             .as_ref()
@@ -341,12 +349,6 @@ impl Scene {
             self.fields.fog.evict(resource);
             self.ray_emission.evict(resource, &mut self.rays);
             self.fields.slots.remove(resource);
-        }
-        if let Some(index) = water {
-            self.water.swap_remove(index);
-        }
-        if let Some(index) = ocean {
-            self.oceans.swap_remove(index);
         }
         Ok(())
     }
@@ -489,50 +491,6 @@ impl Scene {
             reads_volume_path: validated.reads_volume_path,
             inputs,
         })
-    }
-
-    // A water handle names both allocations. Resolve new bindings too,
-    // including a program attached while a field was paused on its other half.
-    pub(crate) fn select_water_inputs(&mut self, render: bool) {
-        for field in &self.water {
-            let trial = field.trial.as_ref().filter(|_| render);
-            let current = field.ids[trial.map_or(field.current.surface, |t| t.state.surface)];
-            select_field(
-                &mut self.shaders,
-                &mut self.hdr_effects,
-                &field.ids,
-                current,
-                trial.is_some_and(|t| t.reset),
-                false,
-            );
-        }
-    }
-
-    pub(super) fn select_ocean_inputs(&mut self, render: bool) {
-        for field in &mut self.oceans {
-            let snapshot = if render { field.trial } else { field.committed };
-            let current = field.ids[if render {
-                field.target()
-            } else {
-                field.current
-            }];
-            let changed = field.selected != snapshot;
-            field.selected = snapshot;
-            select_field(
-                &mut self.shaders,
-                &mut self.hdr_effects,
-                &field.ids,
-                current,
-                false,
-                changed,
-            );
-        }
-    }
-
-    // Plan the first animated frame even on first use, before there
-    // are two distinct surfaces. Actual pauses need no temporal mask.
-    pub(crate) fn plan_ocean_motion(&mut self) {
-        self.shaders.for_inputs(|i| i.plans_ocean_motion = true);
     }
 
     /// Probe captures can precede frame preparation. Bind current fields

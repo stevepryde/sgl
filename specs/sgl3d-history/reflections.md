@@ -769,3 +769,6 @@ rejection repeats (R-16, R-29).
 A participating receiver takes the current resolved picture or traced
 light. Its refraction, internal reflection and medium are composed after
 SSR, outside Crystal and Velvet history. The receiver still owns motion.
+Local and ocean inputs use their respective finished and trial slots.
+An edited shore mask invalidates its consumers as a shader input write.
+Lens coverage is instantaneous and keeps no additional history.

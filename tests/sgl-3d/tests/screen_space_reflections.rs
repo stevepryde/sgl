@@ -2441,6 +2441,8 @@ fn distant_water_preserves_a_dry_mirrors_fogged_incident_radiance() {
         .add_materials(&f.device, &f.queue, &[water], &[])
         .unwrap()[0];
     let medium = sgl_3d::WaterMedium {
+        field_origin: None,
+        ocean: None,
         surface,
         bounds: [Vec3::new(3., -2., -9.), Vec3::new(5., 0., -7.)],
         extinction: Vec3::ONE,

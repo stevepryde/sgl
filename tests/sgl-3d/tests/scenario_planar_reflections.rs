@@ -1889,3 +1889,44 @@ fn blended_light_survives_in_shared_mirrors_and_above_troughs() {
         "shared opaque mirror lost valid +0.12 m blended emitter: {red} {green}"
     );
 }
+
+// A submerged, one-sided card blocks a beacon only from the reflected
+// camera. Rejecting its tap after rendering cannot recover the beacon.
+#[test]
+fn calm_clip_margin_recovers_the_beacon_behind_a_submerged_shore() {
+    let Some(g) = gpu() else { return };
+    let mut h = Hall::water(&g, Antialiasing::Off);
+    let (shader, _) = crest(&mut h);
+    let r = &mut h.rig;
+    let flat = tide(r, 0.);
+    r.scene.set_shader_resources(shader, &[flat]).unwrap();
+    let mut water = r.scene.material(h.material).unwrap();
+    water.shader.as_mut().unwrap().displacement_bound = 1.;
+    r.scene.set_material(&g.queue, h.material, water).unwrap();
+    r.add_emissive(Vec2::splat(3.), [0., 4., 0.], Pose::at(Vec3::Z * 2.));
+    let (_, rock) = r.add_emissive(
+        Vec2::splat(1.),
+        [4., 0., 0.],
+        Pose {
+            position: MIRROR_CENTRE - Vec3::Z * 0.15,
+            yaw: PI,
+        },
+    );
+    one_sided(r, rock);
+    let mut plane = r.scene.planar_reflector(h.reflector).unwrap();
+    for (frame, margin) in [None, Some(0.025), Some(0.3)].into_iter().enumerate() {
+        plane.clip_margin = margin;
+        r.scene.set_planar_reflector(h.reflector, plane).unwrap();
+        r.render(frame as u32);
+        let [red, green, _, _] = r.read(DiagnosticTarget::Composite).at([96, 54]);
+        assert!(
+            red < 0.002
+                && if frame == 1 {
+                    (green - 0.16).abs() < 0.01
+                } else {
+                    green < 0.01
+                },
+            "margin {margin:?}, red {red}, green {green}"
+        );
+    }
+}

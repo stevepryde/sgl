@@ -17,7 +17,17 @@ use crate::view::{
 use crate::{FrameInput, Scene, WaterMedium, shading};
 use glam::Mat4;
 
-pub(crate) static WATERLINE: shading::Module = shading::Module {
+pub(crate) fn program() -> String {
+    use shading::shader::resources::{Kind, OCEAN_SURFACE, WATER_WAVE, ocean_accessor, ocean_type};
+    ocean_type(&[Kind::Ocean])
+        + OCEAN_SURFACE
+        + WATER_WAVE
+        + &ocean_accessor("basin_sea")
+        + include_str!("water_grid.wgsl")
+        + &shading::compose(&[&WATERLINE])
+}
+
+static WATERLINE: shading::Module = shading::Module {
     name: "waterline",
     source: sgl_post_fx::embed_wgsl!("waterline.wgsl"),
     deps: &[
@@ -35,11 +45,14 @@ pub(crate) static WATERLINE: shading::Module = shading::Module {
 /// Include the segment from eye to near clip. The projection's last
 /// plane normally culls it. The eye plane rejects basins behind us.
 pub(crate) fn visible(scene: &Scene, input: &FrameInput, size: [u32; 2]) -> Option<WaterMedium> {
-    let m = scene.water_medium()?;
-    let mut bounds = m.bounds;
-    if let Some(field) = m.waves(scene) {
-        bounds[1].y += field.current.area.bound;
+    let mut m = scene.water_medium()?;
+    // OceanQuality::Off binds a level surface to the receiver. Skip its
+    // grid, bounds inflation and bindings here as well.
+    if m.sea(scene).is_some_and(|o| o.trial.is_none()) {
+        m.ocean = None;
     }
+    let mut bounds = m.bounds;
+    bounds[1].y += m.bound(scene);
     let c = input.camera;
     let scale = widening(size);
     let projection = Mat4::from_scale(scale.extend(1.)) * c.projection;
@@ -90,7 +103,8 @@ struct Basin {
     scatter: [f32; 3],
     flags: u32,
     bound: f32,
-    padding: [f32; 3],
+    spacing: f32,
+    grid_origin: [f32; 2],
 }
 
 #[cfg(test)]
@@ -100,7 +114,17 @@ pub(crate) fn mirror() -> shading::layout_tests::Mirror {
         "Basin",
         Basin,
         [
-            low, ior, high, side, extinction, sky_affect, scatter, flags, bound
+            low,
+            ior,
+            high,
+            side,
+            extinction,
+            sky_affect,
+            scatter,
+            flags,
+            bound,
+            spacing,
+            grid_origin
         ]
     )
 }
@@ -115,7 +139,7 @@ fn programs(creator: &Creator<'_>) -> Creation<[Program; 2]> {
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("waterline"),
-            source: wgpu::ShaderSource::Wgsl(shading::compose(&[&WATERLINE]).into()),
+            source: wgpu::ShaderSource::Wgsl(program().into()),
         });
     let [reactive, composition] = mask_targets();
     let attachments = [
@@ -192,6 +216,8 @@ struct Key {
     picture: wgpu::TextureView,
     fog: wgpu::TextureView,
     field: Option<wgpu::Buffer>,
+    sea: Option<wgpu::Buffer>,
+    shore: Option<wgpu::TextureView>,
     previous: Option<usize>,
 }
 
@@ -295,17 +321,33 @@ impl Waterline {
             let state = f.trial.as_ref().map_or(&f.current, |t| &t.state);
             &f.surfaces[state.surface]
         });
+        let ocean = medium.sea(ctx.scene);
+        let sea = ocean.and_then(|o| {
+            o.target()
+                .checked_sub(1)
+                .map(|i| &o.gpu.as_ref().unwrap().surfaces[i])
+        });
+        let shore = field.and_then(|f| f.shore.as_ref()).map(|s| &s.view);
+        let origin = medium.origin();
         let basin = Basin {
             low: medium.bounds[0].to_array(),
             high: medium.bounds[1].to_array(),
             extinction: medium.extinction.to_array(),
             scatter: medium.in_scattering.to_array(),
             ior: ctx.scene.drawn_material(medium.surface).values.ior,
-            bound: field.map_or(0., |f| f.current.area.bound),
-            padding: [0.; 3],
+            bound: medium.bound(ctx.scene),
+            spacing: field.map_or_else(
+                || ocean.map_or(0., |o| o.sea.extent / crate::content::ocean::SIDE as f32),
+                |f| f.current.area.spacing,
+            ),
+            grid_origin: origin.to_array(),
             side: field.map_or(0, |f| f.current.area.side),
             sky_affect: ctx.input.fog.sky_affect.clamp(0., 1.),
-            flags: u32::from(tier == BindingTier::Extended) | u32::from(valid) << 1,
+            flags: u32::from(tier == BindingTier::Extended)
+                | u32::from(valid) << 1
+                | u32::from(sea.is_some()) << 2
+                | u32::from(shore.is_some()) << 3
+                | ctx.scene.water_open_edges << 4,
         };
         if live.written != Some(basin) {
             crate::counters::write_buffer(ctx.queue, &live.basin, 0, bytemuck::bytes_of(&basin));
@@ -320,6 +362,8 @@ impl Waterline {
             picture: picture.clone(),
             fog: fog.view.clone(),
             field: wave.cloned(),
+            sea: sea.cloned(),
+            shore: shore.cloned(),
             previous: masks.map(|_| previous),
         };
         live.groups.retain(|(k, _)| {
@@ -328,6 +372,12 @@ impl Waterline {
                 && k.pmrem == ctx.bindings.environment().pmrem
                 && k.picture == *picture
                 && k.fog == *fog.view
+                && k.shore.as_ref() == shore
+                && match (&k.sea, sea) {
+                    (None, None) => true,
+                    (Some(b), Some(_)) => ocean.unwrap().gpu.as_ref().unwrap().surfaces.contains(b),
+                    _ => false,
+                }
                 && match (&k.field, field) {
                     (None, None) => true,
                     (Some(buffer), Some(f)) => f.surfaces.contains(buffer),
@@ -348,6 +398,8 @@ impl Waterline {
             (9, tex(fog.view)),
             (10, wgpu::BindingResource::Sampler(fog.sampler)),
             (11, tex(&ctx.bindings.environment().pmrem)),
+            (14, sea.unwrap_or(&live.basin).as_entire_binding()),
+            (15, tex(shore.unwrap_or(&live.copy))),
             (12, tex(&live.copy)),
             (13, tex(&targets.motion)),
         ];
@@ -359,15 +411,15 @@ impl Waterline {
             None,
         ];
         let (num, count) = if let (Some(masks), Some(paths)) = (masks, &live.paths) {
-            entries[12].1 = tex(&paths[previous]);
+            entries[14].1 = tex(&paths[previous]);
             let next = previous ^ 1;
             live.history.leave(next);
             attachments[2] = super::loaded(attachment(&masks[0]), cleared);
             attachments[3] = super::loaded(attachment(&masks[1]), cleared);
             attachments[4] = attachment(&paths[next]);
-            (14, 5)
+            (16, 5)
         } else {
-            (12, 2)
+            (14, 2)
         };
         let index = live
             .groups

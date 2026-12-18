@@ -32,20 +32,9 @@ fn $FIELD_sample(p:vec3f, spacing:f32) -> OceanSample {
     var period = tile.z;
     var displacement = vec4f();
     var gradient = vec4f();
-    // Finest supported quality, stop at Nyquist even if count is corrupt.
-    for (var band=0u; band<$BANDSu; band++) {
-        let wavelength = period / $RADIUS.;
-        if band >= options.x || 2.*interval >= wavelength {
-            break;
-        }
-        let weight = 1.-smoothstep(0.25,0.5,interval/wavelength);
-        let at = fract((p.xz+tile.xy)/period)*$SIDE.;
-        let cell = vec2u(at) % $SIDEu;
-        let value = $FIELD_bilinear(band*($SIDEu*$SIDEu),cell,fract(at));
-        displacement += weight*value.displacement;
-        gradient += weight*value.gradient;
-        period /= $RATIO.;
-    }
+    // Expand the fixed band count at composition. The waterline DDA
+    // can call this for each vertex without a nested traversal.
+    $ACCUMULATE
     // Wicked Engine 4323a33 shaders/oceanUpdateGradientFoldingCS.hlsl
     // (MIT, ../../LICENSE-wicked.txt), using summed analytic derivatives.
     let tx = vec3f(1.+gradient.y,displacement.w,gradient.z);

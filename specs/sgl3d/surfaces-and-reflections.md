@@ -633,9 +633,13 @@ Rays, transmission and local water are independent.
 
 An opt-in water top uses its displaced receiver depth and normal, and
 opaque depth behind it. Clip the ray to the basin sides and bottom. Intersect
-the still plane or local field between eye and near plane even where the
-receiver is clipped. Walk the field triangles across uncovered strips and
-behind nearer receivers, clamping the rim to the last sample. Model the
+the still plane or combined wave grid even where the receiver is clipped.
+Walk the same triangles across uncovered strips and behind nearer receivers.
+Interpolate unit vertex normals as raster does. Keep wall and open-edge
+classification fixed across origin moves. Clamp local samples at basin
+walls. Fade local waves and shore influence
+over two cells at open edges, leaving continuous vertical ocean swell.
+Damp waves near solid cells and use foam coverage on the wet side. Model the
 first connected interval per ray. Share its axial endpoints with later
 transparent draws, clipping it to each fragment before applying either
 medium. Additive light takes transmittance alone. Water contributes
@@ -649,9 +653,14 @@ cross it. Accept only a reconstructed
 submerged hit on the reflected ray inside the basin.
 Pictures without verifiable hit positions contribute only from the air side.
 Extract the air interval before applying the sky fog share. Extended
-samples the projected refracted background, falling back to the straight
-sample on a miss or foreground. Basic uses the straight sample and keeps
-the same optical split. This replaces the participating material's ordinary
+samples the projected refracted background. Fade uncertain entry hits
+at screen edges, shallow contacts and misses toward absorption and
+in-scattering over the first connected wet segment of the refracted ray.
+An exhausted walk retains only proven wet distance and creates no exit.
+A submerged downward miss still excludes the sky when the floor is
+closer than the near plane. At the lens a wet film
+softens grazing entry reflections over the near interval. Basic uses the
+straight sample and keeps the same optical split. This replaces the participating material's ordinary
 thickness path. Other transmitting and opaque planar receivers keep D-231.
 
 ## Programmable surfaces

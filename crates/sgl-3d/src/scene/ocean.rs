@@ -186,6 +186,12 @@ impl Scene {
     /// Replace the sea state and absolute time for the next render or probe capture.
     pub fn set_ocean(&mut self, id: Id, sea: Ocean) -> Result<(), SceneError> {
         validate(sea)?;
+        if let Some(m) = self.water_medium.filter(|m| m.ocean == Some(id)) {
+            m.validate_bound(
+                self.material(m.surface)?,
+                m.waves(self).map_or(0., |w| w.current.area.bound) + sea.displacement_bound(),
+            )?;
+        }
         let f = self
             .oceans
             .iter_mut()

@@ -324,7 +324,10 @@ Use [a bounded water medium](docs/README.md#diving-through-water) for a
 camera that crosses the top or looks out from below. The scene has none
 by default. A level basin needs only a lit transmitting receiver and
 `Scene::set_water_medium`. For a moving waterline, use the same local field
-on the receiver and in the medium. Basic material shaders can read one
+on the receiver and in the medium. Add `WaterMedium::ocean` for swell
+beyond a local `field_origin` and across the basin. The
+[lagoon shader](../../examples/sgl-3d/examples/support/lagoon.wgsl)
+shares the waterline’s wave blend. Basic material shaders can read one
 fragment texture input with or without water in view. Run
 `cargo run --release -p sgl-3d-examples --example water -- --run dive`.
 
@@ -342,6 +345,13 @@ resolve collisions or flood dry land.
   Add `w.x` to local Y, use `normalize(vec3f(w.y, 1., w.z))` for the normal
   and `w.w` for foam. Include `WaterField::displacement_bound` (default
   0.5 m) in the material bound. SGL manages previous inputs and writes.
+- With a mask, `scene.water_shore(field)?` gives a 2D shader input.
+  Read `shader_input_N(vec2u(x,z)).x` for metres to the nearest solid
+  cell centre after Prepare. All-open masks return the field diagonal.
+  Masked grids support up to 8192 cells per side within device limits.
+  `set_water_obstacles(field, &mask)` resets waves on change and keeps
+  the texture handle. Detach texture users before passing `&[]` to remove
+  it. The field owns the texture. With no mask the query returns `None`.
 - Call `scene.advance_water(field, seconds, &impulses)` before rendering.
   The field ticks every 10 ms or half a cell of wave travel, whichever is
   shorter. Each call returns the seconds accepted, capped at eight ticks.

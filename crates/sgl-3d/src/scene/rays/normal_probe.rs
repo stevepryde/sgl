@@ -124,7 +124,7 @@ pub(super) fn observe(device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe)
         source: wgpu::ShaderSource::Wgsl(
             format!(
                 "{}\n{}\n{}",
-                shading::compose(&[
+                shading::programs::compose_shaded(&[
                     &shading::BIND_LIT,
                     &shading::BIND_SCENE,
                     &shading::BIND_MATERIAL,
@@ -133,10 +133,8 @@ pub(super) fn observe(device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe)
                     &shading::CONTACT_SHADOW_NONE,
                     &shading::tiers::MATERIAL_MAPS_EXTENDED,
                     &shading::tiers::MATERIAL_OCCLUSION_SPECULAR_NONE,
-                    &shading::shader::SHADER_DEFAULT,
-                    &shading::shader::SHADER_INPUTS_NONE,
                     &shading::shader::SHADER_SCENE_DEPTH_NONE,
-                ]),
+                ], shading::programs::ProgramShader::Default, false, false, Default::default()),
                 r#"
 override fixture_observe:u32=0u;
 struct FixtureVertex {

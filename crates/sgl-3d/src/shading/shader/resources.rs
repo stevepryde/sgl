@@ -143,7 +143,8 @@ fn result(kind: Kind) -> &'static str {
     }
 }
 
-fn ocean_type(kinds: &[Kind]) -> String {
+pub(crate) const WATER_WAVE: &str = include_str!("water_wave.wgsl");
+pub(crate) fn ocean_type(kinds: &[Kind]) -> String {
     if kinds.contains(&Kind::Ocean) {
         "struct OceanSample { displacement:vec3f, normal:vec3f, slope:vec2f, folding:f32, foam:f32 }\n".into()
     } else {
@@ -157,13 +158,16 @@ struct OceanCell { displacement:vec4f, gradient:vec4f }
 struct OceanSurface { header:OceanHeader, cells:array<OceanCell> }
 ";
 
-fn ocean_accessor(field: &str) -> String {
+pub(crate) fn ocean_accessor(field: &str) -> String {
     use crate::content::ocean::{BAND_RATIO, MAX_BANDS, MODES, SIDE};
+    let bands = (0..MAX_BANDS)
+        .map(|i| include_str!("ocean_band.wgsl").replace("$INDEX", &i.to_string()))
+        .collect::<String>();
     include_str!("ocean.wgsl")
+        .replace("$ACCUMULATE", &bands)
         .replace("$FIELD", field)
         .replace("$SIDE", &SIDE.to_string())
         .replace("$RADIUS", &(MODES / 2).to_string())
-        .replace("$BANDS", &MAX_BANDS.to_string())
         .replace("$RATIO", &BAND_RATIO.to_string())
 }
 
@@ -179,6 +183,9 @@ fn signature(slot: usize, kind: Kind, vertex: bool) -> String {
 
 pub(super) fn signatures(kinds: &[Kind], usage: Usage) -> String {
     let mut text = ocean_type(kinds);
+    if kinds.contains(&Kind::Buffer) {
+        text.push_str(WATER_WAVE);
+    }
     for (slot, &kind) in kinds.iter().enumerate() {
         for vertex in [false, true] {
             if vertex && usage == Usage::Effect {
@@ -242,6 +249,9 @@ pub(super) fn compose(
         ));
     let mut inputs = Vec::new();
     let mut text = ocean_type(kinds);
+    if kinds.contains(&Kind::Buffer) {
+        text.push_str(WATER_WAVE);
+    }
     if kinds.contains(&Kind::Ocean) {
         text.push_str(OCEAN_SURFACE);
     }

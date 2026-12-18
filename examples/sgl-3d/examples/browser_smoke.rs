@@ -1699,6 +1699,8 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                 .map_err(|e| e.to_string())?;
             scene
                 .set_water_medium(Some(sgl_3d::WaterMedium {
+                    field_origin: None,
+                    ocean: None,
                     surface: ids.materials[0],
                     bounds: [Vec3::splat(-16.), Vec3::new(16., 0., 16.)],
                     extinction: Vec3::splat(0.4),

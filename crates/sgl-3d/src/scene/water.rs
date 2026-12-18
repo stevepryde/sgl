@@ -130,9 +130,16 @@ pub(crate) struct Trial {
     pub state: State,
     pub consumed: usize,
     pub reset: bool,
+    shore_written: bool,
 }
 
+mod shore;
+#[cfg(test)]
+pub(crate) use shore::SHORE_SIDE;
+pub(crate) use shore::Shore;
+
 pub(crate) struct Field {
+    pub shore: Option<Shore>,
     pub ids: [Id; 2],
     pub states: [wgpu::Buffer; 3],
     pub surfaces: [wgpu::Buffer; 2],
@@ -142,7 +149,7 @@ pub(crate) struct Field {
     pub current: State,
     pub trial: Option<Trial>,
     pub pending: Vec<Step>,
-    pub(super) extent: f32,
+    pub(crate) extent: f32,
     remainder: f64,
     deferred: Vec<WaterImpulse>,
     pub reset: bool,
@@ -191,6 +198,7 @@ impl Field {
             state,
             consumed: self.pending.len(),
             reset: self.reset,
+            shore_written: self.shore.as_ref().is_some_and(|s| s.dirty),
         });
         publish.then(|| {
             let mut surface = state.area;
@@ -210,6 +218,11 @@ impl Field {
 
     pub(super) fn finish(&mut self) {
         if let Some(trial) = self.trial.take() {
+            if trial.shore_written
+                && let Some(s) = &mut self.shore
+            {
+                s.dirty = false;
+            }
             self.current = trial.state;
             self.pending.drain(..trial.consumed);
             self.scratch_dirty = false;
@@ -240,7 +253,7 @@ impl Scene {
                     .min(limits.max_buffer_size)
                     / 16
             || side.div_ceil(8) > limits.max_compute_workgroups_per_dimension
-            || (!obstacles.is_empty() && obstacles.len() as u64 != cells)
+            || !shore::valid(device, side, obstacles)
             || ![field.extent, field.depth, field.displacement_bound]
                 .into_iter()
                 .all(|v| v.is_finite() && v > 0.)
@@ -291,18 +304,13 @@ impl Scene {
             ((MAX_STEPS + 1) * size_of::<Step>()) as u64,
             Usage::UNIFORM | Usage::COPY_DST,
         );
-        let mut bits = vec![0u32; obstacles.len().div_ceil(32).max(1)];
-        for (i, &closed) in obstacles.iter().enumerate() {
-            if closed {
-                bits[i / 32] |= 1 << (i % 32);
-            }
-        }
-        let mask = super::buffer(
-            device,
-            "water obstacles",
-            bytemuck::cast_slice(&bits),
-            Usage::STORAGE,
-        );
+        let bits = shore::pack(obstacles);
+        let mask = shore::mask_buffer(device, &bits);
+        let shore = if obstacles.is_empty() {
+            None
+        } else {
+            Some(Shore::new(self, side, bits)?)
+        };
         let [a, b] = surfaces
             .each_ref()
             .map(|s| self.add_shader_resource(ShaderResource::Buffer(s.clone())));
@@ -312,6 +320,7 @@ impl Scene {
             states,
             surfaces,
             mask,
+            shore,
             uniforms,
             groups: None,
             current: State {

@@ -66,7 +66,6 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::transparent::heat::HEAT,
         &crate::stages::transparent::heat::HEAT_WET,
         &crate::stages::transparent::transmission::COPY,
-        &crate::stages::transparent::waterline::WATERLINE,
         &crate::stages::opaque::ambient_occlusion::XE_GTAO,
         &crate::view::post_fx::TRACED_INPUTS,
         &crate::stages::reflections::probe_culling::PROBE_CULLING,
@@ -79,6 +78,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::post::local_exposure::LOCAL_EXPOSURE_PASSES,
         &crate::stages::exposure::EXPOSURE,
         &crate::stages::water::WATER,
+        &crate::stages::water::shore::SHORE,
         &crate::stages::opaque::caustics::PROJECT,
         &crate::stages::deform::DEFORM,
         &crate::stages::mip_chains::MIP_CHAIN,
@@ -110,6 +110,10 @@ fn programs() -> Vec<(&'static str, String)> {
         )
         .map(|root| (root.name, compose(&[root])))
         .collect();
+    programs.push((
+        "waterline",
+        crate::stages::transparent::waterline::program(),
+    ));
     programs.push(("ocean", crate::stages::ocean::program()));
     programs.push(("ocean_access", ocean_access()));
     // The geometry program with each shadow-mask provider (exactly one, the
@@ -659,6 +663,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 exposure::COMPUTE_AVERAGE_ENTRY,
             ],
         ),
+        ("water shore", vec!["shore_rows", "shore_columns"]),
         (crate::stages::water::WATER.name, vec!["advance", "publish"]),
         (
             crate::stages::opaque::caustics::PROJECT.name,
@@ -1908,6 +1913,11 @@ impl Constant {
 fn rust_constants_match_wgsl_twins() {
     let max_probes = u32::try_from(crate::baked_specular_probe::MAX_PROBES).unwrap();
     let constants = [
+        Constant::new(
+            "water shore",
+            "SHORE_SIDE",
+            naga::Literal::U32(crate::scene::water::SHORE_SIDE),
+        ),
         Constant::new(
             "probe_culling",
             "MAX_PROBES",

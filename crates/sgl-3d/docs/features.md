@@ -249,7 +249,10 @@ them through unrefracted. A probe captured on an
   reflections staying full (glass).
 - **[Diving through water](README.md#diving-through-water)**. One optional
   `WaterMedium` partitions camera rays at the displaced top, even inside the
-  near clip. Both tiers apply extinction, in-scattering and internal reflection.
+  near clip. A placed local field and an optional ocean share one mesh.
+  A mask supplies shore distance for damping and foam, computed only on
+  edits under `water shore`. Both tiers apply extinction, in-scattering
+  and internal reflection.
   The `waterline` pass uses a colour copy and a depth interval (16 bytes
   per render pixel together). Temporal AA adds two single-byte path images.
   Views missing the basin skip the pass and drop these targets.

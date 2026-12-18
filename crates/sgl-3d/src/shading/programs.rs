@@ -29,7 +29,7 @@ pub(crate) const GAME_MODULE_HEADER: &str = "\n// ---- module game shader\n";
 /// `roots` composed with `shader`: the default provider and no binding of
 /// its inputs, or the bindings of its parameter blocks and instance data
 /// and the game's module after them.
-fn shaded(
+pub(crate) fn compose_shaded(
     roots: &[&'static Module],
     shader: ProgramShader<'_>,
     caustics: bool,
@@ -258,7 +258,7 @@ pub(crate) fn geometry_program(
     } else {
         &SHADER_SCENE_DEPTH_NONE
     };
-    shaded(
+    compose_shaded(
         &[
             &GEOMETRY,
             mask,
@@ -327,7 +327,7 @@ pub(crate) fn caster_program(
     occlusion_specular: bool,
     modifiers: Modifiers,
 ) -> String {
-    shaded(
+    compose_shaded(
         &[
             &CASTER,
             super::material_provider(tier),

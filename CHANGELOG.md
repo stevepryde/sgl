@@ -15,6 +15,9 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d::WaterMedium` supports local waves inside a larger ocean, shore damping, wet-lens crossings and scattering on refraction misses. Add `field_origin: None, ocean: None` to existing literals. Mask edits add the `water shore` timing.
+- `sgl-3d::PlanarReflector` accepts a clip retreat in metres. Add `clip_margin: None` to literals for automatic retreat.
+
 - `sgl-3d::Sky` gains optional WGSL radiance layers. Add `layer: None` to full `Sky` literals and handle `UnknownSkyLayer` and `SkyLayerParameters` in exhaustive `SceneError` matches.
 
 - `sgl-3d` adds procedural ray emission, blended ray coverage and GPU material displacement. Add `ray_alpha_cutoff: None` to full `SurfaceMaterial` literals. New timings are `ray emission bake`, `ray material vertices` and `ray displaced triangles`.

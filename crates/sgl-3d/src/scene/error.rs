@@ -363,7 +363,7 @@ impl std::fmt::Display for SceneError {
             Self::UnknownPlanarReflector => "the planar reflector is not in this scene",
             Self::PlanarReflectorInUse => "a material names the planar reflector",
             Self::InvalidPlanarReflector => {
-                "a planar reflector needs a finite origin and a normal with a direction"
+                "a planar reflector needs a finite origin, a nonzero normal and a finite nonnegative clip margin"
             }
             Self::BlendedPlanarReflector => {
                 "a blended planar reflector requires a lit Blend receiver with positive transmission"

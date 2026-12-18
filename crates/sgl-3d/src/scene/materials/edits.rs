@@ -53,7 +53,8 @@ impl Scene {
         let material = self.materials.get(id)?;
         let old = material.values;
         let modifiers_changed = material.modifier_shading_changed(&values);
-        if self.water_medium.is_some_and(|m| m.surface == id) {
+        if let Some(m) = self.water_medium.filter(|m| m.surface == id) {
+            m.validate_bound(values, m.bound(self))?;
             crate::WaterMedium::validate_surface(values)?;
         }
         if old != values {

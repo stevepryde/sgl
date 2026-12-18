@@ -19,24 +19,8 @@
 @group(0) @binding(12) var previous_path:texture_2d<u32>;
 @group(0) @binding(13) var motion:texture_2d<f32>;
 
-// Same two triangles as a field cell in the receiver mesh. A cell
-// centre is at (i+.5,j+.5), with the diagonal from +X to +Z.
-fn wave_at(world:vec3f)->vec3f {
- if basin.side==0u {return vec3f(0.);}
- let uv=(world.xz-basin.low.xz)/(basin.high.xz-basin.low.xz);
- let cell=clamp(uv*f32(basin.side)-.5,vec2f(0.),vec2f(f32(basin.side-1u)));
- let first=min(vec2u(cell),vec2u(basin.side-2u));
- let f=cell-vec2f(first);
- let i=first.x+basin.side*first.y;
- let b=waves[i+1u].xyz;
- let c=waves[i+basin.side].xyz;
- if f.x+f.y<=1. {
-  return waves[i].xyz*(1.-f.x-f.y)+b*f.x+c*f.y;
- }
- return waves[i+basin.side+1u].xyz*(f.x+f.y-1.)+b*(1.-f.y)+c*(1.-f.x);
-}
 fn above(point:vec3f)->f32 {
- return point.y-basin.high.y-wave_at(point).x;
+ return point.y-basin.high.y-wave_at(point).height;
 }
 // Clip against XZ and the floor. The receiver, not a flat box lid,
 // supplies the top. An axis-parallel ray on a wall stays finite.
@@ -61,6 +45,9 @@ struct Path {
  normal:vec3f,
  kind:u32,
 }
+// Water capillary length sqrt(surface tension / (density * gravity))
+// in metres. The near plane represents the front of the lens.
+const CAPILLARY_LENGTH=0.0027;
 const WET:u32=1u;
 const NEAR_WET:u32=2u;
 const ENTER:u32=4u;
@@ -71,75 +58,95 @@ const INTERNAL:u32=16u;
 // are affine too. At most 4N+1 spans across an N by N field, plus
 // simultaneous edge ties. Cover 1024 cells per axis. If a larger
 // grazing walk exhausts the budget, only keep proven wet distance.
+// The straight and secondary rays share one invocation budget. Each
+// vertex fetch has a fixed, unrolled maximum of four ocean bands.
 const WAVE_SPANS:u32=4100u;
-fn field_interval(start:vec3f,ray:vec3f,limits:vec2f)->vec2f {
+struct FieldSpan {
+ span:vec2f,
+ crossed_exit:bool,
+}
+fn field_interval(start:vec3f,ray:vec3f,limits:vec2f,from_surface:bool,remaining:ptr<function,u32>)->FieldSpan {
+ let dry=FieldSpan(vec2f(0.),false);
  let height=start.y-basin.high.y;
- if basin.side==0u {
-  if ray.y==0. {return select(vec2f(0.),limits,height<0.);}
+ if basin.spacing==0. {
+  if from_surface {return FieldSpan(select(vec2f(0.),limits,ray.y<0.),false);}
+  if ray.y==0. {return FieldSpan(select(vec2f(0.),limits,height<0.),false);}
   let t=clamp(-height/ray.y,limits.x,limits.y);
-  return select(vec2f(t,limits.y),vec2f(limits.x,t),ray.y>0.);
+  return FieldSpan(select(vec2f(t,limits.y),vec2f(limits.x,t),ray.y>0.),ray.y>0. && t<limits.y);
  }
  // Skip everything strictly above or below the displacement band.
  let heights=height+limits*ray.y;
- if min(heights.x,heights.y)>=basin.bound {return vec2f(0.);}
- if max(heights.x,heights.y)< -basin.bound {return limits;}
+ if min(heights.x,heights.y)>=basin.bound {return dry;}
+ if max(heights.x,heights.y)<= -basin.bound && min(heights.x,heights.y)< -basin.bound {
+  return FieldSpan(limits,false);
+ }
  var band=limits;
  if ray.y!=0. {
   let edges=(vec2f(-basin.bound,basin.bound)-height)/ray.y;
   band=clamp(vec2f(min(edges.x,edges.y),max(edges.x,edges.y)),limits.xx,limits.yy);
  }
- let scale=f32(basin.side)/(basin.high.xz-basin.low.xz);
- let cell=(start.xz+ray.xz*band.x-basin.low.xz)*scale-.5;
- let velocity=ray.xz*scale;
+ let cell=grid_cell(start.xz+ray.xz*band.x);
+ let velocity=ray.xz/basin.spacing;
  let v=vec3f(velocity,velocity.x+velocity.y);
  let u=vec3f(cell,cell.x+cell.y)*sign(v);
  let stride=1./select(abs(v),vec3f(1.),v==vec3f(0.));
  var next=select(vec3f(band.x)+(floor(u)+1.-u)*stride,vec3f(SCENE_DEPTH_FAR),v==vec3f(0.));
  var t=band.x;
- var h=above(start+t*ray);
+ // A secondary ray starts exactly at the measured interface. Ignore
+ // depth quantization there and stop even at an immediate exit.
+ var h=select(above(start+t*ray),0.,from_surface);
  var entry=select(t,limits.x,heights.x< -basin.bound);
- var wet=h<0. || heights.x< -basin.bound;
+ var wet=from_surface || h<0. || heights.x< -basin.bound;
  for(var i=0u;i<WAVE_SPANS;i++){
+  if *remaining==0u {break;}
+  *remaining-=1u;
   let stop=min(band.y,min(next.x,min(next.y,next.z)));
   let end=above(start+stop*ray);
-  if wet!=(end<0.) {
+  let end_wet=end<0. || (stop>=band.y && heights.y< -basin.bound && end<=0.);
+  if wet!=end_wet {
    let crossing=mix(t,stop,select(0.,saturate(h/(h-end)),h!=end));
-   if wet {return vec2f(entry,crossing);}
+   if wet {return FieldSpan(vec2f(entry,crossing),crossing<limits.y);}
    entry=crossing;
    wet=true;
   }
   if stop>=band.y {
-   if wet {return vec2f(entry,limits.y);}
+   if wet {return FieldSpan(vec2f(entry,limits.y),false);}
    // At a clamped trough the last triangle ends exactly on the
    // surface. Only the tail below the displacement band is wet.
-   if heights.y< -basin.bound {return vec2f(stop,limits.y);}
-   return vec2f(0.);
+   if heights.y< -basin.bound {return FieldSpan(vec2f(stop,limits.y),false);}
+   return dry;
   }
   next+=select(vec3f(0.),stride,next<=vec3f(stop));
   t=stop;
   h=end;
  }
- return select(vec2f(0.),vec2f(entry,t),wet);
+ return FieldSpan(select(vec2f(0.),vec2f(entry,t),wet),false);
 }
-fn classify(start:vec3f,ray:vec3f,near:f32,hit:f32,receiver:f32,record:vec4f)->Path {
+fn wet_reach(point:vec3f,direction:vec3f,reach:f32,remaining:ptr<function,u32>)->f32 {
+ if reach<=0. {return 0.;}
+ let wet=field_interval(point,direction,vec2f(0.,reach),true,remaining);
+ return wet.span.y-wet.span.x;
+}
+fn classify(start:vec3f,ray:vec3f,near:f32,hit:f32,receiver:f32,record:vec4f,remaining:ptr<function,u32>)->Path {
  let limits=bounds(start,ray,hit);
  let dry=Path(vec2f(0.),0.,vec3f(0.),0u);
  if limits.y<=limits.x {return dry;}
- var span=field_interval(start,ray,limits);
+ let field=field_interval(start,ray,limits,false,remaining);
+ var span=field.span;
  var side=0u;
  var cross_at=0.;
  var normal=vec3f(0.,1.,0.);
  let entering=span.x>limits.x || (span.x==limits.x && above(start+limits.x*ray)==0. && ray.y<0.);
  if entering {side=ENTER;cross_at=span.x;}
- else if span.y<limits.y {side=EXIT;cross_at=span.y;}
+ else if field.crossed_exit {side=EXIT;cross_at=span.y;}
  // Raster owns an exposed top, including custom vertex displacement.
  // A clipped crest or a crossing in the rim can precede that record.
  let exposed=record.a!=0. && receiver>=limits.x && receiver<=limits.y;
  let xz=start.xz+cross_at*ray.xz;
  let edge=min(xz-basin.low.xz,basin.high.xz-xz);
- let rim=any(edge*f32(basin.side)<.5*(basin.high.xz-basin.low.xz));
+ let rim=any(edge<vec2f(.5*basin.spacing));
  let earlier=span.y>span.x && side!=0u && (cross_at<near ||
-     (basin.side!=0u && cross_at<receiver && (rim || span.y<=receiver)));
+     (basin.spacing>0. && cross_at<receiver && (rim || span.y<=receiver)));
  if exposed && !earlier {
   cross_at=receiver;
   side=select(ENTER,EXIT,record.a<0.);
@@ -147,8 +154,7 @@ fn classify(start:vec3f,ray:vec3f,near:f32,hit:f32,receiver:f32,record:vec4f)->P
   if side==EXIT {span=vec2f(limits.x,receiver);}
   else {span=vec2f(receiver,select(limits.y,span.y,span.y>receiver));}
  } else if side!=0u {
-  let wave=wave_at(start+ray*cross_at);
-  normal=normalize(vec3f(wave.y,1.,wave.z));
+  normal=wave_at(start+ray*cross_at).normal;
  }
  if span.y<=span.x {return dry;}
  if dot(ray,normal)>0. {normal=-normal;}
@@ -202,7 +208,8 @@ fn resolve_water(pixel:vec2i)->Beauty {
  let hit=depth/cosine;
  let receiver=projected_view_depth(view.projection,zs,oblique)/cosine;
  let record=select(vec4f(0.),textureLoad(receivers,pixel,0),gbuffer_under_receiver(zs,z));
- let path=classify(start,ray,near,hit,receiver,record);
+ var remaining=WAVE_SPANS;
+ let path=classify(start,ray,near,hit,receiver,record,&remaining);
  let base=finite_scene_color(textureLoad(background,pixel,0));
  if path.kind==0u {
   return Beauty(vec4f(fog_composite(base.rgb,air_segment(uv,0.,depth,z==0.)),base.a),0u,vec2f(0.));
@@ -215,11 +222,20 @@ fn resolve_water(pixel:vec2i)->Beauty {
  var sample_uv=uv;
  var sample_depth=depth;
  var background_light=base.rgb;
+ // In a shallow basin the entire wet segment can precede the near plane.
+ let submerged_miss=!top && (path.span.x==0. || (id&NEAR_WET)!=0u) && z==0. && basin.ior>1. && ray.y<0.;
  var distance=path.span.y-path.span.x;
+ var bent_confidence=select(1.,0.,submerged_miss);
+ var miss_distance=distance;
+ var film=0.;
+ var foam=0.;
  var end_depth=path.span.y*cosine;
  if top {
   let point=start+ray*path.surface;
   let surface_depth=path.surface*cosine;
+  if !up && (basin.flags&12u)!=0u {
+   foam=wave_at(point).foam;
+  }
   let eta=select(1./basin.ior,basin.ior,up);
   let outgoing=refract(ray,path.normal,eta);
   let bounce=reflect(ray,path.normal);
@@ -230,15 +246,41 @@ fn resolve_water(pixel:vec2i)->Beauty {
   } else {
    weight=fresnel(saturate(-dot(ray,path.normal)),saturate(-dot(outgoing,path.normal)),eta);
    let axial=dot(forward,outgoing);
-   if (basin.flags&1u)!=0u && eta!=1. {
+   let project=(basin.flags&1u)!=0u && eta!=1.;
+   var reaches_wall=false;
+   if !up && eta!=1. && (z==0. || project) {
+    // One connected segment bounds both a projected hit and its fallback.
+    bent_confidence=0.;
+    let wall=bounds(point,outgoing,SCENE_DEPTH_FAR).y;
+    miss_distance=wet_reach(point,outgoing,wall,&remaining);
+    reaches_wall=miss_distance==wall;
+   }
+   if project && (up || z!=0.) {
     let sample=project_hit(point,outgoing,axial,surface_depth,depth);
-    if sample.z>0. {
+    if !up && sample.z>surface_depth && sample.z<SCENE_DEPTH_FAR {
+     // Confidence vanishes as the projected footprint leaves the screen,
+     // intersects foreground geometry or crosses a depth discontinuity.
+     let target_clip=view.view_projection*vec4f(point+outgoing*((depth-surface_depth)/axial),1.);
+     let target_uv=target_clip.xy/target_clip.w*vec2f(.5,-.5)+.5;
+     let margin=min(target_uv,1.-target_uv)*view.viewport;
+     let footprint=2.*select(1.,sample.z,projection_perspective(view.projection))/(view.viewport.y*abs(view.projection[1].y));
+     let travel=(sample.z-surface_depth)/axial;
+     let projected=view.view_projection*vec4f(point+travel*outgoing,1.);
+     let error=length((projected.xy/projected.w-fog_froxel_ndc(sample.xy))*.5*view.viewport);
+     // A floor or wall may itself be the opaque target. At an exit
+     // through the top, fade fully before the footprint reaches air.
+     let margin_depth=miss_distance-travel+select(0.,footprint,reaches_wall);
+     bent_confidence=smoothstep(0.,1.,min(margin.x,margin.y))
+      *smoothstep(0.,footprint,margin_depth)
+      *smoothstep(0.,footprint,sample.z-surface_depth)
+      *(1.-smoothstep(1.,2.,error));
+    }
+    if sample.z>0. && (up || bent_confidence>0.) {
      sample_uv=sample.xy;
      sample_depth=sample.z;
      background_light=radiance(sample_uv);
      if !up {
-      let bent=bounds(point,outgoing,(sample_depth-surface_depth)/axial);
-      distance=max(0.,field_interval(point,outgoing,bent).y);
+      distance=min(miss_distance,(sample_depth-surface_depth)/axial);
       end_depth=surface_depth+distance*axial;
      }
     }
@@ -249,12 +291,10 @@ fn resolve_water(pixel:vec2i)->Beauty {
    traced=finite_scene_color(textureLoad(picture,pixel,0));
   }
   if up {
-   // A missing underwater reflection terminates at the basin wall.
+   // A missing underwater reflection stops at the first exit or wall.
    // Never leak the above-water environment through Snell's window.
-   var reach=max(0.,bounds(point,bounce,SCENE_DEPTH_FAR).y);
-   if basin.side!=0u && reach>0. {
-    reach=field_interval(point,bounce,vec2f(0.,reach)).y;
-   }
+   let wall=bounds(point,bounce,SCENE_DEPTH_FAR).y;
+   var reach=wet_reach(point,bounce,wall,&remaining);
    let axial=dot(forward,bounce);
    let sample=project_hit(point,bounce,axial,surface_depth,depth);
    var fallback=vec3f(0.);
@@ -281,13 +321,38 @@ fn resolve_water(pixel:vec2i)->Beauty {
    let direction=pmrem_direction(bounce,frame.reflection_yaw);
    let environment=pmrem_sample(sky,fog_sampler,direction,record.z)*frame.reflection_intensity;
    reflected=traced.rgb+(1.-traced.a)*environment;
+   // Resolve the meniscus in normal distance around the lens. At
+   // grazing angles the same film spans more of the near-plane rays.
+   if eta!=1. && path.span.x==path.surface {
+    let incidence=saturate(-dot(ray,path.normal));
+    let clearance=(path.surface-near)*incidence;
+    film=1.-smoothstep(0.,CAPILLARY_LENGTH,clearance);
+   }
   }
  }
  let sky_hit=sample_depth==SCENE_DEPTH_FAR;
  var color=fog_composite(background_light,air_segment(sample_uv,end_depth,sample_depth,sky_hit));
  if up {color=mix(color,reflected,weight);}
  color=through_water(color,vec3f(1.),distance);
- if !up {color=mix(color,reflected,weight);}
+ if !up {
+  if bent_confidence<1. {
+   color=mix(through_water(vec3f(0.),vec3f(1.),miss_distance),color,bent_confidence);
+  }
+  color=mix(color,reflected,weight);
+  if foam>0. {
+   // A diffuse white breaker takes the broad sky lobe instead of
+   // transmitting the bottom or mirroring the sun.
+   let diffuse=pmrem_sample(sky,fog_sampler,vec3f(0.,1.,0.),1.)*frame.reflection_intensity;
+   color=mix(color,diffuse,foam);
+  }
+  if film>0. {
+   // At contact the transmitted ray continues through the wet lens.
+   // Match the submerged view, including geometry before the bent hit.
+   let straight=fog_composite(base.rgb,air_segment(uv,path.span.y*cosine,depth,z==0.));
+   let wet=through_water(select(straight,vec3f(0.),z==0.),vec3f(1.),path.span.y-path.span.x+CAPILLARY_LENGTH);
+   color=mix(color,wet,film);
+  }
+ }
  let fog=air_segment(uv,0.,path.span.x*cosine,sky_hit);
  // A negative exit blocks later draws beyond a totally reflecting top.
  let span=vec2f(path.span.x,select(path.span.y,-path.span.y,(id&INTERNAL)!=0u));

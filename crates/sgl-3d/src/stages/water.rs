@@ -4,10 +4,17 @@ use crate::scene::water::{Field, Step};
 use crate::view::compile::{Compiled, Compiler, Creation, Creator};
 use crate::{Scene, counters, shading};
 
+pub(crate) mod shore;
+static GRID: shading::Module = shading::Module {
+    name: "water grid",
+    source: sgl_post_fx::embed_wgsl!("water_grid.wgsl"),
+    deps: &[],
+};
+
 pub(crate) static WATER: shading::Module = shading::Module {
     name: "water field",
     source: sgl_post_fx::embed_wgsl!("water.wgsl"),
-    deps: &[],
+    deps: &[&GRID],
 };
 
 struct Programs {
@@ -119,6 +126,7 @@ impl Programs {
 #[derive(Default)]
 pub(crate) struct Water {
     programs: Compiled<Programs>,
+    shore: Compiled<shore::Programs>,
 }
 
 impl Water {
@@ -135,6 +143,22 @@ impl Water {
         let planning = compiler.planning();
         for f in &mut scene.water {
             let surface = f.prepare();
+            if let Some(shore) = f.shore.as_ref().filter(|s| s.dirty)
+                && let Some(programs) = self
+                    .shore
+                    .get(compiler, shore::SHORE.name, || shore::Programs::new)
+                && !planning
+            {
+                if surface.is_none() {
+                    counters::write_buffer(
+                        queue,
+                        &f.uniforms,
+                        0,
+                        bytemuck::bytes_of(&f.current.area),
+                    );
+                }
+                programs.encode(device, encoder, f, &shore.view, timing);
+            }
             // Keep the last finished pair readable even after submission.
             // Clear scratch before a sparse write after a reset, when the
             // retired pair rejoins scratch, or when replaying an abandoned

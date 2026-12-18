@@ -109,7 +109,7 @@ impl Scene {
     /// Adds a planar reflector: a plane whose materials' surfaces
     /// (`SurfaceMaterial::planar_reflector`) mirror the scene.
     /// `SceneError::InvalidPlanarReflector` for an origin that is not
-    /// finite or a normal without a direction.
+    /// finite, a normal without a direction or an invalid clip margin.
     pub fn add_planar_reflector(
         &mut self,
         reflector: PlanarReflector,

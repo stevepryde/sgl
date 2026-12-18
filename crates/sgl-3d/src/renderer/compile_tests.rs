@@ -1125,6 +1125,7 @@ fn taa() -> Stages {
             "cull",
             "deform",
             "water field",
+            "water shore",
             "water caustics",
             "water receiver",
             "ocean",
@@ -1354,8 +1355,15 @@ impl Level {
         });
         let (shaded, instance) = test_support::add_static(device, queue, scene, mapped);
         place(scene, instance, Vec3::new(0.75, -1.5, 0.));
-        scene.add_ocean(Default::default()).unwrap();
-        let water = scene.add_water_field(Default::default(), &[]).unwrap();
+        let ocean = scene
+            .add_ocean(crate::Ocean {
+                height: 0.5,
+                ..Default::default()
+            })
+            .unwrap();
+        let water = scene
+            .add_water_field(Default::default(), &vec![false; 128 * 128])
+            .unwrap();
         scene
             .set_water_caustics(Some(crate::WaterCaustics::new(
                 water,
@@ -1392,8 +1400,11 @@ impl Level {
             top.materials[0].unlit = false;
             let (ids, instance) = test_support::add_static(device, queue, scene, top);
             place(scene, instance, Vec3::new(-1., 0., 1.));
+            test_support::set_shader(scene, queue, ids.materials[0], (shader, 1.5));
             scene
                 .set_water_medium(Some(crate::WaterMedium {
+                    field_origin: None,
+                    ocean: Some(ocean),
                     surface: ids.materials[0],
                     field: Some(water),
                     bounds: [Vec3::new(-16., -2., -16.), Vec3::new(16., 0.5, 16.)],

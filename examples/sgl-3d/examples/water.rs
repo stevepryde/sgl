@@ -1,4 +1,4 @@
-//! Run `--run dive` to cross the local wave field. `waterline`, `submerged`
+//! Run `--run dive` to dive through a wake and swim into open swell. `waterline`, `submerged`
 //! and `dry` hold the eye at, below and outside the basin respectively.
 //! Run `--run planar` to reflect the banks and jetty in moving, refracting water.
 //! A lake of programmable water (`Scene::add_shader`): the example's own
@@ -184,7 +184,7 @@ fn runs(morph: bool) -> Vec<Run> {
         run("velvet", base),
         Run {
             waves: Waves::Dive,
-            ..run("dive", base)
+            ..run("dive", with(|s| s.ocean = OceanQuality::High))
         },
         Run {
             waves: Waves::Waterline,
@@ -1111,7 +1111,11 @@ fn render(
                 water.attenuation_color,
                 water.attenuation_distance,
             );
-            let (id, surface) = wake::add(&mut scene, device, queue, water, options.field_cells)?;
+            if run.waves == Waves::Dive {
+                sea = Some(scene.add_ocean(wake::swell(0.))?);
+            }
+            let (id, surface) =
+                wake::add(&mut scene, device, queue, water, options.field_cells, sea)?;
             field = Some(id);
             if run.settings.water_caustics != sgl_3d::settings::CausticsQuality::Off {
                 scene.set_water_caustics(Some(sgl_3d::WaterCaustics {
@@ -1129,9 +1133,15 @@ fn render(
             }
             if !matches!(run.waves, Waves::Wake | Waves::Rain) {
                 scene.set_water_medium(Some(sgl_3d::WaterMedium {
+                    field_origin: Some(sgl_3d::glam::Vec2::new(-32., -56.)),
+                    ocean: sea,
                     surface,
                     field: Some(id),
-                    bounds: [Vec3::new(-32., -2., -56.), Vec3::new(32., 0., 8.)],
+                    bounds: if sea.is_some() {
+                        [Vec3::new(-48., -4., -72.), Vec3::new(48., 0., 24.)]
+                    } else {
+                        [Vec3::new(-32., -2., -56.), Vec3::new(32., 0., 8.)]
+                    },
                     extinction: Vec3::new(0.4, 0.16, 0.1),
                     in_scattering: Vec3::new(0.01, 0.08, 0.11),
                 }))?;
@@ -1257,7 +1267,9 @@ fn render(
             wake::advance(&mut scene, id, index, run.waves == Waves::Rain)?;
         }
         let mut input = FrameInput::new(camera(index, run.orbit, size, origin));
-        if let Some(id) = sea {
+        if let Some(id) = sea.filter(|_| run.waves == Waves::Dive) {
+            scene.set_ocean(id, wake::swell(seconds))?;
+        } else if let Some(id) = sea {
             scene.set_ocean(id, ocean::sea(seconds))?;
             let t = index as f32 / frames as f32;
             let eye = Vec3::new(20. * t - 8., 2.5 + 800. * t.powi(6), 4. - 16. * t) - origin;
@@ -1278,8 +1290,8 @@ fn render(
                 Waves::Dive => (
                     Vec3::new(
                         -6.,
-                        (std::f32::consts::PI * index as f32 / (frames - 1) as f32).cos(),
-                        -12.,
+                        (std::f32::consts::TAU * index as f32 / (frames - 1) as f32).cos(),
+                        -12. - 50. * index as f32 / (frames - 1) as f32,
                     ),
                     -Vec3::Z,
                 ),

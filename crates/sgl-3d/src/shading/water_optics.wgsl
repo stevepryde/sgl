@@ -8,6 +8,8 @@ struct Basin {
  scatter:vec3f,
  flags:u32,
  bound:f32,
+ spacing:f32,
+ grid_origin:vec2f,
 }
 const CLEAR_AIR=vec4f(0.,0.,0.,1.);
 fn air_to(uv:vec2f,depth:f32,sky_hit:bool)->vec4f {

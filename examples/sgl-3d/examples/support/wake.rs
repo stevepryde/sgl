@@ -6,12 +6,23 @@ use super::{
 };
 use sgl_3d::{ShaderResourceId, WaterField, WaterImpulse};
 
+pub fn swell(seconds: f64) -> sgl_3d::Ocean {
+    sgl_3d::Ocean {
+        seconds,
+        height: 0.5,
+        extent: 64.,
+        foam: true,
+        ..Default::default()
+    }
+}
+
 pub fn add(
     scene: &mut Scene,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     water: Material,
     n: u32,
+    ocean: Option<ShaderResourceId>,
 ) -> Result<(ShaderResourceId, sgl_3d::MaterialId), Box<dyn Error>> {
     let field = WaterField {
         extent: 64.,
@@ -22,18 +33,22 @@ pub fn add(
     let spacing = field.extent / n as f32;
     let mut vertices = Vec::new();
     let mut mask = Vec::new();
-    for j in 0..n {
-        for i in 0..n {
-            let u = i as f32 + 0.5;
-            let v = j as f32 + 0.5;
+    let border = if ocean.is_some() { n.div_ceil(4) } else { 0 };
+    let width = n + 2 * border;
+    for j in 0..width {
+        for i in 0..width {
+            let u = i as f32 + 0.5 - border as f32;
+            let v = j as f32 + 0.5 - border as f32;
             let x = u * spacing - 32.;
             let z = v * spacing - 56.;
             let half = 0.15f32.max(spacing * 0.5);
-            mask.push(
-                POSTS
-                    .iter()
-                    .any(|&(px, pz)| (x - px).abs() <= half && (z - pz).abs() <= half),
-            );
+            if u > 0. && v > 0. && u < n as f32 && v < n as f32 {
+                mask.push(
+                    POSTS
+                        .iter()
+                        .any(|&(px, pz)| (x - px).abs() <= half && (z - pz).abs() <= half),
+                );
+            }
             vertices.push(Vertex {
                 position: [x, 0., z],
                 normal: [0., 1., 0.],
@@ -45,13 +60,32 @@ pub fn add(
         }
     }
     let id = scene.add_water_field(field, &mask)?;
-    let shader = scene.add_shader(
-        ShaderSource {
-            label: "wake".into(),
-            wgsl: include_str!("wake.wgsl").into(),
-        }
-        .with_resources([id]),
-    )?;
+    let shore = scene.water_shore(id)?.unwrap();
+    let (shader, planar_reflector) = if let Some(sea) = ocean {
+        let mut plane = sgl_3d::PlanarReflector::new(super::Vec3::ZERO, super::Vec3::Y);
+        plane.clip_margin = Some(0.05);
+        (
+            scene.add_shader(
+                ShaderSource {
+                    label: "lagoon".into(),
+                    wgsl: include_str!("lagoon.wgsl").into(),
+                }
+                .with_resources([id, sea, shore]),
+            )?,
+            Some(scene.add_planar_reflector(plane)?),
+        )
+    } else {
+        (
+            scene.add_shader(
+                ShaderSource {
+                    label: "wake".into(),
+                    wgsl: include_str!("wake.wgsl").into(),
+                }
+                .with_resources([id, shore]),
+            )?,
+            None,
+        )
+    };
     let material = scene.add_materials(
         device,
         queue,
@@ -65,14 +99,21 @@ pub fn add(
         queue,
         material,
         SurfaceMaterial {
+            planar_reflector,
             shader: Some(MaterialShader {
                 shader,
-                displacement_bound: field.displacement_bound,
+                displacement_bound: field.displacement_bound
+                    + ocean.map_or(0., |_| swell(0.).displacement_bound()),
             }),
             ..scene.material(material)?
         },
     )?;
-    scene.set_shader_parameters(queue, material, bytemuck::bytes_of(&[n as f32, 0., 0., 0.]))?;
+    scene.set_shader_parameters(
+        queue,
+        material,
+        bytemuck::bytes_of(&[n as f32, spacing, 0., 0.]),
+    )?;
+    let n = width;
     let indices = (0..n - 1)
         .flat_map(|z| (0..n - 1).map(move |x| z * n + x))
         .flat_map(|a| [a, a + n, a + 1, a + 1, a + n, a + n + 1])

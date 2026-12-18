@@ -112,6 +112,8 @@ pub struct Scene {
     pub(crate) water: Vec<water::Field>,
     pub(crate) ray_emission: ray_emission::Emission,
     water_medium: Option<water_medium::WaterMedium>,
+    /// Open field edges in -X, +X, -Z, +Z order.
+    pub(crate) water_open_edges: u32,
     pub(crate) shaders: shaders::Shaders,
     sky_layers: slots::Slots<crate::SkyLayerId, sky_layers::Module>,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
@@ -248,6 +250,7 @@ impl Scene {
             water: Vec::new(),
             ray_emission: Default::default(),
             water_medium: None,
+            water_open_edges: 0,
             shaders: shaders::Shaders::default(),
             sky_layers: Default::default(),
             hdr_effects: hdr_effects::HdrEffects::default(),

@@ -273,7 +273,53 @@ impl Inputs {
     }
 }
 
-pub(super) fn select_field(
+impl super::Scene {
+    // A water handle names both allocations. Resolve new bindings too,
+    // including a program attached while a field was paused on its other half.
+    pub(crate) fn select_water_inputs(&mut self, render: bool) {
+        for field in &self.water {
+            let trial = field.trial.as_ref().filter(|_| render);
+            let current = field.ids[trial.map_or(field.current.surface, |t| t.state.surface)];
+            select_field(
+                &mut self.shaders,
+                &mut self.hdr_effects,
+                &field.ids,
+                current,
+                trial.is_some_and(|t| t.reset),
+                false,
+            );
+        }
+    }
+
+    pub(in crate::scene) fn select_ocean_inputs(&mut self, render: bool) {
+        for field in &mut self.oceans {
+            let snapshot = if render { field.trial } else { field.committed };
+            let current = field.ids[if render {
+                field.target()
+            } else {
+                field.current
+            }];
+            let changed = field.selected != snapshot;
+            field.selected = snapshot;
+            select_field(
+                &mut self.shaders,
+                &mut self.hdr_effects,
+                &field.ids,
+                current,
+                false,
+                changed,
+            );
+        }
+    }
+
+    // Plan the first animated frame even on first use, before there
+    // are two distinct surfaces. Actual pauses need no temporal mask.
+    pub(crate) fn plan_ocean_motion(&mut self) {
+        self.shaders.for_inputs(|i| i.plans_ocean_motion = true);
+    }
+}
+
+fn select_field(
     shaders: &mut crate::scene::shaders::Shaders,
     effects: &mut crate::scene::hdr_effects::HdrEffects,
     ids: &[Id],

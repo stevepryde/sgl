@@ -120,7 +120,8 @@ remaining stages, so its picture is this frame's and each viewer of a mirror has
 A transmitting receiver uses that same camera about its undisplaced plane. Both the
 opaque and blended lists omit the reflector's surfaces. Its displaced bounds include
 the shader's model-space displacement transformed by the instance pose. For a moving
-receiver alone, the oblique near plane retreats by that bound along the plane normal,
+receiver alone, the oblique near plane retreats by that bound along the plane normal
+or by the reflector’s explicit finite nonnegative `clip_margin` in metres,
 at most to just in front of the reflected eye. A visible opaque mirror sharing the
 picture keeps the original near plane so submerged geometry cannot hide what
 it reflects. Only in-view surfaces contribute to these bounds. The receiver
@@ -251,7 +252,10 @@ dispatches nothing and retires private storage on finish. No ocean content
 requires no bindings, programs or passes.
 
 In primary Prepare before shader input selection, advance each local water
-field once for its queued steps, shared by all views. Keep height and
+field once for its queued steps, shared by all views. On installing or
+changing a mask, derive exact nearest-solid distances on the GPU before
+the field runs, even when paused. Time this under `water shore`. Drop
+transform scratch after encoding. Unmasked fields own no shore storage. Keep height and
 horizontal face velocities on the GPU. Advance only the region reachable
 from impulses, growing by a full stencil radius per substep plus a one-cell
 halo for normals. Use one fixed interval per field, at most 10 ms and at

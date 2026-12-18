@@ -475,3 +475,98 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             .is_none()
     );
 }
+
+// An unlit card reads the public texture. Each pixel addresses one cell,
+// checked against a brute-force search independent of the GPU envelope.
+#[test]
+fn water_shore_tracks_nearest_solid_on_mask_edits() {
+    let Some(g) = floor_gpu() else { return };
+    let mut r = Rig::new(&g, VIEW, Antialiasing::Off, 0.);
+    const N: usize = 23;
+    let field = r
+        .scene
+        .add_water_field(
+            WaterField {
+                resolution: N as u32,
+                extent: 11.5,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(r.scene.water_shore(field).unwrap().is_none());
+    let mut mask = vec![false; N * N];
+    r.scene.set_water_obstacles(field, &mask).unwrap();
+    let shore = r.scene.water_shore(field).unwrap().unwrap();
+    let shader = r
+        .scene
+        .add_shader(
+            ShaderSource {
+                label: "shore gauge".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.emission=vec3f(shader_input_0(vec2u(ctx.pixel)-vec2u(80,40)).x);
+ return out;
+}"#
+                .into(),
+            }
+            .with_resources([shore]),
+        )
+        .unwrap();
+    let (card, materials) = r.add_shaded(
+        &Shape::card(Vec2::splat(8.), 0., 0.),
+        Pose::at(-Vec3::Z * 3.),
+        0,
+        (shader, 0.),
+        &[0; 16],
+    );
+    for (frame, points) in [
+        vec![],
+        vec![(0, 22), (1, 1), (16, 4), (9, 12), (17, 17), (22, 0)],
+        vec![(5, 0), (5, 18), (5, 16), (5, 3), (22, 22)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mask.fill(false);
+        for &(x, y) in &points {
+            mask[y * N + x] = true;
+        }
+        r.scene.set_water_obstacles(field, &mask).unwrap();
+        r.render(frame as u32);
+        let image = r.read(Target::Composite);
+        for y in 0..N {
+            for x in 0..N {
+                let expected = points
+                    .iter()
+                    .map(|&(i, j)| (x.abs_diff(i) as f32).hypot(y.abs_diff(j) as f32))
+                    .fold((N as f32) * 2f32.sqrt(), f32::min)
+                    * 0.5;
+                let value = image.at([80 + x as u32, 40 + y as u32])[0];
+                assert!(
+                    (value - expected).abs() < 0.018,
+                    "{frame} ({x},{y}): {value} vs {expected}"
+                );
+            }
+        }
+    }
+    assert!(matches!(
+        r.scene.set_water_obstacles(field, &[]),
+        Err(sgl_3d::SceneError::ShaderResourceInUse)
+    ));
+    assert!(r.scene.remove_shader_resource(shore).is_err());
+    for m in materials {
+        let mut mat = r.scene.material(m).unwrap();
+        mat.shader = None;
+        r.scene.set_material(&g.queue, m, mat).unwrap();
+    }
+    r.remove(card);
+    r.render(3);
+    r.scene.remove_shader(shader).unwrap();
+    r.scene.set_water_obstacles(field, &[]).unwrap();
+    assert!(r.scene.water_shore(field).unwrap().is_none());
+    r.scene.remove_shader_resource(field).unwrap();
+}

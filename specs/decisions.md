@@ -1389,3 +1389,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   lookup and separate discs. This pays for the function at render
   resolution to preserve small features and retains the bounded D-62
   update schedule for lighting. Layer edits leave atmosphere tables intact.
+
+- **D-242 — Lagoon and open water (#1142).** Extend D-237 with a vertical
+  height grid so a clipped top and the visible mesh agree without inverting
+  a horizontally folded surface. Reuse the Wicked spectrum and local solver.
+  Exact separable squared distances (Felzenszwalb and Huttenlocher,
+  [2012](https://cs.brown.edu/people/pfelzens/papers/dt-final.pdf)) cost
+  linear work only on mask edits and avoid jump-flood errors near cliffs.
+  Keep planar clipping independent of conservative displacement for culling.

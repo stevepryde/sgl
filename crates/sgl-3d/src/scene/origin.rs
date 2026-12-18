@@ -6,7 +6,7 @@
 //! history. Renderers carry the origin with their histories and translate
 //! what they retain by the difference.
 use super::{Scene, SceneError};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3, Vec3Swizzles};
 
 /// `pose` in a render frame whose origin lies `by` from its own: its
 /// translation less `by`, rounded once.
@@ -59,6 +59,7 @@ impl Scene {
         self.planar_reflectors.move_origin(to);
         if let Some(m) = &mut self.water_medium {
             m.bounds = m.bounds.map(|p| p - to);
+            m.field_origin = m.field_origin.map(|p| p - to.xz());
         }
         self.transient.move_origin(queue, to);
         self.sprites.move_origin(queue, to);
@@ -93,9 +94,10 @@ impl Scene {
             && self.lights.moves_finitely(to)
             && self.decals.moves_finitely(to)
             && self.planar_reflectors.moves_finitely(to)
-            && self
-                .water_medium
-                .is_none_or(|m| m.bounds.iter().all(|&p| (p - to).is_finite()))
+            && self.water_medium.is_none_or(|m| {
+                m.bounds.iter().all(|&p| (p - to).is_finite())
+                    && m.field_origin.is_none_or(|p| (p - to.xz()).is_finite())
+            })
             && self.transient.moves_finitely(to)
             && self.sprites.moves_finitely(to)
             && self

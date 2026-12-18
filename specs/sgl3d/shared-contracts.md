@@ -1510,6 +1510,15 @@ nearest cell from the last finished step into caller-owned readback storage
 and report its accumulated simulation time. Completion follows submission
 and GPU progress, possibly several display frames later.
 
+`Scene::water_shore` exposes the same grid as an optional R32Float texture.
+Read X at integer cell coordinates in metres to the nearest solid centre,
+zero on solids and the field diagonal when no cell is solid.
+`sgl_water_wave` combines a local sample, vertical sea height and negative
+slopes, edge distance in cells and shore distance in metres. Raster and
+waterline share it. Use one cell-centred grid continued across the basin,
+diagonal from +X to +Z. Without a field use the ocean tile grid at the
+basin minimum. With neither, the surface is level.
+
 ### Focused directional light
 
 A caustics source reads the water surface encoding above, also accepted

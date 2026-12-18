@@ -17,12 +17,19 @@ pub struct PlanarReflector {
     /// The plane's normal, toward the side that reflects; any nonzero
     /// length. A viewer behind the plane sees no reflection.
     pub normal: Vec3,
+    /// Retreat in metres for transmitting receivers. None uses the largest
+    /// visible displacement. A shared opaque mirror always clips at the plane.
+    pub clip_margin: Option<f32>,
 }
 
 impl PlanarReflector {
     /// The reflector through `origin` that reflects toward `normal`.
     pub fn new(origin: Vec3, normal: Vec3) -> Self {
-        Self { origin, normal }
+        Self {
+            origin,
+            normal,
+            clip_margin: None,
+        }
     }
 
     /// The plane as (unit normal, d), `dot(normal, p) + d` a point's signed
@@ -30,7 +37,9 @@ impl PlanarReflector {
     /// origin is not finite or the normal has no direction.
     pub(crate) fn plane(&self) -> Option<glam::Vec4> {
         let normal = self.normal.try_normalize()?;
-        (self.origin.is_finite() && normal.is_finite())
-            .then(|| normal.extend(-normal.dot(self.origin)))
+        (self.origin.is_finite()
+            && normal.is_finite()
+            && self.clip_margin.is_none_or(|m| m.is_finite() && m >= 0.))
+        .then(|| normal.extend(-normal.dot(self.origin)))
     }
 }
