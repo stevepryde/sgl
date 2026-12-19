@@ -2,6 +2,8 @@
 
 A modular Rust game library built for AI coding agents and the people making games with them. Pick the crates you need, keep full ownership of your window, loop, and game logic, and target native GPUs (Metal, Vulkan, DX12) and the browser (WASM + WebGPU) from the same codebase—with no editor, ECS, or scripting runtime in the way.
 
+Want a more complete engine experience—still AI-first, with no editor? Check out [Mycelium Engine](https://github.com/stevepryde/mycelium-engine).
+
 ## Rendered with SGL
 
 Watch the 4K **Thalassa Sanctum** showcase on YouTube, or visit the [SGL render showcase](https://sgl.inspiredjourneys.dev) for 4K stills (including Bistro and Sponza), interactive A/B feature comparisons, and capture reports.
