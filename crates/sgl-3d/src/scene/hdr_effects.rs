@@ -1,4 +1,4 @@
-//! HDR effects: each one's validated WGSL module and its parameter block's
+//! Glow and HDR fragment programs: each one's validated WGSL module and its parameter block's
 //! layout, with the `Scene` operations that add, read and remove them and
 //! make a frame's effect with its parameters (the architecture's Scene
 //! content, HDR effect).
@@ -8,23 +8,77 @@ use crate::content::hdr_effect::HdrEffect;
 use crate::content::identity::HdrEffectId;
 use crate::content::shader::{ShaderParamsLayout, ShaderProgram};
 
-pub(crate) struct HdrEffectModule {
-    /// The game's module, which its program composes
-    /// (`shading::hdr_effect::program`).
+pub(crate) struct FragmentModule {
+    /// Validated module with generated resource accessors.
     pub source: String,
     pub inputs: Option<Box<super::shader_resources::Inputs>>,
     pub label: String,
     pub layout: ShaderParamsLayout,
 }
 
-#[derive(Default)]
-pub(crate) struct HdrEffects {
-    pub slots: Slots<HdrEffectId, HdrEffectModule>,
-    pub(super) active: Vec<HdrEffectId>,
+pub(crate) type HdrEffects = FragmentPrograms<HdrEffectId>;
+pub(crate) struct FragmentPrograms<I> {
+    pub slots: Slots<I, FragmentModule>,
+    pub(super) active: Vec<I>,
 }
 
+impl<I: crate::content::identity::Identity> Default for FragmentPrograms<I> {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            active: Vec::new(),
+        }
+    }
+}
+impl<I: crate::content::identity::Identity> FragmentPrograms<I> {
+    pub(super) fn modules_mut(&mut self) -> impl Iterator<Item = &mut FragmentModule> {
+        self.slots.iter_mut().map(|(_, m)| m)
+    }
+}
+impl Scene {
+    /// Register a fragment-only GlowParams/glow_fragment module.
+    pub fn add_glow_shader(
+        &mut self,
+        source: impl Into<ShaderProgram>,
+    ) -> Result<crate::GlowShaderId, SceneError> {
+        let program = self.validate_program(
+            source.into(),
+            crate::shading::shader::resources::Usage::Glow(self.materials.tier()),
+        )?;
+        Ok(self.glow_shaders.slots.insert(FragmentModule {
+            source: program.source.wgsl,
+            label: program.source.label,
+            layout: program.layout,
+            inputs: program.inputs,
+        }))
+    }
+    /// The exact uniform field offsets and byte length required by this shader.
+    pub fn glow_shader_parameters_layout(
+        &self,
+        id: crate::GlowShaderId,
+    ) -> Result<&ShaderParamsLayout, SceneError> {
+        Ok(&self
+            .glow_shaders
+            .slots
+            .get(id)
+            .ok_or(SceneError::UnknownGlowShader)?
+            .layout)
+    }
+    /// Release a program after replacing every batch that names it.
+    pub fn remove_glow_shader(&mut self, id: crate::GlowShaderId) -> Result<(), SceneError> {
+        if self.transient.batches.iter().any(|b| b.shader == Some(id)) {
+            return Err(SceneError::GlowShaderInUse);
+        }
+        self.glow_shaders
+            .slots
+            .remove(id)
+            .ok_or(SceneError::UnknownGlowShader)?;
+        self.glow_shaders.active.retain(|&other| other != id);
+        Ok(())
+    }
+}
 impl HdrEffects {
-    pub fn get(&self, id: HdrEffectId) -> Result<&HdrEffectModule, SceneError> {
+    pub fn get(&self, id: HdrEffectId) -> Result<&FragmentModule, SceneError> {
         self.slots.get(id).ok_or(SceneError::UnknownHdrEffect)
     }
 }
@@ -49,7 +103,7 @@ impl Scene {
             crate::shading::shader::resources::Usage::Effect,
         )?;
         let source = validated.source;
-        Ok(self.hdr_effects.slots.insert(HdrEffectModule {
+        Ok(self.hdr_effects.slots.insert(FragmentModule {
             source: source.wgsl,
             label: source.label,
             layout: validated.layout,
@@ -98,7 +152,7 @@ impl Scene {
     pub(crate) fn applied_hdr_effect(
         &self,
         input: Option<HdrEffect>,
-    ) -> Option<(HdrEffect, &HdrEffectModule)> {
+    ) -> Option<(HdrEffect, &FragmentModule)> {
         let effect = input?;
         Some((effect, self.hdr_effects.get(effect.effect()).ok()?))
     }

@@ -64,6 +64,14 @@ pub enum BindingTier {
 const EXTENDED_SAMPLED_TEXTURES: u32 = 48;
 
 impl BindingTier {
+    /// Sampled textures guaranteed per stage on every device in this tier.
+    pub(crate) fn sampled_textures(self) -> u32 {
+        match self {
+            Self::Basic => 16,
+            Self::Extended => EXTENDED_SAMPLED_TEXTURES,
+        }
+    }
+
     /// The tier of a device with `limits`, the device's own.
     pub(crate) fn of(limits: &wgpu::Limits) -> Self {
         if limits.max_sampled_textures_per_shader_stage >= EXTENDED_SAMPLED_TEXTURES {

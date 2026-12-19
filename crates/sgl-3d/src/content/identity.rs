@@ -69,6 +69,10 @@ identity!(
     ShaderId
 );
 identity!(
+    /// A scene's registered glow fragment program.
+    GlowShaderId
+);
+identity!(
     /// A scene's procedural sky layer.
     SkyLayerId
 );

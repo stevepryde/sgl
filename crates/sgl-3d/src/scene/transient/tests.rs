@@ -76,18 +76,34 @@ fn oversized_transient_updates_keep_accepted_content() {
         color: [1.; 4],
         ..Default::default()
     };
-    // Grow beyond half the buffer limit, then by one vertex. Uncapped
+    // Grow beyond half the buffer limit, then by one triangle. Uncapped
     // geometric doubling would exceed the device limit on the second update.
     let capacity = 262_144 / std::mem::size_of::<GlowVertex>();
-    let first = capacity * 3 / 4;
+    let first = capacity / 4 * 3;
     let mut vertices = vec![glow; first];
-    scene.update_effects(&device, &queue, &vertices).unwrap();
-    vertices.push(glow);
-    scene.update_effects(&device, &queue, &vertices).unwrap();
+    scene
+        .update_effects(
+            &device,
+            &queue,
+            &[crate::effects::GlowBatch::new(&vertices)],
+        )
+        .unwrap();
+    vertices.extend([glow; 3]);
+    scene
+        .update_effects(
+            &device,
+            &queue,
+            &[crate::effects::GlowBatch::new(&vertices)],
+        )
+        .unwrap();
     let accepted_glow = scene.transient.glow.clone();
-    let refused_glow = vec![Glow::default(); capacity + 1];
+    let refused_glow = vec![Glow::default(); capacity / 3 * 3 + 3];
     assert!(matches!(
-        scene.update_effects(&device, &queue, &refused_glow),
+        scene.update_effects(
+            &device,
+            &queue,
+            &[crate::effects::GlowBatch::new(&refused_glow)]
+        ),
         Err(SceneError::DeviceLimit)
     ));
     assert_eq!(scene.transient.glow, accepted_glow);
@@ -128,4 +144,42 @@ fn transient_record_counts_cannot_wrap_the_draw_range() {
         record_bytes::<GlowVertex>(u32::MAX as usize + 1, u64::MAX),
         Err(SceneError::DeviceLimit)
     ));
+}
+
+#[test]
+fn glow_parameters_release_on_builtin_or_empty_submissions() {
+    let Some((instance, device, queue)) = test_support::counted_device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let shader = scene
+        .add_glow_shader(crate::ShaderSource {
+            label: "parameter lifetime".into(),
+            wgsl: "struct GlowParams { gain:f32 }
+            fn glow_fragment(c:vec4f,x:GlowContext,p:GlowParams)->vec4f{return c*p.gain;}"
+                .into(),
+        })
+        .unwrap();
+    let vertices = [Glow::default(); 3];
+    let builtin = GlowBatch::new(&vertices);
+    let programmed = GlowBatch {
+        shader: Some(crate::effects::GlowShader {
+            shader,
+            parameters: &1f32.to_ne_bytes(),
+        }),
+        ..builtin
+    };
+    let mut submit = |batches: &[GlowBatch<'_>]| {
+        scene.update_effects(&device, &queue, batches).unwrap();
+        queue.submit([]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        (hub.buffers.num_allocated, hub.bind_groups.num_allocated)
+    };
+    let base = submit(&[builtin]);
+    for replacement in [&[builtin][..], &[]] {
+        assert_eq!(submit(&[programmed]), (base.0 + 1, base.1 + 1));
+        assert_eq!(submit(replacement), base);
+    }
 }

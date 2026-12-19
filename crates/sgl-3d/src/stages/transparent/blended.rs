@@ -1,4 +1,4 @@
-//! Interleave blended surfaces and sprites and bind the inputs for each beauty.
+//! Interleave blended surfaces, glow and sprites and bind the inputs for each beauty.
 use super::sprites;
 use super::volumes;
 use crate::shading::bind::{self, BindingTier, BlendedTrace};
@@ -7,10 +7,10 @@ use crate::view::FrameViews;
 use crate::view::frame::FrameContext;
 use crate::view::pipelines::{GeometryPass, GeometryPipelines};
 
-/// The camera's blended surfaces and blended sprite batches, in the
+/// The camera's blended surfaces, glow and sprite batches, in the
 /// stage's pass `pass` onto its beauty, back to front, tested against
 /// the opaque depth without writing it, the surfaces with their group 3
-/// `group` (none while the list is empty), each sprite batch between
+/// `group` (none while the list is empty), each batch between
 /// the surfaces farther and nearer than it (`DrawList::batches_before`),
 /// and onto the temporal masks where the pass writes them (`masked`).
 pub(super) fn draw(
@@ -20,14 +20,14 @@ pub(super) fn draw(
     pass: &mut wgpu::RenderPass<'_>,
     (masked, planar, water): (bool, bool, Option<crate::MaterialId>),
     group: Option<&wgpu::BindGroup>,
-    sprites: &sprites::Sprites,
+    (sprites, glow): (&sprites::Sprites, Option<super::glow::Draw<'_>>),
 ) {
     let list = &views.blended;
     let uses_picture = |i| {
         list.planar_receiver(scene, i)
             .is_some_and(|id| views.mirrors.contains(&id))
     };
-    // Soft sprites replace material group 3 with opaque depth. Restore
+    // Soft sprites and programmable glow can replace material group 3. Restore
     // it before each surface run. Only a composite that
     // shows transmitting reflectors splits runs by the pipeline variant.
     let mut surfaces = |pass: &mut wgpu::RenderPass<'_>, mut range: std::ops::Range<usize>| {
@@ -67,11 +67,26 @@ pub(super) fn draw(
         }
     };
     let mut drawn = 0;
-    for listed in views.sprites.blended() {
-        let farther = list.batches_before(listed.depth);
+    use crate::view::sprites::BlendedBatch;
+    for (&listed, &depth) in views
+        .sprites
+        .order
+        .iter()
+        .zip(views.sprites.blended_depths())
+    {
+        let farther = list.batches_before(depth);
         surfaces(pass, drawn..farther);
         drawn = drawn.max(farther);
-        sprites.draw_blended(pass, scene, unlit, listed, masked, wet);
+        match listed {
+            BlendedBatch::Sprite(i) => {
+                sprites.draw_blended(pass, scene, unlit, &views.sprites.blended()[i], masked, wet)
+            }
+            BlendedBatch::Glow(i) => {
+                if let Some(glow) = glow {
+                    glow.blended(pass, scene, unlit, i);
+                }
+            }
+        }
     }
     surfaces(pass, drawn..list.batch_count());
 }

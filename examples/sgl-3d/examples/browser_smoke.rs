@@ -682,21 +682,32 @@ fn add_content(
             Mobility::Moving,
         )
         .map_err(|e| format!("add_instance: {e}"))?;
-    let glow = |position: [f32; 3]| Glow {
+    // Scroll a brush profile along caller-authored UVs on the frame clock.
+    let shader = scene
+        .add_glow_shader(ShaderSource {
+            label: "scrolling glow".into(),
+            wgsl: include_str!("support/glow.wgsl").into(),
+        })
+        .map_err(|e| format!("add_glow_shader: {e}"))?;
+    let vertices = [[-3., 0.5, -1.], [-2.5, 1.2, -1.], [-2., 0.5, -1.]].map(|position| Glow {
         position,
+        uv: [position[0] + 3., position[1]],
         color: [1., 0.5, 0.2, 0.8],
         soft_distance: 0.2,
         ..Default::default()
-    };
+    });
     scene
         .update_effects(
             device,
             queue,
-            &[
-                glow([-3., 0.5, -1.]),
-                glow([-2.5, 1.2, -1.]),
-                glow([-2., 0.5, -1.]),
-            ],
+            &[sgl_3d::effects::GlowBatch {
+                vertices: &vertices,
+                blend: sgl_3d::effects::GlowBlend::Blended,
+                shader: Some(sgl_3d::effects::GlowShader {
+                    shader,
+                    parameters: bytemuck::bytes_of(&[0.25f32, 0.]),
+                }),
+            }],
         )
         .map_err(|e| format!("update_effects: {e}"))?;
     let heat = |position: [f32; 3], weight: f32| HeatDistortion {

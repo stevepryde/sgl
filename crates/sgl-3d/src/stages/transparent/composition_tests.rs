@@ -1080,13 +1080,16 @@ fn glow_marks_reactivity_by_what_it_adds_to_the_displayed_frame() {
     for (index, (color, stops, reactive)) in cases.into_iter().enumerate() {
         let glow = [[-200., -200., -3.], [600., -200., -3.], [-200., 600., -3.]].map(|position| {
             crate::effects::Glow {
+                uv: [0.; 2],
                 position,
                 color,
                 kind: crate::effects::GlowKind::Uniform,
                 soft_distance: 0.,
             }
         });
-        scene.update_effects(&device, &queue, &glow).unwrap();
+        scene
+            .update_effects(&device, &queue, &[crate::effects::GlowBatch::new(&glow)])
+            .unwrap();
         let masks = exposed_masks(
             &device,
             &queue,
@@ -1182,12 +1185,15 @@ fn overlapping_reactive_writers_stay_within_amds_cap() {
         (-0.3, -0.3),
     ]
     .map(|(x, y)| crate::effects::Glow {
+        uv: [0.; 2],
         position: [x, y, -3.],
         color: [2., 2., 2., 1.],
         kind: crate::effects::GlowKind::Uniform,
         soft_distance: 0.,
     });
-    scene.update_effects(&device, &queue, &glow).unwrap();
+    scene
+        .update_effects(&device, &queue, &[crate::effects::GlowBatch::new(&glow)])
+        .unwrap();
     let masks = masks(&device, &queue, (&mut renderer, &settings), &mut scene, 1.);
     assert_masks(
         &masks,

@@ -43,6 +43,12 @@ pub(crate) struct SpriteList {
     pub footprints: Vec<Mark>,
     /// The blended batches' depths, back to front (`blended_depths`).
     depths: Vec<f32>,
+    pub order: Vec<BlendedBatch>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BlendedBatch {
+    Sprite(usize),
+    Glow(usize),
 }
 
 /// A footprint to mark.
@@ -59,7 +65,7 @@ impl SpriteList {
     /// Replaces the list with the batches of `scene` that have sprites and
     /// that `view`'s clip volume meets; a batch kept its size on screen by
     /// the reach this view gives its sprites (`fixed_seen`).
-    pub fn build(&mut self, scene: &Scene, view: &ViewData) {
+    pub fn build(&mut self, scene: &Scene, view: &ViewData, glow: bool) {
         self.batches.clear();
         self.footprints.clear();
         let clip_from_world = Mat4::from_cols_array_2d(&view.uniform.view_projection);
@@ -71,10 +77,7 @@ impl SpriteList {
                 self.footprints.push(Mark::Departed(index));
             }
         }
-        if scene.sprites.batches.is_empty() {
-            self.blended = 0;
-            return;
-        }
+
         let view_from_world = Mat4::from_cols_array_2d(&view.uniform.view);
         for (id, batch) in scene.sprites.batches.iter() {
             let masked = matches!(batch.look.blend, SpriteBlend::Masked { .. });
@@ -117,9 +120,36 @@ impl SpriteList {
                 .then(Identity::index(a.id).cmp(&Identity::index(b.id)))
         });
         self.blended = self.batches.partition_point(|batch| batch.masked);
+        // The same order drives instancing barriers and the actual pass.
+        let sprites = &self.batches[self.blended..];
+        let batches = &scene.transient.batches;
+        self.order.clear();
+        self.order
+            .extend((0..sprites.len()).map(BlendedBatch::Sprite));
+        if glow {
+            self.order.extend(
+                batches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.blend == crate::effects::GlowBlend::Blended && !b.range.is_empty()
+                    })
+                    .map(|(i, _)| BlendedBatch::Glow(i)),
+            );
+        }
+        let depth = |batch: &BlendedBatch| match *batch {
+            BlendedBatch::Sprite(i) => sprites[i].depth,
+            BlendedBatch::Glow(i) => {
+                let [min, max] = batches[i].bounds;
+                view_from_world.transform_point3(min * 0.5 + max * 0.5).z
+            }
+        };
+        if self.order.len() > sprites.len() {
+            self.order
+                .sort_unstable_by(|a, b| depth(a).total_cmp(&depth(b)).then(a.cmp(b)));
+        }
         self.depths.clear();
-        self.depths
-            .extend(self.batches[self.blended..].iter().map(|batch| batch.depth));
+        self.depths.extend(self.order.iter().map(depth));
     }
 
     pub fn masked(&self) -> &[ListedBatch] {

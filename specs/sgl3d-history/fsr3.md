@@ -247,7 +247,7 @@ binds none, and FSR3 reads AMD's zero default for both, which is the same input 
 - **Stays triggered while.** The glow is on screen; a glow whose displayed brightest channel times alpha reaches 0.9
   sits at the cap.
 - **Source.** AMD's FSR sample (`particlerender.hlsl`), at the frame's exposure, modified by the 0.9 cap.
-  Code: `crates/sgl-3d/src/stages/transparent/glow.wgsl` (`glow_soft_masked_fs`).
+  Code: `crates/sgl-3d/src/shading/glow.wgsl` (`glow_soft_masked_fs`).
 - **Guard.** `glow_marks_reactivity_by_what_it_adds_to_the_displayed_frame` in
   `crates/sgl-3d/src/stages/transparent/composition_tests.rs`; `additive_effects_mark_fsr_reactivity_for_their_frame_only`
   in `crates/sgl-3d/src/stages/antialiasing/fsr/tests.rs`.

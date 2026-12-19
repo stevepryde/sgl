@@ -31,6 +31,7 @@ pub(super) enum Type {
     Params,
     Vec2F32,
     Vec3F32,
+    Vec4F32,
 }
 
 /// What a contract asks of a game's module and composes it into.
@@ -91,6 +92,47 @@ pub(super) static MATERIAL: Contract = Contract {
     context: &[&SHADER_TYPES, &SHADER_SCENE_DEPTH_NONE, &FILTER_SIGNATURE],
     programs: |tier, source| programs(tier, ProgramShader::Game(source)),
     reserved: reserved_names,
+};
+
+pub(super) static GLOW: Contract = Contract {
+    names: &["GlowParams", "glow_fragment"],
+    params_expected: "struct GlowParams { ... }",
+    provided: &[],
+    functions: &[Function {
+        name: "glow_fragment",
+        arguments: [Type::Vec4F32, Type::Named("GlowContext"), Type::Params],
+        result: Type::Vec4F32,
+        expected: "fn glow_fragment(color:vec4f,ctx:GlowContext,params:GlowParams)->vec4f",
+    }],
+    max_params: SHADER_PARAMS_MAX_BYTES,
+    context: &[&super::super::glow::CONTEXT],
+    programs: |_, source| {
+        [false, true]
+            .map(|wet| {
+                (
+                    format!("glow wet={wet}"),
+                    super::super::glow::program(Some(source), wet),
+                )
+            })
+            .into()
+    },
+    reserved: || {
+        static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+        NAMES.get_or_init(|| {
+            let mut names = HashSet::new();
+            let identity = "struct GlowParams{value:f32}
+ fn glow_fragment(c:vec4f,x:GlowContext,p:GlowParams)->vec4f{return c;}";
+            for (_, program) in (GLOW.programs)(BindingTier::Basic, identity) {
+                let module = naga::front::wgsl::parse_str(&program)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&program)));
+                names.extend(module_names(&module));
+            }
+            for &name in GLOW.names {
+                names.remove(name);
+            }
+            names
+        })
+    },
 };
 
 /// An HDR effect's contract.

@@ -1455,12 +1455,15 @@ impl Level {
             .unwrap();
         let glow =
             [[0., 2., 1.], [1., 2., 1.], [0.5, 3., 1.]].map(|position| crate::effects::Glow {
+                uv: [0.; 2],
                 position,
                 color: [1., 0.5, 0.2, 1.],
                 kind: crate::effects::GlowKind::Uniform,
                 soft_distance: 0.,
             });
-        scene.update_effects(device, queue, &glow).unwrap();
+        scene
+            .update_effects(device, queue, &[crate::effects::GlowBatch::new(&glow)])
+            .unwrap();
         let heat = [[0., 0., 2.], [1., 0., 2.], [0.5, 1., 2.]].map(|position| {
             crate::heat_distortion::HeatDistortion {
                 position,

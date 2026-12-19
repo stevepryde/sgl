@@ -68,7 +68,15 @@ impl Frames {
         scene: &mut Scene,
         camera: Camera,
     ) {
-        let input = FrameInput::new(camera);
+        self.render_input(device, queue, scene, FrameInput::new(camera));
+    }
+    fn render_input(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        input: FrameInput,
+    ) {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.renderer.render(
             device,
@@ -1529,3 +1537,5 @@ fn soft_sprite_masks_use_final_coverage() {
         }
     }
 }
+
+mod glow;

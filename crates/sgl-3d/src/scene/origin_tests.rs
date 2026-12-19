@@ -167,6 +167,7 @@ fn content(device: &wgpu::Device, queue: &wgpu::Queue, shift: Vec3) -> Scene {
         .unwrap();
     let at = |position: Vec3| (position - shift).to_array();
     let glow = |position: Vec3, kind: GlowKind| Glow {
+        uv: [0.375, 0.75],
         position: at(position),
         color: [1., 0.5, 0.25, 1.],
         kind,
@@ -180,7 +181,7 @@ fn content(device: &wgpu::Device, queue: &wgpu::Queue, shift: Vec3) -> Scene {
         .update_effects(
             device,
             queue,
-            &[
+            &[crate::effects::GlowBatch::new(&[
                 glow(Vec3::new(4094.3, 1.1, -8199.7), GlowKind::Uniform),
                 glow(Vec3::new(4095.3, 2.1, -8198.7), GlowKind::Uniform),
                 glow(Vec3::new(4094.8, 3.1, -8199.2), GlowKind::Uniform),
@@ -196,7 +197,7 @@ fn content(device: &wgpu::Device, queue: &wgpu::Queue, shift: Vec3) -> Scene {
                     Vec3::new(4090.6, 1.5, -8196.1),
                     line(Vec3::new(4093.9, 4.2, -8191.3), 0.5),
                 ),
-            ],
+            ])],
         )
         .unwrap();
     let heat = |position: Vec3| HeatDistortion {
@@ -426,6 +427,7 @@ fn an_overflowing_move_fails_and_changes_nothing() {
         return;
     };
     let glow = Glow {
+        uv: [0.; 2],
         position: [0.; 3],
         color: [1.; 4],
         kind: GlowKind::Uniform,
@@ -499,7 +501,9 @@ fn an_overflowing_move_fails_and_changes_nothing() {
                 position: FAR.to_array(),
                 ..glow
             };
-            scene.update_effects(device, queue, &[far]).unwrap();
+            scene
+                .update_effects(device, queue, &[crate::effects::GlowBatch::new(&[far; 3])])
+                .unwrap();
         }),
         ("a glow line's other end", |device, queue, scene, glow| {
             let line = |other: Vec3, offset| Glow {
@@ -510,7 +514,15 @@ fn an_overflowing_move_fails_and_changes_nothing() {
                 ..glow
             };
             scene
-                .update_effects(device, queue, &[line(FAR, -0.5), line(Vec3::ZERO, 0.5)])
+                .update_effects(
+                    device,
+                    queue,
+                    &[crate::effects::GlowBatch::new(&[
+                        line(FAR, -0.5),
+                        line(Vec3::ZERO, 0.5),
+                        line(Vec3::ZERO, -0.5),
+                    ])],
+                )
                 .unwrap();
         }),
         ("heat", |_, queue, scene, _| {

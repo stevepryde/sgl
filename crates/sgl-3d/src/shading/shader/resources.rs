@@ -1,4 +1,4 @@
-//! Group 1 of a game program. The isolated contract has functions alone.
+//! Game inputs in group 1 (material and HDR) or 3 (glow). The isolated contract has functions alone.
 //! Only after the game's call graph passes validation do their bodies get
 //! actual bindings. Thus no game code can reach the underlying globals.
 use super::super::bind::{self, BindingTier};
@@ -97,12 +97,13 @@ impl Input {
 pub(crate) enum Usage {
     Material(BindingTier),
     Effect,
+    Glow(BindingTier),
 }
 
 /// The vertex still pulls scene geometry, but no raster fragment queries
 /// ray instances or the ray source. Leave the ordinary group unchanged.
 fn base(usage: Usage) -> Vec<Entry> {
-    if usage == Usage::Effect {
+    if !matches!(usage, Usage::Material(_)) {
         return Vec::new();
     }
     let mut entries = bind::scene_entries().to_vec();
@@ -188,7 +189,7 @@ pub(super) fn signatures(kinds: &[Kind], usage: Usage) -> String {
     }
     for (slot, &kind) in kinds.iter().enumerate() {
         for vertex in [false, true] {
-            if vertex && usage == Usage::Effect {
+            if vertex && !matches!(usage, Usage::Material(_)) {
                 continue;
             }
             writeln!(
@@ -213,22 +214,17 @@ pub(super) fn compose(
     usage: Usage,
     limits: &wgpu::Limits,
 ) -> Result<Vec<Input>, ShaderError> {
-    if kinds.is_empty() {
+    if kinds.is_empty() && !matches!(usage, Usage::Glow(_)) {
         return Ok(Vec::new());
     }
-    let surface = if usage == Usage::Effect {
-        "hdr_effect"
-    } else {
-        "material_surface"
-    };
-    let mut binding = if usage == Usage::Effect {
-        0
-    } else {
-        bind::group1::OBJECT_SHADER_DATA + 1
+    let (group, surface, mut binding) = match usage {
+        Usage::Glow(_) => (3, "glow_fragment", 0),
+        Usage::Effect => (1, "hdr_effect", 0),
+        Usage::Material(_) => (1, "material_surface", bind::group1::OBJECT_SHADER_DATA + 1),
     };
     // material_context derives these fields from the displaced world point.
     // Motion cannot recover a colour or coverage change at that point.
-    let vertex_shades = usage != Usage::Effect
+    let vertex_shades = matches!(usage, Usage::Material(_))
         && (super::validate::changes_output(module, "material_vertex", |field| {
             field != "position"
         }) || super::validate::reads_context(
@@ -260,7 +256,7 @@ pub(super) fn compose(
         let prior = format!("shader_vertex_{slot}");
         let calls = |root, name: &str| reaches(module, root, &[name]).is_some();
         let mut stages = Stages::empty();
-        if usage != Usage::Effect {
+        if matches!(usage, Usage::Material(_)) {
             if calls("material_vertex", &current) || calls(surface, &prior) {
                 return Err(ShaderError::Input {
                     slot,
@@ -290,7 +286,7 @@ pub(super) fn compose(
         for index in binding..=binding + u32::from(input.vertex()) {
             writeln!(
                 text,
-                "@group(1) @binding({index}) {};",
+                "@group({group}) @binding({index}) {};",
                 kind.declaration().replace('$', &name(index))
             )
             .unwrap();
@@ -323,7 +319,11 @@ pub(super) fn compose(
     }
     if binding > limits.max_bindings_per_bind_group {
         return Err(ShaderError::Limit {
-            resource: "group 1 binding range",
+            resource: if group == 3 {
+                "group 3 binding range"
+            } else {
+                "group 1 binding range"
+            },
             required: binding,
             limit: limits.max_bindings_per_bind_group,
         });
@@ -336,7 +336,7 @@ pub(super) fn compose(
 
 pub(crate) fn check_limits(
     usage: Usage,
-    inputs: impl Iterator<Item = Input>,
+    inputs: impl ExactSizeIterator<Item = Input>,
     limits: &wgpu::Limits,
     modifiers: crate::shading::material::Modifiers,
 ) -> Result<(), ShaderError> {
@@ -355,7 +355,7 @@ pub(crate) fn check_limits(
     let mut entries = base(usage);
     if let Usage::Material(tier) = usage {
         if tier == BindingTier::Basic {
-            sampled_limit = sampled_limit.min(16);
+            sampled_limit = sampled_limit.min(tier.sampled_textures());
         }
         entries.extend(bind::water_frame_entries(true));
         entries.extend(bind::group2::entries_for(tier, modifiers));
@@ -363,6 +363,21 @@ pub(crate) fn check_limits(
         // the most vertex storage buffers. Neither consumes the other's budget.
         entries.extend(bind::blended_entries(tier));
         entries.extend(bind::caster_positions_entries());
+    } else if let Usage::Glow(tier) = usage {
+        sampled_limit = sampled_limit.min(tier.sampled_textures());
+        entries.extend(bind::water_frame_entries(false));
+        entries.extend(crate::shading::glow::depth_entries());
+        entries.push(crate::shading::glow::params_entry());
+        limit(
+            "dynamic uniforms",
+            1,
+            limits.max_dynamic_uniform_buffers_per_pipeline_layout,
+        )?;
+        limit(
+            "bind groups",
+            if inputs.len() == 0 { 3 } else { 4 },
+            limits.max_bind_groups,
+        )?;
     } else {
         entries.extend(crate::shading::hdr_effect::frame_entries());
     }
@@ -389,6 +404,11 @@ pub(crate) fn check_limits(
                 _ => {}
             }
         }
+        limit(
+            "uniform buffers per stage",
+            uniforms,
+            limits.max_uniform_buffers_per_shader_stage,
+        )?;
         limit("sampled textures per stage", sampled, sampled_limit)?;
         limit(
             "storage textures per stage",

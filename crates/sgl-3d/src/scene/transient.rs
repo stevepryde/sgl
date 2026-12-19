@@ -1,9 +1,7 @@
-//! Caller-authored transient geometry the transparent stage draws (additive
-//! glow, heat shimmer and ground mist) and the fog volumes the fog stage
-//! fills, with the buffers that hold them.
+//! Buffer storage for caller-authored glow, heat shimmer, ground mist and fog volumes.
 use super::SceneError;
 use crate::content::transient::{
-    FogVolume, Glow, GlowKind, HeatDistortion, MAX_DISPLACEMENT_PIXELS, MAX_VERTICES,
+    FogVolume, Glow, GlowBatch, GlowKind, HeatDistortion, MAX_DISPLACEMENT_PIXELS, MAX_VERTICES,
 };
 use crate::shading::fog::{self, FogVolumeRecord};
 use crate::shading::vertex::{GlowVertex, MistInstance};
@@ -15,8 +13,85 @@ const GLOW_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
 
+pub(crate) struct Batch {
+    pub range: std::ops::Range<u32>,
+    pub bounds: [Vec3; 2],
+    pub blend: crate::effects::GlowBlend,
+    pub shader: Option<crate::GlowShaderId>,
+    pub offset: u32,
+}
+const PARAM_WINDOW: u64 = crate::content::shader::SHADER_PARAMS_MAX_BYTES as u64;
+pub(crate) struct Parameters {
+    pub layout: wgpu::BindGroupLayout,
+    pub group: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+}
+impl Parameters {
+    fn new(device: &wgpu::Device, size: u64) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glow params"),
+            entries: &[crate::shading::glow::params_entry()],
+        });
+        let buffer = crate::counters::buffer(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("glow params"),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glow params"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(PARAM_WINDOW),
+                }),
+            }],
+        });
+        Self {
+            layout,
+            group,
+            buffer,
+        }
+    }
+}
+fn valid_triangle(vertices: &[Glow]) -> bool {
+    let first = vertices[0];
+    vertices.iter().all(|v| {
+        v.soft_distance.is_finite()
+            && v.soft_distance >= 0.
+            && v.soft_distance == first.soft_distance
+            && v.position
+                .into_iter()
+                .chain(v.color)
+                .chain(v.uv)
+                .all(f32::is_finite)
+            && match (first.kind, v.kind) {
+                (GlowKind::Uniform, GlowKind::Uniform) => true,
+                (GlowKind::Line { .. }, GlowKind::Line { other, offset }) => {
+                    offset.is_finite() && other.into_iter().all(f32::is_finite)
+                }
+                (GlowKind::Tapered { profile: a }, GlowKind::Tapered { profile: b }) => {
+                    a == b
+                        && b.taper.is_finite()
+                        && b.ripple_frequency.into_iter().all(f32::is_finite)
+                        && b.ripple_amplitude.is_finite()
+                }
+                _ => false,
+            }
+    })
+}
+
 pub(crate) struct Transient {
-    /// Additive glow vertices; `glow_count` of them are drawn.
+    pub batches: Vec<Batch>,
+    parameters: Vec<u8>,
+    pub uniform: Option<Parameters>,
+    /// Glow vertices; `glow_count` of them are drawn.
     pub glow: wgpu::Buffer,
     pub glow_count: u32,
     /// The glow as the game gave it, which a render origin move translates.
@@ -60,6 +135,9 @@ impl Transient {
                 },
             ),
             glow_count: 0,
+            batches: Vec::new(),
+            parameters: Vec::new(),
+            uniform: None,
             glow_vertices: Vec::new(),
             heat: crate::counters::buffer(
                 device,
@@ -136,16 +214,61 @@ impl Transient {
         Ok(())
     }
 
-    /// Replaces the glow drawn this frame, growing the retained buffer as needed.
-    /// An empty slice clears the draw without discarding the buffer reservation.
+    /// Validate the entire stream before changing CPU records or GPU buffers.
     pub fn update_glow(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[Glow],
+        batches: &[GlowBatch<'_>],
+        programs: &super::hdr_effects::FragmentPrograms<crate::GlowShaderId>,
     ) -> Result<(), SceneError> {
-        let limit = device.limits().max_buffer_size;
-        let bytes = record_bytes::<GlowVertex>(vertices.len(), limit)?;
+        let limits = device.limits();
+        let limit = limits.max_buffer_size;
+        let alignment = limits.min_uniform_buffer_offset_alignment as usize;
+        let mut count = 0usize;
+        let mut end = 0usize;
+        let mut required = 0;
+        for batch in batches {
+            count = count
+                .checked_add(batch.vertices.len())
+                .ok_or(SceneError::DeviceLimit)?;
+            if !batch.vertices.len().is_multiple_of(3)
+                || !batch.vertices.chunks_exact(3).all(valid_triangle)
+            {
+                return Err(SceneError::InvalidGlow);
+            }
+            if let Some(shader) = batch.shader {
+                let expected = programs
+                    .slots
+                    .get(shader.shader)
+                    .ok_or(SceneError::UnknownGlowShader)?
+                    .layout
+                    .size;
+                if shader.parameters.len() != expected as usize {
+                    return Err(SceneError::ShaderParameters {
+                        expected,
+                        given: shader.parameters.len().try_into().unwrap_or(u32::MAX),
+                    });
+                }
+                // Every offset exposes a full binding window, though only the
+                // declared block is uploaded. Adjacent windows may overlap.
+                let offset = end
+                    .checked_next_multiple_of(alignment)
+                    .ok_or(SceneError::DeviceLimit)?;
+                required = offset
+                    .checked_add(PARAM_WINDOW as usize)
+                    .ok_or(SceneError::DeviceLimit)?;
+                if offset > u32::MAX as usize
+                    || required as u64 > limit
+                    || PARAM_WINDOW > limits.max_uniform_buffer_binding_size
+                    || limits.max_dynamic_uniform_buffers_per_pipeline_layout == 0
+                {
+                    return Err(SceneError::DeviceLimit);
+                }
+                end = offset + expected as usize;
+            }
+        }
+        let bytes = record_bytes::<GlowVertex>(count, limit)?;
         if bytes > self.glow.size() {
             self.glow = crate::counters::buffer(
                 device,
@@ -157,21 +280,62 @@ impl Transient {
                 },
             );
         }
-        self.glow_count = vertices.len() as u32;
-        self.write_glow(queue, vertices);
+        self.glow_count = count as u32;
+        self.glow_vertices.clear();
+        self.batches.clear();
+        self.parameters.clear();
+        for batch in batches {
+            let start = self.glow_vertices.len() as u32;
+            self.glow_vertices.extend_from_slice(batch.vertices);
+            let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
+            for v in batch.vertices {
+                let point = Vec3::from(v.position);
+                bounds = [bounds[0].min(point), bounds[1].max(point)];
+            }
+            let mut offset = 0;
+            if let Some(shader) = batch.shader {
+                let aligned = self.parameters.len().next_multiple_of(alignment);
+                self.parameters.resize(aligned, 0);
+                self.parameters.extend_from_slice(shader.parameters);
+                offset = aligned as u32;
+            }
+            self.batches.push(Batch {
+                range: start..self.glow_vertices.len() as u32,
+                bounds,
+                blend: batch.blend,
+                shader: batch.shader.map(|s| s.shader),
+                offset,
+            });
+        }
+        if required == 0 {
+            self.uniform = None;
+        } else {
+            if self
+                .uniform
+                .as_ref()
+                .is_none_or(|u| u.buffer.size() < required as u64)
+            {
+                self.uniform = Some(Parameters::new(device, required as u64));
+            }
+            crate::counters::write_buffer(
+                queue,
+                &self.uniform.as_ref().unwrap().buffer,
+                0,
+                &self.parameters,
+            );
+        }
+        self.write_glow(queue);
         Ok(())
     }
 
     /// Writes accepted vertices into their reserved buffer.
-    fn write_glow(&mut self, queue: &wgpu::Queue, vertices: &[Glow]) {
+    fn write_glow(&mut self, queue: &wgpu::Queue) {
         let records = &mut self.glow_records;
         records.clear();
-        records.extend(vertices.iter().map(GlowVertex::new));
+        records.extend(self.glow_vertices.iter().map(GlowVertex::new));
         if !records.is_empty() {
             crate::counters::write_buffer(queue, &self.glow, 0, bytemuck::cast_slice(records));
         }
-        self.glow_vertices.clear();
-        self.glow_vertices.extend_from_slice(vertices);
     }
 
     pub fn update_heat(
@@ -234,14 +398,18 @@ impl Transient {
     /// their updates write them.
     pub fn move_origin(&mut self, queue: &wgpu::Queue, by: Vec3) {
         let moved = |position: [f32; 3]| (Vec3::from_array(position) - by).to_array();
-        let mut glow = std::mem::take(&mut self.glow_vertices);
-        for vertex in &mut glow {
+        for vertex in &mut self.glow_vertices {
             vertex.position = moved(vertex.position);
             if let GlowKind::Line { other, .. } = &mut vertex.kind {
                 *other = moved(*other);
             }
         }
-        self.write_glow(queue, &glow);
+        for batch in &mut self.batches {
+            for point in &mut batch.bounds {
+                *point -= by;
+            }
+        }
+        self.write_glow(queue);
         for vertex in &mut self.heat_vertices {
             vertex.position = moved(vertex.position);
         }

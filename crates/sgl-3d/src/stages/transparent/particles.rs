@@ -152,7 +152,7 @@ impl Particles {
                         Effects::pipelines(
                             creator,
                             &shading::bind::water_frame(creator.device(), false),
-                            Some(&program),
+                            &program,
                             true,
                         )
                     }
@@ -172,7 +172,7 @@ impl Particles {
                     .get_or_insert_with(|| SharedModule::composed(DRAW.name, &DRAW))
                     .clone();
                 let program = ParticleProgram { look, draw, shader };
-                move |creator| Effects::pipelines(creator, &unlit, Some(&program), false)
+                move |creator| Effects::pipelines(creator, &unlit, &program, false)
             });
         }
         let Some(program) = self.programs.get(ctx.compiler, "particle visibility", || {

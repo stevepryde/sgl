@@ -44,12 +44,19 @@ fn soft_intersection_metric_depth_and_clear_background() {
                 // The frame holds glow, which its effective configuration
                 // follows; each case below replaces it.
                 let placeholder = [[0., 0., -1.]; 3].map(|position| crate::effects::Glow {
+                    uv: [0.; 2],
                     position,
                     color: [0.; 4],
                     kind: crate::effects::GlowKind::Uniform,
                     soft_distance: 0.,
                 });
-                scene.update_effects(&device, &queue, &placeholder).unwrap();
+                scene
+                    .update_effects(
+                        &device,
+                        &queue,
+                        &[crate::effects::GlowBatch::new(&placeholder)],
+                    )
+                    .unwrap();
                 let prepared = renderer.prepare_test_frame(
                     &device,
                     &queue,
@@ -76,12 +83,19 @@ fn soft_intersection_metric_depth_and_clear_background() {
                         let z = plane - gap;
                         let vertices = [[-200., -200., -z], [600., -200., -z], [-200., 600., -z]]
                             .map(|position| crate::effects::Glow {
+                                uv: [0.; 2],
                                 position,
                                 color: [1., 2., 3., 0.4],
                                 kind: crate::effects::GlowKind::Uniform,
                                 soft_distance: width,
                             });
-                        scene.update_effects(&device, &queue, &vertices).unwrap();
+                        scene
+                            .update_effects(
+                                &device,
+                                &queue,
+                                &[crate::effects::GlowBatch::new(&vertices)],
+                            )
+                            .unwrap();
                         let mut encoder = device.create_command_encoder(&Default::default());
                         {
                             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -154,8 +168,8 @@ fn a_tapered_glow_at_and_past_its_tip_adds_finite_light() {
             crate::effects::Glow {
                 position,
                 color: [1., 2., 3., 0.5],
+                uv: [0.25, v],
                 kind: crate::effects::GlowKind::Tapered {
-                    uv: [0.25, v],
                     profile: crate::effects::GlowProfile {
                         taper,
                         ripple_frequency: [0.; 2],
@@ -167,7 +181,11 @@ fn a_tapered_glow_at_and_past_its_tip_adds_finite_light() {
         })
     };
     scene
-        .update_effects(&device, &queue, &glow(0., 1.))
+        .update_effects(
+            &device,
+            &queue,
+            &[crate::effects::GlowBatch::new(&glow(0., 1.))],
+        )
         .unwrap();
     let prepared = renderer.prepare_test_frame(
         &device,
@@ -191,7 +209,11 @@ fn a_tapered_glow_at_and_past_its_tip_adds_finite_light() {
         (0.5, 0., 1.),
     ] {
         scene
-            .update_effects(&device, &queue, &glow(v, taper))
+            .update_effects(
+                &device,
+                &queue,
+                &[crate::effects::GlowBatch::new(&glow(v, taper))],
+            )
             .unwrap();
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

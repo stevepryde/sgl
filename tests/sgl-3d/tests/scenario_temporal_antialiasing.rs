@@ -2150,6 +2150,7 @@ every_method!(moving_the_origin_during_a_pan_changes_nothing);
 enum Marked {
     /// Additive glow of this grey radiance at alpha 1.
     Glow(f32),
+    Ribbon(f32),
     /// The card drawn blended at this alpha (unlit, `CARD`).
     Blended(f32),
 }
@@ -2159,7 +2160,7 @@ impl Marked {
     fn over(self, behind: f32) -> f32 {
         match self {
             Marked::Glow(radiance) => behind + radiance,
-            Marked::Blended(alpha) => alpha * CARD + (1. - alpha) * behind,
+            Marked::Ribbon(alpha) | Marked::Blended(alpha) => alpha * CARD + (1. - alpha) * behind,
         }
     }
 }
@@ -2171,6 +2172,7 @@ fn glow(shape: &Shape, pose: Pose, radiance: f32) -> Vec<sgl_3d::effects::Glow> 
         .iter()
         .flat_map(|corners| {
             [0, 1, 2, 0, 2, 3].map(|i| sgl_3d::effects::Glow {
+                uv: [0.; 2],
                 position: corners[i].to_array(),
                 color: [radiance, radiance, radiance, 1.],
                 kind: sgl_3d::effects::GlowKind::Uniform,
@@ -2219,6 +2221,15 @@ const MARKED_RATE: f32 = 1.5;
 /// only the wall or sky may remain, within target rounding.
 #[test]
 fn marked_content_at_rest_responds_and_leaves_no_trail() {
+    check_marked(&[Marked::Glow(0.5), Marked::Blended(0.5)]);
+}
+
+#[test]
+fn a_moving_blended_ribbon_leaves_no_trail() {
+    check_marked(&[Marked::Ribbon(0.5)]);
+}
+
+fn check_marked(cases: &[Marked]) {
     let Some(gpu) = gpu() else { return };
     let (back, back_pose) = background();
     let card = Shape::card(Vec2::new(1., 0.8), 0.3, CARD);
@@ -2253,11 +2264,12 @@ fn marked_content_at_rest_responds_and_leaves_no_trail() {
         .collect();
     let vacated = vacated(&truth, 1, frames, 2.);
     let mut failures = Failures::default();
-    for marked in [Marked::Glow(0.5), Marked::Blended(0.5)] {
+    for &marked in cases {
         let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Taa, SKY);
         rig.add(&back, back_pose, 0);
         match marked {
             Marked::Glow(radiance) => rig.admit(BACKGROUND + radiance),
+            Marked::Ribbon(_) => rig.admit(CARD),
             Marked::Blended(alpha) => {
                 add_departing(&mut rig, &card.blended(alpha), rest, params, frames)
             }
@@ -2268,10 +2280,32 @@ fn marked_content_at_rest_responds_and_leaves_no_trail() {
         let mut excess = [(f32::NEG_INFINITY, 0, [0; 2], 0f32, 0f32); 2];
         let mut checked = [0usize; 2];
         for frame in 0..frames {
-            if let Marked::Glow(radiance) = marked {
-                let quads = glow(&card, card_at(frame), radiance);
+            if !matches!(marked, Marked::Blended(_)) {
+                let mut quads = glow(
+                    &card,
+                    card_at(frame),
+                    if let Marked::Glow(r) = marked {
+                        r
+                    } else {
+                        CARD
+                    },
+                );
+                let mut blend = sgl_3d::effects::GlowBlend::Additive;
+                if let Marked::Ribbon(alpha) = marked {
+                    for v in &mut quads {
+                        v.color[3] = alpha;
+                    }
+                    blend = sgl_3d::effects::GlowBlend::Blended;
+                }
                 rig.scene
-                    .update_effects(&rig.gpu.device, &rig.gpu.queue, &quads)
+                    .update_effects(
+                        &rig.gpu.device,
+                        &rig.gpu.queue,
+                        &[sgl_3d::effects::GlowBatch {
+                            blend,
+                            ..sgl_3d::effects::GlowBatch::new(&quads)
+                        }],
+                    )
                     .unwrap();
             }
             rig.render(frame);
@@ -2503,7 +2537,11 @@ fn at_rest_taa_holds_silhouettes_beside_marked_content_still() {
         }
         let quads = glow(&glow_card, across.pose(start, frame), 0.5);
         rig.scene
-            .update_effects(&rig.gpu.device, &rig.gpu.queue, &quads)
+            .update_effects(
+                &rig.gpu.device,
+                &rig.gpu.queue,
+                &[sgl_3d::effects::GlowBatch::new(&quads)],
+            )
             .unwrap();
     };
     taa_holds_still_at_rest(

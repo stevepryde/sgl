@@ -495,8 +495,8 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
 - **Stays triggered while.** Nothing: no history lives in the masks.
 -  **Known limits.** The camera list is culled on the GPU, so a material whose shading
   changes counts in every view whose visibility mask enables it, in its frustum or not;
-  glow, mist and heat count wherever the scene holds them, since each draws as one list the
-  view does not cull.
+  glow batches, mist and heat count wherever the scene holds them, since the view
+  does not cull them.
 -  **Source.** AMD's FSR sample for formats and blends; when they are bound and kept is
   SGL3D's own (#877, and #975 for FSR, which bound them in every frame before). Code:
   `stages/transparent/mod.rs` (`writers`, `Transparent::encode` ), `renderer/effective.rs`
@@ -1106,6 +1106,13 @@ deformation and skips exchanging position slots.
   Current and previous centres stay relative to the same simulation box, which
   moves with the origin. Steps continue independently of cuts, resizes and
   visibility. Only a finished step replaces both positions (F-13).
+  Glow writes no primary depth or motion. Blended glow marks reactive by final
+  opacity capped at 0.9 and transparency and composition by final opacity,
+  including vertex alpha, profile, programmable coverage and soft intersection. It
+  marks covered pixels every frame, including stationary ones. Zero coverage
+  contributes nothing. Reprojection follows the underlying surface. Removing or
+  moving a batch needs no additional rejection beyond the marked pixels of its
+  preceding frames (T-7). Both blends use the common mask accumulation (M-11).
   While the frame has the temporal masks, additive glow writes reactive = max(r,
   g, b) × a, capped at 0.9, of its soft-faded radiance times the frame's exposure
   multiplier, and transparency and composition 0, accumulated as the blended draws
@@ -1120,12 +1127,14 @@ deformation and skips exchanging position slots.
 -  **Source.** AMD FidelityFX SDK 1.1.4 sample `particlerender.hlsl` 249–254 (reactivity
   max(r, g, b) × alpha of its particle colour, at the sample's exposure of 1); FSR
   multiplies its input by the exposure before every comparison (`ffx_fsr2_common.h`
-  `PrepareRgb` ); the 0.9 cap per AMD's documentation. Code: `stages/transparent/particles.wgsl` (sprite coverage), `stages/transparent/glow.wgsl`
+  `PrepareRgb` ); the 0.9 cap per AMD's documentation. Code: `stages/transparent/particles.wgsl` (sprite coverage), `shading/glow.wgsl`
   (`glow_soft_masked_fs`), `stages/transparent/effects.rs` (`Effects::depth_group`),
   `stages/exposure.rs` (`Exposure::view`).
 -  **Guard.** `particles_mark_both_masks_by_coverage` and
   `particles_compaction_survives_planning_and_releases_its_buffers`
   (`renderer/compile_tests.rs`), `scenario_gpu_particles`,
+  `blended_glow_marks_coverage_without_motion`,
+  `a_moving_blended_ribbon_leaves_no_trail`,
   `glow_marks_reactivity_by_what_it_adds_to_the_displayed_frame`
   (`stages/transparent/composition_tests.rs`);
   `additive_effects_mark_fsr_reactivity_for_their_frame_only`

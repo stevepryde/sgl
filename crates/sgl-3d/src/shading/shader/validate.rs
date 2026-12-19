@@ -10,7 +10,7 @@
 //! (`derivatives`) and parameters within the contract's limit; and that
 //! every program the device's tier composes it into (`programs`) parses
 //! and validates with the naga wgpu creates its modules with. One validator
-//! for material shaders, HDR effects and procedural ray emission
+//! for materials, glow, sky layers, HDR effects and procedural ray emission
 //! (`Contract`). Bevy 9d12036 validates a
 //! material's shader only when wgpu creates its module and logs the error
 //! (crates/bevy_render/src/render_resource/pipeline_cache.rs 133–180);
@@ -129,6 +129,7 @@ pub(crate) fn validate(
 ) -> Result<ValidatedShader, ShaderError> {
     let (contract, tier) = match usage {
         Usage::Material(tier) => (&MATERIAL, tier),
+        Usage::Glow(tier) => (&super::contracts::GLOW, tier),
         Usage::Effect => (&HDR_EFFECT, BindingTier::Basic),
     };
     let signatures = resources::signatures(kinds, usage);
@@ -137,7 +138,7 @@ pub(crate) fn validate(
         info,
         params,
     } = parse_checked(contract, source, &signatures)?;
-    if usage != Usage::Effect
+    if matches!(usage, Usage::Material(_))
         && let Some(function) = reaches(&module, "material_vertex", &CONTRACT_FUNCTIONS[..4])
     {
         return Err(ShaderError::SceneDepthInVertex { function });
@@ -146,14 +147,14 @@ pub(crate) fn validate(
     Ok(ValidatedShader {
         layout: finish(contract, source, tier, &module, params)?,
         inputs,
-        may_coat: usage != Usage::Effect
+        may_coat: matches!(usage, Usage::Material(_))
             && changes_output(&module, "material_surface", |field| field == "clearcoat"),
-        reads_volume_path: usage != Usage::Effect
+        reads_volume_path: matches!(usage, Usage::Material(_))
             && reaches(&module, "material_surface", &[VOLUME_PATH]).is_some(),
-        reads_time: usage != Usage::Effect && reads_time(&module, &info, None),
-        vertex_reads_time: usage != Usage::Effect
+        reads_time: matches!(usage, Usage::Material(_)) && reads_time(&module, &info, None),
+        vertex_reads_time: matches!(usage, Usage::Material(_))
             && reads_time(&module, &info, Some("material_vertex")),
-        reads_sun: usage != Usage::Effect && reads_sun(&module, &info),
+        reads_sun: matches!(usage, Usage::Material(_)) && reads_sun(&module, &info),
     })
 }
 
@@ -613,7 +614,7 @@ fn signatures(
     let of = |ty: Type| match ty {
         Type::Named(name) => named_type(module, name),
         Type::Params => Some(params),
-        vector @ (Type::Vec2F32 | Type::Vec3F32) => module
+        vector @ (Type::Vec2F32 | Type::Vec3F32 | Type::Vec4F32) => module
             .types
             .iter()
             .find(|(_, ty)| {
@@ -622,6 +623,8 @@ fn signatures(
                         == naga::TypeInner::Vector {
                             size: if matches!(vector, Type::Vec2F32) {
                                 naga::VectorSize::Bi
+                            } else if matches!(vector, Type::Vec4F32) {
+                                naga::VectorSize::Quad
                             } else {
                                 naga::VectorSize::Tri
                             },

@@ -1572,3 +1572,9 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   stream so ordinary sprites retain their layout. Project onto the camera
   plane to keep the existing sort order and share the metric intersection
   fade with glow. Use the existing billboard and particle maths on both tiers.
+
+- **D-250 — Programmable glow batches (2026-12-19, #1152).**
+  Keep caller-built triangles and metric intersections. Follow Wicked Engine
+  4323a33's trail blend choices with SGL's particle states and mask conventions.
+  A fragment contract avoids inventing mesh attributes and history for trails.
+  Sort whole blended batches alongside sprites, leaving finer splits to games.

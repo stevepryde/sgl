@@ -147,7 +147,7 @@ pub(crate) const GEOMETRY_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2
 ];
 
 /// One glow vertex (`Glow`) as the scene's glow buffer holds it, which
-/// `glow_vs` (stages/transparent/glow.wgsl) reads: its kind as a `GLOW_*`
+/// `glow_vs` (shading/glow.wgsl) reads: its kind as a `GLOW_*`
 /// value, and the values of that kind, zero for the others.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -186,6 +186,7 @@ impl GlowVertex {
     pub fn new(glow: &Glow) -> Self {
         let vertex = Self {
             position: glow.position,
+            uv: glow.uv,
             color: glow.color,
             kind: GLOW_UNIFORM,
             soft_distance: glow.soft_distance,
@@ -193,9 +194,8 @@ impl GlowVertex {
         };
         match glow.kind {
             GlowKind::Uniform => vertex,
-            GlowKind::Tapered { uv, profile } => Self {
+            GlowKind::Tapered { profile } => Self {
                 kind: GLOW_TAPERED,
-                uv,
                 // In range, so the ripple never takes alpha below zero, which
                 // would subtract light under the additive blend.
                 taper: profile.taper.max(0.),

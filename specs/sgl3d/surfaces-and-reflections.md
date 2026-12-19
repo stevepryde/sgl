@@ -92,8 +92,9 @@ after shading; both fog the covered share alone (`frame_fog_premultiplied`),
 which in `fade` departs from Filament, whose fade adds its in-scatter
 whole (`surface_main.fs` 83–84), and keeps SGL3D's coverage blend as it
 was.
-The premultiplied state is the geometry `Blended` passes' alone: mist and
-additive effects keep their own blending. They cast no raster shadow
+Blended geometry, blended sprites, blended glow and blended particles use
+premultiplied alpha over. Mist and additive effects keep their own blending. They
+cast no raster shadow
 and rays pass through them by default, as Godot leaves alpha-pass materials out of its
 shadow passes; probe captures, which run the opaque stage, do not show
 them.
@@ -239,7 +240,7 @@ receiver that moves against its background trails the background, not its
 reflection (HDRP leaves that per material; SGL3D decides it once); the
 trace sees this frame's reflection input, so a receiver reflected in another shows
 its probe specular; world-space rays do not fill a receiver's misses;
-additive effects and mist never receive. A transmissive receiver (a
+glow of either blend, particles and mist never receive. A transmissive receiver (a
 `Blend` one) composes both: the method's result into its traced lobe, and
 the light transmitted through it from the copy, which under it holds the
 opaque surface with its fallback specular. A receiver with a shader is

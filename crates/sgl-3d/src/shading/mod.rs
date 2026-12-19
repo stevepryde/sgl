@@ -20,6 +20,7 @@ pub(crate) mod fog;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fog_plane_tests;
 pub(crate) mod gbuffer;
+pub(crate) mod glow;
 pub(crate) mod hdr_effect;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod iridescence_tests;

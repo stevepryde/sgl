@@ -149,7 +149,12 @@ impl Scene {
             .iter()
             .filter_map(|&id| self.shaders.get(id).unwrap().inputs.as_deref());
         let effects = effects.filter_map(|id| self.hdr_effects.get(id).ok()?.inputs.as_deref());
-        materials.chain(effects).any(|inputs| {
+        let glow = self
+            .transient
+            .batches
+            .iter()
+            .filter_map(|b| self.glow_shaders.slots.get(b.shader?)?.inputs.as_deref());
+        materials.chain(effects).chain(glow).any(|inputs| {
             inputs.bindings(false).any(|(_, id)| {
                 matches!(
                     self.fields.get(id), Ok(Field::Texture(_, view)) if view.texture() == output
@@ -323,6 +328,12 @@ impl Scene {
             || self.ray_emission.resources().any(|r| ids.contains(&r))
             || shaders
                 .chain(effects)
+                .chain(
+                    self.glow_shaders
+                        .slots
+                        .iter()
+                        .filter_map(|(_, m)| m.inputs.as_deref()),
+                )
                 .any(|i| ids.iter().any(|&resource| i.uses(resource)))
         {
             return Err(SceneError::ShaderResourceInUse);
@@ -337,7 +348,11 @@ impl Scene {
             .slots
             .iter_mut()
             .filter_map(|(_, e)| e.inputs.as_deref_mut());
-        for inputs in shaders.chain(effects) {
+        for inputs in shaders.chain(effects).chain(
+            self.glow_shaders
+                .modules_mut()
+                .filter_map(|m| m.inputs.as_deref_mut()),
+        ) {
             for &resource in ids {
                 inputs.evict(resource);
             }
@@ -374,6 +389,13 @@ impl Scene {
             source.revision = super::next_generation();
         }
         self.shaders.for_inputs(|inputs| inputs.written(id));
+        for inputs in self
+            .glow_shaders
+            .modules_mut()
+            .filter_map(|m| m.inputs.as_deref_mut())
+        {
+            inputs.written(id);
+        }
         self.ray_emission.written(id);
         Ok(())
     }
@@ -425,6 +447,19 @@ impl Scene {
         Inputs::replace(shader.inputs.as_deref_mut(), ids, &self.fields)
     }
 
+    /// Replace all current fragment inputs, retaining their registered kinds.
+    pub fn set_glow_shader_resources(
+        &mut self,
+        id: crate::GlowShaderId,
+        ids: &[Id],
+    ) -> Result<(), SceneError> {
+        let shader = self
+            .glow_shaders
+            .slots
+            .get_mut(id)
+            .ok_or(SceneError::UnknownGlowShader)?;
+        Inputs::replace(shader.inputs.as_deref_mut(), ids, &self.fields)
+    }
     /// Atomically select the current fields for an HDR effect.
     pub fn set_hdr_effect_resources(
         &mut self,
@@ -522,34 +557,12 @@ impl Scene {
 
     /// Prepare a shared effect once, even when several views apply it.
     pub(crate) fn prepare_effect_inputs(&mut self, id: HdrEffectId, attempt: u64) {
-        let effects = &mut self.hdr_effects;
-        let Some(inputs) = effects.slots.get_mut(id).unwrap().inputs.as_deref_mut() else {
-            return;
-        };
-        if inputs.applied == Some(attempt) {
-            return;
-        }
-        if inputs.applied.is_none() {
-            effects.active.push(id);
-        }
-        inputs.applied = Some(attempt);
-        inputs.select_group(false);
+        self.hdr_effects.prepare(id, attempt);
     }
-
-    /// Retire each unused cache once, after all views have had their turn.
     pub(super) fn finish_effect_inputs(&mut self, attempt: u64) {
-        let effects = &mut self.hdr_effects;
-        effects.active.retain(|&id| {
-            let inputs = effects.slots.get_mut(id).unwrap().inputs.as_mut().unwrap();
-            if inputs.applied == Some(attempt) {
-                return true;
-            }
-            inputs.applied = None;
-            inputs.groups.clear();
-            false
-        });
+        self.hdr_effects.finish(attempt);
+        self.glow_shaders.finish(attempt);
     }
-
     /// Shared across views. A flat ocean borrows the object buffer even for HDR.
     pub(crate) fn input_group<'a>(
         &'a self,
@@ -559,7 +572,7 @@ impl Scene {
         &inputs.groups[usize::from(first && inputs.separate_first)]
             .get_or_init(|| {
                 let mut entries = Vec::new();
-                if inputs.usage != Usage::Effect {
+                if matches!(inputs.usage, Usage::Material(_)) {
                     for binding in [
                         group1::OBJECTS,
                         group1::SCENE_SOURCE,

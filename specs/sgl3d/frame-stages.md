@@ -525,8 +525,25 @@ retires the view's projection. Removing a field evicts its input groups.
    an axis-locked batch under a perspective projection by its planes'
    distance from the eye, which a ray meets in that order; each view
    orders a batch for itself and uploads the order only when the batch,
-   the normal or, where it decides the order, the eye changed;
-   a receiver that is the surface at its pixel composes the method's result
+   the normal or, where it decides the order, the eye changed.
+
+   Each view interleaves blended glow batches with blended sprite batches and
+   surfaces by the view-space Z of each batch's bounds centre, back to front. Both
+   kinds of batch split surface instancing at their depths. Equal depths draw
+   sprites, glow batches in submission order, then surfaces. Triangles retain
+   submission order within a glow batch. Additive glow follows that population in
+   submission order, before particles and mist. Both beauty draws use this order.
+
+   Glow tests opaque depth without writing primary depth or motion. Soft
+   intersections scale final opacity by the metric depth separation over the
+   submitted soft distance, clamped to 0 through 1. Zero distance or clear depth
+   leaves opacity unchanged. Blended glow uses premultiplied alpha over and fogs
+   its covered share. Additive glow takes transmittance alone. Displaced reflected
+   pictures draw glow depth only at positive profile and shader coverage. Glow
+   never receives reflections or participates in probe captures, shadows or ray
+   geometry.
+
+   A receiver that is the surface at its pixel composes the method's result
    into its traced lobe. While the temporal antialiasing in effect reads
    them (FSR, and TAA: item 11), the draws onto the composed frame write the
    reactive and transparency and composition masks, which start clear
@@ -547,8 +564,10 @@ retires the view's projection. Removing a field evicts its input groups.
    marked below; an unchanged one marks nothing; a masked batch a frame
    drew that is removed, or whose look changes, marks the quads it drew
    under its old look in the next frame (the scene keeping their buffers
-   until a frame begun after the edit is finished), and nothing view-wide; glow marks reactivity by AMD's
-   particle rule, max(r, g, b) times alpha, of its radiance at the frame's
+   until a frame begun after the edit is finished), and nothing view-wide; blended
+   glow marks both masks by its final opacity as blended sprites do. Additive glow
+   marks reactivity by AMD's particle rule, max(r, g, b) times alpha, of its
+   radiance at the frame's
    exposure multiplier, the light it adds to the frame FSR and the tone map
    see (the fixed exposure's, or the one automatic exposure adapted to in
    the last rendered frame, since this frame's is metered from the frame

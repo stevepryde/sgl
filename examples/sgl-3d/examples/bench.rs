@@ -1830,8 +1830,8 @@ mod bench {
             let make = |position, uv| Glow {
                 position,
                 color: [1.4, 0.65, 0.25, 0.7],
+                uv,
                 kind: GlowKind::Tapered {
-                    uv,
                     profile: GlowProfile::default(),
                 },
                 soft_distance: 0.6,
@@ -1845,7 +1845,11 @@ mod bench {
                 make(p3, [0.0, 1.0]),
             ]);
         }
-        scene.update_effects(&ctx.device, &ctx.queue, &glow_verts)?;
+        scene.update_effects(
+            &ctx.device,
+            &ctx.queue,
+            &[sgl_3d::effects::GlowBatch::new(&glow_verts)],
+        )?;
 
         // Localized heat distortion plume near the shoreline beacon.
         let heat_verts = [

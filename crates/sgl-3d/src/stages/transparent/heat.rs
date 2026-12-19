@@ -625,7 +625,9 @@ mod tests {
             color: [red, 0., 0., 1.],
             ..Glow::default()
         });
-        scene.update_effects(device, queue, &glow).unwrap();
+        scene
+            .update_effects(device, queue, &[crate::effects::GlowBatch::new(&glow)])
+            .unwrap();
         // One mist billboard across the middle of the frame.
         scene.update_mist(device, &[[0., 0., -2.]]).unwrap();
         // Heat over the whole frame, shifting it two scene pixels.

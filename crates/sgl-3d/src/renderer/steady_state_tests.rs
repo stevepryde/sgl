@@ -2390,3 +2390,245 @@ fn sky_layer_reuses_warm_bindings_and_releases_on_disable() {
     drop((renderer, scene, output, device, queue, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn glow_programs_compile_and_reuse_warm_bindings() {
+    glow_bindings(16);
+}
+#[test]
+fn extended_glow_programs_compile_and_reuse_warm_bindings() {
+    glow_bindings(48);
+}
+fn glow_bindings(sampled: u32) {
+    let instance = wgpu::Instance::default();
+    let Some(adapter) = test_support::adapter_of(&instance) else {
+        return;
+    };
+    let mut limits = crate::graphics_device::limits(&adapter);
+    if limits.max_sampled_textures_per_shader_stage < sampled {
+        return;
+    }
+    limits.max_sampled_textures_per_shader_stage = sampled;
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("glow-{sampled}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        trace: wgpu::Trace::Directory(directory.clone()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let mut renderer = crate::Renderer::new(&device);
+    let mut scene = Scene::new(&device, &queue);
+    let surface = scene
+        .add_asset(
+            &device,
+            &queue,
+            square(
+                8.,
+                Material {
+                    transmission: 1.,
+                    ior: 1.33,
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..InstanceState::new(surface.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let basin = crate::WaterMedium {
+        surface: surface.materials[0],
+        bounds: [Vec3::new(-8., -2., -8.), Vec3::new(8., 0., 8.)],
+        extinction: Vec3::ONE,
+        in_scattering: Vec3::Y,
+        field: None,
+        field_origin: None,
+        ocean: None,
+    };
+    let fields = test_support::field_buffers(&device, &mut scene);
+    // Fill every sampled slot left by the unlit frame, depth and exposure.
+    // The wet layout adds a storage texture, so the same inputs must fit.
+    let texture = test_support::hdr_texture(&device, &queue, [1, 1], &[[0.; 4]]);
+    let image = scene
+        .add_shader_resource(crate::ShaderResource::Texture2d(texture.texture().clone()))
+        .unwrap();
+    let mut resources = vec![image; (sampled - 5) as usize];
+    resources.insert(0, fields[0]);
+    let mut wgsl = String::from(
+        "struct GlowParams{gain:f32}
+        fn glow_fragment(c:vec4f,x:GlowContext,p:GlowParams)->vec4f{
+            var result=c*p.gain+shader_input_0(0u);",
+    );
+    for slot in 1..resources.len() {
+        wgsl.push_str(&format!("result+=shader_input_{slot}(vec2u());"));
+    }
+    wgsl.push_str("return result;}");
+    let shader = scene
+        .add_glow_shader(
+            crate::ShaderSource {
+                label: "pulse".into(),
+                wgsl,
+            }
+            .with_resources(resources.clone()),
+        )
+        .unwrap();
+    use crate::effects::{Glow, GlowBatch, GlowBlend, GlowShader};
+    // Separate triangles on either side of the view. Red comes only from
+    // alpha over, blue only from additive light. The water scatters green.
+    let triangle = |x: f32, color| {
+        [[x - 0.75, -2., -3.], [x + 0.75, -2., -3.], [x, 0., -3.]].map(|position| Glow {
+            position,
+            color,
+            ..Default::default()
+        })
+    };
+    let red = [1., 0., 0., 1.];
+    let blue = [0., 0., 1., 1.];
+    let left = [triangle(-0.8, red), triangle(-0.8, blue)];
+    let right = [triangle(0.8, red), triangle(0.8, blue)];
+    let mut submit = |scene: &mut Scene, tick: usize| {
+        resources[0] = fields[tick % 2];
+        scene.set_glow_shader_resources(shader, &resources).unwrap();
+        let params = (tick as f32).to_ne_bytes();
+        let program = Some(GlowShader {
+            shader,
+            parameters: &params,
+        });
+        scene
+            .update_effects(
+                &device,
+                &queue,
+                &[
+                    GlowBatch {
+                        blend: GlowBlend::Blended,
+                        ..GlowBatch::new(&left[0])
+                    },
+                    GlowBatch {
+                        blend: GlowBlend::Blended,
+                        shader: program,
+                        ..GlowBatch::new(&right[0])
+                    },
+                    GlowBatch::new(&left[1]),
+                    GlowBatch {
+                        shader: program,
+                        ..GlowBatch::new(&right[1])
+                    },
+                ],
+            )
+            .unwrap();
+    };
+    let input = FrameInput::new(Camera {
+        eye: -Vec3::Y,
+        view: Mat4::from_translation(Vec3::Y),
+        projection: crate::perspective(1., 1., 0.1),
+    });
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let output = crate::view::targets::target(&device, "glow", SIZE, format);
+    for wet in [false, true] {
+        scene.set_water_medium(wet.then_some(basin)).unwrap();
+        for aa in [settings::Antialiasing::Off, settings::Antialiasing::Taa] {
+            let settings = Settings {
+                preset: settings::RenderPreset::Low,
+                antialiasing: aa,
+                screen_space_reflections: settings::ScreenSpaceReflections::Off,
+                ..Default::default()
+            };
+            let mut view =
+                crate::View::new(&renderer, &device, &queue, format, SIZE, 1., &settings).unwrap();
+            submit(&mut scene, 0);
+            let mut frame = crate::ViewFrame {
+                view: &mut view,
+                input: &input,
+                settings: &settings,
+                output: crate::ViewOutput::Texture(&output),
+                timing: None,
+            };
+            for _ in 0..8 {
+                let jobs = renderer.compile(
+                    &device,
+                    &queue,
+                    &mut scene,
+                    std::slice::from_mut(&mut frame),
+                );
+                assert_eq!(jobs.errors, []);
+                if jobs.ready() {
+                    break;
+                }
+                for job in jobs.jobs {
+                    job.run();
+                }
+            }
+            let planned = trace().len();
+            let mut warm = 0;
+            for tick in 0..8 {
+                submit(&mut scene, tick);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                renderer.render(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &mut scene,
+                    std::slice::from_mut(&mut frame),
+                );
+                queue.submit([encoder.finish()]);
+                renderer.finish_frame(&mut scene);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                if tick == 3 {
+                    warm = trace().len();
+                }
+            }
+            let log = trace();
+            let composite = view.targets.composite.texture();
+            let pixels = test_support::read(&device, &queue, composite, 8);
+            let width = composite.width() as usize;
+            for x in [width / 4, 3 * width / 4] {
+                let start = (composite.height() as usize / 2 * width + x) * 8;
+                let [red, blue] = [0, 4].map(|i| test_support::half(&pixels[start + i..]));
+                assert!(
+                    red > 0. && blue > 0.,
+                    "missing glow at {x}: {red}, {blue}, wet={wet} {aa:?}"
+                );
+            }
+            for name in [
+                "CreateShaderModule",
+                "CreateRenderPipeline",
+                "CreateComputePipeline",
+            ] {
+                assert_eq!(
+                    count(&log[planned..], name),
+                    0,
+                    "unplanned {name}, {sampled} wet={wet} {aa:?}"
+                );
+            }
+            for name in [
+                "CreateBindGroup",
+                "CreateBuffer",
+                "CreateTexture",
+                "CreateTextureView",
+            ] {
+                assert_eq!(
+                    count(&log[warm..], name),
+                    0,
+                    "warm {name}, {sampled} wet={wet} {aa:?}"
+                );
+            }
+        }
+    }
+    drop((scene, renderer, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

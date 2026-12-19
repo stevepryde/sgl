@@ -109,23 +109,37 @@ pub(super) fn render(
 ) -> u64 {
     #[cfg(feature = "diagnostics")]
     shared.ray_frames.begin();
+    let caustics = scene.caustics.is_some()
+        && views
+            .iter()
+            .any(|v| v.settings.water_caustics != crate::settings::CausticsQuality::Off);
+    let sampled = |output: &wgpu::TextureView| {
+        scene.samples_output(
+            output.texture(),
+            caustics,
+            views
+                .iter()
+                .filter_map(|v| v.input.hdr_effect.as_ref().map(crate::HdrEffect::effect)),
+        )
+    };
     for frame in views.iter() {
         if let ViewOutput::Texture(output) = frame.output {
             assert!(
-                !scene.samples_output(
-                    output.texture(),
-                    scene.caustics.is_some()
-                        && views
-                            .iter()
-                            .any(|v| v.settings.water_caustics
-                                != crate::settings::CausticsQuality::Off),
-                    views.iter().filter_map(|v| v
-                        .input
-                        .hdr_effect
-                        .as_ref()
-                        .map(crate::HdrEffect::effect))
-                ),
+                !sampled(output),
                 "ViewOutput::Texture aliases a live shader input. Use a separate output texture."
+            );
+        }
+        // Diagnostic views can escape as cloned textures. A mask left
+        // unbound last frame can become an attachment again this frame.
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            let targets = &frame.view.targets;
+            assert!(
+                !sampled(&targets.composite)
+                    && !targets
+                        .held_temporal_masks()
+                        .is_some_and(|m| sampled(&m[1])),
+                "Diagnostic attachment aliases a live shader input. Copy the texture first."
             );
         }
     }

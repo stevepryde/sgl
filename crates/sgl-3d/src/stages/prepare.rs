@@ -266,7 +266,9 @@ impl Prepare {
         };
         // The camera's sprite batches, whose blended ones split the blended
         // list where they stand.
-        views.sprites.build(scene, &camera_view);
+        views
+            .sprites
+            .build(scene, &camera_view, effective.composite.glow);
         // Where changed live instances stand, which the frame marks where its
         // antialiasing reads the temporal masks and it continues the view's
         // history (M-23); a footprint listed has the frame bind them (F-15).

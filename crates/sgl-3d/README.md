@@ -48,6 +48,14 @@ Attach custom WGSL vertex and surface functions via `Scene::add_shader(ShaderSou
 - On `BindingTier::Extended`, blended surface shaders may call `scene_depth_behind(ctx)` and (with `Settings::volume_paths`) `scene_volume_path(ctx)` for finite-volume Beer-Lambert absorption.
 - Examples: [`water.rs`](../../examples/sgl-3d/examples/water.rs), [`shaders.rs`](../../examples/sgl-3d/examples/shaders.rs), [`volumes.rs`](../../examples/sgl-3d/examples/volumes.rs).
 
+## Ribbons, trails and lines
+
+Submit complete triangle lists with `scene.update_effects(device, queue, &[GlowBatch::new(&vertices)])?` using `sgl_3d::effects`. Each call replaces all batches. Use `&[]` to clear. Supply straight linear RGBA and UVs on each `Glow`. Keep kind, taper profile and nonnegative soft distance in metres constant within each triangle. Invalid submissions preserve the previous draw.
+
+`GlowBlend::Additive` adds light in submission order. Choose `Blended` for alpha over with coverage clamped to 0–1 before soft fade. Each view sorts whole blended batches with meshes and sprites by bounds centre. Split long or intersecting strips yourself when triangle order matters.
+
+Register `ShaderSource` with `Scene::add_glow_shader`. Set `GlowBatch::shader` to `Some(GlowShader { shader, parameters })` with the byte layout from `glow_shader_parameters_layout`. The [scrolling example](../../examples/sgl-3d/examples/browser_smoke.rs) uses [glow_fragment](../../examples/sgl-3d/examples/support/glow.wgsl) after the profile and before soft fade and fog. `GlowContext` supplies UV, pixel, view depth, time and phase. Return straight RGBA. Use zero alpha for holes. Replace registered inputs with `set_glow_shader_resources` and clear referencing batches before `remove_glow_shader`.
+
 ## GPU inputs for shaders and HDR effects
 
 Register external GPU buffers/textures once via `Scene::add_shader_resource` (keep live and unmapped until removed) and bind in slot order via `source.with_resources([...])` on `add_shader` or `add_hdr_effect`.
@@ -60,7 +68,7 @@ Register external GPU buffers/textures once via `Scene::add_shader_resource` (ke
 | `Buffer` | `STORAGE`, `>= 1` whole `vec4f` elements | `u32` index |
 
 - **WGSL access:** `shader_vertex_N(ctx, addr)` in `material_vertex`; `shader_input_N(addr)` in `material_surface` / `hdr_effect` (zero-based slot `N`, clamped, unfiltered mip 0, returns `vec4f`). WebGPU floor allows 1 fragment texture + 2 fragment buffers and 2 vertex buffers (vertex slots reserve current + previous bindings). On `Basic`, micro-detail shares the single fragment texture slot (`ShaderError::Limit` if combined).
-- **Writes & motion:** finish writes before render and call `Scene::shader_resource_written` after in-place overwrites. To preserve displacement motion vectors, alternate handles with `Scene::set_shader_resources` (keep prior handle intact until `finish_frame`); cover excursion with `displacement_bound`. Overwriting a needed previous vertex input—or swapping displacement when the surface reads `ctx.position` / `ctx.view_depth`—rejects local history. HDR effects read current inputs only (`Scene::set_hdr_effect_resources`). Keep view outputs disjoint from inputs. Detach before calling `remove_shader_resource`.
+- **Writes & motion:** finish writes before render and call `Scene::shader_resource_written` after in-place overwrites. To preserve displacement motion vectors, alternate handles with `Scene::set_shader_resources` (keep prior handle intact until `finish_frame`); cover excursion with `displacement_bound`. Overwriting a needed previous vertex input—or swapping displacement when the surface reads `ctx.position` / `ctx.view_depth`—rejects local history. HDR effects read current inputs only (`Scene::set_hdr_effect_resources`). Keep view outputs, composite and temporal composition textures disjoint from inputs. Detach before calling `remove_shader_resource`.
 
 ### Ray emission
 

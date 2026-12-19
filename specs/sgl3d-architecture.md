@@ -285,7 +285,7 @@ Load only the subsystem file your change touches:
     that does not lead forward. Corrupt data then costs a wrong answer,
     never a hung GPU, which freezes the machine's display with it. A
     game's shader module is held to it when it is added
-    (`Scene::add_shader`), and so is a game's HDR effect
+    (`Scene::add_shader`, `Scene::add_glow_shader`), and so is a game's HDR effect
     (`Scene::add_hdr_effect`), which runs at every pixel: its every loop is a counted loop (a counter of
     `i32` or `u32` that starts at a literal or constant, is tested against
     one before each iteration, or after it in `break if`, and is changed

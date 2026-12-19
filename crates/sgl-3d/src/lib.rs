@@ -25,9 +25,9 @@ pub use content::decal::Decal;
 pub use content::dynamic_gi::{DYNAMIC_GI_MAX_CASCADES, DynamicGiVolume};
 pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
-    DecalId, DecalImageId, EnvironmentId, HdrEffectId, InstanceId, LightId, LiveSpecularProbeId,
-    MaterialId, ModelId, ParticlePoolId, PlanarReflectorId, RenderTextureId, SelectionId, ShaderId,
-    ShaderResourceId, SkyLayerId, SpriteBatchId, SpriteImageId,
+    DecalId, DecalImageId, EnvironmentId, GlowShaderId, HdrEffectId, InstanceId, LightId,
+    LiveSpecularProbeId, MaterialId, ModelId, ParticlePoolId, PlanarReflectorId, RenderTextureId,
+    SelectionId, ShaderId, ShaderResourceId, SkyLayerId, SpriteBatchId, SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
 pub use content::light::{Light, LightCookie, LightShape};
@@ -97,9 +97,11 @@ pub mod sprite {
         Sprite, SpriteBatch, SpriteBlend, SpriteFacing, SpriteRegion, SpriteSizing,
     };
 }
-/// Caller-authored additive geometry.
+/// Caller-authored transient triangles and lines.
 pub mod effects {
-    pub use crate::content::transient::{Glow, GlowKind, GlowProfile};
+    pub use crate::content::transient::{
+        Glow, GlowBatch, GlowBlend, GlowKind, GlowProfile, GlowShader,
+    };
 }
 /// Shader source, parameter layouts, validation errors and limits for
 /// game shaders, sky layers and HDR effects.

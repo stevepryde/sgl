@@ -228,7 +228,11 @@ impl Scene {
                 for &id in &f.ids[1..] {
                     self.fields.set_ocean(id, None);
                     self.shaders.for_inputs(|i| i.evict(id));
-                    for (_, e) in self.hdr_effects.slots.iter_mut() {
+                    for e in self
+                        .hdr_effects
+                        .modules_mut()
+                        .chain(self.glow_shaders.modules_mut())
+                    {
                         if let Some(i) = &mut e.inputs {
                             i.evict(id);
                         }

@@ -1,6 +1,6 @@
-//! Caller-authored transient geometry: additive glow and heat shimmer
+//! Caller-authored transient geometry: glow and heat shimmer
 //! vertices, and their limits, and fog volumes.
-/// One vertex in an additive triangle list, expressed in world space.
+/// One vertex in a glow triangle list, expressed in world space.
 ///
 /// The caller owns geometry generation, lifetime, topology and presentation time.
 /// `Default` is a uniform, hard-edged vertex at the origin that adds nothing
@@ -9,7 +9,9 @@
 pub struct Glow {
     /// World-space vertex or line endpoint position.
     pub position: [f32; 3],
-    /// Linear RGB radiance and alpha. RGB is added with source-alpha weighting.
+    /// Interpolated coordinates for profiles and fragment shaders.
+    pub uv: [f32; 2],
+    /// Straight linear RGB radiance and alpha.
     pub color: [f32; 4],
     /// How its triangle shades. Keep the kind, and a tapered profile, the
     /// same across a triangle.
@@ -17,6 +19,42 @@ pub struct Glow {
     /// Intersection fade distance in metres of view depth; zero keeps hard edges.
     /// Keep constant across a triangle. Use zero for screen-space motion lines.
     pub soft_distance: f32,
+}
+
+/// How a batch contributes to the transparent pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GlowBlend {
+    /// Add alpha-weighted radiance after blended draws.
+    #[default]
+    Additive,
+    /// Alpha over, sorted as one unit by the batch bounds centre.
+    Blended,
+}
+
+/// A registered fragment program and one complete GlowParams block.
+#[derive(Clone, Copy, Debug)]
+pub struct GlowShader<'a> {
+    pub shader: crate::GlowShaderId,
+    pub parameters: &'a [u8],
+}
+
+/// One ordered triangle list. Split long ribbons for finer depth ordering.
+#[derive(Clone, Copy, Debug)]
+pub struct GlowBatch<'a> {
+    pub vertices: &'a [Glow],
+    pub blend: GlowBlend,
+    pub shader: Option<GlowShader<'a>>,
+}
+
+impl<'a> GlowBatch<'a> {
+    /// Additive glow with the built-in profile alone.
+    pub fn new(vertices: &'a [Glow]) -> Self {
+        Self {
+            vertices,
+            blend: GlowBlend::Additive,
+            shader: None,
+        }
+    }
 }
 
 /// How a glow triangle shades.
@@ -27,7 +65,7 @@ pub enum GlowKind {
     Uniform,
     /// Its alpha shaped by `profile` at the vertex's `uv`, interpolated
     /// across the triangle.
-    Tapered { uv: [f32; 2], profile: GlowProfile },
+    Tapered { profile: GlowProfile },
     /// A line one pixel wide from `position` to `other`, the opposite
     /// world-space endpoint: the vertex lies `offset` pixels across the
     /// projected segment, signed; -0.5 and 0.5 span the line.
@@ -35,10 +73,10 @@ pub enum GlowKind {
 }
 
 /// The shape of a tapered glow's alpha over its `uv` (u and v): whole at
-/// v = 0, fading to nothing at v = 1, and rippling in bands across u that
-/// slant along v. Alpha is scaled by
-/// (1 − v)^taper × (1 − a + a × sin(u × f\[0\] + v × f\[1\])), where a is
-/// `ripple_amplitude` and f `ripple_frequency`; v past 1 counts as 1.
+/// and below v = 0, fading to nothing at and past v = 1, and rippling in
+/// bands across u that slant along v. Alpha is scaled by
+/// (1 − clamp(v, 0, 1))^taper × (1 − a + a × sin(u × f\[0\] + v × f\[1\])),
+/// where a is `ripple_amplitude` and f `ripple_frequency`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlowProfile {
     /// How sharply alpha fades toward v = 1; higher fades sooner, and 0

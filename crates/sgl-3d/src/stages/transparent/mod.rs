@@ -4,6 +4,7 @@
 mod blended;
 pub(crate) mod effects;
 pub(crate) mod footprints;
+mod glow;
 pub(crate) mod heat;
 pub(crate) mod mist;
 pub(crate) mod particles;
@@ -16,7 +17,7 @@ use crate::content::material::AlphaMode;
 use crate::scene::shaders::{ShadingChange, ShadingChanges};
 use crate::shading::bind::BindingTier;
 use crate::view::FrameViews;
-use crate::view::cached_group::Alternating;
+
 use crate::view::compile::{Compiled, Creator};
 use crate::view::effective::CompositeDraws;
 use crate::view::frame::FrameContext;
@@ -110,13 +111,9 @@ pub(crate) struct Transparent {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub measure_blended: Option<fn(&mut dyn FnMut())>,
     /// Glow pipelines and the group binding the current opaque depth and exposure.
-    glow: Compiled<effects::Effects>,
-    wet_glow: Compiled<effects::Effects>,
+    glow: glow::Glow,
     wet_mist: Compiled<mist::Pipelines>,
     pub particles: particles::Particles,
-    /// The glow's group over the frame's depth and `exposure`, made with
-    /// its programs and again when the targets are.
-    glow_group: Alternating<wgpu::TextureView, wgpu::BindGroup>,
     mist: Compiled<mist::Mist>,
     /// Sprite batches' pipelines and this view's orders of them.
     sprites: sprites::Sprites,
@@ -157,11 +154,10 @@ impl Transparent {
             #[cfg(all(test, not(target_arch = "wasm32")))]
             measure_blended: None,
             exposure: exposure.clone(),
-            glow: Compiled::default(),
-            wet_glow: Default::default(),
+            glow: Default::default(),
             wet_mist: Default::default(),
             particles: Default::default(),
-            glow_group: Alternating::default(),
+
             mist: Compiled::default(),
             sprites: Default::default(),
             footprints: Default::default(),
@@ -317,7 +313,7 @@ impl Transparent {
     /// copy and the targets their groups bind.
     pub fn resize(&mut self) {
         self.waterline.release();
-        self.glow_group.forget();
+        self.glow.resize();
         self.particles.resize();
         self.sprites.resize();
         for heat in &mut self.heat {
@@ -467,36 +463,13 @@ impl Transparent {
         }
         #[cfg(not(all(test, not(target_arch = "wasm32"))))]
         bind();
-        let glow = composite
-            .glow
-            .then(|| {
-                let effects = if wet {
-                    self.wet_glow.get(ctx.compiler, "wet additive glow", || {
-                        |creator| {
-                            effects::Effects::pipelines(
-                                creator,
-                                &crate::shading::bind::water_frame(creator.device(), false),
-                                None,
-                                true,
-                            )
-                        }
-                    })
-                } else {
-                    self.glow.get(ctx.compiler, "additive glow", || {
-                        let unlit = ctx.bindings.unlit.clone();
-                        move |creator: &Creator<'_>| effects::Effects::new(creator, &unlit)
-                    })
-                }?;
-                let group = self.glow_group.get(
-                    |bound| *bound == targets.depth,
-                    || {
-                        let group = effects.depth_group(ctx.device, &targets.depth, &self.exposure);
-                        (targets.depth.clone(), group)
-                    },
-                );
-                Some((&*effects, group))
-            })
-            .flatten();
+        let glow = self.glow.prepare(
+            ctx,
+            &self.exposure,
+            wet,
+            masks,
+            trace == 1 && ctx.views.reflected.is_some_and(|r| r.crest > 0.),
+        );
         let wet_mist = if wet && composite.mist {
             self.wet_mist.get(ctx.compiler, "wet mist", || {
                 |creator| {
@@ -565,7 +538,7 @@ impl Transparent {
                 wet,
             );
         }
-        if surfaces || sprites {
+        if surfaces || sprites || glow.is_some() {
             blended::draw(
                 (ctx.scene, ctx.views),
                 (lit, unlit, wet),
@@ -573,11 +546,11 @@ impl Transparent {
                 &mut pass,
                 (masks, planar, medium.map(|m| m.surface)),
                 group.as_ref(),
-                &self.sprites,
+                (&self.sprites, glow),
             );
         }
-        if let Some((effects, depth_group)) = glow {
-            effects.draw(&mut pass, unlit, depth_group, &ctx.scene.transient, masks);
+        if let Some(glow) = glow {
+            glow.ordered(&mut pass, ctx.scene, unlit, false);
         }
         if composite.particles {
             self.particles.draw(
@@ -631,11 +604,12 @@ impl Transparent {
                     );
                 }
             }
-            if let Some((effects, _)) = glow {
-                effects.draw_depth(
+            if let Some(glow) = glow {
+                glow.ordered(
                     &mut depth_pass,
+                    ctx.scene,
                     ctx.bindings.camera_unlit(),
-                    &ctx.scene.transient,
+                    true,
                 );
             }
             if composite.particles {

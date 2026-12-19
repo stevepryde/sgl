@@ -195,6 +195,7 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only() {
             (-1., 1.),
         ]
         .map(|(x, y): (f32, f32)| effects::Glow {
+            uv: [0.; 2],
             position: (eye + forward + right * offset + (right * x + up * y) * 0.15).to_array(),
             color: [4., 2., 1., 0.5],
             kind: effects::GlowKind::Uniform,
@@ -202,7 +203,9 @@ fn additive_effects_mark_fsr_reactivity_for_their_frame_only() {
         })
     };
     let mut frame = |index: u32, glow: &[effects::Glow]| {
-        scene.update_effects(&device, &queue, glow).unwrap();
+        scene
+            .update_effects(&device, &queue, &[crate::effects::GlowBatch::new(glow)])
+            .unwrap();
         let mut input = FrameInput::new(Camera {
             eye,
             view: camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y),
@@ -761,12 +764,15 @@ fn an_fsr_frame_nothing_marks_binds_no_masks_and_upscales_as_with_clear_ones() {
             // Six metres behind every eye of the frames, facing away.
             let behind = glam::Vec3::new(2.4, 2., 3.3) * 2.;
             let glow = [[0., 0.], [1., 0.], [0., 1.]].map(|[x, y]| effects::Glow {
+                uv: [0.; 2],
                 position: (behind + glam::Vec3::new(x, y, 0.)).to_array(),
                 color: [4., 2., 1., 0.5],
                 kind: effects::GlowKind::Uniform,
                 soft_distance: 0.,
             });
-            scene.update_effects(&device, &queue, &glow).unwrap();
+            scene
+                .update_effects(&device, &queue, &[crate::effects::GlowBatch::new(&glow)])
+                .unwrap();
         }
         let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
         let mut timing = crate::timing::GpuTiming::new(&device, &queue);

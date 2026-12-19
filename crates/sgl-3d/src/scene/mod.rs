@@ -118,6 +118,7 @@ pub struct Scene {
     pub(crate) water_open_edges: u32,
     pub(crate) shaders: shaders::Shaders,
     sky_layers: slots::Slots<crate::SkyLayerId, sky_layers::Module>,
+    pub(crate) glow_shaders: hdr_effects::FragmentPrograms<crate::GlowShaderId>,
     pub(crate) hdr_effects: hdr_effects::HdrEffects,
     /// The instances each selection holds, which a frame outlines.
     pub(crate) selections: selections::Selections,
@@ -257,7 +258,8 @@ impl Scene {
             water_open_edges: 0,
             shaders: shaders::Shaders::default(),
             sky_layers: Default::default(),
-            hdr_effects: hdr_effects::HdrEffects::default(),
+            glow_shaders: Default::default(),
+            hdr_effects: Default::default(),
             selections: selections::Selections::default(),
             materials: Box::new(materials::Materials::new(device, queue)),
             render_textures: render_textures::RenderTextures::default(),
@@ -334,7 +336,11 @@ impl Scene {
             self.scene_group = scene_group(device, &self.scene_layout, &buffers);
             if buffers[0] != self.bound[0] && !self.oceans.is_empty() {
                 // Cached flat inputs borrow the old object record even in HDR.
-                for (_, effect) in self.hdr_effects.slots.iter_mut() {
+                for effect in self
+                    .hdr_effects
+                    .modules_mut()
+                    .chain(self.glow_shaders.modules_mut())
+                {
                     if let Some(inputs) = &mut effect.inputs {
                         for field in &self.oceans {
                             inputs.evict(field.ids[0]);
@@ -465,6 +471,9 @@ impl Scene {
         }
         self.footprints.begin_frame();
         let attempt = next_generation();
+        for id in self.transient.batches.iter().filter_map(|b| b.shader) {
+            self.glow_shaders.prepare(id, attempt);
+        }
         self.frame.open = Some(attempt);
         attempt
     }
@@ -630,15 +639,16 @@ impl Scene {
         self.acceleration.as_deref()
     }
 
-    /// Upload caller-generated additive geometry, growing the retained buffer when necessary.
+    /// Atomically replace all glow batches. An empty list clears them.
     /// Returns `DeviceLimit` without replacing the geometry if it cannot fit.
     pub fn update_effects(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[crate::effects::Glow],
+        batches: &[crate::effects::GlowBatch<'_>],
     ) -> Result<(), SceneError> {
-        self.transient.update_glow(device, queue, vertices)
+        self.transient
+            .update_glow(device, queue, batches, &self.glow_shaders)
     }
     /// Replace the bounded heat triangle list; empty clears it. Invalid submissions
     /// return an error and retain the previous list. Camera-path only, before bloom/HUD.

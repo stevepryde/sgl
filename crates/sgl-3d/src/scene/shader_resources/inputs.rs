@@ -1,4 +1,4 @@
-//! Per-shader / per-HDR-effect input-history and bind-group cache management.
+//! Material history and shared fragment input caches.
 use super::{Fields, MAX_GROUPS};
 use crate::ShaderResourceId as Id;
 use crate::scene::SceneError;
@@ -54,7 +54,7 @@ pub(crate) struct Inputs {
     pub(super) marked: bool,
     pub(super) plans_ocean_motion: bool,
     pub(super) usage: Usage,
-    // Only an effect in HdrEffects::active holds an attempt.
+    // Only an active fragment program holds an attempt.
     pub(super) applied: Option<u64>,
 }
 
@@ -274,6 +274,34 @@ impl Inputs {
     }
 }
 
+impl<I: crate::content::identity::Identity> crate::scene::hdr_effects::FragmentPrograms<I> {
+    pub(in crate::scene) fn prepare(&mut self, id: I, attempt: u64) {
+        let Some(inputs) = self.slots.get_mut(id).unwrap().inputs.as_deref_mut() else {
+            return;
+        };
+        if inputs.applied == Some(attempt) {
+            return;
+        }
+        if inputs.applied.is_none() {
+            self.active.push(id);
+        }
+        inputs.applied = Some(attempt);
+        inputs.select_group(false);
+    }
+
+    pub(super) fn finish(&mut self, attempt: u64) {
+        self.active.retain(|&id| {
+            let inputs = self.slots.get_mut(id).unwrap().inputs.as_mut().unwrap();
+            if inputs.applied == Some(attempt) {
+                return true;
+            }
+            inputs.applied = None;
+            inputs.groups.clear();
+            false
+        });
+    }
+}
+
 impl super::Scene {
     // A water handle names both allocations. Resolve new bindings too,
     // including a program attached while a field was paused on its other half.
@@ -283,7 +311,9 @@ impl super::Scene {
             let current = field.ids[trial.map_or(field.current.surface, |t| t.state.surface)];
             select_field(
                 &mut self.shaders,
-                &mut self.hdr_effects,
+                self.hdr_effects
+                    .modules_mut()
+                    .chain(self.glow_shaders.modules_mut()),
                 &field.ids,
                 current,
                 trial.is_some_and(|t| t.reset),
@@ -304,7 +334,9 @@ impl super::Scene {
             field.selected = snapshot;
             select_field(
                 &mut self.shaders,
-                &mut self.hdr_effects,
+                self.hdr_effects
+                    .modules_mut()
+                    .chain(self.glow_shaders.modules_mut()),
                 &field.ids,
                 current,
                 false,
@@ -320,9 +352,9 @@ impl super::Scene {
     }
 }
 
-fn select_field(
+fn select_field<'a>(
     shaders: &mut crate::scene::shaders::Shaders,
-    effects: &mut crate::scene::hdr_effects::HdrEffects,
+    effects: impl Iterator<Item = &'a mut crate::scene::hdr_effects::FragmentModule>,
     ids: &[Id],
     current: Id,
     reset: bool,
@@ -342,7 +374,7 @@ fn select_field(
         }
     };
     shaders.for_inputs(select);
-    for (_, effect) in effects.slots.iter_mut() {
+    for effect in effects {
         if let Some(inputs) = &mut effect.inputs {
             select(inputs);
         }

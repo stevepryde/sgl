@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` now rejects shader inputs that alias a view's composite or temporal composition mask. Copy diagnostic textures before using them as inputs.
+
+- `sgl-3d` `Scene::update_effects` takes additive or blended `GlowBatch`es with optional WGSL shading. Wrap existing vertices in `&[GlowBatch::new(&vertices)]`, move tapered `uv` to `Glow`, and set other vertices' `uv` to `[0.; 2]`.
+
 - `sgl-3d` extends `ParticlePool` with spin, lifetime colour, and atlas animation, and sprites with soft intersections and velocity facing. Use constructor defaults for new fields in complete literals and handle `SpriteFacing::Velocity` in exhaustive matches.
 
 - `sgl-audio` adds `AudioEngine::load_pcm` for generated mono or interleaved stereo samples. No game-code changes are needed.

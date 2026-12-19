@@ -1521,10 +1521,10 @@ Rust mirror ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-
 
 ### Registered shader inputs
 
-`ShaderSource::with_resources` declares an ordered list of scene handles
-shared by the materials of one shader or by one HDR effect. Register a
-single-sampled float 2D, array or 3D texture, or a read-only storage array
-of float4s. Order writes before rendering and report in-place writes.
+`ShaderSource::with_resources` declares an ordered list of scene handles shared by
+the materials of one shader, the batches of one glow shader or one HDR effect.
+Register a single-sampled float 2D, array or 3D texture, or a read-only storage
+array of float4s. Order writes before rendering and report in-place writes.
 `shading` validates the module against isolated accessor signatures and
 then its actual programs. `shader_input_N` reads the current element in
 the surface or effect. `shader_vertex_N` takes the vertex context first
@@ -1532,11 +1532,13 @@ and selects its frame. Texture loads use clamped integer coordinates at
 mip zero and buffer loads use clamped indices. [Ocean inputs](#ocean-inputs)
 use filtered periodic world-space sampling. No user bindings or write access. Reject stale, conflicting,
 unused or incompatible inputs and over-budget layouts before drawing.
-A game-owned view output must not alias a texture read by any view's
-material, vertex history, textured fog field or HDR effect. Reject that frame before encoding.
+A game-owned view output, view composite or retained temporal composition mask
+must not alias a texture read by any view's material,
+vertex history, textured fog field, submitted glow shader or HDR effect. Reject
+that frame before encoding.
 Compilation releases its unsubmitted snapshot without changing history.
 
-Only these shaders specialise group 1. Geometry needs object records in
+Material shaders and effects specialise group 1. Geometry needs object records in
 both stages but the source and shader data only at vertices, and no ray
 instances. Reserve the largest pass-specific group 3 and the full tier's
 map table. Bind prior handles for vertex reads alone. HDR uses a separate
@@ -1595,6 +1597,33 @@ it. Wet transparent shaders bind the interval as a read-only storage texture
 and the basin as a uniform in group 0, leaving the Basic tier's sixteenth
 sampled texture available for a game shader. Dry shaders keep the ordinary
 frame layout and fog provider. No private view is bound to probe captures.
+
+## Glow shader contract
+
+A glow shader defines `struct GlowParams` in uniform layout up to
+`SHADER_PARAMS_MAX_BYTES` and `fn glow_fragment(color: vec4f, ctx: GlowContext,
+params: GlowParams) -> vec4f`. `color` is interpolated straight linear radiance and
+alpha after the built-in profile. The result is straight linear radiance and
+coverage before soft intersection, fog and blending. Replace non-finite channels
+with zero and clamp returned RGB to 0 through `SCENE_COLOR_MAX` and alpha to 0
+through 1. Built-in blended glow and displaced-reflector depth use finite
+profile coverage clamped to 0 through 1 before soft fade, treating non-finite
+coverage as zero. Built-in additive intensity remains unbounded.
+
+`GlowContext` provides interpolated `uv: vec2f`, target-space `pixel: vec2f`, view
+depth in metres `view_depth: f32`, and `time: f32` and `phase: f32` as for
+materials. Only current fragment inputs are available through registered
+`shader_input_N` accessors. No vertex displacement, previous inputs, material
+evaluation or scene-depth functions are provided.
+
+The shared shader validator enforces isolated declarations, reserved names,
+signatures, uniform layout, derivative rules, the counted-loop budget and complete
+dry and wet programs before registration. Game code cannot discard. Transparent
+owns coverage rejection. The program uses unlit group 0, soft-effect depth and
+exposure in group 1, batch parameters in group 2 and optional registered inputs in
+group 3. Validate the complete layout against the applicable tier. The
+displaced-reflector depth entry uses the same coverage provider without binding the
+writable depth attachment as an input.
 
 ## Sky layer contract
 

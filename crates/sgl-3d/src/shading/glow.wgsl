@@ -69,32 +69,88 @@ struct Glow {
  }
  return o;
 }
+fn mul_finite(a:f32,b:f32)->bool {
+ let ea=(bitcast<u32>(a)>>23u)&0xffu;
+ let eb=(bitcast<u32>(b)>>23u)&0xffu;
+ if ea==0u||eb==0u||ea+eb<=380u {
+  return true;
+ }
+ if ea+eb>=382u {
+  return false;
+ }
+ let ma=bitcast<f32>((bitcast<u32>(a)&0x007fffffu)|0x3f800000u);
+ let mb=bitcast<f32>((bitcast<u32>(b)&0x007fffffu)|0x3f800000u);
+ // Product is (ma * mb) * 2^127; finite in f32 iff ma * mb < 2.
+ return ma*mb<2.;
+}
 fn glow_alpha(i:Glow)->f32 {
  var alpha=i.color.a;
  if i.kind==GLOW_TAPERED {
-  let ripple=sin(dot(i.uv,i.ripple_frequency))*i.ripple_amplitude+1.-i.ripple_amplitude;
-  alpha*=ripple;
-  // (1 - v)^taper, v past 1 counting as 1 and a taper of 0 leaving it
-  // whole: WGSL's pow is undefined for a negative base and for 0^0.
+  if i.ripple_amplitude>0. {
+   var wave=0.;
+   if mul_finite(i.uv.x,i.ripple_frequency.x)&&mul_finite(i.uv.y,i.ripple_frequency.y) {
+    let p0=i.uv.x*i.ripple_frequency.x;
+    let p1=i.uv.y*i.ripple_frequency.y;
+    if ((bitcast<u32>(p0*.5+p1*.5)>>23u)&0xffu)<254u {
+     wave=sin(p0+p1);
+    }
+   }
+   alpha*=clamp((1.-2.*i.ripple_amplitude)+max(1.+wave,0.)*i.ripple_amplitude,0.,1.);
+  }
+  // (1 - clamp(v, 0, 1))^taper with taper == 0 leaving alpha whole.
+  // Small v uses the positive power series for -ln(1 - v) to avoid both
+  // 1 - v cancellation and WGSL's permitted positive log2 error near 1.
   if i.taper>0. {
-   alpha*=pow(max(1.-i.uv.y,0.),i.taper);
+   if i.uv.y>=1. {
+    return 0.;
+   }
+   if i.uv.y>0. {
+    if i.uv.y<.25 {
+     let v=i.uv.y;
+     let neg_ln=v*(1.+v*(.5+v*(1./3.+v*(.25+v*(.2+v*(1./6.+v*(1./7.+v*(.125+v*(1./9.+v*.1)))))))));
+     let et=(bitcast<u32>(i.taper)>>23u)&0xffu;
+     let el=(bitcast<u32>(neg_ln)>>23u)&0xffu;
+     if et>=1u&&el>=1u&&et+el>=262u {
+      return 0.;
+     }
+     let decay=clamp(exp(-(i.taper*neg_ln)*(1./3.)),0.,1.);
+     alpha=((alpha*decay)*decay)*decay;
+    } else {
+     if i.taper>=671. {
+      return 0.;
+     }
+     let decay=clamp(pow(1.-i.uv.y,i.taper*(1./3.)),0.,1.);
+     alpha=((alpha*decay)*decay)*decay;
+    }
+   }
   }
  }
  return alpha;
 }
-fn glow_color(i:Glow)->vec4<f32> {
- let alpha=glow_alpha(i);
- // Additive light takes the fog's transmittance alone: the background it adds
- // to already holds the in-scattered light at this depth (D-44).
- return vec4(frame_fog_premultiplied(i.color.rgb,vec3(0.),i.clip.xy,i.view_depth),alpha);
+override glow_blended:bool=false;
+fn glow_color(i:Glow)->vec4f {
+ let ctx=GlowContext(i.uv,i.clip.xy,i.view_depth,frame.elapsed_seconds,frame.animation_phase);
+ return glow_shade(vec4f(i.color.rgb,glow_alpha(i)),ctx);
+}
+// Vertex alpha can exceed one or be negative; only additive light uses
+// unbounded alpha. Depth tests bounded coverage before soft fade.
+fn glow_coverage(alpha:f32)->f32 {
+ let clean=bitcast<f32>(select(0u,bitcast<u32>(alpha),finite(alpha)));
+ return clamp(clean,0.,1.);
 }
 @fragment fn glow_depth_fs(i:Glow) {
- if glow_alpha(i)<=0. {discard;}
+ if glow_coverage(glow_color(i).a)<=0. {discard;}
 }
 
-fn glow_soft_color(i:Glow)->vec4<f32> {
+fn glow_soft_color(i:Glow)->vec4f {
  let color=glow_color(i);
- return vec4(color.rgb,color.a*soft_fade(effect_depth,i.clip,i.view_depth,i.soft_distance));
+ let alpha=select(color.a,glow_coverage(color.a),glow_blended);
+ let a=alpha*soft_fade(effect_depth,i.clip,i.view_depth,i.soft_distance);
+ if glow_blended {
+  return vec4f(frame_fog(color.rgb,i.clip.xy,i.view_depth)*a,a);
+ }
+ // The background already contains the in-scattered light (D-44).
+ return vec4f(frame_fog_premultiplied(color.rgb,vec3f(0.),i.clip.xy,i.view_depth),a);
 }
 @fragment fn glow_soft_fs(i:Glow)->@location(0) vec4<f32> {
  return glow_soft_color(i);
@@ -120,10 +176,43 @@ struct GlowMasked {
  @location(1) reactive:vec4<f32>,
  @location(2) composition:f32,
 }
+fn additive_reactive(rgb:vec3f,exposure:f32,alpha:f32)->f32 {
+ var peak=max(rgb.r,max(rgb.g,rgb.b));
+ var a=alpha;
+ if peak<0.&&a<0. {
+  peak=-peak;
+  a=-a;
+ }
+ if !(peak>0.&&exposure>0.&&a>0.) {
+  return 0.;
+ }
+ let ea=(bitcast<u32>(peak)>>23u)&0xffu;
+ let eb=(bitcast<u32>(exposure)>>23u)&0xffu;
+ let ec=(bitcast<u32>(a)>>23u)&0xffu;
+ if ea>=1u&&eb>=1u&&ec>=1u&&ea+eb+ec>=382u {
+  return 1.;
+ }
+ let lo=min(peak,min(exposure,a));
+ let hi=max(peak,max(exposure,a));
+ var mid=a;
+ if (peak>=exposure&&peak<=a)||(peak>=a&&peak<=exposure) {
+  mid=peak;
+ } else if (exposure>=peak&&exposure<=a)||(exposure>=a&&exposure<=peak) {
+  mid=exposure;
+ }
+ let p=lo*hi;
+ let ep=(bitcast<u32>(p)>>23u)&0xffu;
+ let em=(bitcast<u32>(mid)>>23u)&0xffu;
+ if ep>=1u&&em>=1u&&ep+em>=255u {
+  return 1.;
+ }
+ return p*mid;
+}
 @fragment fn glow_soft_masked_fs(i:Glow)->GlowMasked {
  let color=glow_soft_color(i);
- let exposed=color.rgb*textureLoad(effect_exposure,vec2(0),0).r;
- return GlowMasked(color,temporal_reactive(max(exposed.r,max(exposed.g,exposed.b))*color.a),0.);
+ if glow_blended {return GlowMasked(color,temporal_reactive(color.a),color.a);}
+ let exposure=textureLoad(effect_exposure,vec2(0),0).r;
+ return GlowMasked(color,temporal_reactive(additive_reactive(color.rgb,exposure,color.a)),0.);
 }
 
 @group(1) @binding(1) var effect_depth:texture_depth_2d;

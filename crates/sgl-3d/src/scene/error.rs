@@ -207,14 +207,18 @@ pub enum SceneError {
     /// The live specular probe was removed, or another scene issued its
     /// identity.
     UnknownLiveSpecularProbe,
-    /// `Scene::set_shader_parameters` was given `given` bytes for a
-    /// material whose shader's `ShaderParams` takes `expected`, 0 for a
-    /// material without a shader.
+    /// A material or glow batch supplied a block of the wrong size.
     ShaderParameters { expected: u32, given: u32 },
     /// A game shader, sky layer or HDR effect failed validation.
     Shader(crate::shader::ShaderError),
     /// The HDR effect was removed, or another scene issued its identity.
     UnknownHdrEffect,
+    /// The shader was removed or belongs to another scene.
+    UnknownGlowShader,
+    /// A submitted batch names this shader.
+    GlowShaderInUse,
+    /// Incomplete, non-finite or inconsistent triangles.
+    InvalidGlow,
     /// A removed or foreign procedural sky layer.
     UnknownSkyLayer,
     /// The byte count differs from the registered SkyLayerParams layout.
@@ -372,7 +376,7 @@ impl std::fmt::Display for SceneError {
             Self::ShaderParameters { expected, given } => {
                 return write!(
                     f,
-                    "the material's shader parameters take {expected} bytes, not {given}"
+                    "the shader parameters take {expected} bytes, not {given}"
                 );
             }
             Self::Shader(error) => return error.fmt(f),
@@ -383,6 +387,9 @@ impl std::fmt::Display for SceneError {
                     "the sky layer takes {expected} parameter bytes, received {given}"
                 );
             }
+            Self::UnknownGlowShader => "the glow shader is not in this scene",
+            Self::GlowShaderInUse => "a submitted glow batch still uses this shader",
+            Self::InvalidGlow => "glow needs complete finite triangles with consistent kind, profile and nonnegative soft distance",
             Self::UnknownHdrEffect => "the HDR effect is not in this scene",
             Self::UnknownSelection => "the selection is not in this scene",
             Self::HdrEffectParameters { expected, given } => {

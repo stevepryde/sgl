@@ -341,7 +341,7 @@ impl SharedTargets {
     }
 
     /// The temporal masks held, bound in this frame or not.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub fn held_temporal_masks(&self) -> Option<&[wgpu::TextureView; 2]> {
         self.temporal_masks.as_ref()
     }

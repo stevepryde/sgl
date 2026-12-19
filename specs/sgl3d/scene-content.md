@@ -335,6 +335,23 @@ buffer limit; mist and fog grow to the requested record count. The scene keeps
 the mist as given; each view's transparent stage orders it back to front from
 its own eye and uploads it to a buffer of its own in each frame it draws it.
 
+`Scene::update_effects` replaces all glow batches together. Each `GlowBatch`
+contains a complete triangle list in submission order, an additive or blended
+composition mode and optionally a registered glow shader with its parameter bytes.
+The default is additive with no shader. Each vertex supplies render-frame position,
+linear straight RGBA, UV, kind and metric soft distance. A tapered triangle applies
+its profile before programmable shading. A line keeps its projected pixel width.
+The scene retains the vertices, batch ranges, bounds and parameter values. An empty
+list clears them. Invalid triangles, shader identities, parameter sizes or device
+limits leave the previous submission intact. Moving the origin translates
+positions, line endpoints and bounds.
+
+`Scene::add_glow_shader` registers a validated module under a `GlowShaderId`.
+`glow_shader_parameters_layout` reports its uniform layout.
+`set_glow_shader_resources` replaces its registered inputs together. A submitted
+batch keeps its shader live and the shader keeps its inputs live. Remove the shader
+with `remove_glow_shader` once no batch names it.
+
 `Scene::update_fog_fields` atomically replaces up to five textured boxes,
 independent of ordinary volumes. Each `FogField` uses a `FogVolume` for
 placement, size in metres, density scale, albedo and optional edge fade
