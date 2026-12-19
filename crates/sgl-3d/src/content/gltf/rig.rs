@@ -12,9 +12,24 @@ use super::super::deformation::{
     Channel, ChannelValues, Clip, Influence, Interpolation, Joint, MAX_INDEX, MorphDelta,
     MorphTarget, MorphWeight, Node, Rig, Transform,
 };
+use super::super::spring_bones::SpringSystem;
 use super::Ignored;
 use super::attributes;
 use super::check_accessor;
+
+/// A shear can decompose to finite values while changing the authored basis.
+/// Allow floating-point roundoff relative to each axis, independent of translation.
+fn matches_matrix(transform: gltf::scene::Transform, rest: Transform) -> bool {
+    let gltf::scene::Transform::Matrix { matrix } = transform else {
+        return true;
+    };
+    let recomposed = rest.matrix().to_cols_array_2d();
+    matrix.iter().zip(recomposed).all(|(column, actual)| {
+        let scale = Vec3::from_slice(column).abs().max_element();
+        Vec3::from_slice(column).abs_diff_eq(Vec3::from_slice(&actual), 1e-5 * scale)
+            && (column[3] - actual[3]).abs() <= 1e-6
+    })
+}
 
 /// The rig being imported, where each skin's joints and each morphed
 /// node's weights start in it, and each mesh's morph-target count.
@@ -31,13 +46,15 @@ pub(super) struct Rigging {
 }
 
 impl Rigging {
-    /// The document's nodes, each with its parent (`parents`), skins and
-    /// clips; empty when it has no skin, morph target or animation.
-    /// `buffer_bytes` is the total length of `buffers`.
+    /// The document's nodes, each with its parent (`parents`), skins, clips
+    /// and spring-bone descriptors; empty when it has no skin, morph target,
+    /// animation, or `VRMC_springBone` springs/colliders. `buffer_bytes` is
+    /// the total length of `buffers`.
     pub fn new(
         document: &gltf::Document,
         parents: &[Option<usize>],
         (buffers, buffer_bytes): (&[gltf::buffer::Data], usize),
+        springs: SpringSystem,
     ) -> Result<Self> {
         let mut rigging = Self {
             rig: Rig::default(),
@@ -49,47 +66,66 @@ impl Rigging {
                 .collect(),
         };
         let morphed = rigging.targets.iter().any(|&targets| targets > 0);
-        if document.skins().next().is_none() && document.animations().next().is_none() && !morphed {
+        let has_springs = !springs.springs.is_empty() || !springs.colliders.is_empty();
+        rigging.rig.springs = springs;
+        if document.skins().next().is_none()
+            && document.animations().next().is_none()
+            && !morphed
+            && !has_springs
+        {
             return Ok(rigging);
         }
-        // The nodes whose rest pose feeds a joint matrix: each skin's joints
-        // and their ancestors.
+        // The nodes whose rest pose feeds a joint matrix or spring/collider
+        // transform: each skin's joints, spring joints, spring centres,
+        // colliders, and all of their ancestors (including skipped spring
+        // intermediate nodes).
         let mut posed = vec![false; parents.len()];
-        for joint in document.skins().flat_map(|skin| skin.joints()) {
-            let mut node = Some(joint.index());
+        let mark_ancestors = |start: usize, posed: &mut [bool]| {
+            let mut node = Some(start);
             while let Some(index) = node.filter(|&index| !posed[index]) {
                 posed[index] = true;
                 node = parents[index];
             }
+        };
+        for joint in document.skins().flat_map(|skin| skin.joints()) {
+            mark_ancestors(joint.index(), &mut posed);
+        }
+        for spring in &rigging.rig.springs.springs {
+            for joint in &spring.joints {
+                mark_ancestors(joint.node, &mut posed);
+            }
+            if let Some(center) = spring.center {
+                mark_ancestors(center, &mut posed);
+            }
+        }
+        for collider in &rigging.rig.springs.colliders {
+            mark_ancestors(collider.node, &mut posed);
         }
         rigging.rig.nodes = document
             .nodes()
             .map(|node| {
                 // A matrix with a zero-scale axis decomposes to a NaN
-                // rotation, which posing spreads to every joint beneath it.
+                // rotation, which posing spreads to every joint or spring beneath it.
                 let (translation, rotation, scale) = node.transform().decomposed();
-                if posed[node.index()]
-                    && !translation
-                        .iter()
-                        .chain(&rotation)
-                        .chain(&scale)
-                        .all(|value| value.is_finite())
-                {
-                    return Err(format!(
-                        "node {} ({}), a joint or a joint's ancestor, has a transform that does not decompose to a finite translation, rotation and scale; re-export it without a zero-scale axis",
-                        node.index(),
-                        node.name().unwrap_or("unnamed")
-                    )
-                    .into());
+                let rest = Transform {
+                    translation: Vec3::from_array(translation),
+                    rotation: Quat::from_array(rotation),
+                    scale: Vec3::from_array(scale),
+                };
+                if posed[node.index()] {
+                    let finite = rest.translation.is_finite() && rest.rotation.is_finite() && rest.scale.is_finite();
+                    if !finite || !matches_matrix(node.transform(), rest) {
+                        return Err(format!(
+                            "node {} ({}), a joint, spring, collider, or ancestor of one, has a transform that does not decompose to a finite translation, rotation and scale; re-export it without shear or a zero-scale axis",
+                            node.index(),
+                            node.name().unwrap_or("unnamed")
+                        ).into());
+                    }
                 }
                 Ok(Node {
                     name: node.name().map(str::to_owned),
                     parent: parents[node.index()],
-                    rest: Transform {
-                        translation: Vec3::from_array(translation),
-                        rotation: Quat::from_array(rotation),
-                        scale: Vec3::from_array(scale),
-                    },
+                    rest,
                 })
             })
             .collect::<Result<_>>()?;

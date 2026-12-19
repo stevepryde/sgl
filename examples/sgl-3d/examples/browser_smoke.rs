@@ -359,6 +359,7 @@ fn deforming() -> Asset {
             }],
             morph_weights: vec![MorphWeight { node: 0, rest: 0. }],
             clips: Vec::new(),
+            springs: Default::default(),
         },
         ignored: Vec::new(),
         lights: Default::default(),

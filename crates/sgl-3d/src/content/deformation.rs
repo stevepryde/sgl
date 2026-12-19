@@ -6,6 +6,8 @@
 //! renders the pose it is given.
 use glam::{Mat4, Quat, Vec3};
 
+use super::spring_bones::SpringSystem;
+
 /// The largest joint or morph weight index a mesh may name.
 pub(crate) const MAX_INDEX: u32 = u16::MAX as u32;
 /// The most morph targets a mesh may have: Bevy's `MAX_MORPH_WEIGHTS`
@@ -167,13 +169,16 @@ impl Clip {
 
 /// What poses a loaded asset's deforming meshes: its nodes, the joints its
 /// influences name (by index) and the morph weights its targets name (by
-/// index), and its animation clips. Empty for an asset that does not deform.
+/// index), its animation clips, and any authored secondary-motion spring
+/// definitions (`VRMC_springBone` 1.0). Empty for an asset that neither
+/// deforms nor carries spring-bone definitions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rig {
     pub nodes: Vec<Node>,
     pub joints: Vec<Joint>,
     pub morph_weights: Vec<MorphWeight>,
     pub clips: Vec<Clip>,
+    pub springs: SpringSystem,
 }
 
 impl Rig {

@@ -13,6 +13,9 @@ use sgl_3d::deformation::{
     Transform,
 };
 use sgl_3d::glam::{Mat4, Quat, Vec3};
+use sgl_3d::spring_bones::{
+    Collider, ColliderGroup, ColliderShape, Sheet, Spring, SpringBones, SpringJoint, SpringSystem,
+};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// The system allocator, counting the allocations of a thread while it
@@ -157,6 +160,7 @@ fn rig() -> Rig {
             })
             .collect(),
         clips: vec![clip(0.), clip(0.3)],
+        springs: SpringSystem::default(),
     }
 }
 
@@ -219,6 +223,123 @@ fn the_count_sees_an_allocation() {
         std::hint::black_box(vec![std::hint::black_box(1u8)]);
     });
     assert_eq!(made, 1);
+}
+
+// Plausible defects: `step_with`, centre-space history transforms, filtered
+// collider sets, sheet link intersections, skipped intermediate traversal, or
+// angle-limited pose writes allocating scratch per frame.
+#[wasm_bindgen_test(unsupported = test)]
+fn spring_bones_step_with_allocates_nothing() {
+    let mut rig = rig();
+    // Build three descending spring chains off the spine: two linked in a
+    // sheet (one centred, one world-space) and one with a skipped node, plus
+    // collider groups and cone angle limits.
+    let order = |node: usize| NODES - 1 - node;
+    let joint = |node: usize| SpringJoint {
+        node,
+        stiffness: 0.8,
+        drag: 0.4,
+        gravity: Vec3::new(0., -0.9, 0.),
+        radius: 0.03,
+    };
+    // Arm 0: 6 -> 7 -> 8 -> 9 -> 10 (off spine 4)
+    // Arm 1: 11 -> 12 -> 13 -> 14 -> 15 (off spine 4)
+    // Leg 0: 16 -> 17 -> 18 -> 19 -> 20 (off root 0)
+    rig.springs = SpringSystem {
+        colliders: vec![
+            Collider {
+                node: order(4),
+                shape: ColliderShape::Sphere {
+                    center: Vec3::ZERO,
+                    radius: 0.15,
+                },
+            },
+            Collider {
+                node: order(0),
+                shape: ColliderShape::Capsule {
+                    head: Vec3::ZERO,
+                    tail: Vec3::new(0., 0.5, 0.),
+                    radius: 0.12,
+                },
+            },
+        ],
+        collider_groups: vec![
+            ColliderGroup {
+                name: Some("upper".into()),
+                colliders: vec![0, 1],
+            },
+            ColliderGroup {
+                name: Some("lower".into()),
+                colliders: vec![1],
+            },
+        ],
+        springs: vec![
+            Spring {
+                name: Some("arm_a".into()),
+                joints: [6, 7, 8, 9, 10].map(|n| joint(order(n))).to_vec(),
+                collider_groups: vec![0],
+                center: Some(order(4)),
+                max_angle: Some(0.9),
+            },
+            Spring {
+                name: Some("arm_b".into()),
+                joints: [11, 12, 13, 14, 15].map(|n| joint(order(n))).to_vec(),
+                collider_groups: vec![0, 1],
+                center: None,
+                max_angle: Some(0.9),
+            },
+            Spring {
+                name: Some("leg_skipped".into()),
+                // Skips node 17 and 19 to exercise intermediate path composition.
+                joints: [16, 18, 20].map(|n| joint(order(n))).to_vec(),
+                collider_groups: vec![1],
+                center: Some(order(0)),
+                max_angle: Some(1.1),
+            },
+        ],
+    };
+    let sheet = Sheet {
+        chains: vec![0, 1],
+        closed: false,
+    };
+    let mut springs = SpringBones::from_rig(&rig, &[sheet]).expect("valid spring system");
+    let mut pose = Pose::rest(&rig);
+    let mut locals = Vec::new();
+    let mut joints = JointMatrices::new();
+    let mut run_frame = |frame: usize| -> Quat {
+        let t = frame as f32 / 45.;
+        pose.sample(&rig, &rig.clips[0], t, Wrap::Loop);
+        let world = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(t * 1.2),
+            Vec3::new((t * 2.).sin(), 0., t * 1.5),
+        );
+        springs.step_with(
+            &rig,
+            &mut pose,
+            world,
+            |chain, root| Vec3::new((root.x + chain as f32).sin() * 0.5, 0., 0.3),
+            1. / 45.,
+        );
+        pose.local_matrices(&mut locals);
+        rig.joint_matrices(&locals, &mut joints).unwrap();
+        pose.nodes[order(6)].rotation
+    };
+    // Warm up Pose/locals/joints buffers before counting.
+    let initial_rot = run_frame(0);
+    let mut final_rot = initial_rot;
+    let made = allocations(|| {
+        for frame in 1..40 {
+            final_rot = run_frame(frame);
+        }
+    });
+    assert_eq!(
+        made, 0,
+        "allocations in 39 steady centered/filtered/linked/angle-limited spring_bones frames"
+    );
+    assert_ne!(
+        final_rot, initial_rot,
+        "spring chain did not move during allocation test"
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1540,3 +1540,27 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   `effect_normal` and `effect_mask` test reversed-Z surface depth `<= 0` before
   decoding normals and return zero on sky and masked sprites; nearer blended
   reflection receivers supply their traced-lobe normal and receiver mask.
+
+- **D-248 — `VRMC_springBone` 1.0 centre-space history, shared sheet collider intersection, and cone-over-collision precedence (2026-12-19, #1153).**
+  Extend SGL3D's CPU spring-bone solver (preserving D-100's fixed-step
+  integration, reach-circle collision, length scaling, and Chebyshev-net
+  sheets) with one shared compiled representation serving both imported
+  `VRMC_springBone` 1.0 descriptors (`Rig::springs` via
+  `SpringBones::from_rig`) and manual uniform `Chain` definitions
+  (`SpringBones::new`): (1) When a spring names a `center` node (its first
+  joint or an ancestor outside any other spring's joint path), both Verlet
+  tail samples are stored in that centre node's animated space (sampled before
+  spring rotations) and mapped into world space for integration, constraints,
+  and sheet rounds before mapping back, so moving the character with its
+  centre produces zero inertial lag while motion relative to the centre keeps
+  natural lag and `reset()` clears centre history. (2) Each `Sheet` link
+  between two endpoint chains collides only against the deduplicated
+  intersection of those two chains' effective collider sets in authored order,
+  preventing a collider excluded from one chain from pulling the other through
+  the link while preserving full-set collisions for manual `SpringBones::new`.
+  (3) When a chain or spring sets `max_angle` (`0..=π`), each bounded
+  `COLLIDER_ROUNDS` pass alternates collision projection with cone projection
+  around the bone's parent-transformed animated direction and ends on the cone
+  (including in sheet restoration rounds and interpolated pose output), so
+  bone length and `max_angle` take deterministic precedence whenever a
+  collider and cone limit conflict.

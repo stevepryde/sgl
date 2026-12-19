@@ -492,41 +492,51 @@ its buffers have their size, beyond the staging wgpu's
 
 **Secondary motion.** Hair, tails, straps and loose clothing move by opt-in
 CPU code in content (`spring_bones`), beside the rig and pose it reads. A
-game names chains of rig nodes and sphere and capsule colliders on other
-nodes, and calls `SpringBones::step` once a frame with the pose it sampled,
-the instance's world matrix, a world-space force and its `dt`; the step
-turns each chain's nodes in that pose and changes nothing else. It ports
-Godot 8f2e46b's `SpringBoneSimulator3D`, VRM's spring bone: a Verlet tail
-per bone, drawn back to its animated direction, pulled by gravity and the
-force, held at its length in the pose and outside every collider: where
-restoring the length would put a tail back inside one, the tail goes to the
-nearest point where the bone's reach meets the collider's surface, which
-the upstreams leave inside (D-100). Bones shorter than a collider is wide
-follow its surface; a longer bone's middle cuts through it, and a tail
-moving further than a collider's width in one step can pass it. It steps at
-a fixed rate inside `step` with a capped number of steps a call, and writes
-the pose between its last two states, so motion does not depend on the
-frame rate (D-100). It simulates in world space, with the world matrix
-interpolated to each step's time, so the instance's own movement moves the
-chains. Lengths a game gives (a chain's tip and radius, a collider's
-radius) are in their node's space and scale into the world with it and the
-instance, as bone lengths do, where Godot keeps them unscaled (D-100). It
-is presentation: it holds no authority, a server does not run it, and the
-renderer sees only the pose. Substeps, iterations and caps are the module's
-constants. Chains that lie side by side can be tied into a sheet (`Sheet`),
-open for a cape or closed for a skirt: SGL links each tail to its
-neighbours' at the same depth, at the distance the pose gives them, and
-each fixed step runs a fixed number of rounds in which the links are put
-back to their lengths, their segments are pushed out of the colliders, and
-the chains are put back on their bones and out of the colliders (D-100).
-Bones and links are the two thread directions of a woven cloth, neither
-stretching, with nothing across the diagonals, so a sheet shears and folds.
-A sheet is the same solver and still writes only rotations. It has no
-self-collision, its rows keep their length (a flared skirt keeps its
-flare), a collider narrower than the gap between two chains can pass
-between them, and a sheet pushed far enough by a collider slides back off
-it, since each bone hangs from the one above and nothing below pulls it
-taut.
+game either compiles authored `VRMC_springBone` 1.0 descriptors from
+`Rig::springs` (`SpringBones::from_rig`, accepting optional `Sheet`s over
+authored spring indices; empty input produces an inert solver) or names manual
+uniform chains (`Chain`, with optional `max_angle`) and sphere/capsule
+colliders (`SpringBones::new`), both compiling into one solver representation.
+Each frame the game calls `SpringBones::step` (uniform force) or
+`SpringBones::step_with` (sampling `force(chain_index, animated_world_root_position)`
+once per active chain per fixed tick in authored index order before
+depth-ordered solving) with its sampled pose, the instance's world matrix and
+`dt`; the step turns each chain's simulated nodes in that pose and changes
+nothing else, allocating nothing once constructed. It ports Godot 8f2e46b's
+`SpringBoneSimulator3D` (VRM's spring bone): a Verlet tail per simulated bone,
+drawn back to its animated direction (composing skipped intermediate nodes
+while leaving their animated rotations untouched), pulled by per-joint gravity
+and external force, held at its length in the pose, clamped within optional
+cone `max_angle` (`0..=π`, `0` locked, `π` unrestricted) around its
+parent-transformed animated direction, and kept outside its effective
+colliders (all colliders for `new`, deduplicated collider-group colliders in
+authored order for `from_rig`, or none when a spring names no groups). Where
+restoring length would put a tail back inside a collider, the tail moves onto
+the circle where the bone's reach meets the collider's surface (D-100); when
+`max_angle` is set, each bounded round alternates collision and cone
+projection and ends on the cone so bone length and `max_angle` take precedence
+over a conflicting collider (D-248). When a spring names a `center` node (its
+first joint or an ancestor outside other springs' joint paths), both Verlet
+tail samples live in that centre node's animated space (sampled before spring
+rotations), mapping into world space for integration, constraints and sheet
+rounds and back afterwards, and `reset()` clears both world-space and
+centre-space history (D-248). Non-finite world matrices, non-finite sampled
+forces, singular centre transforms, or non-finite intermediates reset motion
+and leave the supplied `Pose` untouched. Bones shorter than a collider is wide
+follow its surface; a longer bone's middle cuts through it, and a tail moving
+further than a collider's width in one step can pass it. It steps at a fixed
+rate with a capped number of steps a call and writes the pose between its last
+two states through the same collider and cone pass, so motion does not depend
+on frame rate (D-100). Lengths (bone offsets, `tip`, radii) scale with their
+nodes and instance (D-100). It is presentation: it holds no authority, a
+server does not run it, and the renderer sees only the pose. Side-by-side
+chains can be tied into a sheet (`Sheet`, open for a cape or closed for a
+skirt): each fixed step runs a fixed number of rounds restoring link lengths,
+colliding each link segment against the intersection of its two endpoint
+chains' effective collider sets (D-248), and restoring each sheet chain root
+to tip through length, cone (recomputing parent-transformed animated axes) and
+tail colliders (D-100). Bones and links form a Chebyshev net without diagonal
+shear links, with no self-collision.
 
 An instance also carries shader data, four `f32` its materials' shaders
 read (`Scene::set_instance_shader_data`, zero when it is added): a wind

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::super::asset::Result;
 use super::super::load_budget::Budget;
-use super::{Ignored, SUPPORTED_EXTENSIONS, instancing, meshopt, rig, sources};
+use super::{Ignored, SUPPORTED_EXTENSIONS, instancing, meshopt, rig, sources, springs};
 
 /// The document in `bytes`, validated, its buffers, with compressed
 /// buffer views decoded (`meshopt`), and whether it requires
@@ -38,6 +38,7 @@ pub(super) fn import(
         .transpose()?;
     let json = glb.as_ref().map_or(bytes, |glb| glb.json.as_ref());
     let mut root: gltf::json::Root = serde_json::from_slice(json)?;
+    let springs = springs::classify(&root)?;
     if let Some(extension) = root
         .extensions_required
         .iter()
@@ -70,6 +71,7 @@ pub(super) fn import(
         Unread {
             instancing_required,
             morph_attributes,
+            springs,
         },
     ))
 }
@@ -83,6 +85,8 @@ pub(super) struct Unread {
     /// The morph target attributes gltf-json drops as it parses
     /// (`Ignored::MorphTargetAttribute`).
     pub(super) morph_attributes: Vec<Ignored>,
+    /// Classification of the document's `VRMC_springBone` extension.
+    pub(super) springs: springs::ExtensionState,
 }
 
 /// Check the references and source variants gltf-json 1.4.1 leaves unchecked

@@ -48,6 +48,7 @@ pub use content::particles::{ParticleBlend, ParticleBurst, ParticlePool};
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
 pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};
+pub use content::spring_bones::{ColliderGroup, Spring, SpringJoint, SpringSystem};
 pub use content::transient::{FogField, FogVolume};
 pub use content::{
     animation, asset, baked_specular_probe, deformation, environment, geometry, spring_bones,

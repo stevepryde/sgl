@@ -1,11 +1,13 @@
 //! Secondary motion: a body with a head, a ponytail and a cape, generated
-//! here as a skinned GLB so that no asset file or licence is needed, walks,
-//! stops and turns, and the ponytail and the cape swing by `spring_bones`
+//! here as a skinned GLB with standard `VRMC_springBone` 1.0 metadata and real
+//! endpoint nodes so that no asset file or licence is needed, walks, stops and
+//! turns, and the ponytail and the cape swing by `SpringBones::from_rig`
 //! around a sphere on the head and a capsule on the torso. The cape is six
-//! chains side by side, held together as one `Sheet`. Each frame the game
-//! samples its pose (the rest pose here), steps the chains with the
-//! instance's world matrix and its `dt`, then composes the joint matrices
-//! and poses the instance as for any skinned model.
+//! chains side by side, held together as one `Sheet`, with `max_angle` swing
+//! limits and per-chain breeze via `SpringBones::step_with`. Each frame the
+//! game samples its pose (the rest pose here), steps the chains with the
+//! instance's world matrix, wind callback and `dt`, then composes the joint
+//! matrices and poses the instance as for any skinned model.
 //!
 //! Run with `cargo run -p sgl-3d-examples --example spring_bones -- target/spring_bones.png`.
 //! Optional `--frames N` sets how many frames (at 60 Hz) it animates.
@@ -18,7 +20,7 @@ use sgl_3d::{
     deformation::{JointMatrices, Rig},
     glam::{Mat4, Quat, Vec3},
     settings::{RenderPreset, Settings},
-    spring_bones::{Chain, Collider, ColliderShape, Sheet, SpringBones},
+    spring_bones::{Sheet, SpringBones},
 };
 use std::error::Error;
 
@@ -52,16 +54,23 @@ const CAPE_ROOT: Vec3 = Vec3::new(-0.15, 1.36, -0.16);
 const CAPE_SPACING: f32 = 0.06;
 const CAPE_BONE: f32 = 0.1;
 const CAPE_RADIUS: f32 = 0.02;
-/// Node indices: the mesh, the body, the head, the hair, then the cape,
-/// chain after chain.
+/// Node indices: the mesh, the body, the head, the hair, the cape (chain after
+/// chain), then the unskinned endpoint nodes for the hair and each cape chain.
 const BODY: usize = 1;
 const HEAD: usize = 2;
 const HAIR: usize = 3;
 const CAPE: usize = HAIR + HAIR_NODES as usize;
+const HAIR_TIP: usize = CAPE + (CAPE_CHAINS * CAPE_NODES) as usize;
+const CAPE_TIP: usize = HAIR_TIP + 1;
 
 /// The cape's node `node` of chain `chain`.
 fn cape_node(chain: u32, node: u32) -> usize {
     CAPE + (chain * CAPE_NODES + node) as usize
+}
+
+/// The unskinned endpoint node of cape chain `chain`.
+fn cape_tip(chain: u32) -> usize {
+    CAPE_TIP + chain as usize
 }
 
 /// Where the cape's node `node` of chain `chain` lies at rest in the
@@ -263,9 +272,12 @@ fn character() -> Vec<u8> {
         } else {
             [0., -HAIR_BONE, 0.]
         });
-        if node + 1 < HAIR_NODES {
-            hair["children"] = serde_json::json!([HAIR as u32 + node + 1]);
-        }
+        let child = if node + 1 < HAIR_NODES {
+            HAIR + node as usize + 1
+        } else {
+            HAIR_TIP
+        };
+        hair["children"] = serde_json::json!([child]);
         nodes.push(hair);
     }
     for chain in 0..CAPE_CHAINS {
@@ -276,13 +288,67 @@ fn character() -> Vec<u8> {
             } else {
                 [0., -CAPE_BONE, 0.]
             });
-            if node + 1 < CAPE_NODES {
-                cape["children"] = serde_json::json!([cape_node(chain, node + 1)]);
-            }
+            let child = if node + 1 < CAPE_NODES {
+                cape_node(chain, node + 1)
+            } else {
+                cape_tip(chain)
+            };
+            cape["children"] = serde_json::json!([child]);
             nodes.push(cape);
         }
     }
     let joints: Vec<usize> = (BODY..nodes.len()).collect();
+    // Unskinned real endpoint nodes for VRMC_springBone 1.0 chains.
+    nodes.push(serde_json::json!({
+        "name": "hair tip",
+        "translation": [0., -TIP, 0.]
+    }));
+    for chain in 0..CAPE_CHAINS {
+        nodes.push(serde_json::json!({
+            "name": format!("cape {chain} tip"),
+            "translation": [0., -CAPE_BONE, 0.]
+        }));
+    }
+    let hair_joints: Vec<_> = (0..HAIR_NODES)
+        .map(|node| {
+            serde_json::json!({
+                "node": HAIR + node as usize,
+                "stiffness": 0.6,
+                "dragForce": 0.4,
+                "gravityPower": 0.6,
+                "gravityDir": [0., -1., 0.],
+                "hitRadius": HAIR_RADIUS
+            })
+        })
+        .chain(std::iter::once(serde_json::json!({"node": HAIR_TIP})))
+        .collect();
+    let mut springs = vec![serde_json::json!({
+        "name": "ponytail",
+        "joints": hair_joints,
+        "colliderGroups": [0]
+    })];
+    for chain in 0..CAPE_CHAINS {
+        let cape_joints: Vec<_> = (0..CAPE_NODES)
+            .map(|node| {
+                serde_json::json!({
+                    "node": cape_node(chain, node),
+                    "stiffness": 0.4,
+                    "dragForce": 0.5,
+                    "gravityPower": 0.8,
+                    "gravityDir": [0., -1., 0.],
+                    "hitRadius": CAPE_RADIUS
+                })
+            })
+            .chain(std::iter::once(
+                serde_json::json!({"node": cape_tip(chain)}),
+            ))
+            .collect();
+        springs.push(serde_json::json!({
+            "name": format!("cape {chain}"),
+            "joints": cape_joints,
+            "colliderGroups": [0]
+        }));
+    }
     let (min, max) = surface
         .positions
         .iter()
@@ -293,6 +359,40 @@ fn character() -> Vec<u8> {
     accessors[position]["max"] = serde_json::json!(max.to_array());
     let document = serde_json::json!({
         "asset": {"version": "2.0"},
+        "extensionsUsed": ["VRMC_springBone"],
+        "extensions": {
+            "VRMC_springBone": {
+                "specVersion": "1.0",
+                "colliders": [
+                    {
+                        "node": HEAD,
+                        "shape": {
+                            "sphere": {
+                                "offset": SKULL.to_array(),
+                                "radius": SKULL_RADIUS
+                            }
+                        }
+                    },
+                    {
+                        "node": BODY,
+                        "shape": {
+                            "capsule": {
+                                "offset": TORSO[0].to_array(),
+                                "tail": TORSO[1].to_array(),
+                                "radius": TORSO_RADIUS
+                            }
+                        }
+                    }
+                ],
+                "colliderGroups": [
+                    {
+                        "name": "body",
+                        "colliders": [0, 1]
+                    }
+                ],
+                "springs": springs
+            }
+        },
         "buffers": [{"byteLength": bin.len()}],
         "bufferViews": views,
         "accessors": accessors,
@@ -342,49 +442,28 @@ fn glb(document: &serde_json::Value, mut bin: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// The ponytail's chain, the cape's chains as one open sheet, and the head
-/// and torso colliders, sized from the same body measurements the mesh is
-/// built from.
+/// Compiles the imported `VRMC_springBone` 1.0 chains with game-configured
+/// `max_angle` cone limits and the cape chains linked as one open `Sheet`.
 fn spring_bones(rig: &Rig) -> SpringBones {
-    let ponytail = Chain {
-        tip: TIP,
-        stiffness: 0.6,
-        gravity: 0.6,
-        radius: HAIR_RADIUS,
-        ..Chain::from_root(rig, HAIR)
-    };
-    let chains: Vec<Chain> = std::iter::once(ponytail)
-        .chain((0..CAPE_CHAINS).map(|chain| Chain {
-            tip: CAPE_BONE,
-            stiffness: 0.4,
-            drag: 0.5,
-            gravity: 0.8,
-            radius: CAPE_RADIUS,
-            ..Chain::from_root(rig, cape_node(chain, 0))
-        }))
-        .collect();
+    let mut configured = rig.clone();
+    for (index, spring) in configured.springs.springs.iter_mut().enumerate() {
+        spring.max_angle = Some(if index == 0 {
+            70f32.to_radians()
+        } else {
+            80f32.to_radians()
+        });
+    }
     let cape = Sheet {
-        chains: (1..chains.len()).collect(),
+        chains: (1..configured.springs.springs.len()).collect(),
         closed: false,
     };
-    let colliders = [
-        Collider {
-            node: HEAD,
-            shape: ColliderShape::Sphere {
-                center: SKULL,
-                radius: SKULL_RADIUS,
-            },
-        },
-        Collider {
-            node: BODY,
-            shape: ColliderShape::Capsule {
-                head: TORSO[0],
-                tail: TORSO[1],
-                radius: TORSO_RADIUS,
-            },
-        },
-    ];
-    SpringBones::new(rig, &chains, &[cape], &colliders).expect("the chains fit the rig")
+    SpringBones::from_rig(&configured, &[cape]).expect("the imported springs fit the rig")
+}
+
+/// A gentle, spatially varying breeze sampled per active chain by `step_with`.
+fn wind_at(seconds: f32, chain: usize, root: Vec3) -> Vec3 {
+    let gust = (seconds * 2.5 + root.x * 3.0 + chain as f32 * 0.35).sin();
+    Vec3::new(0.15 * gust, 0., -0.25 * (0.5 + 0.5 * gust))
 }
 
 /// Where the body stands at `t` seconds: still, then a walk along +Z at
@@ -512,7 +591,13 @@ async fn run(output_path: std::path::PathBuf, frames: u32) -> Result<(), Box<dyn
         // reuses them; `Pose`'s derived `clone_from` would not).
         pose.nodes.clone_from(&rest.nodes);
         pose.morph_weights.clone_from(&rest.morph_weights);
-        springs.step(&rig, &mut pose, world, Vec3::ZERO, dt);
+        springs.step_with(
+            &rig,
+            &mut pose,
+            world,
+            |chain, root| wind_at(seconds, chain, root),
+            dt,
+        );
         pose.local_matrices(&mut locals);
         rig.joint_matrices(&locals, &mut joints)?;
         scene.set_instance(

@@ -1,9 +1,14 @@
 //! Spring-bone chains judged by the rig's geometry and by closed forms
 //! worked by hand from the Verlet update, never by the solver's own output.
+use std::f32::consts::{FRAC_PI_4, PI};
+
 use glam::{Mat4, Quat, Vec3, Vec4};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::{Chain, ChainField, Collider, ColliderShape, Sheet, SpringBones, SpringBonesError};
+use super::{
+    Chain, ChainField, Collider, ColliderGroup, ColliderShape, Sheet, Spring, SpringBones,
+    SpringBonesError, SpringJoint, SpringSystem,
+};
 use crate::animation::Pose;
 use crate::deformation::{Joint, JointMatrices, MorphWeight, Node, Rig, Transform};
 
@@ -710,15 +715,58 @@ fn each_refusal_names_its_cause() {
         ),
         Some(SpringBonesError::ChainNode { chain: 1, node: 9 })
     );
-    assert_eq!(
+    // Skipped intermediate node (1 -> 2 -> 3 with chain [1, 3]) is valid, and
+    // claims node 2 so another chain cannot also claim it.
+    assert!(
         refused(
             &[Chain {
                 nodes: vec![1, 3],
                 ..good.clone()
             }],
             &[]
+        )
+        .is_none()
+    );
+    assert_eq!(
+        refused(
+            &[
+                Chain {
+                    nodes: vec![1, 3],
+                    ..good.clone()
+                },
+                Chain {
+                    nodes: vec![2],
+                    ..good.clone()
+                },
+            ],
+            &[]
         ),
-        Some(SpringBonesError::NotChild { chain: 0, node: 3 })
+        Some(SpringBonesError::SharedNode {
+            first: 0,
+            second: 1,
+            node: 2,
+        })
+    );
+    // Non-descendant (ancestor or self) is refused.
+    assert_eq!(
+        refused(
+            &[Chain {
+                nodes: vec![2, 1],
+                ..good.clone()
+            }],
+            &[]
+        ),
+        Some(SpringBonesError::NotDescendant { chain: 0, node: 1 })
+    );
+    assert_eq!(
+        refused(
+            &[Chain {
+                nodes: vec![1, 1],
+                ..good.clone()
+            }],
+            &[]
+        ),
+        Some(SpringBonesError::NotDescendant { chain: 0, node: 1 })
     );
     // Two chains from one fork's node: [1, 2] and [1, 3] where 2 and 3
     // are both children of 1.
@@ -789,6 +837,27 @@ fn each_refusal_names_its_cause() {
                 ..good.clone()
             },
             ChainField::Radius,
+        ),
+        (
+            Chain {
+                max_angle: Some(-0.01),
+                ..good.clone()
+            },
+            ChainField::MaxAngle,
+        ),
+        (
+            Chain {
+                max_angle: Some(PI + 0.01),
+                ..good.clone()
+            },
+            ChainField::MaxAngle,
+        ),
+        (
+            Chain {
+                max_angle: Some(f32::NAN),
+                ..good.clone()
+            },
+            ChainField::MaxAngle,
         ),
     ] {
         assert_eq!(
@@ -2019,4 +2088,1319 @@ fn from_to_rotation_turns_aligned_bones_by_nothing() {
     }
     let to = Vec3::new(-0.6, 0., 0.8);
     assert!((super::from_to_rotation(from, to, previous) * from).distance(to) < 1e-6);
+}
+
+// Plausible defects: per-spring collider-group filtering ignored (all colliders
+// hit every spring), empty colliderGroups still colliding, coincident capsule
+// endpoints dividing by zero, or sheet links colliding against the union rather
+// than the intersection of their two endpoint chains' collider sets.
+#[wasm_bindgen_test(unsupported = test)]
+fn per_spring_collider_groups_coincident_capsule_and_sheet_intersection() {
+    // Three parallel vertical chains (left, mid, right) hanging down -Y from y=1:
+    //   chain 0: x = -0.1 (collider group 0 -> collider 0)
+    //   chain 1: x =  0.0 (collider groups 0 & 1 -> colliders 0 & 1)
+    //   chain 2: x = +0.1 (no collider groups -> no colliders)
+    // Collider 0: coincident-endpoint capsule at (-0.05, 0.8, 0), r = 0.08 (shared by chains 0 & 1).
+    // Collider 1: sphere at (+0.05, 0.8, 0), r = 0.08 (ONLY on chain 1, NOT chain 0 or 2).
+    let nodes = vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        // chain 0: 1 -> 2
+        node(Some(0), Vec3::new(-0.1, 1.0, 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::new(0., -0.2, 0.), Quat::IDENTITY),
+        // chain 1: 3 -> 4
+        node(Some(0), Vec3::new(0.0, 1.0, 0.), Quat::IDENTITY),
+        node(Some(3), Vec3::new(0., -0.2, 0.), Quat::IDENTITY),
+        // chain 2: 5 -> 6
+        node(Some(0), Vec3::new(0.1, 1.0, 0.), Quat::IDENTITY),
+        node(Some(5), Vec3::new(0., -0.2, 0.), Quat::IDENTITY),
+    ];
+    let joint = |n| SpringJoint {
+        node: n,
+        stiffness: 0.2,
+        drag: 0.5,
+        gravity: Vec3::ZERO,
+        radius: 0.02,
+    };
+    let mut rig = with_joints(nodes);
+    rig.springs = SpringSystem {
+        colliders: vec![
+            // Coincident capsule endpoints (acts identically to a sphere).
+            Collider {
+                node: 0,
+                shape: ColliderShape::Capsule {
+                    head: Vec3::new(-0.05, 0.8, 0.),
+                    tail: Vec3::new(-0.05, 0.8, 0.),
+                    radius: 0.08,
+                },
+            },
+            Collider {
+                node: 0,
+                shape: ColliderShape::Sphere {
+                    center: Vec3::new(0.05, 0.8, 0.),
+                    radius: 0.08,
+                },
+            },
+        ],
+        collider_groups: vec![
+            ColliderGroup {
+                name: Some("left_shared".into()),
+                colliders: vec![0],
+            },
+            ColliderGroup {
+                name: Some("mid_only".into()),
+                colliders: vec![1],
+            },
+        ],
+        springs: vec![
+            Spring {
+                name: Some("left".into()),
+                joints: vec![joint(1), joint(2)],
+                collider_groups: vec![0],
+                center: None,
+                max_angle: None,
+            },
+            Spring {
+                name: Some("mid".into()),
+                joints: vec![joint(3), joint(4)],
+                collider_groups: vec![0, 1],
+                center: None,
+                max_angle: None,
+            },
+            Spring {
+                name: Some("right_uncollided".into()),
+                joints: vec![joint(5), joint(6)],
+                collider_groups: Vec::new(),
+                center: None,
+                max_angle: None,
+            },
+        ],
+    };
+
+    // First without sheet: verify per-spring filtering and coincident capsule.
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    for _ in 0..60 {
+        pose = Pose::rest(&rig);
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+    }
+    let pos = positions(&rig, &pose, Mat4::IDENTITY);
+    // Chain 0 tail (node 2) stays outside collider 0 (reach 0.10):
+    assert!(
+        pos[2].distance(Vec3::new(-0.05, 0.8, 0.)) >= 0.10 - 1e-4,
+        "chain 0 entered coincident capsule collider 0: {}",
+        pos[2]
+    );
+    // Chain 1 tail (node 4) stays outside BOTH collider 0 and collider 1:
+    assert!(pos[4].distance(Vec3::new(-0.05, 0.8, 0.)) >= 0.10 - 1e-4);
+    assert!(pos[4].distance(Vec3::new(0.05, 0.8, 0.)) >= 0.10 - 1e-4);
+    // Chain 2 has NO collider groups: its tail (node 6) stays right at rest (0.1, 0.8, 0),
+    // which is only 0.05 m from collider 1's centre (well inside 0.10 reach)!
+    assert!(
+        pos[6].abs_diff_eq(Vec3::new(0.1, 0.8, 0.), 1e-5),
+        "chain 2 with empty collider_groups should ignore collider 1, got {}",
+        pos[6]
+    );
+
+    // Now test sheet link collider intersection directly:
+    // Place two chains at x = -0.15 and x = +0.15, hanging straight down to y = 0.8.
+    // Their link runs from (-0.15, 0.8, 0) to (+0.15, 0.8, 0) through (0, 0.8, 0).
+    // Place a sphere at (0, 0.8, 0) r = 0.06 (clears both tails, intersects ONLY the link!).
+    // Case A: only chain 0 has collider 0 -> intersection is EMPTY -> link stays straight through (0, 0.8, 0).
+    // Case B: BOTH chains have collider 0 -> intersection contains collider 0 -> link is pushed clear!
+    let make_pair_rig = |b_groups: Vec<usize>| {
+        let mut r = with_joints(vec![
+            node(None, Vec3::ZERO, Quat::IDENTITY),
+            node(Some(0), Vec3::new(-0.15, 1.0, 0.), Quat::IDENTITY),
+            node(Some(1), Vec3::new(0., -0.2, 0.), Quat::IDENTITY),
+            node(Some(0), Vec3::new(0.15, 1.0, 0.), Quat::IDENTITY),
+            node(Some(3), Vec3::new(0., -0.2, 0.), Quat::IDENTITY),
+        ]);
+        r.springs = SpringSystem {
+            colliders: vec![Collider {
+                node: 0,
+                shape: ColliderShape::Sphere {
+                    center: Vec3::new(0., 0.8, -0.02),
+                    radius: 0.06,
+                },
+            }],
+            collider_groups: vec![ColliderGroup {
+                name: None,
+                colliders: vec![0],
+            }],
+            springs: vec![
+                Spring {
+                    name: None,
+                    joints: vec![joint(1), joint(2)],
+                    collider_groups: vec![0],
+                    center: None,
+                    max_angle: None,
+                },
+                Spring {
+                    name: None,
+                    joints: vec![joint(3), joint(4)],
+                    collider_groups: b_groups,
+                    center: None,
+                    max_angle: None,
+                },
+            ],
+        };
+        r
+    };
+    let sheet = Sheet {
+        chains: vec![0, 1],
+        closed: false,
+    };
+    // Case A: disjoint collider sets -> link does not collide with sphere.
+    let rig_disjoint = make_pair_rig(Vec::new());
+    let mut solver_disjoint =
+        SpringBones::from_rig(&rig_disjoint, std::slice::from_ref(&sheet)).unwrap();
+    let mut pose_disjoint = Pose::rest(&rig_disjoint);
+    for _ in 0..30 {
+        pose_disjoint = Pose::rest(&rig_disjoint);
+        solver_disjoint.step(
+            &rig_disjoint,
+            &mut pose_disjoint,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+    }
+    let pos_disjoint = positions(&rig_disjoint, &pose_disjoint, Mat4::IDENTITY);
+    let mid_disjoint = (pos_disjoint[2] + pos_disjoint[4]) * 0.5;
+    assert!(
+        mid_disjoint.abs_diff_eq(Vec3::new(0., 0.8, 0.), 1e-4),
+        "disjoint link should ignore non-shared collider, midpoint={mid_disjoint}"
+    );
+
+    // Case B: shared collider -> link midpoint is pushed clear in +Z.
+    let rig_shared = make_pair_rig(vec![0]);
+    let mut solver_shared = SpringBones::from_rig(&rig_shared, &[sheet]).unwrap();
+    let mut pose_shared = Pose::rest(&rig_shared);
+    for _ in 0..30 {
+        pose_shared = Pose::rest(&rig_shared);
+        solver_shared.step(
+            &rig_shared,
+            &mut pose_shared,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+    }
+    let pos_shared = positions(&rig_shared, &pose_shared, Mat4::IDENTITY);
+    let mid_shared = (pos_shared[2] + pos_shared[4]) * 0.5;
+    assert!(
+        mid_shared.distance(Vec3::new(0., 0.8, -0.02)) >= 0.08 - 1e-3,
+        "shared link should clear sphere collider, midpoint={mid_shared}"
+    );
+}
+
+// Plausible defects: centre-space history still experiencing world-space
+// inertia when translating/rotating the character with the centre node,
+// failing to lag when attachment moves relative to centre, breaking when
+// `center` is the root joint itself, or `reset()` leaving stale centre history.
+#[wasm_bindgen_test(unsupported = test)]
+fn center_space_inertia_relative_motion_root_center_and_reset() {
+    // Hierarchy:
+    // 0: body (center for spring 0)
+    //   1: head_attach (moves relative to body in part 2)
+    //     2 -> 3: centered chain (center = Some(0))
+    //     4 -> 5: world-space chain (center = None)
+    //     6 -> 7: self-centered chain (center = Some(6), root joint itself!)
+    let nodes = vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::new(0., 1., 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::new(-0.1, 0., 0.), Quat::IDENTITY),
+        node(Some(2), Vec3::new(0., -0.3, 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::new(0.1, 0., 0.), Quat::IDENTITY),
+        node(Some(4), Vec3::new(0., -0.3, 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::new(0., 0., 0.1), Quat::IDENTITY),
+        node(Some(6), Vec3::new(0., -0.3, 0.), Quat::IDENTITY),
+    ];
+    let joint = |n| SpringJoint {
+        node: n,
+        stiffness: 0.5,
+        drag: 0.2,
+        gravity: Vec3::ZERO,
+        radius: 0.01,
+    };
+    let mut rig = with_joints(nodes);
+    rig.springs = SpringSystem {
+        colliders: Vec::new(),
+        collider_groups: Vec::new(),
+        springs: vec![
+            Spring {
+                name: Some("centered_on_body".into()),
+                joints: vec![joint(2), joint(3)],
+                collider_groups: Vec::new(),
+                center: Some(0),
+                max_angle: None,
+            },
+            Spring {
+                name: Some("world_space".into()),
+                joints: vec![joint(4), joint(5)],
+                collider_groups: Vec::new(),
+                center: None,
+                max_angle: None,
+            },
+            Spring {
+                name: Some("centered_on_root".into()),
+                joints: vec![joint(6), joint(7)],
+                collider_groups: Vec::new(),
+                center: Some(6),
+                max_angle: None,
+            },
+        ],
+    };
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+
+    // Part 1: Translate & rotate character + body together rapidly.
+    // Centered chains (0 and 2) stay rigidly at rest; world-space chain (1) lags!
+    for frame in 0..30 {
+        let t = frame as f32 * FRAME;
+        let world = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(t * 2.0),
+            Vec3::new(t * 5.0, 0., -t * 3.0),
+        );
+        let mut pose = Pose::rest(&rig);
+        solver.step(&rig, &mut pose, world, Vec3::ZERO, FRAME);
+        assert!(
+            pose.nodes[2].rotation.angle_between(Quat::IDENTITY) < 1e-4,
+            "frame {frame}: body-centered chain should not lag under world motion, got {}",
+            pose.nodes[2].rotation
+        );
+        assert!(
+            pose.nodes[6].rotation.angle_between(Quat::IDENTITY) < 1e-4,
+            "frame {frame}: root-centered chain should not lag under world motion, got {}",
+            pose.nodes[6].rotation
+        );
+        if frame == 15 {
+            assert!(
+                pose.nodes[4].rotation.angle_between(Quat::IDENTITY) > 0.1,
+                "world-space chain should lag under world motion"
+            );
+        }
+    }
+
+    // Part 2: Move attachment node 1 relative to center node 0 along +X.
+    // Chain 0 (center = 0) now lags relative to node 1; chain 2 (center = 6,
+    // which moves with node 1) still stays rigid!
+    solver.reset();
+    let mut max_centered_lag = 0.0f32;
+    for frame in 0..20 {
+        let mut pose = Pose::rest(&rig);
+        pose.nodes[1].translation.x = frame as f32 * 0.05;
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+        let pos = positions(&rig, &pose, Mat4::IDENTITY);
+        max_centered_lag = max_centered_lag.max(pos[2].x - pos[3].x);
+        assert!(
+            pose.nodes[6].rotation.angle_between(Quat::IDENTITY) < 1e-4,
+            "root-centered chain should not lag when root moves with head"
+        );
+    }
+    assert!(
+        max_centered_lag > 0.02,
+        "moving attachment relative to center must restore lag, max_lag={max_centered_lag}"
+    );
+
+    // Part 3: External wind swings body-centered chain; then `reset()` clears
+    // its centre-space history so the next zero-wind step starts cleanly at rest.
+    let mut pose = Pose::rest(&rig);
+    for _ in 0..20 {
+        pose = Pose::rest(&rig);
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::X * 5.0, FRAME);
+    }
+    assert!(pose.nodes[2].rotation.angle_between(Quat::IDENTITY) > 0.2);
+    solver.reset();
+    let mut pose_after_reset = Pose::rest(&rig);
+    solver.step(
+        &rig,
+        &mut pose_after_reset,
+        Mat4::IDENTITY,
+        Vec3::ZERO,
+        FRAME,
+    );
+    assert!(
+        pose_after_reset.nodes[2]
+            .rotation
+            .angle_between(Quat::IDENTITY)
+            < 1e-5,
+        "reset() must clear centre-space history"
+    );
+}
+
+// Plausible defects: cone `max_angle` ignored on fixed ticks, violated on
+// halfway interpolated ticks, computed from unrotated rest axis instead of
+// parent-transformed animated axis, violated in sheet restoration rounds,
+// broken on 0.0 / PI / antiparallel push, or overridden by a conflicting collider.
+#[wasm_bindgen_test(unsupported = test)]
+fn cone_max_angle_fixed_interpolated_parent_sheet_edges_and_collider_precedence() {
+    // 1. Fixed ticks, halfway interpolated ticks, rotated parent, opposing gusts.
+    let rig_2bone = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::from_rotation_z(0.4)),
+        node(Some(1), Vec3::NEG_Y * 0.3, Quat::from_rotation_x(-0.3)),
+        node(Some(2), Vec3::NEG_Y * 0.3, Quat::IDENTITY),
+    ]);
+    let limit = 0.35f32;
+    let mut solver = SpringBones::new(
+        &rig_2bone,
+        &[Chain {
+            nodes: vec![1, 2, 3],
+            stiffness: 0.2,
+            drag: 0.1,
+            gravity: 0.,
+            radius: 0.01,
+            tip: 0.,
+            max_angle: Some(limit),
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    // Run at 120 Hz (half-steps!) with strong alternating gusts and rotating world.
+    for frame in 1..=120 {
+        let t = frame as f32 / 120.;
+        let world = Mat4::from_rotation_y(t * 2.0);
+        let gust = if (frame / 15) % 2 == 0 {
+            Vec3::new(12., 4., 6.)
+        } else {
+            Vec3::new(-12., 4., -6.)
+        };
+        let mut pose = Pose::rest(&rig_2bone);
+        solver.step(&rig_2bone, &mut pose, world, gust, 1. / 120.);
+        // Check each bone's swing angle relative to its own animated direction through solved parent!
+        let mut locals = Vec::new();
+        pose.local_matrices(&mut locals);
+        for (parent_node, bone_node, child_node) in [(0, 1, 2), (1, 2, 3)] {
+            let mut globals = vec![None; rig_2bone.nodes.len()];
+            let mut walk = Vec::new();
+            let g_parent = rig_2bone
+                .global(parent_node, &locals, &mut globals, &mut walk)
+                .unwrap();
+            let animated_global = g_parent * rig_2bone.nodes[bone_node].rest.matrix();
+            let solved_global = rig_2bone
+                .global(bone_node, &locals, &mut globals, &mut walk)
+                .unwrap();
+            let child_offset = rig_2bone.nodes[child_node].rest.translation;
+            let animated_dir = animated_global.transform_vector3(child_offset).normalize();
+            let solved_dir = solved_global.transform_vector3(child_offset).normalize();
+            let angle = animated_dir.angle_between(solved_dir);
+            assert!(
+                angle <= limit + 2e-3,
+                "frame {frame} bone {bone_node}: angle {angle} exceeded limit {limit}"
+            );
+        }
+    }
+
+    // 2. Edge values: 0.0 (locked), PI (unrestricted), and antiparallel push.
+    let single = rig(&[Vec3::NEG_Y * 0.4]);
+    // 0.0 locks bone to animated direction under huge sideways force.
+    let mut locked = SpringBones::new(
+        &single,
+        &[Chain {
+            stiffness: 0.,
+            max_angle: Some(0.0),
+            ..chain(&single)
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let mut pose = Pose::rest(&single);
+    for _ in 0..30 {
+        pose = Pose::rest(&single);
+        locked.step(&single, &mut pose, Mat4::IDENTITY, Vec3::X * 50., FRAME);
+    }
+    assert!(pose.nodes[1].rotation.angle_between(Quat::IDENTITY) < 1e-5);
+
+    // PI allows flipping all the way to +Y (180 deg from -Y).
+    let mut unrestricted = SpringBones::new(
+        &single,
+        &[Chain {
+            stiffness: 0.,
+            drag: 0.4,
+            max_angle: Some(PI),
+            ..chain(&single)
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let mut pose = Pose::rest(&single);
+    for _ in 0..180 {
+        pose = Pose::rest(&single);
+        unrestricted.step(
+            &single,
+            &mut pose,
+            Mat4::IDENTITY,
+            Vec3::new(0.05, 5.0, 0.),
+            FRAME,
+        );
+    }
+    let pos = positions(&single, &pose, Mat4::IDENTITY);
+    assert!(
+        (pos[2] - pos[1]).normalize().y > 0.98,
+        "max_angle = PI must allow full inversion, got {}",
+        pos[2] - pos[1]
+    );
+
+    // Antiparallel push (+Y against -Y rest axis) with max_angle = FRAC_PI_4 stays finite,
+    // preserves exact bone length, and lands on the cone boundary.
+    let mut antiparallel = SpringBones::new(
+        &single,
+        &[Chain {
+            stiffness: 0.,
+            drag: 1.0,
+            max_angle: Some(FRAC_PI_4),
+            ..chain(&single)
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let mut pose = Pose::rest(&single);
+    antiparallel.step(
+        &single,
+        &mut pose,
+        Mat4::IDENTITY,
+        Vec3::Y * 100.,
+        2. * FRAME,
+    );
+    let pos = positions(&single, &pose, Mat4::IDENTITY);
+    let delta = pos[2] - pos[1];
+    assert!(delta.is_finite());
+    assert!((delta.length() - 0.4).abs() < 1e-4);
+    assert!((Vec3::NEG_Y.angle_between(delta.normalize()) - FRAC_PI_4).abs() < 1e-4);
+
+    // 3. Conflicting collider: sphere sits directly on the rest tail, forcing
+    // collision push past `max_angle`. Length + `max_angle` take precedence (D-248).
+    let tight = 0.25f32;
+    let mut conflict = SpringBones::new(
+        &single,
+        &[Chain {
+            stiffness: 0.5,
+            radius: 0.02,
+            max_angle: Some(tight),
+            ..chain(&single)
+        }],
+        &[],
+        &[Collider {
+            node: 0,
+            shape: ColliderShape::Sphere {
+                // Covers the entire cone cap around (0, 0.6, 0).
+                center: Vec3::new(0.02, 0.6, 0.),
+                radius: 0.3,
+            },
+        }],
+    )
+    .unwrap();
+    for _ in 0..30 {
+        let mut pose = Pose::rest(&single);
+        conflict.step(&single, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+        let pos = positions(&single, &pose, Mat4::IDENTITY);
+        let delta = pos[2] - pos[1];
+        assert!(
+            (delta.length() - 0.4).abs() < 1e-4,
+            "bone length must be preserved under conflict"
+        );
+        let angle = Vec3::NEG_Y.angle_between(delta.normalize());
+        assert!(
+            angle <= tight + 2e-3,
+            "cone limit must take precedence over conflicting collider: angle={angle} > {tight}"
+        );
+    }
+
+    // 4. Linked sheet with `max_angle`: strong wind on one chain pulls the
+    // linked neighbour, yet BOTH chains obey `max_angle` after sheet restoration.
+    let sheet_rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::new(-0.1, 1., 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y * 0.25, Quat::IDENTITY),
+        node(Some(2), Vec3::NEG_Y * 0.25, Quat::IDENTITY),
+        node(Some(0), Vec3::new(0.1, 1., 0.), Quat::IDENTITY),
+        node(Some(4), Vec3::NEG_Y * 0.25, Quat::IDENTITY),
+        node(Some(5), Vec3::NEG_Y * 0.25, Quat::IDENTITY),
+    ]);
+    let sheet_limit = 0.3f32;
+    let mut sheet_solver = SpringBones::new(
+        &sheet_rig,
+        &[
+            Chain {
+                nodes: vec![1, 2, 3],
+                stiffness: 0.1,
+                max_angle: Some(sheet_limit),
+                ..Chain::default()
+            },
+            Chain {
+                nodes: vec![4, 5, 6],
+                stiffness: 0.1,
+                max_angle: Some(sheet_limit),
+                ..Chain::default()
+            },
+        ],
+        &[Sheet {
+            chains: vec![0, 1],
+            closed: false,
+        }],
+        &[],
+    )
+    .unwrap();
+    for _ in 0..40 {
+        let mut pose = Pose::rest(&sheet_rig);
+        sheet_solver.step_with(
+            &sheet_rig,
+            &mut pose,
+            Mat4::IDENTITY,
+            |chain, _| {
+                if chain == 0 {
+                    Vec3::new(-15., 0., 10.)
+                } else {
+                    Vec3::new(15., 0., -10.)
+                }
+            },
+            FRAME,
+        );
+        let mut locals = Vec::new();
+        pose.local_matrices(&mut locals);
+        for (parent_node, bone_node, child_node) in [(0, 1, 2), (1, 2, 3), (0, 4, 5), (4, 5, 6)] {
+            let mut globals = vec![None; sheet_rig.nodes.len()];
+            let mut walk = Vec::new();
+            let g_parent = sheet_rig
+                .global(parent_node, &locals, &mut globals, &mut walk)
+                .unwrap();
+            let animated_dir = (g_parent * sheet_rig.nodes[bone_node].rest.matrix())
+                .transform_vector3(sheet_rig.nodes[child_node].rest.translation)
+                .normalize();
+            let solved_dir = sheet_rig
+                .global(bone_node, &locals, &mut globals, &mut walk)
+                .unwrap()
+                .transform_vector3(sheet_rig.nodes[child_node].rest.translation)
+                .normalize();
+            let angle = animated_dir.angle_between(solved_dir);
+            assert!(
+                angle <= sheet_limit + 2e-3,
+                "sheet bone {bone_node}: angle {angle} exceeded {sheet_limit}"
+            );
+        }
+    }
+}
+
+// Plausible defects: `step_with` invoking the callback in depth-sorted order
+// instead of authored declaration order, passing the wrong chain index or root
+// position, invoking on zero-step calls, or failing to cap at 8 ticks on hitches.
+#[wasm_bindgen_test(unsupported = test)]
+fn step_with_callback_order_opposite_forces_and_exact_invocation_counts() {
+    // Chain 0 hangs deeper (off node 2, which belongs to chain 1), so depth
+    // sorting solves chain 1 BEFORE chain 0, while `step_with` MUST sample
+    // chain 0 BEFORE chain 1 (authored index order)!
+    // Chain 2 is a 1-node inert chain (tip = 0) and must NOT be sampled.
+    let rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        // chain 1 (shallower): 1 -> 2
+        node(Some(0), Vec3::new(0., 1., 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y * 0.3, Quat::IDENTITY),
+        // chain 0 (deeper, hangs from 2): 3 -> 4
+        node(Some(2), Vec3::new(0.2, 0., 0.), Quat::IDENTITY),
+        node(Some(3), Vec3::NEG_Y * 0.3, Quat::IDENTITY),
+        // chain 2 (inert, no tip): 5
+        node(Some(0), Vec3::new(-0.5, 1., 0.), Quat::IDENTITY),
+    ]);
+    let mut solver = SpringBones::new(
+        &rig,
+        &[
+            Chain {
+                nodes: vec![3, 4],
+                stiffness: 0.5,
+                drag: 0.4,
+                ..Chain::default()
+            },
+            Chain {
+                nodes: vec![1, 2],
+                stiffness: 0.5,
+                drag: 0.4,
+                ..Chain::default()
+            },
+            Chain {
+                nodes: vec![5],
+                tip: 0.,
+                ..Chain::default()
+            },
+        ],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    // 1. Zero-step call (dt = 0.0 and tiny dt < STEP_SECONDS): 0 invocations.
+    let mut calls = Vec::new();
+    let mut pose = Pose::rest(&rig);
+    solver.step_with(
+        &rig,
+        &mut pose,
+        Mat4::IDENTITY,
+        |chain, root| {
+            calls.push((chain, root));
+            Vec3::ZERO
+        },
+        0.0,
+    );
+    assert!(calls.is_empty(), "dt=0 must not invoke callback");
+    solver.step_with(
+        &rig,
+        &mut pose,
+        Mat4::IDENTITY,
+        |chain, root| {
+            calls.push((chain, root));
+            Vec3::ZERO
+        },
+        FRAME * 0.5,
+    );
+    assert!(calls.is_empty(), "sub-step dt must not invoke callback");
+
+    // 2. Multi-step call: 0.5 remaining + 2.5*FRAME = 3.0*FRAME -> exactly 3 ticks * 2 active chains = 6 calls,
+    // in strict authored order [0, 1, 0, 1, 0, 1], with animated root positions!
+    let world = Mat4::from_translation(Vec3::new(10., 0., 0.));
+    let mut pose = Pose::rest(&rig);
+    solver.step_with(
+        &rig,
+        &mut pose,
+        world,
+        |chain, root| {
+            calls.push((chain, root));
+            if chain == 0 {
+                Vec3::X * 4.0
+            } else {
+                Vec3::NEG_X * 4.0
+            }
+        },
+        FRAME * 2.5,
+    );
+    assert_eq!(
+        calls.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+        vec![0, 1, 0, 1, 0, 1]
+    );
+    // Final tick (t = 1.0) sees world translation (+10, 0, 0):
+    // chain 0 root (node 3) animated position is (10.2, 0.7, 0);
+    // chain 1 root (node 1) animated position is (10.0, 1.0, 0).
+    assert!(calls[4].1.abs_diff_eq(Vec3::new(10.2, 0.7, 0.), 1e-4));
+    assert!(calls[5].1.abs_diff_eq(Vec3::new(10.0, 1.0, 0.), 1e-4));
+
+    // Opposite forces on chains 0 and 1 at a stationary world produce opposite X deflections!
+    solver.reset();
+    let mut pose = Pose::rest(&rig);
+    for _ in 0..30 {
+        pose = Pose::rest(&rig);
+        solver.step_with(
+            &rig,
+            &mut pose,
+            world,
+            |chain, _| {
+                if chain == 0 {
+                    Vec3::X * 4.0
+                } else {
+                    Vec3::NEG_X * 4.0
+                }
+            },
+            FRAME,
+        );
+    }
+    let pos = positions(&rig, &pose, world);
+    assert!(
+        pos[2].x - pos[1].x < -0.01,
+        "chain 1 pushed -X should deflect -X, got {}",
+        pos[2].x - pos[1].x
+    );
+    assert!(
+        pos[4].x - pos[3].x > 0.01,
+        "chain 0 pushed +X should deflect +X, got {}",
+        pos[4].x - pos[3].x
+    );
+
+    // 3. Hitch-capped call (dt = 1.0 s -> 60 steps due, capped at 8): exactly 8 * 2 = 16 calls.
+    calls.clear();
+    let mut pose = Pose::rest(&rig);
+    solver.step_with(
+        &rig,
+        &mut pose,
+        world,
+        |chain, root| {
+            calls.push((chain, root));
+            Vec3::ZERO
+        },
+        1.0,
+    );
+    assert_eq!(calls.len(), 16, "hitch cap must run exactly 8 ticks");
+    assert_eq!(
+        calls.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+        vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+    );
+}
+
+// Plausible defects: non-finite force callback or singular centre transform
+// corrupting the supplied Pose (partial write) or leaving NaN state that
+// breaks subsequent valid calls.
+#[wasm_bindgen_test(unsupported = test)]
+fn non_finite_force_and_singular_center_reset_without_corrupting_pose_and_recover() {
+    let mut rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y * 0.3, Quat::IDENTITY),
+    ]);
+    rig.springs = SpringSystem {
+        colliders: Vec::new(),
+        collider_groups: Vec::new(),
+        springs: vec![Spring {
+            name: None,
+            joints: vec![
+                SpringJoint {
+                    node: 1,
+                    stiffness: 0.5,
+                    drag: 0.3,
+                    gravity: Vec3::ZERO,
+                    radius: 0.01,
+                },
+                SpringJoint {
+                    node: 2,
+                    stiffness: 0.5,
+                    drag: 0.3,
+                    gravity: Vec3::ZERO,
+                    radius: 0.01,
+                },
+            ],
+            collider_groups: Vec::new(),
+            center: Some(0),
+            max_angle: None,
+        }],
+    };
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+
+    // Build up real motion first.
+    let mut moved_pose = Pose::rest(&rig);
+    for _ in 0..20 {
+        moved_pose = Pose::rest(&rig);
+        solver.step_with(
+            &rig,
+            &mut moved_pose,
+            Mat4::IDENTITY,
+            |_, _| Vec3::X * 5.,
+            FRAME,
+        );
+    }
+    assert!(moved_pose.nodes[1].rotation.angle_between(Quat::IDENTITY) > 0.1);
+
+    // 1. Non-finite force on tick 2 of a 3-tick call resets and leaves pose untouched.
+    let sentinel = Quat::from_rotation_z(0.123);
+    let mut given = Pose::rest(&rig);
+    given.nodes[1].rotation = sentinel;
+    let mut pose = given.clone();
+    let mut tick = 0;
+    solver.step_with(
+        &rig,
+        &mut pose,
+        Mat4::IDENTITY,
+        |_, _| {
+            tick += 1;
+            if tick == 2 {
+                Vec3::new(f32::NAN, 0., 0.)
+            } else {
+                Vec3::X * 5.
+            }
+        },
+        FRAME * 3.,
+    );
+    assert_eq!(pose, given, "non-finite force must leave pose untouched");
+
+    // Subsequent valid call recovers cleanly from rest (no carried momentum).
+    let mut recover = Pose::rest(&rig);
+    solver.step_with(&rig, &mut recover, Mat4::IDENTITY, |_, _| Vec3::ZERO, FRAME);
+    assert!(recover.nodes[1].rotation.angle_between(Quat::IDENTITY) < 1e-5);
+
+    // Build motion again, then pass singular centre node transform (zero scale on node 0).
+    for _ in 0..20 {
+        let mut p = Pose::rest(&rig);
+        solver.step_with(&rig, &mut p, Mat4::IDENTITY, |_, _| Vec3::X * 5., FRAME);
+    }
+    let mut singular_given = Pose::rest(&rig);
+    singular_given.nodes[0].scale = Vec3::new(0., 1., 1.);
+    singular_given.nodes[1].rotation = sentinel;
+    let mut singular_pose = singular_given.clone();
+    solver.step_with(
+        &rig,
+        &mut singular_pose,
+        Mat4::IDENTITY,
+        |_, _| Vec3::ZERO,
+        FRAME,
+    );
+    assert_eq!(
+        singular_pose, singular_given,
+        "singular center transform must leave pose untouched"
+    );
+
+    // Subsequent valid call recovers cleanly.
+    let mut recover2 = Pose::rest(&rig);
+    solver.step_with(
+        &rig,
+        &mut recover2,
+        Mat4::IDENTITY,
+        |_, _| Vec3::ZERO,
+        FRAME,
+    );
+    assert!(recover2.nodes[1].rotation.angle_between(Quat::IDENTITY) < 1e-5);
+}
+
+// Plausible defect: `SpringBones::from_rig` failing to reject invalid centres,
+// collider groups, group colliders, or out-of-range joint values.
+#[wasm_bindgen_test(unsupported = test)]
+fn from_rig_refusals_cover_centers_groups_and_joint_values() {
+    let base = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y * 0.2, Quat::IDENTITY),
+        node(Some(2), Vec3::NEG_Y * 0.2, Quat::IDENTITY),
+        node(Some(0), Vec3::X, Quat::IDENTITY),
+    ]);
+    let joint = |n| SpringJoint {
+        node: n,
+        stiffness: 1.0,
+        drag: 0.5,
+        gravity: Vec3::ZERO,
+        radius: 0.0,
+    };
+
+    // Out-of-range center node.
+    let mut r = base.clone();
+    r.springs.springs.push(Spring {
+        name: None,
+        joints: vec![joint(1), joint(2)],
+        collider_groups: Vec::new(),
+        center: Some(9),
+        max_angle: None,
+    });
+    assert_eq!(
+        SpringBones::from_rig(&r, &[]).err(),
+        Some(SpringBonesError::CenterNode { chain: 0, node: 9 })
+    );
+
+    // Center not ancestor of first joint (node 4 is sibling).
+    r.springs.springs[0].center = Some(4);
+    assert_eq!(
+        SpringBones::from_rig(&r, &[]).err(),
+        Some(SpringBonesError::InvalidCenter { chain: 0, node: 4 })
+    );
+
+    // Center descending from another spring's joint path.
+    let mut r2 = base.clone();
+    r2.springs.springs = vec![
+        Spring {
+            name: None,
+            joints: vec![joint(1), joint(2)],
+            collider_groups: Vec::new(),
+            center: None,
+            max_angle: None,
+        },
+        Spring {
+            name: None,
+            joints: vec![joint(3)],
+            collider_groups: Vec::new(),
+            center: Some(3),
+            max_angle: None,
+        },
+    ];
+    assert_eq!(
+        SpringBones::from_rig(&r2, &[]).err(),
+        Some(SpringBonesError::InvalidCenter { chain: 1, node: 3 })
+    );
+
+    // Invalid group collider index (even on an unused group!).
+    let mut r3 = base.clone();
+    r3.springs.collider_groups.push(ColliderGroup {
+        name: None,
+        colliders: vec![0],
+    });
+    assert_eq!(
+        SpringBones::from_rig(&r3, &[]).err(),
+        Some(SpringBonesError::GroupCollider {
+            group: 0,
+            collider: 0,
+        })
+    );
+
+    // Invalid collider group index on spring.
+    let mut r4 = base.clone();
+    r4.springs.springs.push(Spring {
+        name: None,
+        joints: vec![joint(1), joint(2)],
+        collider_groups: vec![0],
+        center: None,
+        max_angle: None,
+    });
+    assert_eq!(
+        SpringBones::from_rig(&r4, &[]).err(),
+        Some(SpringBonesError::ColliderGroup { chain: 0, group: 0 })
+    );
+
+    // Non-finite joint gravity.
+    let mut r5 = base;
+    let mut bad = joint(1);
+    bad.gravity = Vec3::new(f32::INFINITY, 0., 0.);
+    r5.springs.springs.push(Spring {
+        name: None,
+        joints: vec![bad, joint(2)],
+        collider_groups: Vec::new(),
+        center: None,
+        max_angle: None,
+    });
+    assert_eq!(
+        SpringBones::from_rig(&r5, &[]).err(),
+        Some(SpringBonesError::ChainValue {
+            chain: 0,
+            field: ChainField::Gravity,
+        })
+    );
+}
+
+fn hanging_spring(root: usize, center: Option<usize>) -> Spring {
+    let joint = |node| SpringJoint {
+        node,
+        stiffness: 0.,
+        drag: 1.,
+        gravity: Vec3::ZERO,
+        radius: 0.,
+    };
+    Spring {
+        name: None,
+        joints: vec![joint(root), joint(root + 1)],
+        center,
+        collider_groups: vec![],
+        max_angle: None,
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn a_bent_tail_follows_the_animated_center_between_ticks() {
+    let mut rig = rig(&[Vec3::NEG_Y]);
+    rig.springs.springs.push(hanging_spring(1, Some(0)));
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    // A single unit push along X bends the unit bone by 45 degrees.
+    // The second tick displays that bend, with no further acceleration.
+    for force in [Vec3::X * 60., Vec3::ZERO] {
+        solver.step(&rig, &mut Pose::rest(&rig), Mat4::IDENTITY, force, FRAME);
+    }
+    for dt in [0., FRAME * 0.5] {
+        let mut pose = Pose::rest(&rig);
+        pose.nodes[0].rotation = Quat::from_rotation_y(2. * FRAC_PI_4);
+        solver.step_with(
+            &rig,
+            &mut pose,
+            Mat4::IDENTITY,
+            |_, _| panic!("unexpected tick"),
+            dt,
+        );
+        let pos = positions(&rig, &pose, Mat4::IDENTITY);
+        // +90 around Y carries the sideways bend from +X to -Z.
+        let expected = Vec3::new(0., -1., -1.).normalize();
+        assert!((pos[2] - pos[1]).abs_diff_eq(expected, 1e-5), "{pos:?}");
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn mixed_center_sheet_shares_world_space_lag_across_the_link() {
+    let mut rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y, Quat::IDENTITY),
+        node(Some(0), Vec3::Y + Vec3::X, Quat::IDENTITY),
+        node(Some(3), Vec3::NEG_Y, Quat::IDENTITY),
+    ]);
+    rig.springs.springs = vec![hanging_spring(1, Some(0)), hanging_spring(3, None)];
+    let mut solver = SpringBones::from_rig(
+        &rig,
+        &[Sheet {
+            chains: vec![0, 1],
+            closed: false,
+        }],
+    )
+    .unwrap();
+    solver.step(
+        &rig,
+        &mut Pose::rest(&rig),
+        Mat4::IDENTITY,
+        Vec3::ZERO,
+        FRAME,
+    );
+    // Only the world-space tail initially lags. The horizontal unit link
+    // shares a small displacement equally to first order.
+    let world = Mat4::from_translation(Vec3::X * 0.04);
+    // Move the full distance in one tick, then hold to display that tick.
+    solver.step(&rig, &mut Pose::rest(&rig), world, Vec3::ZERO, FRAME);
+    let mut pose = Pose::rest(&rig);
+    solver.step(&rig, &mut pose, world, Vec3::ZERO, FRAME);
+    let pos = positions(&rig, &pose, world);
+    for (root, tail) in [(1, 2), (3, 4)] {
+        assert!((pos[root].distance(pos[tail]) - 1.).abs() < 1e-5);
+        assert!((pos[root].x - pos[tail].x - 0.02).abs() < 1e-4, "{pos:?}");
+    }
+    assert!((pos[2].distance(pos[4]) - 1.).abs() < 1e-5);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn overflowing_force_plus_gravity_aborts_all_bones_and_clears_motion() {
+    let mut rig = rig(&[Vec3::NEG_Y]);
+    let mut spring = hanging_spring(1, None);
+    spring.joints[0].gravity = Vec3::X * 2e38;
+    rig.springs.springs.push(spring);
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    // Cancel gravity while establishing a visible bend. The next call
+    // instead adds two finite +X terms, overflowing before integration.
+    let mut bent = Pose::rest(&rig);
+    solver.step(
+        &rig,
+        &mut bent,
+        Mat4::IDENTITY,
+        Vec3::new(-2e38, 0., 60.),
+        2. * FRAME,
+    );
+    assert!(bent.nodes[1].rotation.angle_between(Quat::IDENTITY) > 0.5);
+    let given = Pose::rest(&rig);
+    let mut pose = given.clone();
+    solver.step_with(
+        &rig,
+        &mut pose,
+        Mat4::IDENTITY,
+        |_, _| Vec3::X * 2e38,
+        FRAME,
+    );
+    assert_eq!(pose, given);
+    let mut fresh = Pose::rest(&rig);
+    solver.step(&rig, &mut fresh, Mat4::IDENTITY, Vec3::ZERO, 0.);
+    assert_eq!(fresh, Pose::rest(&rig));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn singular_later_frame_discards_earlier_turns_during_tick_and_interpolation() {
+    let rig = rig(&[Vec3::NEG_Y, Vec3::NEG_Y]);
+    for dt in [0., FRAME] {
+        let mut solver = SpringBones::new(&rig, &[chain(&rig)], &[], &[]).unwrap();
+        let mut bent = Pose::rest(&rig);
+        solver.step(&rig, &mut bent, Mat4::IDENTITY, Vec3::X * 60., 2. * FRAME);
+        assert!(bent.nodes[1].rotation.angle_between(Quat::IDENTITY) > 0.5);
+        let mut given = Pose::rest(&rig);
+        given.nodes[2].scale.x = 0.;
+        let mut pose = given.clone();
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, dt);
+        assert_eq!(pose, given);
+        let mut fresh = Pose::rest(&rig);
+        solver.step(&rig, &mut fresh, Mat4::IDENTITY, Vec3::ZERO, 0.);
+        assert_eq!(fresh, Pose::rest(&rig));
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn overflowing_world_root_never_reaches_force_callback() {
+    let rig = rig(&[Vec3::NEG_Y]);
+    let mut solver = SpringBones::new(&rig, &[chain(&rig)], &[], &[]).unwrap();
+    solver.step(
+        &rig,
+        &mut Pose::rest(&rig),
+        Mat4::IDENTITY,
+        Vec3::ZERO,
+        FRAME,
+    );
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[1].translation.x = 2e38;
+    let given = pose.clone();
+    solver.step_with(
+        &rig,
+        &mut pose,
+        Mat4::from_translation(Vec3::X * 2e38),
+        |_, _| panic!("invalid world root"),
+        FRAME,
+    );
+    assert_eq!(pose, given);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn large_capsule_collides_without_f32_dot_overflow() {
+    // 1. Single bone whose rest tail lies at (1, 0, 0), strictly inside a
+    // ±1e20 X-axis capsule centred along y = -0.1, z = 0 (reach = 0.4 + 0.1 = 0.5).
+    // Axial cancellation at x = 1 would project to (0, -0.1, 0) (dist 1.005 > 0.5)
+    // and miss the collision entirely.
+    let rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::new(1., 1., 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y, Quat::IDENTITY),
+    ]);
+    let collider = Collider {
+        node: 0,
+        shape: ColliderShape::Capsule {
+            head: Vec3::new(-1e20, -0.1, 0.),
+            tail: Vec3::new(2e20, -0.1, 0.),
+            radius: 0.4,
+        },
+    };
+    let mut c = Chain::from_root(&rig, 1);
+    c.radius = 0.1;
+    let mut solver = SpringBones::new(&rig, &[c], &[], &[collider]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    for _ in 0..4 {
+        pose = Pose::rest(&rig);
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+    }
+    let tail = positions(&rig, &pose, Mat4::IDENTITY)[2];
+    let dist_to_axis = Vec3::new(0., tail.y + 0.1, tail.z).length();
+    assert!(
+        dist_to_axis >= 0.495,
+        "large capsule must push tail from (1,0,0) outside radius 0.5 (got dist {dist_to_axis}, tail {tail:?})"
+    );
+    assert!(
+        pose.nodes[1].rotation.angle_between(Quat::IDENTITY) > 0.3,
+        "collision must deflect bone away from capsule axis, got {:?}",
+        pose.nodes[1].rotation
+    );
+
+    // 2. Sheet link straddling an asymmetric vertical (1, 1, 0.1)..(1, 1e20, 0.1)
+    // capsule right at its head (y = 1): endpoints at x = 0.2 and x = 1.8 are
+    // clear of reach 0.5, while the link midpoint at (1, 1, 0) penetrates the
+    // capsule head by 0.4 m and must be pushed horizontally in -Z (a naive
+    // bounding-sphere test around midpoint y = 5e19 would falsely reject it).
+    let sheet_rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::new(0.2, 2., 0.), Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y, Quat::IDENTITY),
+        node(Some(0), Vec3::new(1.8, 2., 0.), Quat::IDENTITY),
+        node(Some(3), Vec3::NEG_Y, Quat::IDENTITY),
+    ]);
+    let vertical_capsule = Collider {
+        node: 0,
+        shape: ColliderShape::Capsule {
+            head: Vec3::new(1., 1., 0.1),
+            tail: Vec3::new(1., 1e20, 0.1),
+            radius: 0.4,
+        },
+    };
+    let mut c0 = Chain::from_root(&sheet_rig, 1);
+    let mut c1 = Chain::from_root(&sheet_rig, 3);
+    c0.radius = 0.1;
+    c1.radius = 0.1;
+    let sheet = Sheet {
+        chains: vec![0, 1],
+        closed: false,
+    };
+    let mut sheet_solver =
+        SpringBones::new(&sheet_rig, &[c0, c1], &[sheet], &[vertical_capsule]).unwrap();
+    let mut sheet_pose = Pose::rest(&sheet_rig);
+    for _ in 0..6 {
+        sheet_pose = Pose::rest(&sheet_rig);
+        sheet_solver.step(
+            &sheet_rig,
+            &mut sheet_pose,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+    }
+    let pos = positions(&sheet_rig, &sheet_pose, Mat4::IDENTITY);
+    let mid = (pos[2] + pos[4]) * 0.5;
+    let mid_dist = Vec3::new(mid.x - 1., 0., mid.z - 0.1).length();
+    assert!(
+        mid_dist >= 0.495,
+        "sheet link must be pushed out of ±1e20 capsule (got mid dist {mid_dist}, mid {mid:?})"
+    );
+
+    // 3. Oblique asymmetric huge capsule (-1e20, -3e20, 0.1)..(2e20, 6e20, 0.1):
+    // rest tail at the origin (0, 0, 0) lies 0.1 m from the axis (inside reach 0.5).
+    let oblique_rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y, Quat::IDENTITY),
+    ]);
+    let oblique_capsule = Collider {
+        node: 0,
+        shape: ColliderShape::Capsule {
+            head: Vec3::new(-1e20, -3e20, 0.1),
+            tail: Vec3::new(2e20, 6e20, 0.1),
+            radius: 0.4,
+        },
+    };
+    let mut co = Chain::from_root(&oblique_rig, 1);
+    co.radius = 0.1;
+    let mut oblique_solver =
+        SpringBones::new(&oblique_rig, &[co], &[], &[oblique_capsule]).unwrap();
+    let mut oblique_pose = Pose::rest(&oblique_rig);
+    for _ in 0..4 {
+        oblique_pose = Pose::rest(&oblique_rig);
+        oblique_solver.step(
+            &oblique_rig,
+            &mut oblique_pose,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+    }
+    let otail = positions(&oblique_rig, &oblique_pose, Mat4::IDENTITY)[2];
+    // Distance from line (t, 3t, 0.1) with unit dir (1, 3, 0)/sqrt(10).
+    let odir = Vec3::new(1., 3., 0.).normalize();
+    let orel = otail - Vec3::new(0., 0., 0.1);
+    let odist = (orel - odir * orel.dot(odir)).length();
+    assert!(
+        odist >= 0.495,
+        "oblique huge capsule must push origin tail outside radius 0.5 (got dist {odist}, tail {otail:?})"
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn unused_collider_with_zero_scale_does_not_reset_active_springs() {
+    let mut rig = with_joints(vec![
+        node(None, Vec3::ZERO, Quat::IDENTITY),
+        node(Some(0), Vec3::Y, Quat::IDENTITY),
+        node(Some(1), Vec3::NEG_Y * 0.5, Quat::IDENTITY),
+        node(Some(0), Vec3::X * 2., Quat::IDENTITY), // unused collider attachment
+    ]);
+    rig.springs = SpringSystem {
+        colliders: vec![Collider {
+            node: 3,
+            shape: ColliderShape::Sphere {
+                center: Vec3::ZERO,
+                radius: 0.2,
+            },
+        }],
+        collider_groups: vec![ColliderGroup {
+            name: None,
+            colliders: vec![0],
+        }],
+        springs: vec![Spring {
+            name: None,
+            joints: vec![
+                SpringJoint {
+                    node: 1,
+                    stiffness: 0.5,
+                    drag: 0.3,
+                    gravity: Vec3::ZERO,
+                    radius: 0.05,
+                },
+                SpringJoint {
+                    node: 2,
+                    stiffness: 0.5,
+                    drag: 0.3,
+                    gravity: Vec3::ZERO,
+                    radius: 0.05,
+                },
+            ],
+            collider_groups: Vec::new(), // does not reference group 0
+            center: None,
+            max_angle: None,
+        }],
+    };
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    for _ in 0..10 {
+        pose = Pose::rest(&rig);
+        pose.nodes[3].scale = Vec3::ZERO; // zero scale on unused collider node
+        solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::X * 10., FRAME);
+    }
+    assert!(
+        pose.nodes[1].rotation.angle_between(Quat::IDENTITY) > 0.1,
+        "unused zero-scale collider must not reset active spring: {:?}",
+        pose.nodes[1].rotation
+    );
 }

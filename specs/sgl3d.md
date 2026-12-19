@@ -138,6 +138,20 @@ settings SGL3D has today.
    is skinned or morphed fails the load when the file requires the
    extension, and otherwise loads as an ordinary node, listed in
    `Asset::ignored`.
+   A file's `VRMC_springBone` 1.0 secondary-motion metadata loads as plain CPU
+   descriptors in `Rig::springs` (`SpringSystem`: springs with per-joint
+   parameters, collider groups, sphere/capsule colliders, and optional centre
+   nodes), retaining `Rig::nodes` in glTF node order even when springs or
+   colliders are the asset's only rig use; node indices address `Rig::nodes`
+   directly independent of skin joint order, consecutive joints require strict
+   descendants (allowing skipped intermediate nodes and rejecting overlapping
+   paths or illegal centres), unused collider/group definitions and relevant
+   node transforms are validated, and unrelated `extras` and other extensions
+   are preserved. Valid `specVersion == "1.0"` is accepted whether optional or
+   required; an unsupported `specVersion` fails when required and is skipped
+   once into `Asset::ignored` when optional; malformed declarations, missing
+   payloads or versions, undeclared payloads, explicit nulls for typed fields,
+   and invalid 1.0 data fail with a diagnostic regardless of optionality.
    Invalid primitive/morph accessor references, animation target nodes or
    paths, and image source variants fail the load with an error naming the
    element before document readers run. Each image has exactly one URI or

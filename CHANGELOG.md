@@ -21,6 +21,7 @@ docs and specs the entry links.
 - `sgl-3d` glTF import now falls back to an absent vertex tangent (`[0.0; 4]`) for finite zero-length authored `TANGENT` entries on non-anisotropic materials instead of rejecting the asset. No game-code changes are needed.
 - `sgl-3d` WGSL `SurfaceContext` and `EffectContext` gain `sun_dir` and `sun_color` for the first active directional light (`PrimarySun` is now a reserved WGSL module name). Append both `vec3<f32>` arguments to positional context constructors; shaders that only read the supplied contexts need no changes.
 - `sgl-3d` HDR effects gain `effect_normal`, `effect_mask`, and `Scene::set_instance_effect_mask`; built-in HDR effect sampled textures increase from 3 to 7. Pack excess game textures together, rename conflicting WGSL helpers, and test `DiagnosticTarget::Motion` alpha with `> 0` for valid depth motion.
+- `sgl-3d` imports `VRMC_springBone` 1.0 into `Rig::springs` and adds `SpringBones::from_rig`, `step_with`, and `Chain::max_angle`. Add `springs: Default::default()` and `max_angle: None` to complete `Rig` and `Chain` literals. Replace `SpringBonesError::NotChild` with `SpringBonesError::NotDescendant` and cover new `SpringBonesError` variants and `ChainField::MaxAngle` in exhaustive matches.
 
 ## 0.21.0 — 2026-12-19
 

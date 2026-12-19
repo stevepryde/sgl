@@ -10,6 +10,7 @@ use glam::Mat4;
 use super::asset::{Asset, Material, Result};
 use super::images::Image;
 use super::load_budget::{Budget, LoadBudget};
+use super::spring_bones::SpringSystem;
 pub use instancing::{InstancedMesh, InstancedNode};
 pub use lights::{AssetLights, LightPlacement, PlacedLight, PunctualKind, PunctualLight};
 use material::read_material;
@@ -47,6 +48,9 @@ mod rig;
 mod rig_tests;
 mod scene_checks;
 mod sources;
+mod springs;
+#[cfg(test)]
+mod springs_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tangent_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -224,7 +228,7 @@ fn check(options: LoadOptions<'_>) -> Result<()> {
 /// loader reads each itself, from the extension's values, for
 /// `KHR_mesh_quantization` the integer attributes it allows (`attributes`),
 /// and for the meshopt pair the compressed buffer views (`meshopt`).
-const SUPPORTED_EXTENSIONS: [&str; 19] = [
+const SUPPORTED_EXTENSIONS: [&str; 20] = [
     "KHR_lights_punctual",
     "KHR_materials_anisotropy",
     "KHR_materials_clearcoat",
@@ -244,6 +248,7 @@ const SUPPORTED_EXTENSIONS: [&str; 19] = [
     "EXT_materials_bump",
     "EXT_mesh_gpu_instancing",
     "EXT_meshopt_compression",
+    "VRMC_springBone",
 ];
 
 /// Something in a glTF that SGL3D does not render and the file does not
@@ -328,6 +333,14 @@ fn decode(
         .filter(|extension| !SUPPORTED_EXTENSIONS.contains(extension))
         .map(|extension| Ignored::Extension(extension.to_owned()))
         .collect();
+    if unread.springs == springs::ExtensionState::UnsupportedOptional {
+        ignored.push(Ignored::Extension(springs::EXTENSION.to_owned()));
+    }
+    let spring_system = if unread.springs == springs::ExtensionState::V1 {
+        springs::read(&document, &parents, &mut decoded_budget)?
+    } else {
+        SpringSystem::default()
+    };
     // The roots first: every walk after it, the plan's included, then
     // visits each node of the scene once.
     check_roots(&scene, &parents)?;
@@ -377,7 +390,7 @@ fn decode(
     let default_material = materials.len();
     materials.push(Material::default());
     let buffer_bytes = buffers.iter().map(|buffer| buffer.0.len()).sum();
-    let mut rigging = Rigging::new(&document, &parents, (buffers, buffer_bytes))?;
+    let mut rigging = Rigging::new(&document, &parents, (buffers, buffer_bytes), spring_system)?;
     let include_node = options.nodes.unwrap_or(&|_| true);
     let mut walk = Walk::default();
     for node in scene.nodes() {
