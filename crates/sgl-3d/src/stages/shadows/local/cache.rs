@@ -96,6 +96,7 @@ pub(super) struct MovingCaster {
 /// What a slot holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Slot {
+    pub scatter: Option<super::super::ScatterKey>,
     /// Its static layer, in the static atlas.
     pub layer: Option<FaceKey>,
     /// Its frame face, in the frame atlas: the static casters of a key and
@@ -182,6 +183,11 @@ impl Cache {
     fn move_origin(&mut self, by: glam::Vec3) {
         let moved = |key: &mut FaceKey| key.view.position -= by;
         for slot in &mut self.slots {
+            if let Some(eye) = slot.scatter.as_mut().and_then(|s| s.eye.as_mut()) {
+                *eye = (glam::Vec3::from_array(eye.map(f32::from_bits)) - by)
+                    .to_array()
+                    .map(f32::to_bits);
+            }
             if let Some(key) = &mut slot.layer {
                 moved(key);
             }

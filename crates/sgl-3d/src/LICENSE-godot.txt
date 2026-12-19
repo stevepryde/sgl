@@ -5,6 +5,8 @@ servers/rendering/renderer_rd/shaders/environment/volumetric_fog.glsl,
 volumetric_fog_process.glsl and scene/resources/3d/fog_material.cpp
 to stages/fog/fields.wgsl. SGL3D adapts Mesh::create_outline from
 scene/resources/mesh.cpp into scene/outline_geometry.rs.
+SGL3D adapts MultiMesh affine rows and custom data from
+servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp in shading/scatter.rs.
 From revision 8f2e46bca3c1cca8f3b759a0eaf67e44082b81a4, whose LICENSE.txt
 is the same, SGL3D ports SpringBoneSimulator3D
 (scene/3d/spring_bone_simulator_3d.cpp, skeleton_modifier_3d.cpp,

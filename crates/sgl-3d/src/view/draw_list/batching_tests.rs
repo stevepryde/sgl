@@ -149,6 +149,7 @@ fn merged_draws_share_material_pipeline_and_geometry() {
 fn draws_merge_only_with_the_same_ranges() {
     let key = BatchKey {
         variant: Variant {
+            source: Default::default(),
             uv1: 0,
             transformed: 0,
             occlusion_specular: false,
@@ -219,6 +220,7 @@ fn draws_merge_only_with_the_same_ranges() {
 fn draws_merge_only_with_the_same_mobility() {
     let key = |mobility| BatchKey {
         variant: Variant {
+            source: Default::default(),
             uv1: 0,
             transformed: 0,
             occlusion_specular: false,
@@ -298,6 +300,7 @@ fn draws_merge_only_with_the_same_mobility() {
 fn equal_depths_keep_the_walks_order() {
     let key = BatchKey {
         variant: Variant {
+            source: Default::default(),
             uv1: 0,
             transformed: 0,
             occlusion_specular: false,

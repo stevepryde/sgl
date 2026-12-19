@@ -94,6 +94,9 @@ contract a game follows:
   `sun_color` (M-16) and redraw affected sun-reading masked shadow casters
   (S-29, S-30, S-37).
 
+Immutable scatter placements still write motion from camera movement, shader
+displacement and distance fade (M-4).
+
 ## Defects
 
 None is open as of the fixes of the 2026-11-18 history audit

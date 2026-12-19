@@ -124,7 +124,7 @@ pub(super) fn observe(device: &wgpu::Device, queue: &wgpu::Queue, probe: &Probe)
         source: wgpu::ShaderSource::Wgsl(
             format!(
                 "{}\n{}\n{}",
-                shading::programs::compose_shaded(&[
+                shading::programs::compose_shaded(shading::programs::GeometrySource::Instance,&[
                     &shading::BIND_LIT,
                     &shading::BIND_SCENE,
                     &shading::BIND_MATERIAL,

@@ -451,10 +451,10 @@ impl Scene {
             return Err(SceneError::RayDataMismatch);
         }
         self.validate_outline_model(&model)?;
-        self.edited();
-        if self.models.get(id)?.in_use(true) {
+        if self.models.get(id)?.in_use(true) || self.scatter.iter().any(|(_, b)| b.model == id) {
             return Err(SceneError::ModelInUse);
         }
+        self.edited();
         if model.deformation.is_some() && self.instances.static_poses(id).next().is_some() {
             return Err(SceneError::DeformingModel);
         }
@@ -575,12 +575,12 @@ impl Scene {
         Ok(())
     }
 
-    /// Removes a model no instance uses and that is no level of detail.
+    /// Removes a model no instance, scatter batch or level of detail uses.
     pub fn remove_model(&mut self, id: ModelId) -> Result<(), SceneError> {
-        self.edited();
-        if self.models.get(id)?.in_use(false) {
+        if self.models.get(id)?.in_use(false) || self.scatter.iter().any(|(_, b)| b.model == id) {
             return Err(SceneError::ModelInUse);
         }
+        self.edited();
         let model = self.models.slots.remove(id).unwrap();
         self.candidates.remove_chains(id);
         self.models.release(&mut self.materials, id, &model.meshes);

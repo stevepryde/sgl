@@ -128,8 +128,22 @@ impl Directional {
                 let started = crate::counters::Moment::now();
                 slot.list
                     .prepare(device, queue, scene, culls[index], LatePhase::Off, None);
+                let eye = frame.eye;
+                slot.list.prepare_scatter(
+                    device,
+                    queue,
+                    scene,
+                    culls[index],
+                    [eye; 2],
+                    LatePhase::Off,
+                );
                 slot.built(started);
             } else {
+                if index >= count || scene.scatter.is_empty() {
+                    slot.list.scatter.clear();
+                } else {
+                    slot.list.retain_scatter(scene);
+                }
                 slot.clear_times();
             }
         }

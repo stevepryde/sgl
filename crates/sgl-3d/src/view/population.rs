@@ -178,6 +178,7 @@ pub(crate) fn moving_caster_reaches(
 /// boundary (Khronos glTF acfcbe65, README 112).
 pub(crate) fn camera_variant(material: &Material, mirrored: bool, deformed: bool) -> Variant {
     Variant {
+        source: Default::default(),
         cull: Cull::of(Cull::Back, material.values.two_sided(), mirrored),
         alpha: Alpha::of(&material.values),
         deformed,

@@ -306,6 +306,10 @@ retires the view's projection. Removing a field evicts its input groups.
    two-phase occlusion culling runs, the last submitted frame's depth pyramid,
    appended to the draws they pass
    ([GPU draw lists](../sgl3d-architecture.md#designs-that-span-stages)).
+   Prepare supplies each camera's current and last submitted fade eyes in the current
+   render frame. The cull stage builds scatter commands in the same early and late phases
+   as ordinary opaque geometry. A reflected camera uses its own eye and clip volume.
+
 2. **Sky**: while the view's frame names a procedural sky, the sky stage's
    tables, each computed only when what it depends on differs from what it
    holds: the transmittance and multiple-scattering tables from the sky's
@@ -331,6 +335,11 @@ retires the view's projection. Removing a field evicts its input groups.
 4. **Shadows**: the local-light atlas and the directional cascades marked for
    redraw, each while something in the frame reads it
    ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)).
+   Enabled scatter casters use the owning camera's distance fade and their light's caster
+   frustum. Directional cascades consume their GPU-built scatter commands. Local faces
+   select bounded chunk ranges and draw their placements through the common caster
+   programs. Probe-capture shadow populations omit scatter.
+
 5. **Opaque**: the sky, the G-buffer and lit colour (direct, emitted and
    ambient light, the ambient light also recorded apart, unoccluded), then
    ambient occlusion over the G-buffer's depth and normals. Its opaque-stage
@@ -434,6 +443,12 @@ retires the view's projection. Removing a field evicts its input groups.
    Shadow and probe captures omit it. An outline contributes no geometry to a ray
    source. Without outlined sets no outline pass runs. Time these draws under `material
    outline`.
+
+   Scatter uses the same depth-producing and lighting passes as opaque and masked
+   geometry. The common placement function applies distance scale to the
+   material-displaced model-space position about the model origin. Depth, coverage,
+   shading and motion use that placement consistently. Distance fade changes neither the
+   material's alpha nor its cutoff.
 
 6. **Volumetric fog**: the camera's froxel volume, lit by the frame's lights
    through the shadows, and its integration with the sky's aerial volume
@@ -647,6 +662,10 @@ retires the view's projection. Removing a field evicts its input groups.
    composition mask, accumulated as theirs are, and leaves reactivity: AMD
    gives that mask to shading that motion vectors do not follow
    (`super-resolution-upscaler.md` 131).
+   Scatter materials participate in the camera list's changing-material composition draws.
+   Added, removed or changed scatter populations contribute bounded projected chunk
+   footprints under the existing footprint lifetime and overflow rules.
+
 10. **Exposure**: the frame's one exposure, fixed or metered from the complete
    HDR frame at the render size, before both of its readers.
 11. **Antialiasing**: TAA or FSR, from render size to scene size, reprojected
@@ -866,6 +885,9 @@ antialiasing has resolved it and before the tone map: the game's change to
 the light reaching the camera, the lens's focus, then the shutter, then
 light scattered in the lens. An effect on the
 resolved HDR frame takes its place in that chain by editing this list.
+
+Baked and live specular probe captures omit scatter populations and their casters.
+Ordinary camera views rendered into textures and planar-reflection views retain scatter.
 
 A new feature takes a place in this list by editing it here. A probe capture
 is a `Renderer` operation that runs prepare, shadows and opaque over its own

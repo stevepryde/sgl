@@ -23,6 +23,59 @@ use crate::settings::ShadowQuality;
 use crate::view::bindings::ShadowMaps;
 use crate::view::frame::FrameContext;
 
+/// Extra depth inputs for a cascade or a local frame face. Its ordinary
+/// key already owns the visibility mask and material caster revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScatterKey {
+    population: u64,
+    eye: Option<[u32; 3]>,
+    time: Option<u64>,
+    sun: Option<[u32; 6]>,
+    parameters: u64,
+}
+
+fn scatter_key(
+    scene: &crate::Scene,
+    frame: local::ShadowFrame,
+    directional: bool,
+    mut reaches: impl FnMut([glam::Vec3; 2]) -> bool,
+) -> Option<ScatterKey> {
+    let mut key = None;
+    for (_, p) in scene.scatter.iter().filter(|(_, p)| p.casts) {
+        for mesh in &scene.drawn_model(p.model).meshes {
+            let m = scene.drawn_material(mesh.material);
+            if !mesh.scatter_drawable()
+                || !(if directional {
+                    m.casts_directional_shadow(frame.mask)
+                } else {
+                    m.casts_local_shadow(Some(frame.mask))
+                })
+            {
+                continue;
+            }
+            let radius = scene.scatter_radius(mesh, m.values);
+            if !p.chunks.iter().any(|c| reaches(c.bounds(radius))) {
+                continue;
+            }
+            let k = key.get_or_insert_with(ScatterKey::default);
+            k.population = scene.scatter_casters;
+            if p.fades {
+                k.eye = Some(frame.eye.to_array().map(f32::to_bits));
+            }
+            if let Some(inputs) = scene.material_caster_shading(m) {
+                if inputs.reads_time {
+                    k.time = Some(frame.time.to_bits());
+                }
+                if inputs.reads_sun {
+                    k.sun = Some(frame.primary_sun.bits());
+                }
+                k.parameters = k.parameters.max(inputs.parameters);
+            }
+        }
+    }
+    key
+}
+
 pub(crate) struct Shadows {
     pub directional: directional::Directional,
     pub local: local::Local,

@@ -91,6 +91,7 @@ impl CoverageHistory {
                     reach: m.reach,
                     group: m.group,
                     pose,
+                    scatter_box: None,
                 })
         })
     }
@@ -110,6 +111,7 @@ impl CoverageHistory {
                     reach: m.reach,
                     group: m.group,
                     pose,
+                    scatter_box: None,
                 })
         })
     }
@@ -135,6 +137,7 @@ impl CoverageHistory {
                             reach: m.reach,
                             group: m.group,
                             pose,
+                            scatter_box: None,
                         })
                 })
             })
@@ -182,6 +185,29 @@ pub(crate) struct Departure {
     pub bounds: [Vec3; 2],
     pub pose: Mat4,
     pub group: u32,
+    /// Exact scatter chunk footprint state when present, preserving both
+    /// submitted rounded coverage and live chunk identity across `move_origin`.
+    pub scatter_box: Option<super::scatter::ScatterFootprint>,
+}
+
+impl Departure {
+    fn try_merge(&mut self, mark: &Departure) -> bool {
+        if self.group != mark.group {
+            return false;
+        }
+        match (&mut self.scatter_box, &mark.scatter_box) {
+            (Some(a), Some(b)) if a.same_chunk(b) => {
+                self.bounds = a.merge(b);
+                self.reach = self.reach.max(mark.reach);
+                true
+            }
+            (None, None) if self.bounds == mark.bounds && self.pose == mark.pose => {
+                self.reach = self.reach.max(mark.reach);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -206,12 +232,7 @@ impl FootprintWindow {
         if self.overflow {
             return;
         }
-        if let Some(existing) = self
-            .departures
-            .iter_mut()
-            .find(|d| d.bounds == mark.bounds && d.group == mark.group && d.pose == mark.pose)
-        {
-            existing.reach = existing.reach.max(mark.reach);
+        if self.departures.iter_mut().any(|d| d.try_merge(&mark)) {
             return;
         }
         if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
@@ -307,20 +328,28 @@ impl Footprints {
                 bounds: mark.bounds,
                 pose: mark.pose,
                 group: mark.group,
+                scatter_box: mark.scatter_box,
             });
         }
         self.current.push_departure(mark);
     }
 
     pub(crate) fn move_origin(&mut self, to: Vec3) {
+        let rebase = |mark: &mut Departure| {
+            if let Some(sf) = &mut mark.scatter_box {
+                mark.bounds = sf.rebase(to);
+            } else {
+                mark.pose = super::origin::translated(mark.pose, to);
+            }
+        };
         for mark in &mut self.current.departures {
-            mark.pose = super::origin::translated(mark.pose, to);
+            rebase(mark);
         }
         for mark in &mut self.next.departures {
-            mark.pose = super::origin::translated(mark.pose, to);
+            rebase(mark);
         }
         for mark in &mut self.live {
-            mark.pose = super::origin::translated(mark.pose, to);
+            rebase(mark);
         }
     }
 
@@ -330,7 +359,13 @@ impl Footprints {
             .iter()
             .chain(self.next.departures.iter())
             .chain(self.live.iter())
-            .all(|mark| super::origin::translated(mark.pose, to).is_finite())
+            .all(|mark| {
+                if let Some(sf) = &mark.scatter_box {
+                    sf.fits_origin(to)
+                } else {
+                    super::origin::translated(mark.pose, to).is_finite()
+                }
+            })
     }
 
     #[cfg(test)]
@@ -369,12 +404,7 @@ impl Footprints {
         if self.live_overflow {
             return;
         }
-        if let Some(existing) = self
-            .live
-            .iter_mut()
-            .find(|d| d.bounds == mark.bounds && d.group == mark.group && d.pose == mark.pose)
-        {
-            existing.reach = existing.reach.max(mark.reach);
+        if self.live.iter_mut().any(|d| d.try_merge(&mark)) {
             return;
         }
         if self.live.len() >= MAX_FOOTPRINT_DRAWS {
@@ -400,6 +430,7 @@ impl Footprints {
                 bounds: self.current.departures[i].bounds,
                 pose: self.current.departures[i].pose,
                 group: self.current.departures[i].group,
+                scatter_box: self.current.departures[i].scatter_box,
             };
             self.push_live(mark);
             if self.live_overflow {

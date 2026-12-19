@@ -11,6 +11,10 @@ pub enum SceneError {
     UnknownModel,
     /// The instance was removed, or another scene issued its identity.
     UnknownInstance,
+    /// The batch was removed or belongs to another scene.
+    UnknownScatter,
+    /// Empty population or geometry, incompatible material, invalid data or fade.
+    InvalidScatter,
     /// The light was removed, or another scene issued its identity.
     UnknownLight,
     /// The environment was removed, or another scene issued its identity.
@@ -23,7 +27,7 @@ pub enum SceneError {
     InvalidWaterMedium,
     /// A mesh or water medium uses the material.
     MaterialInUse,
-    /// An instance uses the model, or it is a level of detail of a mesh.
+    /// An instance or scatter batch uses the model, or it is a mesh level of detail.
     ModelInUse,
     /// A decal uses the decal image, or a light projects it as its cookie.
     DecalImageInUse,
@@ -251,6 +255,8 @@ impl std::fmt::Display for SceneError {
         f.write_str(match self {
             Self::UnknownMaterial => "the material is not in this scene",
             Self::UnknownModel => "the model is not in this scene",
+            Self::UnknownScatter => "the scatter batch is not in this scene",
+            Self::InvalidScatter => "invalid scatter population, material or distance fade",
             Self::UnknownInstance => "the instance is not in this scene",
             Self::UnknownLight => "the light is not in this scene",
             Self::UnknownEnvironment => "the environment is not in this scene",

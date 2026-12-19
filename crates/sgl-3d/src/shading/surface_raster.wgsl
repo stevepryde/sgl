@@ -77,7 +77,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
   s.diffuse_transmission=material_diffuse_transmission(material,material_diffuse_transmission_texel(i.uv,i.uv1));
   s.diffuse_transmission_color=material_diffuse_transmission_color(material,material_diffuse_transmission_color_texel(i.uv,i.uv1));
   // Its volume, which the transmitted lobe lies behind and crosses.
-  s.volume_thickness=transmission_world_thickness(m.thickness,objects[object].model);
+  s.volume_thickness=transmission_world_thickness(m.thickness,raster_object(object).model);
   s.volume_attenuation=m.attenuation;
  }
  s.anisotropy=anisotropy;
@@ -85,7 +85,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  s.environment_scale=material.environment_scale;
  s.occlusion=m.occlusion;
  s.unlit=unlit;
- s.moving=(objects[object].flags&OBJECT_STATIC)==0u;
+ s.moving=(raster_object(object).flags&OBJECT_STATIC)==0u;
  if films_enabled && material.iridescence>0. {
   let strength=material_iridescence(material,material_iridescence_texel(i.uv,i.uv1));
   let thickness=material_iridescence_thickness(material,material_iridescence_thickness_texel(i.uv,i.uv1));

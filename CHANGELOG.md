@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds `Scene::add_scatter` and `remove_scatter` for immutable GPU-instanced rigid models with per-placement shader data, distance fade and optional raster shadows. Add `InvalidScatter` and `UnknownScatter` to exhaustive `SceneError` matches.
+
 - `sgl-3d` material outlines → optional scene-linear ink on opaque and masked meshes.
   Add `outline: None` to exhaustive `asset::Material` and `SurfaceMaterial` literals and
   handle the new outline errors.

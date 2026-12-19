@@ -17,7 +17,7 @@ fn scene_clip_position(world:vec4<f32>,view:mat4x4<f32>,projection:mat4x4<f32>)-
 // pose's determinant is negative, as it chooses the instance's pipeline
 // variant's cull, so no stage takes the determinant itself.
 fn object_mirrored(object:u32)->bool {
- return (objects[object].flags&OBJECT_MIRRORED)!=0u;
+ return (raster_object(object).flags&OBJECT_MIRRORED)!=0u;
 }
 // Cofactor(model) is inverse-transpose(model) times its determinant. Only
 // normal direction survives interpolation; remove the determinant sign here
@@ -69,7 +69,7 @@ fn side_normal(normal:vec3<f32>,front:bool)->vec3<f32> {
 // at index `object`. Both `vertex` and `depth_vs` place their `@invariant`
 // raster clip position through this and `scene_raster_clip`.
 fn object_world_point(object:u32,position:vec3<f32>)->vec4<f32> {
- return objects[object].model*vec4(position,1.);
+ return raster_object(object).model*vec4(raster_placed(object,position,false),1.);
 }
 // Where raster draws the world point `world`: its clip position, which
 // the view's jitter offsets in xy by 2 * jitter * w. The transmitted light's

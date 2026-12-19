@@ -2677,3 +2677,142 @@ fn glow_bindings(sampled: u32) {
     drop((scene, renderer, queue, device, instance));
     let _ = std::fs::remove_dir_all(directory);
 }
+
+// A rebase may upload the anchors, never the individual transforms. After
+// removal the device must release the rows, commands and their bind groups.
+#[test]
+fn scatter_uploads_only_metadata_on_rebase_and_releases_view_buffers() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-scatter-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let path = directory.join("trace.ron");
+    let settings = Settings {
+        occlusion_culling: true,
+        atmosphere: false,
+        ..Default::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output =
+        crate::view::targets::target(&device, "scatter", SIZE, crate::shading::gbuffer::COLOR);
+    let mut scene = Scene::new(&device, &queue);
+    let first = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let model = first.model;
+    let mut frame = |scene: &mut Scene, pos: f32, mask: u32| {
+        let mut input = steady_input();
+        input.visibility_mask = mask;
+        input.camera.eye.x = pos;
+        input.camera.view =
+            glam::camera::rh::view::look_at_mat4(input.camera.eye, Vec3::ZERO, Vec3::Y);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let report = instance.generate_report().unwrap();
+        let hub = report.hub_report();
+        [hub.buffers.num_allocated, hub.bind_groups.num_allocated]
+    };
+    let mut b =
+        crate::ScatterBatch::new(model, &[crate::ScatterInstance::new(Mat4::IDENTITY); 257])
+            .unwrap();
+    b.casts_shadows = true;
+    b.distance_fade = Some(1.0..9.0);
+    let before = crate::counters::snapshot();
+    let id = scene.add_scatter(&device, &queue, b).unwrap();
+    let install = crate::counters::snapshot().since(&before).uploaded_bytes();
+    for i in 0..4 {
+        frame(&mut scene, 0.1 * i as f32, 1);
+    }
+    let before = crate::counters::snapshot();
+    let warm = std::fs::metadata(&path).unwrap().len() as usize;
+    let held = frame(&mut scene, 0.4, 1);
+    let motion = crate::counters::snapshot().since(&before);
+    let trace = std::fs::read_to_string(&path).unwrap();
+    let commands = &trace[warm..];
+    assert!(count(commands, "RunComputePass") > 0 && count(commands, "RunRenderPass") > 0);
+    for event in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(
+            count(commands, event),
+            0,
+            "moving the scatter camera recorded {event}"
+        );
+    }
+    assert!(
+        motion
+            .uploads
+            .iter()
+            .all(|u| !u.file.ends_with("scene/scatter.rs"))
+    );
+    let before = crate::counters::snapshot();
+    scene.move_origin(&device, &queue, Vec3::X).unwrap();
+    let shifted = crate::counters::snapshot().since(&before).uploaded_bytes();
+    assert!(
+        shifted > 0 && shifted < install / 8,
+        "{shifted} of {install}"
+    );
+    assert_eq!(frame(&mut scene, -0.6, 1), held);
+    let other = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    for (asset, mask) in [(&first, 1), (&other, 2)] {
+        let id = asset.materials[0];
+        let mut material = scene.material(id).unwrap();
+        material.visibility_group = mask;
+        scene.set_material(&queue, id, material).unwrap();
+    }
+    let mut batch =
+        crate::ScatterBatch::new(other.model, &[crate::ScatterInstance::new(Mat4::IDENTITY)])
+            .unwrap();
+    batch.casts_shadows = true;
+    let second = scene.add_scatter(&device, &queue, batch).unwrap();
+    for mask in [1, 2, 1, 2] {
+        frame(&mut scene, -0.6, mask);
+    }
+    let warm = std::fs::metadata(&path).unwrap().len() as usize;
+    for mask in [1, 2, 1, 2] {
+        frame(&mut scene, -0.6, mask);
+    }
+    let trace = std::fs::read_to_string(&path).unwrap();
+    for event in [
+        "CreateBuffer",
+        "CreateBindGroup",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(
+            count(&trace[warm..], event),
+            0,
+            "alternating masks recorded {event}"
+        );
+    }
+    scene.remove_scatter(second).unwrap();
+    scene.remove_scatter(id).unwrap();
+    frame(&mut scene, -0.6, 1);
+    let after = frame(&mut scene, -0.6, 1);
+    assert!(
+        after[0] < held[0] && after[1] < held[1],
+        "{held:?} -> {after:?}"
+    );
+    drop((output, renderer, scene, queue, device, instance));
+    let _ = std::fs::remove_dir_all(directory);
+}

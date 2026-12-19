@@ -31,6 +31,10 @@ struct Pending {
     /// Each candidate slot's model, and the blended list's counts by model.
     #[cfg(feature = "diagnostics")]
     models: ModelStatistics,
+    candidates: usize,
+    scatter_commands: usize,
+    #[cfg(feature = "diagnostics")]
+    scatter: Arc<Vec<ModelId>>,
 }
 
 /// What attributes a frame's candidates' statistics to models.
@@ -57,6 +61,8 @@ pub(crate) struct StatisticsReadback {
     /// map holds any longer: a frame takes both and makes neither (AR-14).
     spare: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
     latest: Option<Completed>,
+    #[cfg(feature = "diagnostics")]
+    scatter: Arc<Vec<ModelId>>,
 }
 
 impl StatisticsReadback {
@@ -82,7 +88,8 @@ impl StatisticsReadback {
         }
         let (draws, candidates) = list.statistics();
         let head = std::mem::size_of::<CullStatistics>() as u64;
-        let size = head + candidates.map_or(0, |(_, count)| u64::from(count) * 8);
+        let ordinary = head + candidates.map_or(0, |(_, count)| u64::from(count) * 8);
+        let size = ordinary + list.scatter.iter().map(|r| r.command_bytes()).sum::<u64>();
         let (buffer, ready) = match self
             .spare
             .iter()
@@ -110,12 +117,33 @@ impl StatisticsReadback {
         if let Some((at, count)) = candidates.filter(|&(_, count)| count > 0) {
             encoder.copy_buffer_to_buffer(draws, at, &buffer, head, u64::from(count) * 8);
         }
+        // Copy indirect counts after both phases. A hidden run has been
+        // reset but never dispatched, so model attribution stays stable.
+        let mut offset = ordinary;
+        for r in &list.scatter {
+            encoder.copy_buffer_to_buffer(&r.commands, 0, &buffer, offset, r.command_bytes());
+            offset += r.command_bytes();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let ids = list
+                .scatter
+                .iter()
+                .flat_map(|r| std::iter::repeat_n(r.model, (r.command_bytes() / 16) as usize));
+            if !ids.clone().eq(self.scatter.iter().copied()) {
+                self.scatter = Arc::new(ids.collect());
+            }
+        }
         self.next = Some(Pending {
             buffer,
             ready,
             blended,
             #[cfg(feature = "diagnostics")]
             models,
+            scatter_commands: ((size - ordinary) / 16) as usize,
+            candidates: candidates.map_or(0, |(_, count)| count as usize),
+            #[cfg(feature = "diagnostics")]
+            scatter: self.scatter.clone(),
         });
     }
 
@@ -178,12 +206,35 @@ impl StatisticsReadback {
                     by_model.clear();
                     by_model.extend(pending.models.blended);
                     let candidates = words[4..].chunks_exact(2);
-                    for (model, counts) in pending.models.slots.iter().zip(candidates) {
+                    for (model, counts) in pending
+                        .models
+                        .slots
+                        .iter()
+                        .take(pending.candidates)
+                        .copied()
+                        .zip(candidates)
+                    {
                         if let Some(model) = model {
-                            let total = by_model.entry(*model).or_default();
+                            let total = by_model.entry(model).or_default();
                             total.0 += counts[0] as usize;
                             total.1 += u64::from(counts[1]);
                         }
+                    }
+                }
+                let first = 4 + pending.candidates * 2;
+                for (_i, command) in words[first..]
+                    .chunks_exact(4)
+                    .take(pending.scatter_commands)
+                    .enumerate()
+                {
+                    let (instances, triangles) = scatter_counts(command[0], command[1]);
+                    completed.stats.static_instances.0 += instances;
+                    completed.stats.static_instances.1 += triangles;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let total = completed.by_model.entry(pending.scatter[_i]).or_default();
+                        total.0 += instances;
+                        total.1 += triangles;
                     }
                 }
             }
@@ -203,4 +254,17 @@ impl StatisticsReadback {
     pub fn latest_by_model(&self) -> Option<&rustc_hash::FxHashMap<ModelId, (usize, u64)>> {
         self.latest.as_ref().map(|completed| &completed.by_model)
     }
+}
+
+// The product can exceed a u32 even when one command fits the device.
+fn scatter_counts(vertices: u32, instances: u32) -> (usize, u64) {
+    (
+        instances as usize,
+        u64::from(vertices / 3) * u64::from(instances),
+    )
+}
+
+#[test]
+fn scatter_counts_more_than_four_billion_triangles() {
+    assert_eq!(scatter_counts(300_000, 50_000), (50_000, 5_000_000_000));
 }

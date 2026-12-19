@@ -21,7 +21,7 @@
 // shader data from the scene source.
 override caster_has_shader:bool=false;
 fn caster_clip(position:vec3<f32>,drawn:DrawInstance)->vec4<f32> {
- return view.view_projection*(objects[drawn.object].model*vec4(position,1.));
+ return view.view_projection*object_world_point(drawn.object,position);
 }
 // Vertex `vertex_index` of the mesh `drawn` names at `position`, its slab's
 // or a deforming instance's deformed one, with its deformed frame where the
@@ -29,8 +29,8 @@ fn caster_clip(position:vec3<f32>,drawn:DrawInstance)->vec4<f32> {
 fn caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)->MaterialVertex {
  let vertex=scene_vertex_word(drawn.mesh,vertex_index);
  var frame:PackedFrame;
- if (objects[drawn.object].flags&OBJECT_DEFORMING)!=0u {
-  frame=scene_deformed_frame(objects[drawn.object].deformed_normals,drawn.mesh,vertex_index);
+ if (raster_object(drawn.object).flags&OBJECT_DEFORMING)!=0u {
+  frame=scene_deformed_frame(raster_object(drawn.object).deformed_normals,drawn.mesh,vertex_index);
  } else {
   frame=scene_vertex_frame(vertex);
  }
@@ -239,7 +239,7 @@ struct ShadedMaskedCaster {
 }
 fn shaded_masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_index:u32)->ShadedMaskedCaster {
  let v=caster_vertex(position,drawn,vertex_index);
- let model=objects[drawn.object].model;
+ let model=raster_object(drawn.object).model;
  var out:ShadedMaskedCaster;
  out.position=caster_clip(v.position,drawn);
  out.uv=v.uv;
@@ -248,7 +248,7 @@ fn shaded_masked_caster_vertex(position:vec3<f32>,drawn:DrawInstance,vertex_inde
  }
  out.color=v.color;
  out.unclipped_depth=out.position.z;
- out.world=(model*vec4(v.position,1.)).xyz;
+ out.world=object_world_point(drawn.object,v.position).xyz;
  let mirrored=object_mirrored(drawn.object);
  out.normal=object_normal(model,v.normal,mirrored);
  out.tangent=object_tangent(model,v.tangent,normalize(out.normal),mirrored);

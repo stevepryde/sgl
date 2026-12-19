@@ -1,5 +1,7 @@
 Wicked Engine, https://github.com/turanszkij/WickedEngine
 Revision 4323a33c94d021d45404adaf863e9b01673ab365, LICENSE.txt. SGL3D adapts
+WickedEngine/shaders/hairparticle_simulateCS.hlsl and hairparticleVS.hlsl
+distance rejection and fade in stages/cull/scatter.wgsl and shading/scatter.wgsl. SGL3D adapts
 WickedEngine/wiOcean.cpp and shaders/oceanSimulatorCS.hlsl's Phillips
 spectrum, displacement and packed real transforms in content/ocean.rs
 and stages/ocean.wgsl, and shaders/oceanUpdateGradientFoldingCS.hlsl's

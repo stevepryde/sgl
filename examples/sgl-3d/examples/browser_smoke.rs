@@ -561,6 +561,15 @@ fn add_content(
             .add_asset(device, queue, asset)
             .map_err(|e| format!("add_asset: {e}"))?;
         if let Some(index) = emitter {
+            let pose =
+                Mat4::from_translation(Vec3::new(3., 0., -2.)) * Mat4::from_scale(Vec3::splat(0.1));
+            let mut batch =
+                sgl_3d::ScatterBatch::new(ids.model, &[sgl_3d::ScatterInstance::new(pose)])
+                    .map_err(|e| e.to_string())?;
+            batch.casts_shadows = true;
+            scene
+                .add_scatter(device, queue, batch)
+                .map_err(|e| e.to_string())?;
             // Exercise linear HDR mip generation in the low GI configuration.
             // Keep the stripe on the box narrow beside the shadow control.
             use wgpu::util::DeviceExt;

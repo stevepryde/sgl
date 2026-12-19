@@ -251,12 +251,18 @@ pub(crate) static LOD: Module = Module {
     source: sgl_post_fx::embed_wgsl!("lod.wgsl"),
     deps: &[],
 };
+/// The cull workgroup also fixes the number of records in a full scatter chunk.
+static CULL_WIDTH: Module = Module {
+    name: "cull_width",
+    source: "const CULL_WORKGROUP:u32=64u;\n",
+    deps: &[],
+};
 /// The GPU draw lists' layouts, caps and clip volume test. Reads
 /// `cull_view`.
 pub(crate) static CULLING: Module = Module {
     name: "culling",
     source: sgl_post_fx::embed_wgsl!("culling.wgsl"),
-    deps: &[&LOD, &FINITE],
+    deps: &[&LOD, &FINITE, &CULL_WIDTH],
 };
 pub(crate) static BIND_MATERIAL: Module = Module {
     name: "bind_material",
@@ -749,3 +755,5 @@ pub(crate) fn lit_compute_with_maps(arrays: bool) -> String {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod toon_tests;
+
+pub(crate) mod scatter;

@@ -58,6 +58,9 @@ pub(crate) struct HistoryFrame {
     /// The last submitted frame's camera in this frame's render frame; none
     /// after a reset.
     pub previous_camera: Option<CameraFrame>,
+    /// Explicit camera origins for view-dependent geometry, in this render frame.
+    pub eye: Vec3,
+    pub previous_eye: Option<Vec3>,
     /// False after a reset: history from earlier frames must not be reused.
     pub valid: bool,
     /// Frames since the last reset.
@@ -220,6 +223,7 @@ impl StageHistory {
 #[derive(Default)]
 pub(crate) struct CameraHistory {
     previous: Option<CameraFrame>,
+    eye: Vec3,
     frames: u32,
     /// The render origin `previous` is expressed in.
     origin: DVec3,
@@ -262,6 +266,9 @@ impl CameraHistory {
             stable,
             previous: previous.map_or(stable, |previous| previous.projection * previous.view),
             previous_camera: previous,
+            eye: Vec3::ZERO,
+            previous_eye: previous
+                .map(|_| (self.eye.as_dvec3() - (origin - self.origin)).as_vec3()),
             valid: previous.is_some(),
             frames,
             camera,
@@ -312,6 +319,7 @@ impl CameraHistory {
     /// Commits `frame`, which the caller submitted.
     pub fn finish(&mut self, frame: HistoryFrame) {
         self.previous = Some(frame.camera);
+        self.eye = frame.eye;
         self.frames = frame.frames.wrapping_add(1);
         self.origin = frame.origin;
         self.elapsed_seconds = frame.elapsed_seconds;

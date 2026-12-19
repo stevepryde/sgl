@@ -11,6 +11,7 @@ pub(crate) struct Chains {
     /// Indices of removed chains, for reuse.
     free: Vec<u32>,
     records: Mirror<LodChain>,
+    capacity: u64,
 }
 
 const EMPTY: LodChain = LodChain {
@@ -27,8 +28,15 @@ const EMPTY: LodChain = LodChain {
 };
 
 impl Chains {
-    pub fn new() -> Self {
+    pub fn fits(&self, model: ModelId, mesh: usize) -> bool {
+        self.by_mesh.contains_key(&(model, mesh))
+            || !self.free.is_empty()
+            || (self.records.len() as u64) < self.capacity
+    }
+
+    pub fn new(binding: u64) -> Self {
         Self {
+            capacity: binding / size_of::<LodChain>() as u64,
             by_mesh: FxHashMap::default(),
             free: Vec::new(),
             records: Mirror::new("level of detail chains"),
@@ -101,4 +109,44 @@ impl Chains {
     pub fn bytes(&self) -> u64 {
         self.records.bytes()
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn scatter_shared_chain_limit_is_atomic_and_reuses_freed_slots() {
+    use crate::{Scene, SceneError, lod::MeshLod, test_support};
+    let Some((_, d, q)) = test_support::counted_device_choosing(|_, limits| {
+        limits.max_storage_buffer_binding_size = 4 << 20;
+        wgpu::Features::empty()
+    }) else {
+        return;
+    };
+    let mut scene = Scene::new(&d, &q);
+    let [model, other, lod] =
+        std::array::from_fn(|_| scene.add_asset(&d, &q, test_support::cube()).unwrap().model);
+    // Fill the mirror directly to avoid preparing thousands of unrelated GPU models.
+    let chains = &mut scene.candidates.chains;
+    for mesh in 1..=14562 {
+        chains.set(model, mesh, &EMPTY.levels[..1]);
+    }
+    let level = |model| {
+        vec![MeshLod {
+            model,
+            mesh: 0,
+            max_error: 0.,
+        }]
+    };
+    scene.set_mesh_lods(model, 0, level(lod)).unwrap();
+    scene.test_frame(&d, &q);
+    assert!(matches!(
+        scene.set_mesh_lods(other, 0, level(model)),
+        Err(SceneError::DeviceLimit)
+    ));
+    assert!(scene.drawn_model(other).meshes[0].lods.is_empty());
+    assert_eq!(scene.drawn_model(model).lod_uses, 0);
+    scene.set_mesh_lods(model, 0, level(other)).unwrap();
+    scene.remove_model(lod).unwrap();
+    scene.set_mesh_lods(model, 0, vec![]).unwrap();
+    scene.set_mesh_lods(other, 0, level(model)).unwrap();
+    scene.test_frame(&d, &q);
 }

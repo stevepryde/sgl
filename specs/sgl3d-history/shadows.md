@@ -516,6 +516,11 @@ These rules redraw a cached face exactly; they cost time, not history.
   `primary_sun_updates_masked_shadow_coverage` (`src/stages/shadows/local/tests.rs`).
 - **Status.** Rule.
 
+A frame face also redraws when an eligible scatter range enters or leaves it or its
+depth-affecting inputs change. View-dependent scatter contributes to the frame face alone.
+Copying the static layer after the last scatter caster leaves erases its old shadow.
+Guard: `scatter_local_faces_erase_departed_casters`.
+
 #### S-31 A moved light draws everything and keeps no static layer
 
 - **Rule.** Compare a light's `LightView` with the last finished frame's, even if that
@@ -650,6 +655,12 @@ These rules redraw a cached face exactly; they cost time, not history.
   `primary_sun_updates_masked_shadow_coverage`
   (`src/stages/shadows/directional/cache_tests.rs`).
 - **Status.** Rule.
+
+An intersecting scatter caster's depth inputs include its population revision, material
+caster state, shader inputs and the owning camera's fade eye where distance scale can
+change. A changed input prevents reuse even at an identical cascade projection. A layer
+drawn without a departed caster can become reusable again after submission. Guard:
+`scatter_cascade_fade_invalidates_stable_projection`.
 
 ### Shadow-map sampling
 

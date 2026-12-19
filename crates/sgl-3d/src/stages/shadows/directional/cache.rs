@@ -53,6 +53,7 @@ struct LayerKey {
     casters: u64,
     maps: LayerConstants,
     shading: ShadingKey,
+    scatter: Option<super::super::ScatterKey>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,6 +280,9 @@ impl Cache {
                 casters: scene.materials.casters,
                 maps,
                 shading: layer_shading[layer],
+                scatter: super::super::scatter_key(scene, frame, true, |bounds| {
+                    world_reaches(bounds, &planes[layer], &errors[layer])
+                }),
             });
             let hit =
                 continuous && !dirty_static[layer] && key.is_some() && self.committed[layer] == key;

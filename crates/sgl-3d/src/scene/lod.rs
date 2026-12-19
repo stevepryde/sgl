@@ -78,9 +78,28 @@ impl Scene {
         let mut meshes = self.candidate_meshes(model, self.models.get(model)?);
         let base = self.models.get(model)?.meshes[mesh].ranges.section_count();
         meshes[mesh].need = mesh_need(base, &alternatives, &self.models);
-        if !self.candidates_fit(&[(model, &meshes, None)]) {
+        if (!alternatives.is_empty() && !self.candidates.chain_fits(model, mesh))
+            || !self.candidates_fit(&[(model, &meshes, None)])
+        {
             return Err(SceneError::DeviceLimit);
         }
+        for (_, p) in self
+            .scatter
+            .iter()
+            .filter(|(_, p)| p.model == model && owner.meshes[mesh].scatter_drawable())
+        {
+            p.check_radius(self.scatter_level_radius(
+                &owner.meshes[mesh],
+                self.drawn_material(material).values,
+                &alternatives,
+            ))?;
+            p.check_levels(
+                &self.materials.device().limits(),
+                owner,
+                Some((mesh, alternatives.len())),
+            )?;
+        }
+        self.scatter_model_edit(model);
         self.edited();
         self.outlines.invalidate();
         let previous = std::mem::take(&mut self.models.get_mut(model)?.meshes[mesh].lods);
@@ -97,6 +116,7 @@ impl Scene {
         // its levels' sections.
         self.candidates.set_lods(model, mesh, &self.models);
         self.place_candidates_of(&[model]);
+        self.scatter_model_edit(model);
         Ok(())
     }
 }

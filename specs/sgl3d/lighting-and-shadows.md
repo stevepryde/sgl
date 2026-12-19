@@ -150,6 +150,16 @@ their texel grid about the frame the scene was created in: the scene's summed
 moves are taken into light space in double precision and reduced modulo the texel
 size, as Filament computes its snapping reference from its world origin in double,
 so a move shifts no shadow texel and the sum's magnitude costs none.
+
+Scatter shadow casting is opt-in and applies to raster maps. Material visibility,
+directional casting permission, masked coverage and caster sides retain their ordinary
+meanings. The owning camera's distance scale applies identically to its caster geometry. A
+view-dependent scatter caster is drawn into the local frame face over the independently
+reusable static layer. Its presence, departure and changing depth inputs invalidate the
+affected frame face. A directional layer is reusable only while every intersecting scatter
+caster's depth inputs remain unchanged. Ray-traced shadows do not trace scatter or cause
+an otherwise unused raster map to be drawn.
+
 ## Ray-traced shadows
 
 While hardware ray tracing is in effect

@@ -426,6 +426,18 @@ impl Scene {
                         || matches!(m.values.alpha, crate::AlphaMode::Mask { .. })
                     {
                         for &model in m.users.keys() {
+                            for (_, p) in self.scatter.iter().filter(|(_, p)| {
+                                p.model == model
+                                    && self.models.get(model).unwrap().meshes.iter().any(|mesh| {
+                                        mesh.material == material && mesh.scatter_drawable()
+                                    })
+                            }) {
+                                p.mark_bounds(
+                                    &mut self.footprints,
+                                    p.radius,
+                                    m.values.visibility_group,
+                                );
+                            }
                             for &instance in self.instances.of_model(model) {
                                 self.footprints
                                     .mark(self.instances.get(instance).unwrap(), Some(material));
@@ -570,38 +582,98 @@ impl Scene {
         first: bool,
     ) -> &'a wgpu::BindGroup {
         &inputs.groups[usize::from(first && inputs.separate_first)]
-            .get_or_init(|| {
-                let mut entries = Vec::new();
-                if matches!(inputs.usage, Usage::Material(_)) {
-                    for binding in [
-                        group1::OBJECTS,
-                        group1::SCENE_SOURCE,
-                        group1::OBJECT_SHADER_DATA,
-                    ] {
-                        entries.push(BindGroupEntry {
-                            binding,
-                            resource: self.bound[binding as usize].as_entire_binding(),
-                        });
-                    }
-                }
-                let mut ids = Vec::new();
-                for (binding, id) in inputs.bindings(first) {
-                    entries.push(BindGroupEntry {
-                        binding,
-                        resource: self.fields.get(id).unwrap().binding(&self.bound[0]),
-                    });
-                    ids.push(id);
-                }
-                let group = self
-                    .materials
-                    .device()
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("game shader inputs"),
-                        layout: &inputs.layout,
-                        entries: &entries,
-                    });
-                Cached { ids, group }
-            })
+            .get_or_init(|| self.build_input_group(inputs, first, &self.bound))
             .group
+    }
+
+    fn build_input_group(
+        &self,
+        inputs: &Inputs,
+        first: bool,
+        buffers: &[wgpu::Buffer; 4],
+    ) -> Cached {
+        let mut entries = Vec::new();
+        if matches!(inputs.usage, Usage::Material(_)) {
+            for binding in [
+                group1::OBJECTS,
+                group1::SCENE_SOURCE,
+                group1::OBJECT_SHADER_DATA,
+            ] {
+                entries.push(BindGroupEntry {
+                    binding,
+                    resource: buffers[binding as usize].as_entire_binding(),
+                });
+            }
+        }
+        let mut ids = Vec::new();
+        for (binding, id) in inputs.bindings(first) {
+            entries.push(BindGroupEntry {
+                binding,
+                resource: self.fields.get(id).unwrap().binding(&self.bound[0]),
+            });
+            ids.push(id);
+        }
+        let group = self
+            .materials
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("game shader inputs"),
+                layout: &inputs.layout,
+                entries: &entries,
+            });
+
+        Cached { ids, group }
+    }
+
+    pub(crate) fn retain_scatter_groups(
+        &self,
+        material: crate::MaterialId,
+        cache: &mut Vec<(wgpu::BindGroup, wgpu::BindGroup)>,
+    ) {
+        let inputs = self
+            .drawn_material(material)
+            .values
+            .shader
+            .and_then(|s| self.shaders.get(s.shader).unwrap().inputs.as_deref());
+        // Follow the shader's actual history slots. Evict bindings as soon
+        // as a resource is retired or the scene's source buffer changes.
+        cache.retain(|(old, _)| {
+            inputs.map_or(old == &self.scene_group, |i| {
+                i.groups
+                    .iter()
+                    .any(|slot| slot.get().is_some_and(|g| g.group == *old))
+            })
+        });
+    }
+
+    pub(crate) fn scatter_group(
+        &self,
+        material: crate::MaterialId,
+        placements: &wgpu::Buffer,
+        params: &wgpu::Buffer,
+        cache: &mut Vec<(wgpu::BindGroup, wgpu::BindGroup)>,
+    ) {
+        let m = self.drawn_material(material);
+        let first = !m.has_shader_history();
+        let inputs = m
+            .values
+            .shader
+            .and_then(|s| self.shaders.get(s.shader).unwrap().inputs.as_deref());
+        let ordinary = inputs.map_or(&self.scene_group, |i| self.input_group(i, first));
+        if let Some(index) = cache.iter().position(|(old, _)| old == ordinary) {
+            cache.swap(0, index);
+            return;
+        }
+        let buffers = [
+            placements.clone(),
+            self.bound[1].clone(),
+            self.bound[2].clone(),
+            params.clone(),
+        ];
+        let group = match inputs {
+            Some(i) => self.build_input_group(i, first, &buffers).group,
+            None => super::scene_group(self.materials.device(), &self.scene_layout, &buffers),
+        };
+        cache.insert(0, (ordinary.clone(), group));
     }
 }

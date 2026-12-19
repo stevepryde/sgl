@@ -869,3 +869,95 @@ fn occlusion_plan_skips_late_on_restart_and_releases_pyramid_on_committed_disabl
     render(&mut frames, &mut scene, &input(), &on, true);
     assert!(frames.renderer.view.views.camera.list.late());
 }
+
+#[test]
+fn scatter_reappears_once_in_the_late_phase_when_the_wall_leaves() {
+    let Some((d, q)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = Frames::new(&d, &q) else {
+        return;
+    };
+    let mut scene = Scene::new(&d, &q);
+    let wall = add(
+        (&d, &q),
+        &mut scene,
+        test_support::cube(),
+        Mat4::from_translation(-Vec3::Z * 10.) * Mat4::from_scale(Vec3::new(10., 10., 0.2)),
+        Mobility::Moving,
+    );
+    let model = scene.add_asset(&d, &q, test_support::cube()).unwrap().model;
+    scene
+        .add_scatter(
+            &d,
+            &q,
+            crate::ScatterBatch::new(
+                model,
+                &[crate::ScatterInstance::new(Mat4::from_translation(
+                    -Vec3::Z * 20.,
+                ))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut frame = |scene: &mut Scene| {
+        frames.frame((&d, &q), scene, &input());
+        let r = &frames.renderer.view.views.camera.list.scatter[0];
+        let words = test_support::read_words(&d, &q, &r.commands);
+        [words[1], words[5]]
+    };
+    assert_eq!(frame(&mut scene), [1, 0]);
+    assert_eq!(frame(&mut scene), [0, 0]);
+    scene.remove_instance(wall).unwrap();
+    assert_eq!(frame(&mut scene), [0, 1]);
+    assert_eq!(frame(&mut scene), [1, 0]);
+}
+
+#[test]
+fn scatter_late_card_wins_over_coplanar_early_ordinary_geometry() {
+    let Some((d, q)) = test_support::device() else {
+        return;
+    };
+    let Some(mut frames) = Frames::new(&d, &q) else {
+        return;
+    };
+    let mut scene = Scene::new(&d, &q);
+    let card = |half: f32| {
+        let mut asset = test_support::cube();
+        let x = Vec3::X * half;
+        let y = Vec3::Y * half;
+        asset.meshes = vec![mesh([[-x - y, x - y, x + y], [-x - y, x + y, -x + y]])];
+        asset
+    };
+    let wall = add(
+        (&d, &q),
+        &mut scene,
+        card(3.),
+        Mat4::from_translation(-Vec3::Z * 10.),
+        Mobility::Moving,
+    );
+    let pose = Mat4::from_translation(-Vec3::Z * 20.);
+    // The ordinary card extends beyond the wall. The small population
+    // behind it must wait for the second depth test.
+    let ordinary = add((&d, &q), &mut scene, card(9.), pose, Mobility::Static);
+    let model = scene.add_asset(&d, &q, card(1.)).unwrap().model;
+    scene
+        .add_scatter(
+            &d,
+            &q,
+            crate::ScatterBatch::new(model, &[crate::ScatterInstance::new(pose)]).unwrap(),
+        )
+        .unwrap();
+    frames.frame((&d, &q), &mut scene, &input());
+    scene.remove_instance(wall).unwrap();
+    let [early, _] = frames.frame((&d, &q), &mut scene, &input());
+    assert!(objects(&early).contains(&object(ordinary)));
+    let run = &frames.renderer.view.views.camera.list.scatter[0];
+    let commands = test_support::read_words(&d, &q, &run.commands);
+    assert_eq!([commands[1], commands[5]], [0, 1]);
+    assert_eq!(frames.source_at((&d, &q), [80, 64]), None);
+    assert_eq!(
+        frames.source_at((&d, &q), [100, 64]),
+        Some(object(ordinary))
+    );
+}

@@ -224,7 +224,10 @@ pub(super) fn begin_view(
         sizes.render,
         history.previous_camera.is_some(),
         effective.culling,
-        scene.candidates.end(),
+        scene
+            .candidates
+            .end()
+            .max(u32::from(!scene.scatter.is_empty())),
     );
     let values = Prepare::run_view(
         device,
@@ -321,6 +324,7 @@ pub(super) fn begin_view(
         },
     );
     let shadow_frame = crate::stages::shadows::local::ShadowFrame {
+        eye: input.camera.eye,
         mask: values.frame.visibility_mask,
         time: input.elapsed_seconds,
         primary_sun: values.frame.primary_sun,

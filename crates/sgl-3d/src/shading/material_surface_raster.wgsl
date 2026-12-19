@@ -153,7 +153,7 @@ fn surface_anisotropy(i:Fragment,front:bool,n:vec3<f32>)->vec4<f32> {
 // The fragment's emitted light `emission`, none from a moving instance
 // while the instance emission diagnostics layer is off.
 fn raster_emission(i:Fragment,emission:vec3<f32>)->vec3<f32> {
- if !instance_emission_enabled && (objects[fragment_object(i)].flags&OBJECT_STATIC)==0u {
+ if !instance_emission_enabled && (raster_object(fragment_object(i)).flags&OBJECT_STATIC)==0u {
   return vec3(0.);
  }
  return emission;

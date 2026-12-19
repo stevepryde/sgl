@@ -11,7 +11,7 @@ use crate::content::identity::ShaderId;
 use crate::shading::bind::BindingTier;
 use crate::shading::material::Modifiers;
 use crate::shading::programs::{
-    CameraShadows, GeometryForm, ProgramShader, caster_program, geometry_program,
+    CameraShadows, GeometryForm, GeometrySource, ProgramShader, caster_program, geometry_program,
 };
 use crate::view::compile::SharedModule;
 use std::sync::Arc;
@@ -62,7 +62,7 @@ pub(super) struct ProgramSet {
     label: String,
     /// By `Variant::occlusion_specular`.
     programs: [Programs; 2],
-    modified: std::collections::HashMap<Modifiers, [Programs; 2]>,
+    modified: std::collections::HashMap<(GeometrySource, Modifiers), [Programs; 2]>,
 }
 
 impl ProgramSet {
@@ -103,6 +103,7 @@ impl ProgramSet {
         &mut self,
         tier: BindingTier,
         program: Program,
+        provider: GeometrySource,
         occlusion_specular: bool,
         modifiers: Modifiers,
     ) -> SharedModule {
@@ -112,10 +113,10 @@ impl ProgramSet {
             }
             program => program,
         };
-        let sets = if modifiers == Modifiers::default() {
+        let sets = if modifiers == Modifiers::default() && provider == GeometrySource::Instance {
             &mut self.programs
         } else {
-            self.modified.entry(modifiers).or_default()
+            self.modified.entry((provider, modifiers)).or_default()
         };
         let programs = &mut sets[usize::from(occlusion_specular)];
         let (slot, name) = match program {
@@ -149,10 +150,17 @@ impl ProgramSet {
                     .as_deref()
                     .map_or(ProgramShader::Default, ProgramShader::Game);
                 match program {
-                    Program::Geometry(form) => {
-                        geometry_program(form, tier, shader, occlusion_specular, modifiers)
+                    Program::Geometry(form) => geometry_program(
+                        provider,
+                        form,
+                        tier,
+                        shader,
+                        occlusion_specular,
+                        modifiers,
+                    ),
+                    Program::Caster => {
+                        caster_program(provider, tier, shader, occlusion_specular, modifiers)
                     }
-                    Program::Caster => caster_program(tier, shader, occlusion_specular, modifiers),
                 }
             })
         })

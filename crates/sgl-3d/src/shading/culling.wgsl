@@ -11,8 +11,6 @@ const MAX_MESH_SECTIONS:u32=65536u;
 // A GPU-built draw instance's vertices: a section's most triangles, three
 // each; past its triangles, a dummy.
 const SECTION_VERTICES:u32=384u;
-// Invocations in a cull workgroup.
-const CULL_WORKGROUP:u32=64u;
 // The most workgroups a dispatch takes along x; past it, two dimensions.
 const CULL_MAX_WORKGROUPS:u32=65535u;
 // DrawCandidate.draw_set of a free slot, and DrawCandidate.chain of a mesh
@@ -192,8 +190,8 @@ fn cull_reaches(model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:vec2<f32>)->bo
     !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
   return true;
  }
- let center=vec4((lo+hi)*0.5,1.);
- let extent=vec4((hi-lo)*0.5,0.);
+ let center=vec4(lo*0.5+hi*0.5,1.);
+ let extent=vec4(hi*0.5-lo*0.5,0.);
  let largest=vec4(max(abs(lo),abs(hi)),1.);
  let absolute=matrix_absolute(model);
  let planes=select(CULL_PLANES-1u,CULL_PLANES,(cull_view.flags&CULL_NEAR)!=0u);
@@ -235,12 +233,41 @@ const CULL_OCCLUSION_BLOCK:u32=4u;
 // facing the camera square on is not hidden by its own depth; a rectangle
 // that needs a level past the pyramid's built ones, and nonfinite bounds,
 // are kept.
+fn cull_vec4_exp(v:vec4<f32>)->i32 {
+ let s=max(max(abs(v.x),abs(v.y)),max(abs(v.z),abs(v.w)));
+ return i32((bitcast<u32>(s)>>23u)&0xffu);
+}
+fn cull_mat4_exp(m:mat4x4<f32>)->i32 {
+ return max(
+  max(cull_vec4_exp(m[0]),cull_vec4_exp(m[1])),
+  max(cull_vec4_exp(m[2]),cull_vec4_exp(m[3])),
+ );
+}
 fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:vec2<f32>)->bool {
  if (cull_material_outlines && any(reach>=vec2(1.))) ||
     !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
   return false;
  }
+ let vp_exp=cull_mat4_exp(clip_from_world);
+ let model_exp=cull_mat4_exp(model);
+ if vp_exp>=255 || model_exp>=255 || vp_exp+model_exp>=372 {
+  return false;
+ }
  let clip_from_local=clip_from_world*model;
+ let largest=max(abs(lo),abs(hi));
+ let ex=i32((bitcast<u32>(largest.x)>>23u)&0xffu);
+ let ey=i32((bitcast<u32>(largest.y)>>23u)&0xffu);
+ let ez=i32((bitcast<u32>(largest.z)>>23u)&0xffu);
+ let c0e=cull_vec4_exp(clip_from_local[0]);
+ let c1e=cull_vec4_exp(clip_from_local[1]);
+ let c2e=cull_vec4_exp(clip_from_local[2]);
+ let c3e=cull_vec4_exp(clip_from_local[3]);
+ if c0e>=255 || c1e>=255 || c2e>=255 || c3e>=251 ||
+    c0e+ex>=372 || c1e+ey>=372 || c2e+ez>=372 {
+  return false;
+ }
+ // A full span beyond f32 cannot safely be projected by corner offsets.
+ if any(hi*0.5-lo*0.5>vec3(bitcast<f32>(0x7f7fffffu)*0.5)){return false;}
  let extent=hi-lo;
  let sx=clip_from_local*vec4(extent.x,0.,0.,0.);
  let sy=clip_from_local*vec4(0.,extent.y,0.,0.);
@@ -258,10 +285,13 @@ fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:v
  var hi_ndc=vec3(-3.4e38);
  for(var corner=0u;corner<LOD_BOX_CORNERS;corner++) {
   let p=corners[corner];
-  if p.w<=0. || p.z>p.w {
+  if p.w<1.17549435e-38 || p.z>p.w {
    return false;
   }
-  let ndc=p.xyz/p.w;
+  // Clamp clip coordinates before dividing by p.w so large ratios cannot
+  // overflow f32; values beyond ±4*p.w saturate screen UVs identically.
+  let bound=p.w*4.;
+  let ndc=clamp(p.xyz,vec3(-bound),vec3(bound))/p.w;
   lo_ndc=min(lo_ndc,ndc);
   hi_ndc=max(hi_ndc,ndc);
  }
@@ -291,4 +321,51 @@ fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:v
   }
  }
  return hi_ndc.z<farthest;
+}
+
+// A candidate's chosen level: its index in its chain (NO_LEVEL, its own
+// mesh), its mesh record word and its bounds in its model's space.
+struct CullLevel {
+ level:u32,
+ mesh:u32,
+ lo:vec3<f32>,
+ hi:vec3<f32>,
+}
+
+// The level `level` of `candidate`: NO_LEVEL is its own mesh, otherwise
+// that alternative of its chain.
+fn cull_chosen(candidate:DrawCandidate,level:u32)->CullLevel {
+ if level==NO_LEVEL {
+  return CullLevel(NO_LEVEL,candidate.mesh,candidate.bounds_min,candidate.bounds_max);
+ }
+ let chosen=cull_chains[candidate.chain].levels[min(level,MAX_MESH_LODS-1u)];
+ return CullLevel(level,chosen.mesh,chosen.bounds_min,chosen.bounds_max);
+}
+
+// Whether the view chooses `candidate`'s level from its chain.
+fn cull_chained(candidate:DrawCandidate)->bool {
+ return (cull_view.flags&CULL_LOD)!=0u && candidate.chain!=NO_CHAIN;
+}
+
+// The level `candidate` draws at pose `model`: the last admissible
+// alternative of its chain where the view chooses one, else its own mesh.
+fn cull_level(candidate:DrawCandidate,model:mat4x4<f32>)->CullLevel {
+ if cull_chained(candidate) {
+  let levels=min(cull_chains[candidate.chain].count,MAX_MESH_LODS);
+  // Coarsest first: the first admissible is the last in the chain.
+  for(var step=0u;step<MAX_MESH_LODS;step++) {
+   if step>=levels {
+    break;
+   }
+   let at=levels-1u-step;
+   let level=cull_chains[candidate.chain].levels[at];
+   let union_lo=min(candidate.bounds_min,level.bounds_min);
+   let union_hi=max(candidate.bounds_max,level.bounds_max);
+   let pixels=lod_projected_error(cull_view.lod_clip_from_world,cull_view.lod_magnitude,model,union_lo,union_hi,level.error,cull_view.lod_size);
+   if pixels<=LOD_PIXELS {
+    return CullLevel(at,level.mesh,level.bounds_min,level.bounds_max);
+   }
+  }
+ }
+ return cull_chosen(candidate,NO_LEVEL);
 }

@@ -37,7 +37,7 @@ fn scene_pulled_vertex(mesh:u32,index:u32)->u32 {
 // deformed position this frame where it deforms.
 fn scene_pulled_position(object:u32,mesh:u32,vertex_index:u32)->vec3<f32> {
  if deformed_vertices {
-  return scene_deformed_position(objects[object].deformed_positions,mesh,vertex_index);
+  return scene_deformed_position(raster_object(object).deformed_positions,mesh,vertex_index);
  }
  return scene_vertex_position(scene_vertex_word(mesh,vertex_index));
 }
@@ -59,8 +59,8 @@ fn scene_source_vertex(object:u32,mesh:u32,index:u32)->PulledSceneVertex {
  // decoded only for rigid ones.
  var frame:PackedFrame;
  if deformed_vertices {
-  pulled.previous_position=scene_deformed_position(objects[object].previous_positions,mesh,vertex_index);
-  frame=scene_deformed_frame(objects[object].deformed_normals,mesh,vertex_index);
+  pulled.previous_position=scene_deformed_position(raster_object(object).previous_positions,mesh,vertex_index);
+  frame=scene_deformed_frame(raster_object(object).deformed_normals,mesh,vertex_index);
  } else {
   frame=scene_vertex_frame(vertex);
  }

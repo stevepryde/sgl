@@ -68,7 +68,23 @@ fn coverage(ctx: &FrameContext<'_>, c: WaterCaustics) -> Coverage {
     );
     let min = c.origin - Vec3::Y * c.depths[1];
     let max = c.origin + Vec3::new(c.extent, -c.depths[0], c.extent);
+    let reaches = |[lo, hi]: [Vec3; 2]| {
+        let wet = [lo.max(min), hi.min(max)];
+        wet[0].cmple(wet[1]).all() && frustum.reaches(wet)
+    };
     let mut result = Coverage::Absent;
+    for (_, p) in scene.scatter.iter() {
+        for mesh in &scene.drawn_model(p.model).meshes {
+            if mesh.material != c.receiver || !mesh.scatter_drawable() {
+                continue;
+            }
+            result = Coverage::Hidden;
+            let radius = scene.scatter_radius(mesh, material.values);
+            if enabled && p.chunks.iter().any(|chunk| reaches(chunk.bounds(radius))) {
+                return Coverage::Visible;
+            }
+        }
+    }
     for &model in material.users.keys() {
         let m = scene.drawn_model(model);
         for &id in scene.instances.of_model(model) {
@@ -84,12 +100,11 @@ fn coverage(ctx: &FrameContext<'_>, c: WaterCaustics) -> Coverage {
                 let Some(bounds) = instance.mesh_bounds(m, index) else {
                     continue;
                 };
-                let [lo, hi] = posed_bounds(
+                let bounds = posed_bounds(
                     grown(bounds, material.displacement_bound()),
                     instance.state.pose,
                 );
-                let wet = [lo.max(min), hi.min(max)];
-                if wet[0].cmple(wet[1]).all() && frustum.reaches(wet) {
+                if reaches(bounds) {
                     return Coverage::Visible;
                 }
             }

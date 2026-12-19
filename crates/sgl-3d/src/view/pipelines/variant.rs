@@ -97,6 +97,7 @@ impl Alpha {
 /// `deformed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Variant {
+    pub source: crate::shading::programs::GeometrySource,
     pub cull: Cull,
     pub alpha: Alpha,
     pub deformed: bool,
@@ -118,7 +119,8 @@ impl Variant {
     /// through a transform, or it samples occlusion or specular maps of
     /// their own.
     pub fn index(self) -> Option<usize> {
-        (self.shader_sampled == 0
+        (self.source == Default::default()
+            && self.shader_sampled == 0
             && self.uv1 == 0
             && self.transformed == 0
             && !self.occlusion_specular

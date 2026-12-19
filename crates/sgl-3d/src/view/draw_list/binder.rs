@@ -58,7 +58,7 @@ impl<'a> Binder<'a> {
         let shader = drawn.values.shader.map(|shader| shader.shader);
         // Group 1 can change between two materials of the same program:
         // only one may have submitted a frame with that program.
-        if shader.is_some() || self.fields.is_some() {
+        if variant.source == Default::default() && (shader.is_some() || self.fields.is_some()) {
             let inputs = shader.and_then(|id| scene.shaders.get(id).unwrap().inputs.as_deref());
             let first = !drawn.has_shader_history();
             let fields = inputs.and(shader).map(|id| (id, first));
@@ -99,6 +99,20 @@ impl<'a> Binder<'a> {
             self.material = Some(material);
         }
         self.bound
+    }
+
+    /// A scatter run binds the batch and this view's material snapshot together.
+    pub fn scatter(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &Scene,
+        mut variant: Variant,
+        id: MaterialId,
+        group: &wgpu::BindGroup,
+    ) -> bool {
+        pass.set_bind_group(1, group, &[]);
+        variant.source = crate::shading::programs::GeometrySource::Scatter;
+        self.bind(pass, scene, variant, id)
     }
 
     /// A paired directional shadow draw keeps the material and uses its own

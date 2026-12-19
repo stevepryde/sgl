@@ -198,7 +198,7 @@ impl Candidates {
             blended: BTreeSet::new(),
             indexed_casters: BTreeSet::new(),
             sets: Sets::new(),
-            chains: Chains::new(),
+            chains: Chains::new(binding),
             most_slots: most(candidate, 0).min(most(entry, std::mem::size_of::<CullListsHeader>())),
             most_regions: most(2 * std::mem::size_of::<DrawInstance>(), 0),
             #[cfg(feature = "diagnostics")]
@@ -387,6 +387,14 @@ impl Candidates {
             };
             self.records.set(slot, record, DrawCandidate::FREE);
         }
+    }
+
+    pub fn chain_fits(&self, model: ModelId, mesh: usize) -> bool {
+        self.chains.fits(model, mesh)
+    }
+
+    pub fn chain(&self, model: ModelId, mesh: usize) -> u32 {
+        self.chains.of(model, mesh)
     }
 
     /// Sets mesh `mesh` of `model`'s level chain from its registered

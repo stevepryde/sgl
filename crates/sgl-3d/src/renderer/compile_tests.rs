@@ -1123,6 +1123,7 @@ fn taa() -> Stages {
             "blended scene geometry",
             "bloom",
             "cull",
+            "scatter cull",
             "deform",
             "water field",
             "water shore",
@@ -1242,7 +1243,7 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
         sky: false,
         feed: false,
         extras: false,
-        reaches: &["waterline"],
+        reaches: &["waterline", "scatter cull"],
     }
 }
 
@@ -1390,6 +1391,25 @@ impl Level {
         let (shader, _) = test_support::field_shader(device, scene);
         scene.set_shader_resources(shader, &[water]).unwrap();
         test_support::set_shader(scene, queue, shaded.materials[0], (shader, 0.5));
+        let mut masked = test_support::cube();
+        masked.materials[0].alpha = crate::AlphaMode::Mask { cutoff: 0.5 };
+        let masked = scene.add_asset(device, queue, masked).unwrap();
+        test_support::set_shader(scene, queue, masked.materials[0], (shader, 0.5));
+        let plain = scene
+            .add_asset(device, queue, test_support::cube())
+            .unwrap();
+        for (model, x) in [(plain.model, -2.), (masked.model, 2.)] {
+            let mut batch = crate::ScatterBatch::new(
+                model,
+                &[crate::ScatterInstance::new(Mat4::from_translation(
+                    Vec3::new(x, 0., 0.),
+                ))],
+            )
+            .unwrap();
+            batch.casts_shadows = true;
+            scene.add_scatter(device, queue, batch).unwrap();
+        }
+
         if matches!(
             stages.settings.antialiasing,
             crate::settings::Antialiasing::Taa | crate::settings::Antialiasing::Fsr3

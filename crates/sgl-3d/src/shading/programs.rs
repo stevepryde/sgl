@@ -26,10 +26,19 @@ pub(crate) enum ProgramShader<'a> {
 /// into.
 pub(crate) const GAME_MODULE_HEADER: &str = "\n// ---- module game shader\n";
 
+/// The source of a draw’s raster placement and material inputs.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GeometrySource {
+    #[default]
+    Instance,
+    Scatter,
+}
+
 /// `roots` composed with `shader`: the default provider and no binding of
 /// its inputs, or the bindings of its parameter blocks and instance data
 /// and the game's module after them.
 pub(crate) fn compose_shaded(
+    provider: GeometrySource,
     roots: &[&'static Module],
     shader: ProgramShader<'_>,
     caustics: bool,
@@ -37,6 +46,17 @@ pub(crate) fn compose_shaded(
     modifiers: Modifiers,
 ) -> String {
     let mut all = roots.to_vec();
+    if provider == GeometrySource::Scatter {
+        all.push(&super::scatter::STORAGE);
+        if roots.iter().any(|r| std::ptr::eq(*r, &CASTER)) {
+            static LOCAL: Module = Module {
+                name: "scatter_local",
+                source: sgl_post_fx::embed_wgsl!("scatter_local.wgsl"),
+                deps: &[],
+            };
+            all.push(&LOCAL);
+        }
+    }
     if modifiers != Modifiers::default() {
         all.push(&MODIFIERS);
     }
@@ -54,7 +74,9 @@ pub(crate) fn compose_shaded(
     }
     let compose = |roots: &[&'static Module]| {
         super::compose_with(roots, |module| {
-            if caustics && std::ptr::eq(module, &super::WATER_RADIANCE) {
+            if provider == GeometrySource::Scatter && std::ptr::eq(module, &super::BIND_SCENE) {
+                sgl_post_fx::embed_wgsl!("scatter_raster.wgsl")
+            } else if caustics && std::ptr::eq(module, &super::WATER_RADIANCE) {
                 super::WATER_LOOKUP.source
             } else if water_fog && std::ptr::eq(module, &super::FRAME_FOG) {
                 sgl_post_fx::embed_wgsl!("water_fog.wgsl")
@@ -231,6 +253,7 @@ pub(crate) const VOLUME_SECOND_EXIT_FS_ENTRY: &str = "volume_second_exit_fs";
 /// else their fallbacks'; and the scene depth provider of a game's shader's
 /// blended draws on the Extended tier, else none.
 pub(crate) fn geometry_program(
+    provider: GeometrySource,
     form: GeometryForm,
     tier: BindingTier,
     shader: ProgramShader<'_>,
@@ -265,6 +288,7 @@ pub(crate) fn geometry_program(
         &SHADER_SCENE_DEPTH_NONE
     };
     compose_shaded(
+        provider,
         &[
             if form == GeometryForm::Outline {
                 &OUTLINE
@@ -332,12 +356,14 @@ pub(crate) const SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY: &str =
 /// provider `geometry_program` takes for `occlusion_specular`: a shader's
 /// masked casters evaluate its material whole.
 pub(crate) fn caster_program(
+    provider: GeometrySource,
     tier: BindingTier,
     shader: ProgramShader<'_>,
     occlusion_specular: bool,
     modifiers: Modifiers,
 ) -> String {
     compose_shaded(
+        provider,
         &[
             &CASTER,
             super::material_provider(tier),

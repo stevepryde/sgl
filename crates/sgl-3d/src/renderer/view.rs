@@ -567,6 +567,7 @@ impl View {
             input.elapsed_seconds,
             input.visibility_mask,
         );
+        frame.eye = input.camera.eye;
         // Keep the alternating frame index on a speculative water departure so
         // an abandoned dry draw writes to the opposite TAA parity without
         // clobbering the last finished wet history or breaking frame continuity.

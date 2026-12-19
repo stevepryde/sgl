@@ -282,7 +282,10 @@ impl TestRenderer {
             view.sizes.render,
             history.previous_camera.is_some(),
             effective.culling,
-            scene.candidates.end(),
+            scene
+                .candidates
+                .end()
+                .max(u32::from(!scene.scatter.is_empty())),
         );
         let values = crate::stages::prepare::Prepare::run_view(
             device,
@@ -333,6 +336,7 @@ impl TestRenderer {
             &view.bindings,
             (scene, &mut view.views.instances),
             crate::stages::shadows::local::ShadowFrame {
+                eye: input.camera.eye,
                 mask: values.frame.visibility_mask,
                 time: input.elapsed_seconds,
                 primary_sun: values.frame.primary_sun,

@@ -85,53 +85,6 @@ fn cull_grown(lo:vec3<f32>,hi:vec3<f32>,draw_set:u32)->CullBounds {
  return CullBounds(reach,lo-vec3(bound),hi+vec3(bound));
 }
 
-// A candidate's chosen level: its index in its chain (NO_LEVEL, its own
-// mesh), its mesh record word and its bounds in its model's space.
-struct CullLevel {
- level:u32,
- mesh:u32,
- lo:vec3<f32>,
- hi:vec3<f32>,
-}
-
-// The level `level` of `candidate`: NO_LEVEL is its own mesh, otherwise
-// that alternative of its chain.
-fn cull_chosen(candidate:DrawCandidate,level:u32)->CullLevel {
- if level==NO_LEVEL {
-  return CullLevel(NO_LEVEL,candidate.mesh,candidate.bounds_min,candidate.bounds_max);
- }
- let chosen=cull_chains[candidate.chain].levels[min(level,MAX_MESH_LODS-1u)];
- return CullLevel(level,chosen.mesh,chosen.bounds_min,chosen.bounds_max);
-}
-
-// Whether the view chooses `candidate`'s level from its chain.
-fn cull_chained(candidate:DrawCandidate)->bool {
- return (cull_view.flags&CULL_LOD)!=0u && candidate.chain!=NO_CHAIN;
-}
-
-// The level `candidate` draws at pose `model`: the last admissible
-// alternative of its chain where the view chooses one, else its own mesh.
-fn cull_level(candidate:DrawCandidate,model:mat4x4<f32>)->CullLevel {
- if cull_chained(candidate) {
-  let levels=min(cull_chains[candidate.chain].count,MAX_MESH_LODS);
-  // Coarsest first: the first admissible is the last in the chain.
-  for(var step=0u;step<MAX_MESH_LODS;step++) {
-   if step>=levels {
-    break;
-   }
-   let at=levels-1u-step;
-   let level=cull_chains[candidate.chain].levels[at];
-   let union_lo=min(candidate.bounds_min,level.bounds_min);
-   let union_hi=max(candidate.bounds_max,level.bounds_max);
-   let pixels=lod_projected_error(cull_view.lod_clip_from_world,cull_view.lod_magnitude,model,union_lo,union_hi,level.error,cull_view.lod_size);
-   if pixels<=LOD_PIXELS {
-    return CullLevel(at,level.mesh,level.bounds_min,level.bounds_max);
-   }
-  }
- }
- return cull_chosen(candidate,NO_LEVEL);
-}
-
 // Whether `candidate` at pose `model` may reach the view's clip volume at
 // whichever level it draws: its chain's bounds (LodChain, the union of its
 // alternatives') joined with its own, grown, tested once before its level

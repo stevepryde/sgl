@@ -8,15 +8,15 @@
 // The factor of the base colour and alpha of every mesh instance `object`
 // draws: one without an override.
 fn object_override_tint(object:u32)->vec4<f32> {
- return select(vec4(1.),objects[object].override_tint,(objects[object].flags&OBJECT_HAS_OVERRIDE)!=0u);
+ return select(vec4(1.),raster_object(object).override_tint,(raster_object(object).flags&OBJECT_HAS_OVERRIDE)!=0u);
 }
 // The light added to what every mesh instance `object` draws emits: none
 // without an override.
 fn object_override_emission(object:u32)->vec3<f32> {
- return select(vec3(0.),objects[object].override_emission,(objects[object].flags&OBJECT_HAS_OVERRIDE)!=0u);
+ return select(vec3(0.),raster_object(object).override_emission,(raster_object(object).flags&OBJECT_HAS_OVERRIDE)!=0u);
 }
 // Whether instance `object`'s override fades it: its meshes whose material
 // is opaque are drawn blended, by their alpha (material_blends).
 fn object_override_blends(object:u32)->bool {
- return (objects[object].flags&OBJECT_OVERRIDE_BLENDED)!=0u;
+ return (raster_object(object).flags&OBJECT_OVERRIDE_BLENDED)!=0u;
 }

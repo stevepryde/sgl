@@ -4,7 +4,11 @@
 //! parameter limit, what it is parsed against and composed into, and the
 //! names it may not take.
 use super::super::bind::BindingTier;
-use super::super::programs::{GeometryForm, ProgramShader, caster_program, geometry_program};
+use super::super::programs::{
+    GeometryForm,
+    GeometrySource::{Instance, Scatter},
+    ProgramShader, caster_program, geometry_program,
+};
 use super::super::{hdr_effect, sky_layer};
 use super::SHADER_DEFAULT;
 use super::validate::CONTRACT_FUNCTIONS;
@@ -173,6 +177,7 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
     let mut programs = vec![(
         "geometry".to_owned(),
         geometry_program(
+            Instance,
             GeometryForm::Plain,
             tier,
             shader,
@@ -186,6 +191,7 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
     programs.push((
         "material outline".to_owned(),
         geometry_program(
+            Instance,
             GeometryForm::Outline,
             tier,
             shader,
@@ -202,13 +208,14 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
         let form = GeometryForm::Camera { shadows };
         programs.push((
             label.to_owned(),
-            geometry_program(form, tier, shader, false, Default::default()),
+            geometry_program(Instance, form, tier, shader, false, Default::default()),
         ));
     }
     if GeometryForm::Blended.distinct(tier, shader) {
         programs.push((
             "blended geometry".to_owned(),
             geometry_program(
+                Instance,
                 GeometryForm::Blended,
                 tier,
                 shader,
@@ -220,6 +227,7 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
     programs.push((
         "wet blended geometry".to_owned(),
         geometry_program(
+            Instance,
             GeometryForm::WaterBlended,
             tier,
             shader,
@@ -229,7 +237,7 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
     ));
     programs.push((
         "casters".to_owned(),
-        caster_program(tier, shader, false, Default::default()),
+        caster_program(Instance, tier, shader, false, Default::default()),
     ));
     programs
 }
@@ -250,6 +258,18 @@ fn reserved_names() -> &'static HashSet<String> {
                 .unwrap_or_else(|error| panic!("{label}: {}", error.message()));
             names.extend(module_names(&module));
         }
+        // The scatter caster also declares the compact placement and
+        // direct-indexed local entry points. One tier owns the same names.
+        let source = caster_program(
+            Scatter,
+            BindingTier::Basic,
+            shader,
+            false,
+            Default::default(),
+        );
+        names.extend(module_names(
+            &naga::front::wgsl::parse_str(&source).unwrap(),
+        ));
         for name in CONTRACT_NAMES {
             names.remove(name);
         }

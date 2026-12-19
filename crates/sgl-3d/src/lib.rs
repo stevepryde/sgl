@@ -27,7 +27,7 @@ pub use content::hdr_effect::HdrEffect;
 pub use content::identity::{
     DecalId, DecalImageId, EnvironmentId, GlowShaderId, HdrEffectId, InstanceId, LightId,
     LiveSpecularProbeId, MaterialId, ModelId, ParticlePoolId, PlanarReflectorId, RenderTextureId,
-    SelectionId, ShaderId, ShaderResourceId, SkyLayerId, SpriteBatchId, SpriteImageId,
+    ScatterId, SelectionId, ShaderId, ShaderResourceId, SkyLayerId, SpriteBatchId, SpriteImageId,
 };
 pub use content::instance::{InstanceState, Mobility};
 pub use content::light::{Light, LightCookie, LightShape};
@@ -49,6 +49,7 @@ pub use content::particles::{
 };
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
+pub use content::scatter::ScatterInstance;
 pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};
 pub use content::spring_bones::{ColliderGroup, Spring, SpringJoint, SpringSystem};
 pub use content::transient::{FogField, FogVolume};
@@ -76,6 +77,7 @@ pub use scene::light_grid::PreparedLightRegion;
 pub use scene::ray_emission::bake::RayEmissionId;
 pub use scene::rays::acceleration::RayTracingStats;
 pub use scene::rays::displaced::RayDisplacement;
+pub use scene::scatter::ScatterBatch;
 pub use scene::shader_resources::ShaderResource;
 pub use scene::water::{WaterField, WaterImpulse, WaterSample};
 pub use scene::water_medium::WaterMedium;

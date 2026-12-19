@@ -23,7 +23,7 @@ struct SceneOutput {
 fn fragment_velocity(i:Fragment)->vec4<f32> {
  var payload=0u;
  if (frame.flags&FRAME_HDR_EFFECT_MASK)!=0u {
-  payload=objects[fragment_object(i)].effect_mask&0xffu;
+  payload=raster_object(fragment_object(i)).effect_mask&0xffu;
  }
  return gbuffer_encode_velocity(vec4(i.current_clip.xy,0.,i.current_clip.z),vec4(i.previous_clip.xy,0.,i.previous_clip.z),payload);
 }
@@ -271,7 +271,7 @@ struct SourceOutput {
 }
 @fragment fn source_fs(i:Fragment,@builtin(front_facing) front:bool)->SourceOutput {
  let s=shade_surface(i,front,true);
- return SourceOutput(camera_color(s.shaded),camera_ambient(s.shaded),s.motion,i.source_id);
+ return SourceOutput(camera_color(s.shaded),camera_ambient(s.shaded),s.motion,raster_identity(i.source_id));
 }
 
 // One pass writes both the stable inputs and their primary source, at the
@@ -293,7 +293,7 @@ struct FusedOpaqueOutput {
  if (material.flags&MATERIAL_UNLIT)!=0u {
   let unlit=raster_unlit_shaded(i,front);
   let stable=stable_unlit(i,front);
-  return FusedOpaqueOutput(stable.normal,stable.material,stable.motion,stable.f0,camera_color(unlit.shaded),vec4(0.),i.source_id,stable.anisotropy);
+  return FusedOpaqueOutput(stable.normal,stable.material,stable.motion,stable.f0,camera_color(unlit.shaded),vec4(0.),raster_identity(i.source_id),stable.anisotropy);
  }
  let context=camera_raster_context(i);
  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
@@ -301,7 +301,7 @@ struct FusedOpaqueOutput {
  let reflectance=surface_view_reflectance(s);
  let m=stable_material_reflecting(s,reflectance);
  let shaded=raster_shade(s,context,reflectance);
- return FusedOpaqueOutput(m.normal,m.material,fragment_velocity(i),m.f0,camera_color(shaded),camera_ambient(shaded),i.source_id,m.anisotropy);
+ return FusedOpaqueOutput(m.normal,m.material,fragment_velocity(i),m.f0,camera_color(shaded),camera_ambient(shaded),raster_identity(i.source_id),m.anisotropy);
 }
 
 // The receiver pass (stages/transparent): a blended receiver of screen-space
@@ -448,7 +448,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
    discard;
   }
   s.transmission=m.transmission;
-  let model=objects[fragment_object(i)].model;
+  let model=raster_object(fragment_object(i)).model;
   // The fragment on the frame the copy holds, and its linear view depth.
   let depth=-(view.view*vec4(s.position,1.)).z;
   transmitted=getIBLVolumeRefraction(s.normal,s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion,i.clip.xy/view.viewport,depth);

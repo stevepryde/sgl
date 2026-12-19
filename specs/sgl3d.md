@@ -138,6 +138,16 @@ settings SGL3D has today.
    is skinned or morphed fails the load when the file requires the
    extension, and otherwise loads as an ordinary node, listed in
    `Asset::ignored`.
+
+   A game may install immutable placements of one rigid model as a `ScatterBatch`
+   (`Scene::add_scatter`). Each placement supplies an affine pose and four shader-data
+   values. The batch owns its optional distance fade in metres and whether it casts raster
+   shadows. SGL3D owns spatial grouping, culling, compaction and the fade calculation.
+   Scatter participates in camera geometry, including reflected views. It has no
+   individual instance identities and contributes no ray geometry, probe-capture geometry
+   or selections. Imported instanced transforms may be supplied to either placement API.
+   Loading an asset installs neither.
+
    A file's `VRMC_springBone` 1.0 secondary-motion metadata loads as plain CPU
    descriptors in `Rig::springs` (`SpringSystem`: springs with per-joint
    parameters, collider groups, sphere/capsule colliders, and optional centre

@@ -49,6 +49,7 @@ type Shaded = ([Vec3; 2], Shading);
 /// read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShadowFrame {
+    pub eye: Vec3,
     pub mask: u32,
     pub time: f64,
     pub primary_sun: crate::shading::uniforms::PrimarySunUniform,
@@ -68,6 +69,7 @@ pub(super) enum Work {
 
 /// One face drawn this frame.
 pub(super) struct Face {
+    pub scatter: Option<(Vec3, f32)>,
     pub work: Work,
     /// Its slot's top-left texel and size.
     pub origin: [u32; 2],
@@ -512,11 +514,23 @@ impl Plan {
                     })
                     .map(|(caster, _, _)| *caster),
             );
+            // Scatter belongs to the frame face, never the reusable layer.
+            let scatter = if capture || self.refresh {
+                None
+            } else {
+                super::super::scatter_key(scene, frame, false, |bounds| {
+                    let clip = view
+                        .get_or_insert_with(|| shadow.face(face))
+                        .view_projection();
+                    crate::view::draw_list::gpu::scatter::local_reaches(bounds, clip, light)
+                })
+            };
             let held = self.cache.slot(slot);
-            let changed = held
-                .face
-                .as_ref()
-                .is_none_or(|(face, drawn)| *face != key || *drawn != face_moving);
+            let changed = scatter != held.scatter
+                || held
+                    .face
+                    .as_ref()
+                    .is_none_or(|(face, drawn)| *face != key || *drawn != face_moving);
             let work = if moved || (self.refresh && changed) {
                 Work::Full
             } else if self.refresh {
@@ -530,6 +544,7 @@ impl Plan {
             };
             // A capture draws only the static layer, which leaves the frame
             // face as it was where it showed the same static casters.
+            let stored_scatter = if capture { held.scatter } else { scatter };
             let content = if capture {
                 held.face.clone().filter(|(face, _)| *face == key)
             } else {
@@ -541,6 +556,7 @@ impl Plan {
                 slot,
                 Slot {
                     layer: (work != Work::Full).then_some(key),
+                    scatter: stored_scatter,
                     face: content,
                 },
             );
@@ -577,6 +593,7 @@ impl Plan {
                     face_moving.iter().map(|caster| caster.instance),
                 );
             }
+            self.faces[self.drawn - 1].scatter = scatter.map(|_| light);
             self.stats.layers_drawn += usize::from(work == Work::Layer);
             self.stats.faces_drawn += 1;
         }
@@ -591,6 +608,7 @@ impl Plan {
     fn face(&mut self, work: Work, origin: [u32; 2], size: u32, view: ViewData) -> &mut Face {
         if self.faces.len() == self.drawn {
             self.faces.push(Face {
+                scatter: None,
                 work,
                 origin,
                 size,
@@ -799,6 +817,7 @@ mod moving_tests {
     /// draws of its moving casters.
     fn frame(plan: &mut Plan, scene: &Scene) -> Vec<(Work, usize)> {
         let frame = ShadowFrame {
+            eye: Vec3::ZERO,
             mask: 1,
             time: 0.,
             primary_sun: Default::default(),

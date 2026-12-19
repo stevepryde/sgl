@@ -23,6 +23,7 @@
 //! Only the camera culls a late phase, while occlusion culling runs; only
 //! the cascades pair.
 mod indexed;
+pub(crate) mod scatter;
 use super::Binder;
 use crate::Scene;
 use crate::content::identity::MaterialId;
@@ -66,6 +67,7 @@ struct DrawnSet {
 }
 
 pub(crate) struct GpuList {
+    pub scatter: Vec<scatter::Run>,
     /// The frame's `CullView`.
     uniform: wgpu::Buffer,
     /// `CullLists`: its header, then its lists' entries.
@@ -216,6 +218,7 @@ impl GpuList {
             candidates: 0,
             candidate_statistics: false,
             drawn: Vec::new(),
+            scatter: Vec::new(),
             indexed: None,
         }
     }
@@ -392,6 +395,9 @@ impl GpuList {
     /// frame's encoder takes its reset with it, so the next frame starts
     /// from its own.
     pub fn encode_reset(&self, encoder: &mut wgpu::CommandEncoder) {
+        for run in &self.scatter {
+            run.reset(encoder)
+        }
         encoder.copy_buffer_to_buffer(&self.reset, 0, &self.draws, 0, self.reset_bytes);
         encoder.clear_buffer(
             &self.lists,
@@ -409,7 +415,8 @@ impl GpuList {
     /// Cascades with no GPU-drawn sets skip culling while keeping any CPU
     /// indexed list and depth clear intact.
     pub fn culls(&self) -> bool {
-        self.candidates > 0 && (self.camera || !self.drawn.is_empty())
+        self.active_scatter().next().is_some()
+            || (self.candidates > 0 && (self.camera || !self.drawn.is_empty()))
     }
 
     /// Whether the frame culls a late phase.
@@ -464,13 +471,19 @@ impl GpuList {
             .iter()
             .filter(|set| self.paired && set.variant.alpha == Alpha::Opaque)
             .count();
-        indexed + self.drawn.len() * self.phases().len() + paired
+        indexed
+            + self.drawn.len() * self.phases().len()
+            + paired
+            + self
+                .active_scatter()
+                .map(|r| r.levels as usize)
+                .sum::<usize>()
+                * self.phases().len()
     }
 
     /// Issues every phase's draws in `pass`, whose group 0 the caller
-    /// bound, and returns how many it issued: per set, in set order, its
-    /// early draw, then its late one where the frame culls a late phase,
-    /// then its paired one where it pairs.
+    /// bound, and returns how many it issued. Preserve the depth pass's
+    /// order for equal-depth fragments: ordinary then scatter in each phase.
     pub fn draw(
         &self,
         scene: &Scene,
@@ -485,6 +498,7 @@ impl GpuList {
     /// `draw_materials` would draw.
     pub fn holds_materials(&self, drawn: &dyn Fn(MaterialId) -> bool) -> bool {
         self.drawn.iter().any(|set| drawn(set.material))
+            || self.active_scatter().any(|r| drawn(r.material))
     }
 
     /// Issues every phase's draws of the sets whose material `drawn`
@@ -542,15 +556,25 @@ impl GpuList {
             debug_assert_eq!(kind, GeometryPass::DirectionalShadow);
             issued += indexed.issue(scene, pipelines, pass, drawn);
         }
-        issued
-            + self.issue_sets(
+        for &phase in phases {
+            issued += self.issue_sets(
                 scene,
                 pipelines,
                 pass,
                 kind,
-                phases,
+                phase,
                 self.drawn.iter().filter(|set| drawn(set.material)),
-            )
+            );
+            if !kind.outline() {
+                let mut binder = Binder::new(pipelines, kind);
+                for r in self.active_scatter() {
+                    if drawn(r.material) {
+                        issued += r.issue(scene, &mut binder, pass, phase, kind)
+                    }
+                }
+            }
+        }
+        issued
     }
 
     /// Specialise camera lighting at a material boundary without changing
@@ -568,7 +592,11 @@ impl GpuList {
         for &phase in self.phases() {
             for run in self.drawn.chunk_by(|a, b| wet(a) == wet(b)) {
                 let kind = select(wet(&run[0]), pass);
-                self.issue_sets(scene, pipelines, pass, kind, &[phase], run.iter());
+                self.issue_sets(scene, pipelines, pass, kind, phase, run.iter());
+            }
+            for r in self.active_scatter() {
+                let kind = select(r.material == receiver, pass);
+                r.issue(scene, &mut Binder::new(pipelines, kind), pass, phase, kind);
             }
         }
     }
@@ -579,15 +607,15 @@ impl GpuList {
         pipelines: &mut GeometryPipelines,
         pass: &mut wgpu::RenderPass<'_>,
         kind: GeometryPass,
-        phases: &[Phase],
-        sets: impl Iterator<Item = &'a DrawnSet> + Clone,
+        phase: Phase,
+        sets: impl Iterator<Item = &'a DrawnSet>,
     ) -> usize {
         if self.drawn.is_empty() {
             return 0;
         }
         let mut issued = 0;
         pass.set_bind_group(1, &scene.scene_group, &[]);
-        let paired = self.paired && phases.contains(&Phase::Early);
+        let paired = self.paired && phase == Phase::Early;
         debug_assert!(!paired || kind == GeometryPass::DirectionalShadow);
         if paired {
             pass.set_index_buffer(self.paired_indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -597,44 +625,41 @@ impl GpuList {
         let command = std::mem::size_of::<DrawCommand>() as u64;
         let first = std::mem::size_of::<CullStatistics>() as u64;
         let mut positions = None;
-        for &phase in phases {
-            for set in sets.clone() {
-                let mut variant = set.variant;
-                if kind.outline() {
-                    use crate::view::pipelines::Cull;
-                    variant.cull = Cull::of(Cull::Front, false, set.mirrored);
-                    pass.set_bind_group(3, &scene.outlines.groups[&set.material], &[]);
-                }
-                let bound = binder.bind(pass, scene, variant, set.material);
-                if kind.binds_caster_positions() && positions != Some(set.positions) {
-                    pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
-                    positions = Some(set.positions);
-                }
-                let region = |at: u32| {
-                    u64::from(at + set.region.start) * stride
-                        ..u64::from(at + set.region.end) * stride
-                };
-                let (regions, index) = match phase {
-                    Phase::Early => (&self.regions, set.index),
-                    Phase::Late => (&self.late_regions, self.commands + set.index),
-                };
-                // Not in a planning pass whose pipeline is still compiling.
-                if bound {
-                    pass.set_vertex_buffer(DRAW_INSTANCE_SLOT, regions.slice(region(0)));
-                    pass.draw_indirect(&self.draws, first + u64::from(index) * command);
+        for set in sets {
+            let mut variant = set.variant;
+            if kind.outline() {
+                use crate::view::pipelines::Cull;
+                variant.cull = Cull::of(Cull::Front, false, set.mirrored);
+                pass.set_bind_group(3, &scene.outlines.groups[&set.material], &[]);
+            }
+            let bound = binder.bind(pass, scene, variant, set.material);
+            if kind.binds_caster_positions() && positions != Some(set.positions) {
+                pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
+                positions = Some(set.positions);
+            }
+            let region = |at: u32| {
+                u64::from(at + set.region.start) * stride..u64::from(at + set.region.end) * stride
+            };
+            let (regions, index) = match phase {
+                Phase::Early => (&self.regions, set.index),
+                Phase::Late => (&self.late_regions, self.commands + set.index),
+            };
+            // Not in a planning pass whose pipeline is still compiling.
+            if bound {
+                pass.set_vertex_buffer(DRAW_INSTANCE_SLOT, regions.slice(region(0)));
+                pass.draw_indirect(&self.draws, first + u64::from(index) * command);
+            }
+            issued += 1;
+            if paired && set.variant.alpha == Alpha::Opaque {
+                let index = 2 * self.commands + set.index;
+                if binder.bind_paired(pass, scene) {
+                    pass.set_vertex_buffer(
+                        DRAW_INSTANCE_SLOT,
+                        self.regions.slice(region(self.paired_region)),
+                    );
+                    pass.draw_indexed_indirect(&self.draws, first + u64::from(index) * command);
                 }
                 issued += 1;
-                if paired && phase == Phase::Early && set.variant.alpha == Alpha::Opaque {
-                    let index = 2 * self.commands + set.index;
-                    if binder.bind_paired(pass, scene) {
-                        pass.set_vertex_buffer(
-                            DRAW_INSTANCE_SLOT,
-                            self.regions.slice(region(self.paired_region)),
-                        );
-                        pass.draw_indexed_indirect(&self.draws, first + u64::from(index) * command);
-                    }
-                    issued += 1;
-                }
             }
         }
         issued

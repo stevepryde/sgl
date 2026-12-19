@@ -23,9 +23,9 @@ override motion_vertices:bool=true;
 // index `object` at: this frame, or the last submitted one (`previous`).
 fn material_vertex_context(object:u32,previous:bool)->VertexContext {
  if previous {
-  return VertexContext(objects[object].previous_model,material_instance(object,true),frame.previous_elapsed_seconds,frame.previous_animation_phase,true);
+  return VertexContext(raster_object(object).previous_model,material_instance(object,true),frame.previous_elapsed_seconds,frame.previous_animation_phase,true);
  }
- return VertexContext(objects[object].model,material_instance(object,false),frame.elapsed_seconds,frame.animation_phase,false);
+ return VertexContext(raster_object(object).model,material_instance(object,false),frame.elapsed_seconds,frame.animation_phase,false);
 }
 // `rest` as the material's vertex function places it for the instance at
 // `object`, this frame or the last submitted one (`previous`): a normal the
@@ -48,7 +48,7 @@ fn material_shaded_vertex(object:u32,rest:MaterialVertex,previous:bool)->Materia
 // at the last submitted frame, with this frame's normal and tangent.
 fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,previous_position:vec3<f32>)->Fragment {
  var o:Fragment;
- let model=objects[object].model;
+ let model=raster_object(object).model;
  let v=material_shaded_vertex(object,rest,false);
  let p=object_world_point(object,v.position);
  o.clip=scene_raster_clip(p);
@@ -67,7 +67,7 @@ fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,previous_position:vec3<f3
  if motion_vertices {
   previous=material_shaded_vertex(object,previous,true);
  }
- o.previous_clip=(view.previous_view_projection*(objects[object].previous_model*vec4(previous.position,1))).xyw;
+ o.previous_clip=(view.previous_view_projection*(raster_object(object).previous_model*vec4(raster_placed(object,previous.position,true),1))).xyw;
  return o;
 }
 // The unit view vector of the pass's view at `world` (pbr_view): toward its
@@ -94,7 +94,7 @@ fn raster_position_dy(world:vec3<f32>)->vec3<f32> {
 // the material's authored front, and its `pixel` in the pass's target. A
 // shadow view's eye and depth are its light's view's.
 fn material_context(object:u32,world:vec3<f32>,geometry_normal:vec3<f32>,uv:vec2<f32>,color:vec4<f32>,custom:vec4<f32>,instance:vec4<f32>,front:bool,pixel:vec2<f32>)->SurfaceContext {
- let model=objects[object].model;
+ let model=raster_object(object).model;
  let view_depth=-(view.view*vec4(world,1.)).z;
  let dx=raster_position_dx(world);
  let dy=raster_position_dy(world);

@@ -129,6 +129,8 @@ pub struct Scene {
     pub(crate) planar_reflectors: planar_reflectors::PlanarReflectors,
     pub(crate) models: models::Models,
     pub(crate) outlines: outline_geometry::Outlines,
+    pub(crate) scatter: slots::Slots<crate::ScatterId, scatter::Population>,
+    pub(crate) scatter_casters: u64,
     pub(crate) instances: Box<instances::Instances>,
     /// Each instance's draw candidates, with the sets and level chains they
     /// name, which the GPU draw lists cull.
@@ -268,6 +270,8 @@ impl Scene {
             planar_reflectors: planar_reflectors::PlanarReflectors::default(),
             models: models::Models::default(),
             outlines: Default::default(),
+            scatter: Default::default(),
+            scatter_casters: 0,
             candidates: Box::new(candidates::Candidates::new(&device.limits())),
             lights: lights::Lights::new(device),
             decals: Box::new(decals::Decals::new(device, queue)),
@@ -468,6 +472,11 @@ impl Scene {
             .prepare_frame(queue, &self.models, &self.materials, &mut self.deformations);
         self.static_edits.begin_frame();
         self.sprites.begin_frame();
+        if !self.scatter.is_empty() {
+            for (_, p) in self.scatter.iter_mut() {
+                p.begin_frame();
+            }
+        }
         if !self.particles.is_empty() {
             for (_, pool) in self.particles.iter_mut() {
                 pool.begin(queue);
@@ -719,6 +728,11 @@ impl Scene {
         self.materials.finish_frame();
         self.render_textures.finish_frame();
         self.sprites.finish_frame();
+        if !self.scatter.is_empty() {
+            for (_, p) in self.scatter.iter_mut() {
+                p.finish_frame();
+            }
+        }
         if !self.particles.is_empty() {
             for (_, pool) in self.particles.iter_mut() {
                 pool.finish();
@@ -916,3 +930,5 @@ mod streaming_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ray_data_tests;
+
+pub(crate) mod scatter;

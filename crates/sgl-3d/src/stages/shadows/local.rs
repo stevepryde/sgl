@@ -698,6 +698,15 @@ impl Local {
                     &mut pass,
                     GeometryPass::LocalShadow,
                 );
+                if let Some(light) = face.scatter {
+                    draws += ctx.views.camera.list.draw_local_scatter(
+                        scene,
+                        pipelines,
+                        &mut pass,
+                        face.view.view_projection(),
+                        light,
+                    );
+                }
             }
         }
         self.plan.stats.draws = draws;

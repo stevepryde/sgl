@@ -49,6 +49,10 @@ identity!(
     InstanceId
 );
 identity!(
+    /// One immutable population of rigid placements.
+    ScatterId
+);
+identity!(
     /// A point or spot light of a scene.
     LightId
 );

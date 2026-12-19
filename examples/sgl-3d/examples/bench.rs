@@ -1,5 +1,6 @@
 //! Short, self-contained headless performance benchmark suite for `sgl-3d`
 //! and `sgl-post-fx` (issue #1068).
+//! Use `--case scatter` alone for JSON lines comparing immutable and editable placements.
 //!
 //! Creates one headless `wgpu::Device` and runs seven deterministic procedural
 //! scenes at `1920x1080` by default (`--warmup 24`, `--frames 96`), with up to
@@ -607,7 +608,10 @@ mod bench {
             }
             let mut passes = BTreeMap::new();
             for (group, mut vals) in by_group {
-                let (gm, _) = median_and_p95(&mut vals);
+                let (gm, p95) = median_and_p95(&mut vals);
+                if matches!(name, "ordinary" | "scatter") {
+                    passes.insert(format!("{group} p95"), p95);
+                }
                 passes.insert(group.to_string(), gm);
             }
             (Some(med), Some(p95), passes)
@@ -2679,6 +2683,168 @@ mod bench {
 
     // Entry point & formatting
 
+    // Opt-in comparison. Each route uses identical camera motion and mesh
+    // content. One card is two triangles, so submitted counts expose overdraw.
+    fn scatter_comparison(ctx: &mut Context, opts: &Options) -> Result<(), Box<dyn Error>> {
+        use sgl_3d::{ScatterBatch, ScatterInstance};
+        for count in [1200usize, 10_000, 50_000] {
+            for route in ["dense", "sparse", "occluded", "offscreen", "fade"] {
+                for compact in [false, true] {
+                    if !compact && route == "fade" {
+                        continue;
+                    }
+                    let mut scene = Scene::new(&ctx.device, &ctx.queue);
+                    let card = rectangle(Vec3::ZERO, Vec3::Z, Vec3::X, [0.08, 0.12], 1., 0);
+                    let asset = empty_asset(
+                        vec![card],
+                        vec![simple_material([0.3, 0.6, 0.25], 0., 0.8)],
+                        Vec::new(),
+                    );
+                    let model = scene.add_asset(&ctx.device, &ctx.queue, asset)?.model;
+                    if route == "occluded" {
+                        let wall = InstanceState {
+                            pose: Mat4::from_translation(Vec3::new(-4., 0., -6.))
+                                * Mat4::from_scale(Vec3::splat(100.)),
+                            ..InstanceState::new(model)
+                        };
+                        scene.add_instance(&ctx.device, &ctx.queue, wall, Mobility::Static)?;
+                    }
+                    let settings = Settings {
+                        preset: RenderPreset::Low,
+                        scene_resolution: SceneResolution::Full,
+                        occlusion_culling: true,
+                        antialiasing: Antialiasing::Taa,
+                        shadow_quality: ShadowQuality::Low,
+                        atmosphere: false,
+                        ambient_occlusion: AmbientOcclusionQuality::Off,
+                        screen_space_reflections: ScreenSpaceReflections::Off,
+                        ..Settings::default()
+                    };
+                    let mut view = View::new(
+                        &ctx.renderer,
+                        &ctx.device,
+                        &ctx.queue,
+                        ctx.output_format,
+                        ctx.size,
+                        1.,
+                        &settings,
+                    )?;
+                    let side = (count as f32).sqrt().ceil() as usize;
+                    let poses: Vec<_> = (0..count)
+                        .map(|i| {
+                            let axis = |v| v as f32 / side as f32 - 0.5;
+                            let x = axis(i % side) * if route == "sparse" { 120. } else { 16. };
+                            Mat4::from_translation(Vec3::new(
+                                x,
+                                axis(i / side) * 10.,
+                                // Coplanar cards keep the dense comparison at
+                                // identical geometry even with Hi-Z enabled.
+                                if route == "dense" {
+                                    -18.
+                                } else {
+                                    -12. - (i % 13) as f32
+                                },
+                            ))
+                        })
+                        .collect();
+                    let before = sgl_3d::diagnostics::counters();
+                    let start = Instant::now();
+                    let prepared = if compact {
+                        let data: Vec<_> =
+                            poses.iter().copied().map(ScatterInstance::new).collect();
+                        let mut batch = ScatterBatch::new(model, &data)?;
+                        batch.casts_shadows = true;
+                        if route == "fade" {
+                            batch.distance_fade = Some(14.0..20.0)
+                        }
+                        Some(batch)
+                    } else {
+                        None
+                    };
+                    let prepare = start.elapsed().as_secs_f64() * 1000.;
+                    let start = Instant::now();
+                    let mut ids = Vec::new();
+                    let batch = if let Some(b) = prepared {
+                        Some(scene.add_scatter(&ctx.device, &ctx.queue, b)?)
+                    } else {
+                        ids.reserve(count);
+                        for &pose in &poses {
+                            ids.push(scene.add_instance(
+                                &ctx.device,
+                                &ctx.queue,
+                                InstanceState {
+                                    pose,
+                                    ..InstanceState::new(model)
+                                },
+                                Mobility::Static,
+                            )?);
+                        }
+                        None
+                    };
+                    let install = start.elapsed().as_secs_f64() * 1000.;
+                    let uploads = sgl_3d::diagnostics::counters()
+                        .since(&before)
+                        .uploaded_bytes();
+                    let size = ctx.size;
+                    let result = measure_case(
+                        ctx,
+                        if compact { "scatter" } else { "ordinary" },
+                        &mut scene,
+                        &mut view,
+                        &settings,
+                        opts.warmup,
+                        opts.frames,
+                        true,
+                        |frame, _, _, _| {
+                            let eye = Vec3::new(0.2 * (frame as f32 * 0.1).sin(), 0., 0.);
+                            let direction = if route == "offscreen" {
+                                Vec3::Z
+                            } else {
+                                Vec3::NEG_Z
+                            };
+                            let mut input =
+                                FrameInput::new(look_camera(eye, eye + direction, size, 60.));
+                            input.directional_lights[0] = Some(DirectionalLight {
+                                direction: Vec3::new(0.2, -0.3, -1.).normalize(),
+                                illuminance: 2.,
+                                shadow: Some(DirectionalShadow {
+                                    distance: 35.,
+                                    cascades: 2,
+                                }),
+                                ..Default::default()
+                            });
+                            Ok((input, false))
+                        },
+                    )?;
+                    let submitted = view.geometry_stats(&ctx.device).map(|s| s.total());
+                    let triangles = submitted.map(|s| s.1);
+                    // Each card fits one section. The occluding wall uses the same mesh.
+                    let visible =
+                        submitted.map(|s| s.0.saturating_sub(usize::from(route == "occluded")));
+                    let before = sgl_3d::diagnostics::counters();
+                    scene.move_origin(&ctx.device, &ctx.queue, Vec3::X)?;
+                    let origin = sgl_3d::diagnostics::counters()
+                        .since(&before)
+                        .uploaded_bytes();
+                    let start = Instant::now();
+                    if let Some(id) = batch {
+                        scene.remove_scatter(id)?
+                    } else {
+                        for id in ids.into_iter().rev() {
+                            scene.remove_instance(id)?
+                        }
+                    }
+                    let remove = start.elapsed().as_secs_f64() * 1000.;
+                    println!(
+                        "{}",
+                        json!({"placements":count,"route":route,"prepare_ms":prepare,"install_ms":install,"install_writes_bytes":uploads,"origin_writes_bytes":origin,"remove_ms":remove,"triangles":triangles,"visible_placements":visible,"frame":result.to_json()})
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         let suite_start = Instant::now();
         let adapter = wgpu::Instance::default()
@@ -2747,6 +2913,9 @@ mod bench {
             adapter_device_type: format!("{:?}", info.device_type),
         };
 
+        if opts.cases == ["scatter"] {
+            return scatter_comparison(&mut ctx, &opts);
+        }
         let mut results = Vec::new();
         if opts.matches("opaque-overdraw") {
             let settings = opaque_hall_settings(false, ctx.hardware_rt);

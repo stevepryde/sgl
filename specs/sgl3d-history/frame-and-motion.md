@@ -465,6 +465,9 @@ Guard: `video_capture` compares cancellation with uninterrupted rendering.
   (`stages/cull/tests.rs`).
 - **Status.** Rule.
 
+Scatter chunks count as candidates. Their early and late visibility follows the same
+committed pyramid, reset and abandoned-frame rules as ordinary camera candidates.
+
 #### F-15 The temporal masks are bound only in frames a writer marks them
 
 -  **Rule.** A view's frame binds the reactive and transparency-and-composition masks (R8,
@@ -663,6 +666,15 @@ M-17a–c).
 - **Source.** SGL3D's own. Code: `scene/instances.rs` (`Instance::previous_pose`).
 - **Guard.** `static_instances_write_no_motion_and_moving_ones_measure_from_the_last_submitted_frame` (`scene/content_tests.rs`).
 - **Status.** Rule.
+
+An immutable scatter placement uses the same authored pose and placement data for both
+evaluations. Its previous vertex uses the last submitted material inputs and the distance
+scale from that view's last submitted eye, translated into the current render frame. Its
+current vertex uses this frame's inputs and eye. On a history reset the previous eye is
+the current eye. Camera motion, shader displacement and changing distance scale therefore
+contribute directly to motion. A render-origin translation alone contributes none. Guard:
+`scatter_motion_tracks_camera_fade_and_wind` and
+`scatter_origin_and_retry_preserve_motion`.
 
 #### M-5 A moving instance has no motion where its last pose does not apply
 
@@ -1088,6 +1100,10 @@ deformation and skips exchanging position slots.
   (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
 - **Status.** Rule.
 
+Scatter draws take the same changing-material composition marks as ordinary draws of their
+materials. Immutable placement data and distance scale alone raise no permanent
+composition mark. Guard: `scatter_composition_follows_material_changes`.
+
 #### M-17a Heat distortion marks composition
 
 -  **Rule.** While the frame has the temporal masks, heat distortion writes transparency and
@@ -1357,6 +1373,12 @@ invalidate shadow caches.
   `material_override_flash_and_tint_resolve_at_rest`
   (`tests/sgl-3d/tests/scenario_temporal_antialiasing.rs`).
 - **Status.** Rule.
+
+Adding or removing a scatter batch, or changing a material in a way that changes its
+covered or shaded surfaces, marks the affected conservative chunk bounds and visibility
+groups. Retain vacated bounds independently of released placement storage until a frame
+begun after the edit finishes. The existing bounds budget and overflow behavior apply.
+Guard: `scatter_departures_survive_submission_edits` and `scatter_rebased_edits_share_footprints`.
 
 ### Consumers' own thresholds
 

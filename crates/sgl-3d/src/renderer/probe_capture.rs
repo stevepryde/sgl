@@ -290,6 +290,7 @@ impl Renderer {
             views,
         );
         let frame = crate::stages::shadows::local::ShadowFrame {
+            eye: input.camera.eye,
             mask: input.visibility_mask,
             time: input.elapsed_seconds,
             primary_sun,

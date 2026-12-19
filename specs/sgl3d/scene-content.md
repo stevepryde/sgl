@@ -150,6 +150,8 @@ admission and updated under the recurring deformed-BLAS budget while retaining
 its last built BLAS and matching ray snapshot when deferred
 ([Hardware ray tracing](../sgl3d-architecture.md#designs-that-span-stages)).
 
+A scatter batch keeps its model alive and prevents replacement until removal.
+
 - **`set_…` replaces:** Its whole geometry, with any vertex and index counts, none included; its BLAS is built again.
 
 ### Instance
@@ -179,6 +181,34 @@ Alternatively, `Scene::use_material_ray_displacement` selects that mesh's
 resource-free material vertex shader and its positive displacement bound.
 Replacing the shader restores ordinary geometry until the registered
 shader returns or a new one is selected. A CPU position edit replaces this choice, including None to clear.
+
+### Scatter
+
+An immutable population of one rigid model, identified by `ScatterId`. `ScatterBatch::new`
+prepares a nonempty slice of `ScatterInstance` values without a scene or device. Each pose
+is a finite invertible affine model-to-world transform. Each placement's four finite
+shader-data values default to zero. `Scene::add_scatter` consumes the prepared batch.
+`Scene::remove_scatter` ends its identity and releases its placement storage.
+
+`distance_fade` defaults to `None`. A supplied range has finite endpoints in metres with
+`0 <= start < end`. A placement retains its size through the start, shrinks continuously
+about its model origin and is absent from the end onward. `casts_shadows` defaults to
+false and permits raster shadow casting subject to the material's existing caster rules.
+
+The model has drawable geometry and only rigid opaque or masked meshes. It uses no blended
+or transmitting material, planar-reflector surface, material outline or emission render
+texture. A live batch prevents removal or replacement of its model and incompatible
+material or level-of-detail edits. Compatible edits maintain conservative bounds, draw
+populations and affected history. A refused operation changes nothing.
+
+The scene retains packed placements and spatial chunk records. It allocates no individual
+instance identities, object records, ray entries or per-placement motion history. Moving
+the render origin translates the chunk anchors and bounds without rewriting the packed
+placements or recording a content edit. Anchor-relative offsets must preserve authored
+pivots. Temporal marks use local bounds with the anchor as their translation. Meshes
+without triangles contribute no scatter draws, bounds or material restrictions.
+
+- **`set_…` replaces:** Nothing. Replace a population by removing it and adding another.
 
 ### Light
 
@@ -403,7 +433,7 @@ This measures geometric coverage only. It cannot establish probe activity,
 visibility through walls or a surface's final share.
 
 **Identities.** Adding content returns its identity: a typed value
-(`ShaderId`, `MaterialId`, `ModelId`, `InstanceId`, `LightId`, `DecalImageId`,
+(`ShaderId`, `MaterialId`, `ModelId`, `InstanceId`, `ScatterId`, `LightId`, `DecalImageId`,
 `DecalId`, `EnvironmentId`, `SpriteImageId`, `SpriteBatchId`) holding an
 index and a generation. The game never chooses an index, a slot or a key.
 Removing content ends its identity for good: its index is reused under a new

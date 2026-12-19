@@ -508,6 +508,30 @@ The baseline form and its Mac validation landed first (#188); the
 candidate specialisation is a separate change after it.
 ## GPU draw lists and occlusion culling
 
+**Static scatter.** A scatter batch contributes spatial chunks to the camera and opted-in
+directional cascade populations. Its immutable placements have no ordinary draw
+candidates. The GPU rejects chunks conservatively by the view's clip volume and the
+minimum possible pivot distance to the fade eye. Chunk bounds include the placement
+pivots, applicable level bounds and the maximum transformed material displacement. A
+surviving placement is tested against the distance end and view, and the camera selects
+its authored level under the ordinary primary-geometry rule. A placement contributes at
+most once to each eligible mesh in a view.
+
+Camera chunks participate in the existing occlusion plan. The early phase may defer a
+chunk against the last submitted depth pyramid. The late phase retests precisely the
+deferred population against current early depth. A scatter-only camera is a camera with
+candidates. Build-only frames defer nothing. Counts and phase state are reset by the frame
+encoder. Cascades use the ordinary five-plane caster frustum and no occlusion.
+
+Scatter compaction writes bounded per-view regions and indirect commands with zero first
+instance. Every region has capacity for its maximum admitted population. Capacity checks
+include all active levels, phases, command storage and the device's dispatch limits. No
+invocation walks an unbounded population.
+
+Scatter supplies no software ray-instance entry, hardware acceleration-structure instance,
+displaced ray registration or GI emitter. Shared model geometry retains its existing
+ownership.
+
 A camera conservatively admits an outlined set’s geometry wherever its maximum projected
 ink reach can enter the image or escape occlusion. This applies to chain, candidate and
 section bounds and both occlusion phases. It does not change the level-of-detail error,

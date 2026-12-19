@@ -26,6 +26,7 @@
 //! restarted, or whose last submitted frame built none, tests no occlusion
 //! early. Timing groups: `cull`, `depth pyramid`, `cull late`.
 pub(crate) mod pyramid;
+pub(crate) mod scatter;
 
 use crate::shading::Module;
 use crate::shading::culling::{
@@ -202,6 +203,7 @@ impl OcclusionPlan {
 }
 
 pub(crate) struct Cull {
+    scatter: scatter::Scatter,
     module: SharedModule,
     early: [Compiled<Phase>; 2],
     late: [Compiled<Phase>; 2],
@@ -233,52 +235,14 @@ impl Cull {
     /// resize replaced (#1007); the next frame that runs it makes them
     /// again.
     pub fn forget_inputs(&mut self) {
+        self.scatter.clear();
         if let Some(pyramid) = &mut self.pyramid {
             pyramid.forget_inputs();
         }
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
-        let layout = |label, bindings: &[u32]| {
-            let entries: Vec<_> = bindings
-                .iter()
-                .map(|&binding| wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: match binding {
-                        binding::VIEW | binding::OCCLUSION => wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        binding::PYRAMID => wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        _ => wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage {
-                                read_only: matches!(
-                                    binding,
-                                    binding::CANDIDATES
-                                        | binding::CHAINS
-                                        | binding::OBJECTS
-                                        | binding::SETS
-                                        | binding::SOURCE
-                                ),
-                            },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                    },
-                    count: None,
-                })
-                .collect();
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &entries,
-            })
-        };
+        let layout = |label, bindings: &[u32]| cull_layout(device, label, bindings);
         let layouts = [
             layout("instance cull", INSTANCE_CULL),
             layout("cull finalize", FINALIZE),
@@ -313,6 +277,7 @@ impl Cull {
         let supported =
             device.limits().max_storage_textures_per_shader_stage >= SUPPORTED_STORAGE_TEXTURES;
         Self {
+            scatter: Default::default(),
             early: Default::default(),
             late: Default::default(),
             builder: Compiled::default(),
@@ -466,6 +431,10 @@ impl Cull {
                     .timing
                     .and_then(|timing| timing.compute_pass("cull late")),
             });
+        self.scatter.encode(&mut pass, 0, list, true);
+        if list.instance_workgroups()[0] == 0 {
+            return;
+        }
         pass.set_pipeline(&late.instances);
         pass.set_bind_group(0, &groups.groups[0], &[]);
         pass.dispatch_workgroups_indirect(dispatch, u64::from(DISPATCH_LATE_INSTANCES) * 4);
@@ -588,6 +557,27 @@ impl Cull {
             slot.list.encode_reset(encoder);
             slot.culled_since(started);
         }
+        self.scatter.retain(views);
+        for (at, slot) in active() {
+            let pyramid = self
+                .pyramid
+                .as_ref()
+                .filter(|_| at == 0 && self.frame_plan != OcclusionPlan::Off)
+                .map_or(&self.no_pyramid, Pyramid::view);
+            self.scatter.prepare(
+                device,
+                compiler,
+                at,
+                &slot.list,
+                scene.candidates.buffers()[2],
+                if at == 0 {
+                    &self.occlusion_uniform
+                } else {
+                    &self.no_occlusion
+                },
+                pyramid,
+            );
+        }
         if active().all(|(_, slot)| !slot.list.culls()) {
             return;
         }
@@ -627,6 +617,10 @@ impl Cull {
                 continue;
             }
             let started = crate::counters::Moment::now();
+            self.scatter.encode(&mut pass, at, &slot.list, false);
+            if slot.list.instance_workgroups()[0] == 0 {
+                continue;
+            }
             let groups = &self.groups[at].as_ref().unwrap().groups;
             let [x, y] = slot.list.instance_workgroups();
             pass.set_pipeline(&early.instances);
@@ -723,3 +717,44 @@ impl Cull {
 mod occlusion_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+fn cull_layout(device: &wgpu::Device, label: &str, bindings: &[u32]) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = bindings
+        .iter()
+        .map(|&binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: match binding {
+                binding::VIEW | binding::OCCLUSION => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                binding::PYRAMID => wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                _ => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: matches!(
+                            binding,
+                            binding::CANDIDATES
+                                | binding::CHAINS
+                                | binding::OBJECTS
+                                | binding::SETS
+                                | binding::SOURCE
+                        ),
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            },
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
+}

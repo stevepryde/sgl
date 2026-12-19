@@ -55,6 +55,29 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let material = self.materials.get(id)?;
         let old = material.values;
+        for (_, p) in self
+            .scatter
+            .iter()
+            .filter(|(_, p)| material.users.contains_key(&p.model))
+        {
+            let mut meshes = self
+                .drawn_model(p.model)
+                .meshes
+                .iter()
+                .filter(|m| m.material == id && m.scatter_drawable())
+                .peekable();
+            if meshes.peek().is_none() {
+                continue;
+            }
+            if !super::super::scatter::eligible(&values) {
+                return Err(SceneError::InvalidScatter);
+            }
+            if old.shader != values.shader {
+                for mesh in meshes {
+                    p.check_radius(self.scatter_radius(mesh, values))?;
+                }
+            }
+        }
         if values.outline.is_some() && old.outline.is_none() {
             self.materials.validate_edit(
                 (
@@ -132,6 +155,9 @@ impl Scene {
             id,
             values,
         )?;
+        if old != values {
+            self.scatter_material_edit(id, old);
+        }
         if old.outline != values.outline {
             self.outlines.invalidate();
             self.footprint_ink(id, &users);

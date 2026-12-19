@@ -37,6 +37,37 @@ Hold a `Scene` (retained content), `Renderer` (shared pipelines, dynamic GI, fra
 
 See [SGL3D agent guide](docs/README.md#a-frame) for full lifecycle details, multi-view, retry/abandon semantics, micro-detail/wetness, mirrors, underwater rendering, and `CaptureSession`.
 
+## Static scatter
+
+Use one batch for many rigid copies of a model, such as grass or gravel. Prepare
+placements on any thread. Install and remove them together between frames.
+
+```rust,ignore
+let mut grass = ScatterInstance::new(pose);
+grass.shader_data = [phase, stiffness, 0., 0.];
+let mut batch = ScatterBatch::new(model, &[grass, ScatterInstance::new(other_pose)])?;
+batch.distance_fade = Some(40.0..60.0);
+batch.casts_shadows = true;
+let patch = scene.add_scatter(device, queue, batch)?;
+// When the patch leaves the world
+scene.remove_scatter(patch)?;
+```
+
+Each pose is an invertible affine transform in the current render frame.
+`move_origin` shifts existing batches. Both shader contexts receive the placement's
+`instance` vector. `MaterialVertex::shader_data` remains per vertex. Fade shrinks
+the displaced model about its origin with distance from each camera. Raster
+shadow maps use that camera's fade. Both fade and casting default to off.
+
+Use opaque or masked meshes without transmission, material outlines, planar
+reflectors or emission render textures. Compatible material and LOD edits apply
+to every placement. Remove batches before replacing or removing the model.
+Use ordinary instances for individual edits, selection, effect masks, deformation,
+ray intersections, GI contributions or probe captures.
+
+Run `cargo run --release -p sgl-3d-examples --example bench -- --case scatter`
+to compare the same placements with ordinary static instances.
+
 ## Lit toon materials
 
 Set `asset::Material::toon` or `SurfaceMaterial::toon` to

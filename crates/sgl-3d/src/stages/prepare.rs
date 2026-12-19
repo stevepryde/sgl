@@ -416,6 +416,16 @@ impl Prepare {
             late_phase,
             views.reflected.map(|reflected| reflected.reflector),
         );
+        if !scene.scatter.is_empty() || !views.camera.list.scatter.is_empty() {
+            views.camera.list.prepare_scatter(
+                device,
+                queue,
+                scene,
+                camera_cull,
+                [camera.eye, history.previous_eye.unwrap_or(camera.eye)],
+                late_phase,
+            );
+        }
         views.camera.built(started);
         values
     }

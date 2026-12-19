@@ -812,6 +812,29 @@ instance's 8-bit `effect_mask` (`Scene::set_instance_effect_mask`, in the low 8 
 record's final `u32` word, keeping the 176-byte stride, default `0`), written in place via
 `Instances::write` with no ray rebuild, material invalidation or temporal footprint.
 
+A scatter placement occupies three affine `vec4<f32>` rows and one `vec4<f32>` of
+immutable shader data. Its translation is relative to its chunk anchor. The scatter
+geometry provider reconstructs its authored pose, static and mirrored state and neutral
+material override. Both evaluations of `VertexContext.instance` and the interpolated
+`SurfaceContext.instance` receive the same placement data. `MaterialVertex.shader_data`
+remains the mesh's per-vertex input.
+
+The geometry pipeline key distinguishes ordinary and scatter records. Scatter reuses the
+scene group's storage binding budget, the geometry and material evaluators, shader
+resource history, coverage, motion and lighting programs. Ordinary draws acquire no
+scatter bindings, larger records, additional shader inputs or per-fragment work.
+
+A scatter draw's placement reference is private to its bound population. Its raster source
+attachment is `(0, 0)`, denoting no ray receiver identity. No ray-source reader interprets
+a placement reference as an ordinary object index.
+
+Scatter draws use the existing draw-list executor and its material predicates. A compacted
+draw contains placements of one mesh level, material, handedness and batch, with that
+level's actual vertex count. Geometry statistics include submitted scatter triangles in
+the static population and attribute them to the retained model. Read back the indirect
+counts and multiply in 64 bits. All camera passes draw ordinary geometry then scatter
+within each phase, completing early draws before late draws.
+
 ## Raster geometry
 
 What shadow casters draw from vertex and index buffers (each mesh's positions as

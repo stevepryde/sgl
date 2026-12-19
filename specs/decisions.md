@@ -1596,3 +1596,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   screen-space creases to HDR effects.
   Adapt Three.js r187 projected back faces and Godot 4.7.2 equal-position
   accumulation with deformation-aware welds and output-pixel clamps.
+
+- **D-253 — Compact static scatter (#1156).** Adopt Godot's affine MultiMesh storage and Wicked
+  Engine's GPU distance rejection inside SGL3D's existing draw lists. Spatial chunks bound
+  rejection work. Exact-size instanced mesh draws avoid padding every small placement to a
+  section. Apply a continuous post-displacement scale about the pivot so depth, masked
+  coverage, casters and previous-frame geometry agree without introducing stochastic
+  coverage. A batch owns its placements together and excludes ray and probe geometry. Keep
+  independently editable objects on the existing instance path.

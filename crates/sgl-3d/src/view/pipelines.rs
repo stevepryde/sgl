@@ -501,11 +501,23 @@ impl GeometryPipelines {
         let module = programs.module(
             tier,
             program,
+            key.variant.source,
             key.variant.occlusion_specular,
             key.variant.modifiers,
         );
         let (vertex, fragment) =
             pass::entries(key.pass, key.variant.alpha, shaded, self.unclipped_depth);
+        let local_scatter = key.pass == LocalShadow
+            && key.variant.source == shading::programs::GeometrySource::Scatter;
+        let vertex = if local_scatter {
+            match (key.variant.alpha, shaded) {
+                (Alpha::Mask, true) => "scatter_local_shaded_vs",
+                (Alpha::Mask, false) => "scatter_local_masked_vs",
+                _ => "scatter_local_vs",
+            }
+        } else {
+            vertex
+        };
         let unclipped_depth = key.pass.directional_caster() && self.unclipped_depth;
         // Blended surfaces blend over the beauty premultiplied, their colour
         // carrying its alpha (blended_color in geometry.wgsl), as Filament
@@ -569,7 +581,9 @@ impl GeometryPipelines {
                         constants: &constants,
                         ..Default::default()
                     },
-                    buffers: if pulled {
+                    buffers: if local_scatter {
+                        &vertex_buffers[1..]
+                    } else if pulled {
                         &vertex_buffers[..1]
                     } else {
                         vertex_buffers

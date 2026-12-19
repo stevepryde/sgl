@@ -3,6 +3,7 @@
 //! struct has its members' names, offsets and size as naga lays them out, and
 //! every vertex buffer layout supplies what its vertex entry points read.
 use super::compose;
+use super::programs::GeometrySource::Instance;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// A Rust struct mirroring the WGSL struct `wgsl` of program `program`, with
@@ -84,6 +85,7 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::mip_chains::MIP_CHAIN,
         &crate::stages::mip_chains::emission::REFRESH,
         &crate::stages::cull::CULL,
+        &crate::stages::cull::scatter::SCATTER,
         &crate::stages::cull::pyramid::PYRAMID,
         &crate::stages::dynamic_gi::pipelines::ALLOCATE,
         &crate::stages::dynamic_gi::pipelines::LIST_RAYS,
@@ -160,6 +162,7 @@ fn programs() -> Vec<(&'static str, String)> {
             (
                 "material_outline",
                 geometry_program(
+                    Instance,
                     super::programs::GeometryForm::Outline,
                     Basic,
                     Ordinary,
@@ -169,11 +172,19 @@ fn programs() -> Vec<(&'static str, String)> {
             ),
             (
                 "geometry",
-                geometry_program(Plain, Extended, Ordinary, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    Plain,
+                    Extended,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_modifiers",
                 geometry_program(
+                    Instance,
                     Blended,
                     Basic,
                     game,
@@ -186,27 +197,56 @@ fn programs() -> Vec<(&'static str, String)> {
             ),
             (
                 "geometry_basic",
-                geometry_program(Plain, Basic, Ordinary, false, Default::default()),
+                geometry_program(Instance, Plain, Basic, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_shadow_mask",
-                geometry_program(shadow_mask, Extended, Ordinary, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    shadow_mask,
+                    Extended,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_shadow_mask_basic",
-                geometry_program(shadow_mask, Basic, Ordinary, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    shadow_mask,
+                    Basic,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_contact_shadow",
-                geometry_program(contact, Extended, Ordinary, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    contact,
+                    Extended,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_contact_shadow_basic",
-                geometry_program(contact, Basic, Ordinary, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    contact,
+                    Basic,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_water",
                 geometry_program(
+                    Instance,
                     Camera {
                         shadows: ContactMask.water(),
                     },
@@ -219,6 +259,7 @@ fn programs() -> Vec<(&'static str, String)> {
             (
                 "geometry_water_traced",
                 geometry_program(
+                    Instance,
                     Camera {
                         shadows: ShadowMask.water(),
                     },
@@ -230,57 +271,78 @@ fn programs() -> Vec<(&'static str, String)> {
             ),
             (
                 "caster",
-                caster_program(Extended, Ordinary, false, Default::default()),
+                caster_program(Instance, Extended, Ordinary, false, Default::default()),
             ),
             (
                 "caster_basic",
-                caster_program(Basic, Ordinary, false, Default::default()),
+                caster_program(Instance, Basic, Ordinary, false, Default::default()),
             ),
             (
                 "geometry_shader",
-                geometry_program(Plain, Extended, game, false, Default::default()),
+                geometry_program(Instance, Plain, Extended, game, false, Default::default()),
             ),
             (
                 "geometry_shader_basic",
-                geometry_program(Plain, Basic, game, false, Default::default()),
+                geometry_program(Instance, Plain, Basic, game, false, Default::default()),
             ),
             (
                 "geometry_shader_shadow_mask",
-                geometry_program(shadow_mask, Extended, game, false, Default::default()),
+                geometry_program(
+                    Instance,
+                    shadow_mask,
+                    Extended,
+                    game,
+                    false,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_shader_contact_shadow",
-                geometry_program(contact, Extended, game, false, Default::default()),
+                geometry_program(Instance, contact, Extended, game, false, Default::default()),
             ),
             (
                 "geometry_shader_blended",
-                geometry_program(Blended, Extended, game, false, Default::default()),
+                geometry_program(Instance, Blended, Extended, game, false, Default::default()),
             ),
             (
                 "caster_shader",
-                caster_program(Extended, game, false, Default::default()),
+                caster_program(Instance, Extended, game, false, Default::default()),
             ),
             (
                 "caster_shader_basic",
-                caster_program(Basic, game, false, Default::default()),
+                caster_program(Instance, Basic, game, false, Default::default()),
             ),
             // With the occlusion and specular maps' sampling provider, which
             // Extended alone composes.
             (
                 "geometry_occlusion_specular",
-                geometry_program(Plain, Extended, Ordinary, true, Default::default()),
+                geometry_program(
+                    Instance,
+                    Plain,
+                    Extended,
+                    Ordinary,
+                    true,
+                    Default::default(),
+                ),
             ),
             (
                 "geometry_occlusion_specular_shader",
-                geometry_program(shadow_mask, Extended, game, true, Default::default()),
+                geometry_program(
+                    Instance,
+                    shadow_mask,
+                    Extended,
+                    game,
+                    true,
+                    Default::default(),
+                ),
             ),
             (
                 "blended_occlusion_specular_shader",
-                geometry_program(Blended, Extended, game, true, Default::default()),
+                geometry_program(Instance, Blended, Extended, game, true, Default::default()),
             ),
             (
                 "caster_occlusion_specular_shader",
-                caster_program(Extended, game, true, Default::default()),
+                caster_program(Instance, Extended, game, true, Default::default()),
             ),
         ]);
     }
@@ -713,6 +775,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 mip_chains::MIP_CHAIN_BATCH_FS_ENTRY,
             ],
         ),
+        (cull::scatter::SCATTER.name, vec!["scatter_cull"]),
         (
             cull::CULL.name,
             vec![
@@ -1120,6 +1183,26 @@ fn wgsl_constant(module: &naga::Module, name: &str) -> Option<naga::Literal> {
 fn rust_mirrors_match_wgsl_layouts() {
     use super::uniforms::*;
     let mirrors = [
+        mirror!(
+            "scatter_cull",
+            "ScatterParams",
+            crate::view::draw_list::gpu::scatter::Params,
+            [
+                current,
+                previous,
+                candidate,
+                count,
+                levels,
+                radius,
+                displacement
+            ]
+        ),
+        mirror!(
+            "scatter_cull",
+            "ScatterRecord",
+            super::scatter::ScatterRecord,
+            [rows, shader_data]
+        ),
         mirror!(
             "water caustics",
             "WaterProjection",
@@ -1890,6 +1973,7 @@ fn rust_binding_names_match_wgsl_bindings() {
             &[
                 &super::BIND_MATERIAL,
                 &super::shader::SHADER_INPUTS_BOUND,
+                &super::BIND_SCENE,
                 &super::shader::SHADER_DEFAULT,
             ][..],
             2,
@@ -1900,6 +1984,7 @@ fn rust_binding_names_match_wgsl_bindings() {
             &[
                 &super::tiers::BIND_MATERIAL_EXTENDED,
                 &super::shader::SHADER_INPUTS_BOUND,
+                &super::BIND_SCENE,
                 &super::shader::SHADER_DEFAULT,
             ],
             2,
@@ -1965,6 +2050,7 @@ fn rust_binding_names_match_wgsl_bindings() {
     ];
     let mut used = vec![false; named.len()];
     let modified_program = super::programs::geometry_program(
+        Instance,
         super::programs::GeometryForm::Plain,
         bind::BindingTier::Basic,
         super::programs::ProgramShader::Game(super::shader::tests::FIXTURE),
@@ -1978,6 +2064,7 @@ fn rust_binding_names_match_wgsl_bindings() {
             (
                 "material_outline",
                 super::programs::geometry_program(
+                    Instance,
                     super::programs::GeometryForm::Outline,
                     bind::BindingTier::Basic,
                     super::programs::ProgramShader::Default,
@@ -2360,4 +2447,26 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
         ],
         immediate_size: 0,
     });
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn scatter_geometry_validates_on_basic() {
+    use super::bind::BindingTier::Basic;
+    use super::programs::{
+        GeometryForm::Plain, GeometrySource::Scatter, ProgramShader::Game, caster_program,
+        geometry_program,
+    };
+    let game = Game(crate::shading::shader::tests::FIXTURE);
+    for source in [
+        geometry_program(Scatter, Plain, Basic, game, false, Default::default()),
+        caster_program(Scatter, Basic, game, false, Default::default()),
+    ] {
+        let module = parse("scatter", &source);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    }
 }

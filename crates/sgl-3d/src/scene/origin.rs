@@ -44,6 +44,9 @@ impl Scene {
         // Light grid and dynamic GI origins stay in the frame the scene was created in,
         // so they translate with the sum.
         self.origin += to.as_dvec3();
+        for (_, p) in self.scatter.iter_mut() {
+            p.rebase(queue, to);
+        }
         self.origin_revision += 1;
         if let Some(s) = &mut self.caustics {
             s.config.origin -= to;
@@ -87,6 +90,7 @@ impl Scene {
                 .light_grid()
                 .is_none_or(|grid| (grid.origin - to).is_finite())
             && self.instances.moves_finitely(to)
+            && self.scatter.iter().all(|(_, p)| p.fits_origin(to))
             && self.footprints.moves_finitely(to)
             && self.static_edits.moves_finitely(to)
             && self.lights.moves_finitely(to)

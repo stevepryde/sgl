@@ -71,9 +71,8 @@ impl<T: Pod> Mirror<T> {
     /// of twice the old one, holding every record, when they outgrew it.
     /// Doubling stops at what the device binds whole, as the scene's other
     /// growable buffers' does, never below what the records need; the cull
-    /// binds the buffer entire. The candidates and sets keep their records
-    /// within that bound (`Candidates::fits`); the level-of-detail chains
-    /// are not held to it.
+    /// binds the buffer entire. Candidates, sets and chains enforce that
+    /// bound before accepting edits.
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let stride = std::mem::size_of::<T>() as u64;
         // A binding is never empty.

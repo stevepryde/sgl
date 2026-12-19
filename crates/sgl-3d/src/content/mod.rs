@@ -42,3 +42,5 @@ pub(crate) mod transient;
 
 mod meshopt;
 mod zstandard;
+
+pub(crate) mod scatter;

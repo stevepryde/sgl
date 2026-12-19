@@ -617,3 +617,94 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
         "non-sun-reading masked caster must keep cascade cache reuse across primary sun changes"
     );
 }
+
+#[test]
+fn scatter_cascade_fade_invalidates_stable_projection() {
+    let Some((d, q)) = test_support::device() else {
+        return;
+    };
+    let cfg = settings();
+    let mut renderer = TestRenderer::for_test(&d, &q, SIZE, &cfg);
+    let output = crate::view::targets::target(&d, "output", SIZE, gbuffer::COLOR);
+    let mut scene = Scene::new(&d, &q);
+    let input = input_with_sun(1);
+    let model = scene.add_asset(&d, &q, test_support::cube()).unwrap().model;
+    let mut batch =
+        crate::ScatterBatch::new(model, &[crate::ScatterInstance::new(Mat4::IDENTITY)]).unwrap();
+    batch.casts_shadows = true;
+    batch.distance_fade = Some(8.0..16.0);
+    let id = scene.add_scatter(&d, &q, batch).unwrap();
+    let mut frame = |scene: &mut Scene, input: &FrameInput, finish| {
+        render_frame((&d, &q), &mut renderer, scene, input, &cfg, &output, finish);
+        renderer.view.views.cascade_work[0]
+    };
+    assert_eq!(frame(&mut scene, &input, true), CascadeWork::Draw);
+    assert_eq!(frame(&mut scene, &input, true), CascadeWork::Reuse);
+    let mut moved = input;
+    moved.camera.eye.z += 0.001;
+    assert_eq!(frame(&mut scene, &moved, true), CascadeWork::Draw);
+    scene.remove_scatter(id).unwrap();
+    assert_eq!(frame(&mut scene, &moved, false), CascadeWork::Draw);
+    assert_eq!(frame(&mut scene, &moved, true), CascadeWork::Draw);
+    assert_eq!(frame(&mut scene, &moved, true), CascadeWork::Reuse);
+}
+
+#[test]
+fn scatter_reused_cascade_releases_retired_shader_fields() {
+    let Some((instance, d, q)) = test_support::counted_device() else {
+        return;
+    };
+    let cfg = settings();
+    let mut renderer = TestRenderer::for_test(&d, &q, SIZE, &cfg);
+    let output = crate::view::targets::target(&d, "output", SIZE, gbuffer::COLOR);
+    let mut scene = Scene::new(&d, &q);
+    let ids = scene.add_asset(&d, &q, test_support::cube()).unwrap();
+    let [old, new] = test_support::field_buffers(&d, &mut scene);
+    // Fragment colour alone leaves the opaque caster's depth unchanged.
+    let shader = scene
+        .add_shader(
+            crate::ShaderSource {
+                label: "caster colour".into(),
+                wgsl: r#"
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var o=s;
+ o.base_color=shader_input_0(0u);
+ return o;
+}"#
+                .into(),
+            }
+            .with_resources([old]),
+        )
+        .unwrap();
+    test_support::set_shader(&mut scene, &q, ids.materials[0], (shader, 0.));
+    let mut batch =
+        crate::ScatterBatch::new(ids.model, &[crate::ScatterInstance::new(Mat4::IDENTITY)])
+            .unwrap();
+    batch.casts_shadows = true;
+    scene.add_scatter(&d, &q, batch).unwrap();
+    let input = input_with_sun(1);
+    let mut frame = |scene: &mut Scene| {
+        render_frame((&d, &q), &mut renderer, scene, &input, &cfg, &output, true);
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        (
+            renderer.view.views.cascade_work[0],
+            instance
+                .generate_report()
+                .unwrap()
+                .hub_report()
+                .buffers
+                .num_allocated,
+        )
+    };
+    assert_eq!(frame(&mut scene).0, CascadeWork::Draw);
+    scene.set_shader_resources(shader, &[new]).unwrap();
+    frame(&mut scene);
+    let (work, before) = frame(&mut scene);
+    assert_eq!(work, CascadeWork::Reuse);
+    scene.remove_shader_resource(old).unwrap();
+    let (work, after) = frame(&mut scene);
+    assert_eq!(work, CascadeWork::Reuse);
+    assert_eq!(before - after, 1);
+}

@@ -50,6 +50,7 @@ fn pipelines_of_the_current_and_previous_specialisation_stay() {
             scene,
             GeometryPass::Forward,
             Variant {
+                source: Default::default(),
                 uv1: 0,
                 transformed: 0,
                 occlusion_specular: false,
@@ -124,6 +125,7 @@ fn passes_that_sample_none_of_these_maps_key_none_of_them() {
     use crate::shading::bind::group2;
     let slot = 1 << group2::map_slot(group2::OCCLUSION_MAP);
     let plain = Variant {
+        source: Default::default(),
         cull: Cull::Back,
         alpha: Alpha::Opaque,
         deformed: false,
@@ -177,6 +179,7 @@ fn directional_shadow_passes_canonicalize_cull_none_while_local_and_camera_keep_
         PipelineKey::new(
             pass,
             Variant {
+                source: Default::default(),
                 cull,
                 alpha: Alpha::Opaque,
                 deformed: false,
