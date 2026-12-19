@@ -243,13 +243,20 @@ coordinates](../sgl3d-architecture.md#designs-that-span-stages)).
 ## G-buffer
 
 Motion (`MOTION`, Rgba16Float) stores current-minus-previous unjittered UV in RG,
-previous-minus-current perspective view depth in B, and depth-motion validity in A. Both
+previous-minus-current perspective view depth in B, and depth-motion validity by sign in A
+(`> 0` valid, `<= 0` invalid; [D-247](../decisions.md)). When `FRAME_HDR_EFFECT_MASK` is clear
+(no HDR effect runs in the view), A is `1` when valid and `0` when invalid. When
+`FRAME_HDR_EFFECT_MASK` is set, A also carries an exact binary16 integer payload `p` in
+`0..=256` (`0..=255` for the instance's `effect_mask`, `MOTION_MASKED_SPRITE_PAYLOAD = 256` for
+masked sprites): `1 + p` when valid (`1..=257`, always `> 0`) and `-p` when invalid (`-256..=0`,
+always `<= 0`, encoded as `+0.0` for `p = 0`), decoded by `gbuffer_decode_motion_payload`. Both
 clip positions include camera, instance and evaluated deformation; the sky records the
 camera's rotation and its panorama's turn (M-10 of
-[SGL3D temporal history](../sgl3d-history.md) ), with zero depth validity. AO and the
+[SGL3D temporal history](../sgl3d-history.md) ), with zero in B and A. AO and the
 ray-traced shadow stage's history tests consume depth motion before transparent receivers
 replace the motion buffer; TAA's depth test reads the surface's depth motion after the
-receivers have written theirs; other temporal stages read XY as before. This follows
+receivers have written theirs; other temporal stages read XY as before. Every depth-motion
+consumer tests `motion.w > 0.0`. This follows
 [NRD 2.5D motion](https://github.com/NVIDIA-RTX/NRD#integration) . What the opaque stage
 records for later stages, including the ambient light within lit colour before occlusion. F0
 (`F0`, Rgba8Unorm) records the surface's reflectance at normal incidence, its dielectric F0
@@ -762,7 +769,10 @@ or names a material (`set_material`, `set_shader_parameters`,
 `Scene::shading_changes` ) reaches them as it reaches plain ones. An edit of one rewrites
 its record, re-places its candidates only where a fade begins or ends, and marks its own
 pixels and shadow caches (the history register's M-23, S-30 and S-32); `set_instance` ,
-`set_material` and `set_model` leave it in place.
+`set_material` and `set_model` leave it in place. Each object record also carries the
+instance's 8-bit `effect_mask` (`Scene::set_instance_effect_mask`, in the low 8 bits of the
+record's final `u32` word, keeping the 176-byte stride, default `0`), written in place via
+`Instances::write` with no ray rebuild, material invalidation or temporal footprint.
 
 ## Raster geometry
 
@@ -1596,14 +1606,26 @@ sky, the ray's unit direction `ray` and the `eye` in the render frame, the frame
 `exposure` multiplier, `time` and `phase` , as the shader contract's, and the view's primary
 directional light `sun_dir` and `sun_color`, copied from the view's prepared
 `Frame::primary_sun` into `HdrEffectFrame::primary_sun` (`D-246`)), and the functions it
-may call, `effect_color` , `effect_view_depth` and `effect_distance` at a `uv` , which SGL3D
+may call, `effect_color` , `effect_view_depth` , `effect_distance` , `effect_normal` and
+`effect_mask` at a `uv` , which SGL3D
 maps to the antialiased frame (bilinear over texels within `SCENE_COLOR_MAX` , clamped to
-its edge) and to the render-size depth texel under it (unfiltered), so an effect needs no
-render scale under FSR. Depth becomes view depth through `projected_view_depth`
-(`shading/view_depth.wgsl`, any projection), the one owner with `SCENE_DEPTH_FAR` that the
-shader contract shares; a distance is the view depth over the ray's cosine with the view
-axis, from the eye under a perspective projection and from the camera's plane under an
-orthographic one. The module defines `struct EffectParams` , a uniform block of at most
+its edge) and to the same clamped render-size texel under `uv` (unfiltered, shared by
+`effect_render_texel`) across surface depth, opaque depth, opaque normals, receiver normals
+and motion, so an effect needs no render scale under FSR. Depth becomes view depth through
+`projected_view_depth` (`shading/view_depth.wgsl`, any projection), the one owner with
+`SCENE_DEPTH_FAR` that the shader contract shares; a distance is the view depth over the ray's
+cosine with the view axis, from the eye under a perspective projection and from the camera's
+plane under an orthographic one. `effect_normal(uv)` returns the world-space unit normal of the
+surface (a nearer blended reflection receiver's traced-lobe normal via `gbuffer_under_receiver`
+and `gbuffer_receiver_lobe`, else the opaque or alpha-masked surface's mapped base normal via
+`gbuffer_base_normal`, or shaded-side geometry normal for unlit surfaces) and `effect_mask(uv)`
+returns the surface instance's 8-bit game mask (`0..=255`) decoded from `MOTION.a`
+(`D-247`); both check reversed-Z surface depth `<= 0` before decoding normals and return zero
+(`vec3<f32>(0.0)` / `0u`) at the sky or on a masked sprite (`MOTION_MASKED_SPRITE_PAYLOAD = 256`).
+HDR effect group 0 (`shading::hdr_effect::frame_entries`) binds 2 uniform buffers, 1 sampler
+and 7 sampled textures (antialiased colour, surface depth, exposure, opaque normals, opaque
+depth, receiver normals and motion), leaving 9 game texture slots on the 16-texture Basic floor
+and 41 on the 48-texture Extended threshold. The module defines `struct EffectParams` , a uniform block of at most
 `HDR_EFFECT_PARAMS_MAX_BYTES` (256, which `FrameInput::hdr_effect` carries by value), and
 `fn hdr_effect(color: vec3<f32>, ctx: EffectContext, params: EffectParams) -> vec3<f32>` :
 `color` and the result are linear scene-referred RGB before exposure, in the lights' units,

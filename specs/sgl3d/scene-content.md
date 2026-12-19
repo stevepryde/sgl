@@ -158,9 +158,13 @@ A model placed in the world: an `InstanceState` , and whether it is static or mo
 when it is added; an instance of a deforming model also has its deformation, its joint
 matrices and morph weights. It may have a material override (`MaterialOverride`: a tint, an
 alpha, added emission and permission to emit into GI for the materials its model draws with), its own alone ([Scene
-records](shared-contracts.md)).
+records](shared-contracts.md)), and an 8-bit HDR effect mask (`Scene::set_instance_effect_mask`,
+default `0`, game-owned bits independent of `visibility_group`, applying to every mesh of the
+instance, surviving state, pose, model and material-override edits, discarded on removal and
+slot reuse, with no-op on unchanged values and no ray rebuild, material invalidation or
+temporal footprint).
 
-- **`set_…` replaces:** Its state; its deformation (`set_instance_deformation`); its material override (`set_instance_material_override`).
+- **`set_…` replaces:** Its state; its deformation (`set_instance_deformation`); its material override (`set_instance_material_override`); its HDR effect mask (`set_instance_effect_mask`).
 
 `PreparedModel::with_ray_displacement` retains one CPU template for a
 single rigid, ray-enabled mesh with triangles. A ray-visible instance

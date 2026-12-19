@@ -295,6 +295,13 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
             .set_sprites(&device, &queue, batch, &[sprite])
             .unwrap();
     }
+    let effect = scene
+        .add_hdr_effect(crate::ShaderSource {
+            wgsl: crate::shading::shader::hdr_effect_tests::FIXTURE.into(),
+            label: "floor hdr effect".into(),
+        })
+        .unwrap();
+    let applied_effect = scene.hdr_effect(effect, &[0u8; 32]).unwrap();
     let mut input = FrameInput::new(Camera {
         view: Mat4::IDENTITY,
         projection: crate::perspective(1., 1., 0.1),
@@ -308,6 +315,7 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
         shadow: Some(crate::DirectionalShadow::DEFAULT),
         ..crate::DirectionalLight::default()
     });
+    input.hdr_effect = Some(applied_effect);
     let output = crate::view::targets::target(&device, "floor", size, gbuffer::COLOR);
     for _ in 0..2 {
         let mut encoder = device.create_command_encoder(&Default::default());

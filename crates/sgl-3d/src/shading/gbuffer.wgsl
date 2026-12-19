@@ -24,8 +24,13 @@
 //  clamped through gbuffer_load_anisotropy.
 // motion: current minus previous unjittered UV, +y down, at most two screens
 //  along its longer axis in RG (gbuffer_encode_motion). B holds previous minus
-//  current view depth for perspective projections; A is 1 when that depth
-//  motion is valid, otherwise 0. Geometry supplies it from both clip positions.
+//  current view depth for perspective projections; A carries depth-motion
+//  validity by sign (> 0 valid, <= 0 invalid) and, while FRAME_HDR_EFFECT_MASK
+//  is set, an exact binary16 integer payload (0..=255 for the instance's
+//  effect_mask, MOTION_MASKED_SPRITE_PAYLOAD = 256 for masked sprites):
+//  1 + payload when valid, -payload when invalid (0 when payload is 0).
+//  Without an active HDR effect, payload is 0 so A is 1 (valid) or 0 (invalid).
+//  Sky writes 0 in B and A. Geometry supplies it from both clip positions.
 // ambient: in rgb (Rg11b10Ufloat where renderable, else Rgba16Float), the
 //  ambient light within lit colour (Shaded in surface.wgsl) before occlusion,
 //  its diffuse share and the specular multiple scattering it carries together;
@@ -203,12 +208,24 @@ fn gbuffer_encode_motion(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec2<f
 // their frame's time, so this follows moving surfaces as well as the camera.
 // XY retains the same bounded, unjittered screen motion. Invalid depth motion
 // (behind the old camera or outside finite half storage) rejects AO history.
+// A carries validity by sign (> 0 valid, <= 0 invalid) together with an exact
+// binary16 integer payload in 0..=256 (0..=255 instance effect_mask, 256
+// masked sprite): 1 + payload when valid, -payload when invalid (0 for 0).
+// Integers in -256..=257 are exact in IEEE-754 binary16.
 const GBUFFER_DEPTH_MOTION_LIMIT:f32=65504.;
-fn gbuffer_encode_velocity(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec4<f32> {
+const MOTION_MASKED_SPRITE_PAYLOAD:u32=256u;
+fn gbuffer_encode_motion_alpha(valid:bool,payload:u32)->f32 {
+ let p=f32(min(payload,MOTION_MASKED_SPRITE_PAYLOAD));
+ return select(select(0.,-p,payload!=0u),1.+p,valid);
+}
+fn gbuffer_decode_motion_payload(alpha:f32)->u32 {
+ return u32(max(round(select(-alpha,alpha-1.,alpha>0.)),0.));
+}
+fn gbuffer_encode_velocity(current_clip:vec4<f32>,previous_clip:vec4<f32>,payload:u32)->vec4<f32> {
  let delta=previous_clip.w-current_clip.w;
  let valid=previous_clip.w>0. && abs(delta)<=GBUFFER_DEPTH_MOTION_LIMIT;
  return vec4(gbuffer_encode_motion(current_clip,previous_clip),
-  select(0.,delta,valid),select(0.,1.,valid));
+  select(0.,delta,valid),gbuffer_encode_motion_alpha(valid,payload));
 }
 
 // The ambient target's texel for a lit pixel whose ambient light holds the

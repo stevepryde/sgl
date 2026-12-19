@@ -245,7 +245,7 @@ rejection repeats (R-16, R-29).
   motion input's W is above 0, Ze is the surface's camera Z now plus the depth motion in Z
   (previous minus current camera Z, NRD's viewZprev = viewZ + motion.z), which holds the
   surface's own motion and the camera's; a surface that was on or behind the previous camera's
-  plane takes that camera's near-plane depth (R-13). Where W is 0, Ze is this frame's point
+  plane takes that camera's near-plane depth (R-13). Where W is non-positive (`≤ 0`, D-247), Ze is this frame's point
   projected through the previous camera alone (`ReprojectDepth`, DFX-70: the surface the
   depth texel holds, with no jitter shift, DFX-64). Both are linearised
   with the previous projection (R-14). On failure R-11's search runs; if that fails, all history
@@ -311,7 +311,7 @@ rejection repeats (R-16, R-29).
 
 - **Rule.** A surface on or behind the previous camera's plane has the previous camera's
   near-plane depth as its expected depth (R-10): `LoadExpectedPrevDepth` writes it where the
-  depth motion puts the surface there, and `ReprojectDepth` where W is 0 and the camera
+  depth motion puts the surface there, and `ReprojectDepth` where W is non-positive (`≤ 0`, D-247) and the camera
   does. The temporal pass discards all history where the expected depth is at or nearer than
   that plane (`IsAtOrNearerThanNearPlane`). One frame per pixel.
 - **Raised by.** A camera that moves and turns so a surface was behind it last frame.

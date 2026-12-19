@@ -587,10 +587,15 @@ M-17a–c).
 #### M-2 Depth motion and its validity
 
 -  **Rule.** `gbuffer_encode_velocity` writes previous minus current view depth (clip w) in
-  B and 1 in A only when the previous w is above 0 and the depth change is at most 65504 m;
-  otherwise B and A are 0. The sky always writes 0 and 0. Ambient occlusion rejects its
-  history where A is 0; TAA's depth test then uses the camera reprojection alone. An
-  orthographic camera gives B 0 and A 1, and no consumer of depth motion runs with one.
+  B and a positive alpha in A (`1 + payload`) only when the previous w is above 0 and the
+  depth change is at most 65504 m; otherwise B is 0 and A is non-positive (`-payload`, encoded
+  as `+0.0` for payload 0). When no HDR effect runs in the view (`FRAME_HDR_EFFECT_MASK` clear),
+  payload is 0 so A is exact `1` (valid) or `0` (invalid); when an HDR effect runs, payload is
+  the instance's 8-bit `effect_mask` (`0..=255`) or `256` for masked sprites (`D-247`), exact
+  in binary16 across `-256..=257`. Every temporal consumer tests validity by sign (`motion.w > 0`).
+  The sky always writes 0 and 0. Ambient occlusion rejects its history where A is `<= 0`;
+  TAA's depth test then uses the camera reprojection alone. An orthographic camera gives B 0
+  and positive A, and no consumer of depth motion runs with one.
 - **Raised by.** Points behind the previous camera, the sky.
 - **Stays triggered while.** On the sky, every frame, by design.
 -  **Source.** NRD's 2.5D motion convention. Code: `shading/gbuffer.wgsl`
@@ -936,10 +941,11 @@ deformation and skips exchanging position slots.
 #### M-12 Receivers write their own motion
 
 -  **Rule.** When the scene holds a blended receiver of screen-space reflections, a
-  screen-space method, TAA, FSR, depth of field or motion blur runs, and the camera's
+  screen-space method, TAA, FSR, depth of field, motion blur or an HDR effect runs, and the camera's
   blended list holds receivers, the receiver pass draws them strictly nearer than the opaque
-  depth and replaces the G-buffer's motion (RG, B and A) at their pixels with the receiver's
-  unjittered motion; what is seen through a receiver then reprojects by the receiver.
+  depth and replaces the G-buffer's motion (RG, B and A, including the HDR effect mask payload
+  when an HDR effect runs, replacing any opaque or masked-sprite payload) at their pixels with the
+  receiver's unjittered motion; what is seen through a receiver then reprojects by the receiver.
   A transmitting planar receiver also runs this pass with screen-space tracing
   off. Its displaced vertices use the same last submitted shader inputs. The
   planar picture is rebuilt each frame and owns no history. Receding coverage
@@ -1142,7 +1148,9 @@ deformation and skips exchanging position slots.
 
 -  **Rule.** A masked sprite batch's sprites (`SpriteBlend::Masked`) write the opaque depth
   and the G-buffer's motion at Frame item 7, before the receiver pass, Crystal SSR
-  and TAA read them. Their motion is the camera's reprojection of the point a sprite covers
+  and TAA read them (encoding `MOTION_MASKED_SPRITE_PAYLOAD = 256` in `MOTION.a` while
+  `FRAME_HDR_EFFECT_MASK` is set, preserving the `> 0` validity sign, so HDR effects return
+  zero normal and mask unless a nearer blended receiver overwrites the pixel; `D-247`). Their motion is the camera's reprojection of the point a sprite covers
   this frame (the corner placed with this frame's facing and sizing, by the last submitted
   frame's unjittered view-projection): exact for a still sprite sized in metres while the
   view only translates; off by the facing's turn while the view rotates, and for a sprite
@@ -1341,7 +1349,7 @@ deformation and skips exchanging position slots.
 - **Rule.** TAA and Crystal SSR read the frame's own targets, converted by no pass: the
   surface's infinite reversed-Z depth, whose sky is exactly 0, under the camera as it
   rasterized, and the G-buffer's motion, its RG made NDC by each effect's `motion_scale`
-  (2, −2), depth motion and validity as they are (`sgl-post-fx` PROVENANCE DFX-70, DFX-71).
+  (2, −2), depth motion and validity sign (`> 0` valid, `<= 0` invalid; M-2, `D-247`) as they are (`sgl-post-fx` PROVENANCE DFX-70, DFX-71).
   The previous depth is the depth the last finished frame drew, its surface's where its
   receivers drew one: where the DiligentFX context runs, the view holds two of each depth and
   a finished frame's change places with the next frame's (`SharedTargets::begin_depth`), so

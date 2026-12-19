@@ -62,7 +62,8 @@ fn sprite_masked(i:SpriteFragment)->vec3<f32> {
 // A masked batch's depth and motion (Frame item 7), over the opaque depth.
 @fragment fn sprite_depth_fs(i:SpriteFragment)->@location(0) vec4<f32> {
  sprite_masked(i);
- return gbuffer_encode_velocity(i.current_clip,i.previous_clip);
+ let payload=select(0u,MOTION_MASKED_SPRITE_PAYLOAD,(frame.flags&FRAME_HDR_EFFECT_MASK)!=0u);
+ return gbuffer_encode_velocity(i.current_clip,i.previous_clip,payload);
 }
 // A masked batch's colour (Frame item 9), at the depth its depth pass wrote,
 // fogged where it lies.

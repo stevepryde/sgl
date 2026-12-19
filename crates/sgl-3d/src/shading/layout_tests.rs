@@ -1219,7 +1219,8 @@ fn rust_mirrors_match_wgsl_layouts() {
                 previous_positions,
                 deformed_normals,
                 override_tint,
-                override_emission
+                override_emission,
+                effect_mask
             ]
         ),
         mirror!(
@@ -1430,6 +1431,7 @@ fn rust_mirrors_match_wgsl_layouts() {
         ("FRAME_BACKDROP_SKY", FRAME_BACKDROP_SKY),
         ("FRAME_SOFT_SHADOW_FILTER", FRAME_SOFT_SHADOW_FILTER),
         ("FRAME_AMBIENT_FLOOR", FRAME_AMBIENT_FLOOR),
+        ("FRAME_HDR_EFFECT_MASK", FRAME_HDR_EFFECT_MASK),
         ("MATERIAL_UNLIT", super::material::MATERIAL_UNLIT),
         (
             "MATERIAL_DOUBLE_SIDED",

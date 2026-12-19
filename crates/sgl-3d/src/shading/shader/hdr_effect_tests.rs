@@ -18,7 +18,7 @@ use crate::content::shader::{
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// An effect that reads every part of the contract: the colour, each
-/// context member, the three functions, the far depth, a derivative in its
+/// context member, the five functions, the far depth, a derivative in its
 /// top-level statements and a counted loop in a helper.
 pub(crate) const FIXTURE: &str = r#"
 struct EffectParams {
@@ -38,8 +38,10 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
  let edge=fwidth(ctx.view_depth);
  let far=select(1.,0.,effect_view_depth(ctx.uv)>=SCENE_DEPTH_FAR);
  let along=effect_distance(ctx.uv)*far+ctx.distance*0.;
- let lit=fixture_blur(ctx.uv,ctx.size)*ctx.exposure+ctx.ray*0.+ctx.eye*0.+ctx.sun_dir*0.+ctx.sun_color*0.;
- return mix(color,lit*params.tint,exp(-params.density*along))+vec3(edge*0.,ctx.pixel.x*0.,ctx.time*0.);
+ let n=effect_normal(ctx.uv);
+ let mask=f32(effect_mask(ctx.uv));
+ let lit=fixture_blur(ctx.uv,ctx.size)*ctx.exposure+ctx.ray*0.+ctx.eye*0.+ctx.sun_dir*0.+ctx.sun_color*0.+n*0.;
+ return mix(color,lit*params.tint,exp(-params.density*along))+vec3(edge*0.,ctx.pixel.x*0.,(ctx.time+mask)*0.);
 }
 "#;
 
@@ -105,7 +107,19 @@ fn the_effect_contract_is_held_to() {
         ShaderError::Parse { .. }
     ));
     // Nor are the pass's own declarations, which the game's would replace.
-    for taken in ["effect_frame", "effect_bound", "HdrEffectFrame", "finite"] {
+    for taken in [
+        "effect_frame",
+        "effect_bound",
+        "effect_opaque_normal",
+        "effect_opaque_depth",
+        "effect_receiver_normal",
+        "effect_motion",
+        "effect_normal",
+        "effect_mask",
+        "gbuffer_base_normal",
+        "HdrEffectFrame",
+        "finite",
+    ] {
         assert_eq!(
             refused(&with(&format!("const {taken}:f32=1.;"))),
             ShaderError::NameTaken { name: taken.into() },
@@ -194,6 +208,55 @@ fn the_effect_parameter_layout_is_wgsl_s() {
         ShaderError::ParamsTooLarge {
             size: 272,
             max: HDR_EFFECT_PARAMS_MAX_BYTES
+        }
+    );
+}
+
+// Plausible defect: `check_limits` counting the old 3 built-in sampled
+// textures instead of the 7 group 0 textures `frame_entries()` binds,
+// accepting a game HDR effect that later fails pipeline layout creation at
+// WebGPU's 16-texture floor or the 48-texture Extended threshold. The oracle
+// is `16 - 7 = 9` and `48 - 7 = 41` game texture slots.
+#[wasm_bindgen_test(unsupported = test)]
+fn effect_resource_budget_accounts_for_seven_builtin_textures() {
+    use super::resources::{Kind, Usage};
+    let check = |count: usize, limit: u32| {
+        let mut reads = String::from("var acc=vec4(0.);\n");
+        for i in 0..count {
+            reads.push_str(&format!(" acc+=shader_input_{i}(vec2u());\n"));
+        }
+        let mut source = format!(
+            "{PARAMS}fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {{\n{reads} return color+acc.rgb*0.;\n}}"
+        );
+        let kinds = vec![Kind::Texture(wgpu::TextureViewDimension::D2); count];
+        let limits = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: limit,
+            ..wgpu::Limits::default()
+        };
+        super::validate(&mut source, Usage::Effect, &kinds, &limits)
+    };
+    assert!(
+        check(9, 16).is_ok(),
+        "9 game textures fit on 16-texture floor"
+    );
+    assert_eq!(
+        check(10, 16).unwrap_err(),
+        ShaderError::Limit {
+            resource: "sampled textures per stage",
+            required: 17,
+            limit: 16,
+        }
+    );
+    assert!(
+        check(41, 48).is_ok(),
+        "41 game textures fit on 48-texture Extended threshold"
+    );
+    assert_eq!(
+        check(42, 48).unwrap_err(),
+        ShaderError::Limit {
+            resource: "sampled textures per stage",
+            required: 49,
+            limit: 48,
         }
     );
 }

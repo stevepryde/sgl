@@ -10,15 +10,16 @@
 // in the lights' units before exposure, at most SCENE_COLOR_MAX; the effect
 // returns the pixel's colour in the same units, which SGL3D bounds to
 // 0..SCENE_COLOR_MAX (a channel that is negative or not finite reads 0).
-// It may call effect_color, effect_view_depth and effect_distance at any
-// `uv`, which the program's provider declares (hdr_effect_pass.wgsl), and
-// reads SCENE_DEPTH_FAR (view_depth.wgsl); nothing else SGL3D declares is
-// the contract. The pattern is three.js r187's render pipeline, a node
-// over a scene pass's colour and depth before the output transform
-// (src/renderers/common/RenderPipeline.js, src/nodes/display/PassNode.js).
-// The depth is this frame's at the render size, jittered under TAA and
-// FSR, where the colour is resolved: at a silhouette the texel under a
-// pixel can change from frame to frame.
+// It may call effect_color, effect_view_depth, effect_distance, effect_normal
+// and effect_mask at any `uv`, which the program's provider declares
+// (hdr_effect_pass.wgsl), and reads SCENE_DEPTH_FAR (view_depth.wgsl); nothing
+// else SGL3D declares is the contract. The pattern is three.js r187's render
+// pipeline, a node over a scene pass's colour and depth before the output
+// transform (src/renderers/common/RenderPipeline.js,
+// src/nodes/display/PassNode.js). The depth, normal and mask are this frame's
+// at the render size, jittered under TAA and FSR, where the colour is
+// resolved: at a silhouette the texel under a pixel can change from frame to
+// frame.
 //
 //   fn effect_color(uv:vec2<f32>)->vec3<f32>
 //     The antialiased frame at `uv`, bilinear, clamped to its edge, each
@@ -32,6 +33,16 @@
 //     The metres along the view ray through `uv` to that surface: from the
 //     eye under a perspective projection, from the camera's plane under an
 //     orthographic one. SCENE_DEPTH_FAR at the sky.
+//   fn effect_normal(uv:vec2<f32>)->vec3<f32>
+//     The world-space unit normal of that surface at the render-size texel
+//     under `uv`, unfiltered: a nearer blended reflection receiver's traced-lobe
+//     normal, else the opaque or alpha-masked surface's mapped base normal
+//     (shaded-side geometry normal for unlit surfaces). vec3(0.0) at the sky
+//     or on a masked sprite.
+//   fn effect_mask(uv:vec2<f32>)->u32
+//     The 8-bit game mask (`Scene::set_instance_effect_mask`, 0..=255) of that
+//     surface at the render-size texel under `uv`, unfiltered. 0u at the sky
+//     or on a masked sprite.
 //
 // What hdr_effect evaluates at: the pixel's centre `uv` over the frame,
 // (0,0) its top-left corner and (1,1) its bottom-right; that centre in the

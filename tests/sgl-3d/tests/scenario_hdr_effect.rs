@@ -819,3 +819,726 @@ fn primary_sun_is_view_local() {
         );
     }
 }
+
+/// Encodes `effect_normal(uv)` into positive linear RGB: exact `[0, 0, 0]` when
+/// `effect_normal(uv)` is zero, else `n * 0.25 + 0.5` (strictly in `[0.25, 0.75]`),
+/// so zero is unambiguous even next to a `+Z` surface `[0.5, 0.5, 0.75]`.
+const NORMAL_READBACK: &str = r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ let n=effect_normal(ctx.uv);
+ if all(n==vec3(0.)) {
+  return vec3(0.);
+ }
+ return n*0.25+vec3(0.5);
+}
+"#;
+
+fn decode_normal_readback(texel: [f32; 4]) -> Vec3 {
+    if texel[0] == 0. && texel[1] == 0. && texel[2] == 0. {
+        return Vec3::ZERO;
+    }
+    Vec3::new(
+        (texel[0] - 0.5) * 4.,
+        (texel[1] - 0.5) * 4.,
+        (texel[2] - 0.5) * 4.,
+    )
+}
+
+fn solid_normal_image(n_tangent: Vec3) -> sgl_3d::asset::Image {
+    let n = n_tangent.normalize();
+    let enc = |v: f32| ((v * 0.5 + 0.5).clamp(0., 1.) * 255.).round() as u8;
+    sgl_3d::asset::Image::Rgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([enc(n.x), enc(n.y), enc(n.z), 255]),
+    ))
+}
+
+fn oriented_quad(
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    material: sgl_3d::asset::Material,
+    images: Vec<sgl_3d::asset::Image>,
+) -> sgl_3d::asset::Asset {
+    use sgl_3d::asset::{Asset, CpuMesh, Vertex};
+    let n = right.cross(up).normalize();
+    let t = right.normalize();
+    let v = |sx: f32, sy: f32, u: f32, vv: f32| Vertex {
+        position: (center + right * sx + up * sy).to_array(),
+        normal: n.to_array(),
+        tangent: [t.x, t.y, t.z, 1.],
+        uv: [u, vv],
+        uv1: [0.; 2],
+        color: [1.; 4],
+    };
+    Asset {
+        meshes: vec![CpuMesh {
+            vertices: vec![
+                v(-1., -1., 0., 1.),
+                v(1., -1., 1., 1.),
+                v(1., 1., 1., 0.),
+                v(-1., 1., 0., 0.),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: 0,
+            deformation: Default::default(),
+        }],
+        materials: vec![material],
+        images,
+        rig: Default::default(),
+        ignored: Vec::new(),
+        lights: Default::default(),
+        instanced: Vec::new(),
+    }
+}
+
+// Plausible defects: sky decoding cleared octahedral (0,0) as +Z instead of
+// returning zero, normals transformed into view space instead of world space,
+// coated opaque surfaces returning coat normal instead of base normal, or
+// unlit surfaces failing to return their shaded-side geometry normal.
+#[test]
+fn effect_normal_reads_world_normals_and_zeros_sky() {
+    use sgl_3d::asset::{Material, MaterialTexture};
+    use sgl_3d::glam::Mat4;
+    use sgl_3d::{InstanceState, Mobility};
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let lens = View {
+        size: [128, 96],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.25);
+
+    // 1. +Z plane on the left (right beside sky at the top-left corner).
+    let plus_z = oriented_quad(
+        Vec3::new(-1.5, -0.5, -4.),
+        Vec3::X * 0.9,
+        Vec3::Y * 0.9,
+        Material {
+            unlit: true,
+            base: [0.5, 0.5, 0.5, 1.],
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    // 2. Coated lit plane in the centre: geometry faces +Z, base normal map
+    // tilts strongly toward +X, coat normal map tilts strongly toward +Y.
+    let base_local = Vec3::new(0.6, 0., 0.8).normalize();
+    let coat_local = Vec3::new(0., 0.7, 0.7141428).normalize();
+    let coated = oriented_quad(
+        Vec3::new(0., -0.5, -4.),
+        Vec3::X * 0.9,
+        Vec3::Y * 0.9,
+        Material {
+            base: [0.5, 0.5, 0.5, 1.],
+            clearcoat: 1.0,
+            coat_roughness: 0.1,
+            normal_texture: Some(MaterialTexture::new(0)),
+            coat_normal_texture: Some(MaterialTexture::new(1)),
+            ..Default::default()
+        },
+        vec![
+            solid_normal_image(base_local),
+            solid_normal_image(coat_local),
+        ],
+    );
+    // 3. Unlit tilted double-sided plane on the right, viewed from its back
+    // side so shaded-side geometry normal flips to face the camera.
+    let unlit_front_n = Vec3::new(0.5, 0.3, -0.8124038).normalize();
+    let right_axis = Vec3::Y.cross(unlit_front_n).normalize();
+    let up_axis = unlit_front_n.cross(right_axis).normalize();
+    let unlit_back = oriented_quad(
+        Vec3::new(1.5, -0.5, -4.),
+        right_axis * 0.9,
+        up_axis * 0.9,
+        Material {
+            unlit: true,
+            double_sided: true,
+            base: [0.5, 0.5, 0.5, 1.],
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+
+    for asset in [plus_z, coated, unlit_back] {
+        let ids = rig.scene.add_asset(&gpu.device, &gpu.queue, asset).unwrap();
+        rig.scene
+            .add_instance(
+                &gpu.device,
+                &gpu.queue,
+                InstanceState::new(ids.model),
+                Mobility::Static,
+            )
+            .unwrap();
+    }
+    apply(&mut rig, NORMAL_READBACK, [0.; 4]);
+
+    // Test both an axis-aligned camera and a rotated camera to verify normals
+    // remain world-space invariant.
+    let cameras = [
+        (Vec3::ZERO, Vec3::new(0., 0., -4.)),
+        (Vec3::new(0.6, 0.4, 0.5), Vec3::new(-0.1, -0.3, -4.)),
+    ];
+    for (frame, (eye, target)) in cameras.into_iter().enumerate() {
+        let view = camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+        rig.views[0].input.camera.eye = eye;
+        rig.views[0].input.camera.view = view;
+        rig.render(frame as u32);
+        let hdr = rig.read(DiagnosticTarget::HdrEffect);
+        let proj_view = rig.views[0].input.camera.projection * view;
+        let project = |world: Vec3| -> [u32; 2] {
+            let clip = proj_view * world.extend(1.);
+            let ndc = clip.truncate() / clip.w;
+            let x = ((ndc.x * 0.5 + 0.5) * lens.size[0] as f32).floor() as u32;
+            let y = ((0.5 - ndc.y * 0.5) * lens.size[1] as f32).floor() as u32;
+            [x, y]
+        };
+
+        // Sky at top row: exact [0, 0, 0].
+        assert_eq!(
+            hdr.at([lens.size[0] / 2, 2])[..3],
+            [0., 0., 0.],
+            "frame {frame}: sky must return exact zero normal"
+        );
+        // +Z plane: world normal (0, 0, 1).
+        let n_z = decode_normal_readback(hdr.at(project(Vec3::new(-1.5, -0.5, -4.))));
+        assert!(
+            (n_z - Vec3::Z).length() < 0.02,
+            "frame {frame}: +Z plane normal {n_z:?}"
+        );
+        // Coated lit plane: returns mapped base normal (not coat normal).
+        let n_coated = decode_normal_readback(hdr.at(project(Vec3::new(0., -0.5, -4.))));
+        assert!(
+            (n_coated - base_local).length() < 0.03,
+            "frame {frame}: coated plane must return base normal {base_local:?}, got {n_coated:?}"
+        );
+        // Double-sided unlit plane viewed from back: returns flipped geometry normal (-unlit_front_n).
+        let expected_unlit = -unlit_front_n;
+        let n_unlit = decode_normal_readback(hdr.at(project(Vec3::new(1.5, -0.5, -4.))));
+        assert!(
+            (n_unlit - expected_unlit).length() < 0.02,
+            "frame {frame}: unlit back-face normal expected {expected_unlit:?}, got {n_unlit:?}"
+        );
+    }
+    let _ = Mat4::IDENTITY;
+}
+
+// Plausible defects: instances sharing one material sharing a mask, masks lost
+// across set_instance / set_instance_material_override / set_model, stale mask
+// leaking after remove_instance + slot reuse, or invalid InstanceId mutating
+// scene state instead of returning SceneError::UnknownInstance.
+#[test]
+fn instance_effect_mask_survives_edits_and_resets_on_reuse() {
+    use sgl_3d::glam::Mat4;
+    use sgl_3d::{InstanceState, MaterialOverride, Mobility, SceneError};
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let lens = View {
+        size: [96, 64],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.25);
+
+    // One shared model & material for two side-by-side instances.
+    let panel = oriented_quad(
+        Vec3::ZERO,
+        Vec3::X * 0.7,
+        Vec3::Y * 0.7,
+        sgl_3d::asset::Material {
+            unlit: true,
+            base: [0.5, 0.5, 0.5, 1.],
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    let shared = rig.scene.add_asset(&gpu.device, &gpu.queue, panel).unwrap();
+    let alt = rig
+        .scene
+        .add_asset(
+            &gpu.device,
+            &gpu.queue,
+            oriented_quad(
+                Vec3::ZERO,
+                Vec3::X * 0.7,
+                Vec3::Y * 0.7,
+                sgl_3d::asset::Material {
+                    unlit: true,
+                    base: [0.7, 0.7, 0.7, 1.],
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        )
+        .unwrap();
+    let left_pose = Mat4::from_translation(Vec3::new(-1.0, 0., -3.));
+    let right_pose = Mat4::from_translation(Vec3::new(1.0, 0., -3.));
+    let left = rig
+        .scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState {
+                pose: left_pose,
+                ..InstanceState::new(shared.model)
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+    let right = rig
+        .scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState {
+                pose: right_pose,
+                ..InstanceState::new(shared.model)
+            },
+            Mobility::Moving,
+        )
+        .unwrap();
+
+    apply(
+        &mut rig,
+        r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ return vec3(f32(effect_mask(ctx.uv)),0.,0.);
+}
+"#,
+        [0.; 4],
+    );
+
+    let left_px = [lens.size[0] / 4, lens.size[1] / 2];
+    let right_px = [3 * lens.size[0] / 4, lens.size[1] / 2];
+    let sky_px = [lens.size[0] / 2, 2];
+
+    // Defaults are 0.
+    rig.render(0);
+    let hdr = rig.read(DiagnosticTarget::HdrEffect);
+    assert_eq!(hdr.at(left_px)[0], 0.);
+    assert_eq!(hdr.at(right_px)[0], 0.);
+    assert_eq!(hdr.at(sky_px)[0], 0.);
+
+    // Distinct masks across two instances sharing one material: 1 and 255.
+    rig.scene.set_instance_effect_mask(left, 1).unwrap();
+    rig.scene.set_instance_effect_mask(right, 255).unwrap();
+    rig.render(1);
+    let hdr = rig.read(DiagnosticTarget::HdrEffect);
+    assert_eq!(hdr.at(left_px)[0], 1.);
+    assert_eq!(hdr.at(right_px)[0], 255.);
+    assert_eq!(hdr.at(sky_px)[0], 0.);
+
+    // Edit left to 127, clear right to 0.
+    rig.scene.set_instance_effect_mask(left, 127).unwrap();
+    rig.scene.set_instance_effect_mask(right, 0).unwrap();
+    rig.render(2);
+    let hdr = rig.read(DiagnosticTarget::HdrEffect);
+    assert_eq!(hdr.at(left_px)[0], 127.);
+    assert_eq!(hdr.at(right_px)[0], 0.);
+
+    // Survives set_instance (pose + model swap) and set_instance_material_override.
+    rig.scene
+        .set_instance(
+            &gpu.queue,
+            left,
+            InstanceState {
+                model: alt.model,
+                pose: Mat4::from_translation(Vec3::new(-1.0, 0.05, -3.)),
+                ..InstanceState::new(alt.model)
+            },
+        )
+        .unwrap();
+    rig.scene
+        .set_instance_material_override(
+            &gpu.queue,
+            left,
+            Some(MaterialOverride {
+                tint: [0.9, 0.8, 0.7],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    rig.render(3);
+    assert_eq!(rig.read(DiagnosticTarget::HdrEffect).at(left_px)[0], 127.);
+
+    // Remove left -> invalid id returns UnknownInstance; reusing slot starts at 0.
+    rig.scene.remove_instance(left).unwrap();
+    assert!(matches!(
+        rig.scene.set_instance_effect_mask(left, 99),
+        Err(SceneError::UnknownInstance)
+    ));
+    let reused = rig
+        .scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState {
+                pose: left_pose,
+                ..InstanceState::new(shared.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    assert_ne!(reused, left, "reused slot must carry a fresh generation");
+    assert_eq!(
+        sgl_3d::diagnostics::source_id(reused),
+        sgl_3d::diagnostics::source_id(left),
+        "slot was reused"
+    );
+    rig.render(4);
+    assert_eq!(
+        rig.read(DiagnosticTarget::HdrEffect).at(left_px)[0],
+        0.,
+        "reused instance slot must reset effect_mask to 0"
+    );
+}
+
+// Plausible defects: masked sprite leaking the tagged opaque surface's normal
+// or mask behind it, blended reflection receiver failing to override opaque or
+// farther masked sprite with its traced-lobe normal and receiver mask, or a
+// nearer masked sprite failing to zero a farther receiver.
+#[test]
+fn receiver_and_masked_sprite_normals_and_masks() {
+    use sgl_3d::asset::{Image as AssetImage, Material, MaterialTexture};
+    use sgl_3d::glam::Vec2;
+    use sgl_3d::sprite::{Sprite, SpriteBatch, SpriteBlend};
+    use sgl_3d::{AlphaMode, InstanceState, Mobility};
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let lens = View {
+        size: [128, 96],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.25);
+
+    // Tagged opaque backdrop plane at z = -6 covering whole frame: mask 42, normal +Z.
+    let bg = rig
+        .scene
+        .add_asset(
+            &gpu.device,
+            &gpu.queue,
+            oriented_quad(
+                Vec3::new(0., 0., -6.),
+                Vec3::X * 12.,
+                Vec3::Y * 12.,
+                Material {
+                    unlit: true,
+                    base: [0.4, 0.4, 0.4, 1.],
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        )
+        .unwrap();
+    let bg_inst = rig
+        .scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState::new(bg.model),
+            Mobility::Static,
+        )
+        .unwrap();
+    rig.scene.set_instance_effect_mask(bg_inst, 42).unwrap();
+
+    // Coated blended reflection receiver on the right half at z = -3:
+    // base normal tilts +X, coat normal tilts +Y -> traced lobe is coat (+Y tilt)!
+    let base_n = Vec3::new(0.6, 0., 0.8).normalize();
+    let coat_n = Vec3::new(0., 0.6, 0.8).normalize();
+    let recv = rig
+        .scene
+        .add_asset(
+            &gpu.device,
+            &gpu.queue,
+            oriented_quad(
+                Vec3::new(1.0, 0., -3.),
+                Vec3::X * 1.1,
+                Vec3::Y * 1.5,
+                Material {
+                    alpha: AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    base: [0.5, 0.6, 0.7, 0.5],
+                    clearcoat: 1.0,
+                    coat_roughness: 0.05,
+                    normal_texture: Some(MaterialTexture::new(0)),
+                    coat_normal_texture: Some(MaterialTexture::new(1)),
+                    ..Default::default()
+                },
+                vec![solid_normal_image(base_n), solid_normal_image(coat_n)],
+            ),
+        )
+        .unwrap();
+    let recv_inst = rig
+        .scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            InstanceState::new(recv.model),
+            Mobility::Static,
+        )
+        .unwrap();
+    rig.scene.set_instance_effect_mask(recv_inst, 199).unwrap();
+
+    // Masked sprites:
+    // 1) Left half at z = -4 (in front of opaque backdrop).
+    // 2) Top-right at z = -4.5 (BEHIND the receiver at z = -3 -> receiver must win!).
+    // 3) Bottom-right at z = -2 (IN FRONT of the receiver at z = -3 -> sprite must win!).
+    let white_img = rig
+        .scene
+        .add_sprite_image(
+            &gpu.device,
+            &gpu.queue,
+            &AssetImage::Rgba8(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([255, 255, 255, 255]),
+            )),
+        )
+        .unwrap();
+    let batch = rig
+        .scene
+        .add_sprite_batch(&SpriteBatch {
+            blend: SpriteBlend::Masked { cutoff: 0.5 },
+            ..SpriteBatch::new(white_img)
+        })
+        .unwrap();
+    rig.scene
+        .set_sprites(
+            &gpu.device,
+            &gpu.queue,
+            batch,
+            &[
+                Sprite::new(Vec3::new(-1.3, 0., -4.), Vec2::new(1.5, 1.5)),
+                Sprite::new(Vec3::new(1.3, 0.8, -4.5), Vec2::new(1.2, 1.0)),
+                Sprite::new(Vec3::new(0.6, -0.4, -2.), Vec2::new(0.8, 0.8)),
+            ],
+        )
+        .unwrap();
+
+    // Pass 1: read effect_normal.
+    apply(&mut rig, NORMAL_READBACK, [0.; 4]);
+    rig.render(0);
+    let normals = rig.read(DiagnosticTarget::HdrEffect);
+
+    // Pass 2: read effect_mask.
+    apply(
+        &mut rig,
+        r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ return vec3(f32(effect_mask(ctx.uv)),0.,0.);
+}
+"#,
+        [0.; 4],
+    );
+    rig.render(1);
+    let masks = rig.read(DiagnosticTarget::HdrEffect);
+
+    let proj = rig.views[0].input.camera.projection * rig.views[0].input.camera.view;
+    let px = |world: Vec3| -> [u32; 2] {
+        let clip = proj * world.extend(1.);
+        let ndc = clip.truncate() / clip.w;
+        [
+            ((ndc.x * 0.5 + 0.5) * lens.size[0] as f32).floor() as u32,
+            ((0.5 - ndc.y * 0.5) * lens.size[1] as f32).floor() as u32,
+        ]
+    };
+
+    // Plain opaque pixel (top-left outside sprite): normal +Z, mask 42.
+    let opaque_p = px(Vec3::new(-3.2, 2.5, -6.));
+    assert!((decode_normal_readback(normals.at(opaque_p)) - Vec3::Z).length() < 0.02);
+    assert_eq!(masks.at(opaque_p)[0], 42.);
+
+    // Masked sprite over tagged opaque: zero normal and zero mask!
+    let sprite_over_opaque = px(Vec3::new(-1.3, 0., -4.));
+    assert_eq!(normals.at(sprite_over_opaque)[..3], [0., 0., 0.]);
+    assert_eq!(masks.at(sprite_over_opaque)[0], 0.);
+
+    // Receiver nearer than farther masked sprite (top-right): coat normal + mask 199!
+    let recv_over_sprite = px(Vec3::new(0.85, 0.5, -3.));
+    let recv_n = decode_normal_readback(normals.at(recv_over_sprite));
+    assert!(
+        (recv_n - coat_n).length() < 0.03,
+        "receiver must return its traced-lobe normal {coat_n:?}, got {recv_n:?}"
+    );
+    assert_eq!(masks.at(recv_over_sprite)[0], 199.);
+
+    // Nearer masked sprite in front of receiver (bottom-right): zero normal and zero mask!
+    let sprite_over_recv = px(Vec3::new(0.6, -0.4, -2.));
+    assert_eq!(normals.at(sprite_over_recv)[..3], [0., 0., 0.]);
+    assert_eq!(masks.at(sprite_over_recv)[0], 0.);
+}
+
+fn verify_render_aligned_normals_masks_and_edge_clamp(rig: &mut Rig, lens: View, margin: u32) {
+    // Left half tilted +Y at z = -3 (mask 17), right half tilted -Y at z = -6 (mask 200).
+    // At y = 0 (mid_y), depth is constant 3.0 on the left and 6.0 on the right with a
+    // clean step at x = 0 so every pixel — including across the transition boundary —
+    // must read depth, normal, and mask from the exact same render-size texel.
+    let left_n = Vec3::new(0., 0.5, 0.8660254).normalize();
+    let right_n = Vec3::new(0., -0.5, 0.8660254).normalize();
+    let make = |side: f32, n: Vec3| {
+        let right_v = Vec3::X;
+        let x0 = if side < 0. { -10. } else { 0. };
+        let x1 = if side < 0. { 0. } else { 10. };
+        let z_base = if side < 0. { -3. } else { -6. };
+        use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
+        let v = |x: f32, y: f32| {
+            // Plane through (0, 0, z_base) with normal n: z = z_base - (n.x * x + n.y * y) / n.z
+            let z = z_base - (n.x * x + n.y * y) / n.z;
+            Vertex {
+                position: [x, y, z],
+                normal: n.to_array(),
+                tangent: [right_v.x, right_v.y, right_v.z, 1.],
+                uv: [0.5, 0.5],
+                uv1: [0.; 2],
+                color: [1.; 4],
+            }
+        };
+        Asset {
+            meshes: vec![CpuMesh {
+                vertices: vec![v(x0, -2.5), v(x1, -2.5), v(x1, 2.5), v(x0, 2.5)],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: 0,
+                deformation: Default::default(),
+            }],
+            materials: vec![Material {
+                unlit: true,
+                base: [0.5, 0.5, 0.5, 1.],
+                ..Default::default()
+            }],
+            images: Vec::new(),
+            rig: Default::default(),
+            ignored: Vec::new(),
+            lights: Default::default(),
+            instanced: Vec::new(),
+        }
+    };
+    let left_ids = rig
+        .scene
+        .add_asset(&rig.gpu.device, &rig.gpu.queue, make(-1., left_n))
+        .unwrap();
+    let right_ids = rig
+        .scene
+        .add_asset(&rig.gpu.device, &rig.gpu.queue, make(1., right_n))
+        .unwrap();
+    let left_inst = rig
+        .scene
+        .add_instance(
+            &rig.gpu.device,
+            &rig.gpu.queue,
+            sgl_3d::InstanceState::new(left_ids.model),
+            sgl_3d::Mobility::Static,
+        )
+        .unwrap();
+    let right_inst = rig
+        .scene
+        .add_instance(
+            &rig.gpu.device,
+            &rig.gpu.queue,
+            sgl_3d::InstanceState::new(right_ids.model),
+            sgl_3d::Mobility::Static,
+        )
+        .unwrap();
+    rig.scene.set_instance_effect_mask(left_inst, 17).unwrap();
+    rig.scene.set_instance_effect_mask(right_inst, 200).unwrap();
+
+    // Row 0: sample out-of-bounds UVs (-0.25, 0.5) on left half and (1.25, 0.5)
+    // on right half to verify clamping; interior rows: sample ctx.uv directly.
+    apply(
+        rig,
+        r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ var uv=ctx.uv;
+ if ctx.pixel.y<1. {
+  uv=select(vec2(-0.25,0.5),vec2(1.25,0.5),ctx.uv.x>=0.5);
+ }
+ let n=effect_normal(uv);
+ let m=f32(effect_mask(uv));
+ return vec3(n.y*0.5+0.5,m,effect_view_depth(uv));
+}
+"#,
+        [0.; 4],
+    );
+    for frame in 0..SETTLE {
+        rig.render(frame);
+    }
+    let hdr = rig.read(DiagnosticTarget::HdrEffect);
+    assert_eq!(hdr.size, lens.size);
+    let split = lens.size[0] / 2;
+    let mid_y = lens.size[1] / 2;
+    let mut saw_left = false;
+    let mut saw_right = false;
+    for x in 0..lens.size[0] {
+        let texel = hdr.at([x, mid_y]);
+        let ny = texel[0] * 2. - 1.;
+        let depth = texel[2];
+        // Every pixel — including right across the transition boundary — must
+        // read normal, mask, and view depth from the exact same render-size texel.
+        let is_left = depth < 4.5;
+        let (exp_ny, exp_m) = if is_left {
+            saw_left = true;
+            (left_n.y, 17.)
+        } else {
+            saw_right = true;
+            (right_n.y, 200.)
+        };
+        assert!(
+            (ny - exp_ny).abs() < 0.03 && texel[1] == exp_m,
+            "pixel {x},{mid_y} (depth={depth}): ny={ny} (exp {exp_ny}), mask={} (exp {exp_m})",
+            texel[1]
+        );
+        if x + margin < split {
+            assert!(is_left, "interior left pixel {x} had depth {depth}");
+        } else if x >= split + margin {
+            assert!(!is_left, "interior right pixel {x} had depth {depth}");
+        }
+    }
+    assert!(saw_left && saw_right, "row must span both surfaces");
+    // Edge-clamped out-of-bounds UVs at row 0.
+    let clamp_left = hdr.at([4, 0]);
+    let clamp_right = hdr.at([lens.size[0] - 5, 0]);
+    assert_eq!(clamp_left[1], 17., "negative UV must clamp to left edge");
+    assert!((clamp_left[0] * 2. - 1. - left_n.y).abs() < 0.03);
+    assert_eq!(clamp_right[1], 200., "UV > 1 must clamp to right edge");
+    assert!((clamp_right[0] * 2. - 1. - right_n.y).abs() < 0.03);
+}
+
+// Plausible defect: effect_normal or effect_mask indexing G-buffer targets with
+// scene-size ctx.pixel instead of clamped floor(uv * textureDimensions(effect_depth)),
+// misaligning normals/masks under FSR3's non-integral render-vs-scene scale.
+#[test]
+fn under_fsr_normals_and_masks_align_with_render_depth_and_clamp_at_edges() {
+    let Some(gpu) = fsr_gpu() else {
+        return;
+    };
+    let mut rig = Rig::new(&gpu, LENS, Antialiasing::Fsr3, SKY);
+    // Quality uses non-integral 1/1.5x scale (render != scene).
+    rig.views[0].settings.fsr_quality = FsrQuality::Quality;
+    verify_render_aligned_normals_masks_and_edge_clamp(&mut rig, LENS, 4);
+    assert_ne!(
+        rig.render_size(),
+        LENS.size,
+        "FSR Quality must render below scene size"
+    );
+}
+
+// Companion TAA jitter + edge-clamping verification (runs on every GPU).
+#[test]
+fn under_taa_normals_and_masks_align_and_clamp_at_edges() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut rig = Rig::new(&gpu, LENS, Antialiasing::Taa, SKY);
+    verify_render_aligned_normals_masks_and_edge_clamp(&mut rig, LENS, 2);
+}

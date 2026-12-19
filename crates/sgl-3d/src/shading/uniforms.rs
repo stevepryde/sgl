@@ -23,6 +23,9 @@ pub(crate) const FRAME_SOFT_SHADOW_FILTER: u32 = 512;
 /// `Frame::flags`: the viewer-distance-attenuated ambient floor for
 /// sky-occluded interiors is active (`FrameInput::ambient_floor`).
 pub(crate) const FRAME_AMBIENT_FLOOR: u32 = 2048;
+/// `Frame::flags`: the view's frame applies an HDR effect, so geometry and
+/// masked sprites encode their surface mask payload into `MOTION.a`.
+pub(crate) const FRAME_HDR_EFFECT_MASK: u32 = 4096;
 /// `Object::flags`: a static instance; a moving one has the bit clear.
 pub(crate) const OBJECT_STATIC: u32 = 1;
 /// `Object::flags`: the main camera draws it (`InstanceState::visible`).
@@ -246,8 +249,9 @@ pub(crate) struct ObjectUniform {
     /// bit, a zeroed one included, is a plain instance's.
     pub override_tint: [f32; 4],
     pub override_emission: [f32; 3],
-    /// WGSL rounds `Object` up to its 16-byte alignment.
-    pub padding_override: u32,
+    /// Per-instance 8-bit surface mask (`Scene::set_instance_effect_mask`),
+    /// stored in the low 8 bits with the high 24 bits zero.
+    pub effect_mask: u32,
 }
 
 /// The camera's view and frame data as last uploaded.

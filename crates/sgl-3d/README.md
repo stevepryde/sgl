@@ -117,7 +117,7 @@ Add procedural clouds, moons, or stars to `FrameEnvironment::Sky(Sky)` via `Scen
 Run a full-screen WGSL pass on resolved linear HDR (after TAA/FSR3, before DoF/motion blur/bloom/tone map) via `Scene::add_hdr_effect(ShaderSource)` and `FrameInput::hdr_effect = Some(scene.hdr_effect(id, &bytes)?)` over [`src/shading/hdr_effect_contract.wgsl`](src/shading/hdr_effect_contract.wgsl):
 
 - Define `struct EffectParams` (up to `shader::HDR_EFFECT_PARAMS_MAX_BYTES` = 256; check with `hdr_effect_parameters_layout`) and `fn hdr_effect(color: vec3f, ctx: EffectContext, params: EffectParams) -> vec3f`.
-- `color` and return are pre-exposure linear RGB (clamped `0..=65504`); sample neighbours via `effect_color(uv)`, `effect_view_depth(uv)`, `effect_distance(uv)`, and read `ctx.sun_dir` and `ctx.sun_color` for the view's first active directional light (both zero when none reaches the view). Example: [`hdr_effect.rs`](../../examples/sgl-3d/examples/hdr_effect.rs).
+- `color` and return are pre-exposure linear RGB (clamped `0..=65504`); sample neighbours via `effect_color(uv)`, `effect_view_depth(uv)`, `effect_distance(uv)`, `effect_normal(uv)` (world-space unit normal; `vec3f(0)` on sky/masked sprites), and `effect_mask(uv)` (8-bit per-instance game mask via `Scene::set_instance_effect_mask`; `0u` on sky/masked sprites), and read `ctx.sun_dir` and `ctx.sun_color` for the view's first active directional light (both zero when none reaches the view). Built-in bindings use 7 sampled textures (leaving 9 game textures on the 16-texture `Basic` floor and 41 on `Extended`). Example: [`hdr_effect.rs`](../../examples/sgl-3d/examples/hdr_effect.rs).
 
 ## Outlines
 

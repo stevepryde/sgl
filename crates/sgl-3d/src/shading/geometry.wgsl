@@ -17,9 +17,15 @@ struct SceneOutput {
 }
 // The motion a fragment of the camera's passes writes (gbuffer.wgsl) from
 // its unjittered clip positions this frame and the last submitted one,
-// which the fragment carries as x, y and w, all that motion reads.
+// which the fragment carries as x, y and w, all that motion reads. While
+// FRAME_HDR_EFFECT_MASK is set, alpha also carries the instance's 8-bit
+// effect_mask without altering the > 0 depth-motion validity sign.
 fn fragment_velocity(i:Fragment)->vec4<f32> {
- return gbuffer_encode_velocity(vec4(i.current_clip.xy,0.,i.current_clip.z),vec4(i.previous_clip.xy,0.,i.previous_clip.z));
+ var payload=0u;
+ if (frame.flags&FRAME_HDR_EFFECT_MASK)!=0u {
+  payload=objects[fragment_object(i)].effect_mask&0xffu;
+ }
+ return gbuffer_encode_velocity(vec4(i.current_clip.xy,0.,i.current_clip.z),vec4(i.previous_clip.xy,0.,i.previous_clip.z),payload);
 }
 struct StableMaterial {
  normal:vec4<f32>,

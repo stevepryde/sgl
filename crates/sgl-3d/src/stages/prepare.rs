@@ -338,6 +338,9 @@ impl Prepare {
         // The panorama's yaw in the last submitted frame, which the sky's
         // motion turns from.
         frame.previous_backdrop_yaw = history.previous_backdrop_yaw;
+        if effective.hdr_effect {
+            frame.flags |= crate::shading::uniforms::FRAME_HDR_EFFECT_MASK;
+        }
         let values = FrameValues { view, frame };
         crate::counters::write_buffer(queue, frame_buffer, 0, bytemuck::bytes_of(&frame));
         views.camera.set(queue, ViewData::camera(view));

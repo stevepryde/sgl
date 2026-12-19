@@ -1489,7 +1489,11 @@ async fn render(
 async fn hdr_effect(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<String, String> {
     const WGSL: &str = "struct EffectParams { coefficient:vec4<f32>, }
 fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
- return color*exp(-params.coefficient.xyz*ctx.distance*shader_input_0(0u).x);
+ let n=effect_normal(ctx.uv);
+ let mask=effect_mask(ctx.uv);
+ let expected=select(0u,0x55u,ctx.uv.x>=0.5);
+ let ok=select(0.,1.,mask==expected && n.z>0.9);
+ return color*exp(-params.coefficient.xyz*ctx.distance*shader_input_0(0u).x*ok);
 }";
     let mut scene = Scene::new(device, queue);
     // Start both panels at two metres. The far panel reaches ten
@@ -1581,7 +1585,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                 .set_material(queue, id, material)
                 .map_err(|e| e.to_string())?;
         }
-        scene
+        let instance = scene
             .add_instance(
                 device,
                 queue,
@@ -1589,6 +1593,11 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                 Mobility::Static,
             )
             .map_err(|e| format!("add_instance: {e}"))?;
+        if center.x > 0. {
+            scene
+                .set_instance_effect_mask(instance, 0x55)
+                .map_err(|e| format!("set_instance_effect_mask: {e}"))?;
+        }
     }
     // If the GPU field is unavailable or substituted with black, the
     // two panels stay equally bright and the attenuation oracle fails.

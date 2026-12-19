@@ -441,7 +441,10 @@ retires the view's projection. Removing a field evicts its input groups.
 7. **Masked sprites, receivers and volume layers**: while the camera draws a
    masked sprite batch, the transparent stage first draws those batches'
    depth over the opaque depth, tested nearer or equal and written, and
-   their unjittered motion into the G-buffer's, so the receiver pass's
+   their unjittered motion into the G-buffer's (encoding the reserved
+   `MOTION_MASKED_SPRITE_PAYLOAD = 256` marker in `MOTION.a` when
+   `FRAME_HDR_EFFECT_MASK` is set so HDR effects return zero normal and mask
+   on masked sprites), so the receiver pass's
    copy, reflections, the temporal consumers and
    every later depth test see a masked sprite as the opaque surface it
    covers; its colour is drawn in item 9. A sprite's motion is the camera's
@@ -451,11 +454,12 @@ retires the view's projection. Removing a field evicts its input groups.
    states the rest). Reflections trace the opaque pixels behind a masked sprite
    at the sprite's depth, which its colour then covers whole. Then the transparent stage draws its
    reflective blended receivers' depth and traced lobe over a copy of the
-   opaque depth, and their motion into the G-buffer's, so the surface that
-   reflections and the temporal consumers see is the nearest reflective
+   opaque depth, and their motion (with the receiver instance's `effect_mask`
+   when `FRAME_HDR_EFFECT_MASK` is set) into the G-buffer's, so the surface that
+   reflections, HDR effects and the temporal consumers see is the nearest reflective
    one, opaque or receiver ([Surface](shared-contracts.md)). It runs only
    while the view shows a transmitting reflector or the scene holds a receiver
-   and a screen-space method, TAA, FSR, depth of field or motion blur runs: with the method off and TAA on, receivers still draw
+   and a screen-space method, TAA, FSR, an HDR effect, depth of field or motion blur runs: with the method off and TAA on, receivers still draw
    depth and motion, so TAA reprojects a marked material by the receiver,
    not by what lies behind it. Then, while volume paths are in effect and
    the camera's blended list holds a material whose shader reads its volume
@@ -652,7 +656,9 @@ retires the view's projection. Removing a field evicts its input groups.
    unordered), each leaving the place to the game; Godot b130438 calls its
    last compositor effect before FSR2 and TAA
    (`render_forward_clustered.cpp` 2543), where the frame is jittered and
-   at the render size. Its depth is this frame's at the render size,
+   at the render size. Its depth, opaque normals, opaque depth, receiver
+   normals and motion (carrying the surface mask payload when
+   `FRAME_HDR_EFFECT_MASK` is set) are this frame's at the render size,
    jittered under TAA and FSR where the colour is resolved, so at a
    silhouette the texel under a pixel can change from frame to frame; and
    automatic exposure metered the frame before it (Frame item 10's

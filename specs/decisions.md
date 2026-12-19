@@ -1517,3 +1517,26 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   primary sun since the last finished frame as `ShadingChange::Edited` (M-16,
   U-11), and alpha-masked sun-reading casters key directional cascades (S-37)
   and local shadows (S-29, S-30) on those six bits.
+
+- **D-247 — G-buffer normals and `MOTION.a` surface mask payload for HDR effects (2026-12-19, #1149).**
+  Expose `effect_normal(uv) -> vec3<f32>` and `effect_mask(uv) -> u32` in
+  `hdr_effect_contract.wgsl`, together with `Scene::set_instance_effect_mask(id, mask: u8)`
+  carried in the trailing `u32` word of `ObjectUniform` (preserving the 176-byte
+  stride, default `0`, written in place with no ray rebuild, material
+  invalidation, or temporal footprint). Rather than adding a new render target,
+  pass, or MRT byte cost, transport the 8-bit surface mask (`0..=255`) and a
+  reserved masked-sprite marker (`MOTION_MASKED_SPRITE_PAYLOAD = 256u`) in
+  `MOTION.a` (`Rgba16Float`) using an exact signed binary16 integer encoding
+  gated on `FRAME_HDR_EFFECT_MASK` (derived from `Effective::hdr_effect`):
+  `1 + payload` when depth motion is valid (`1..=257`, always `> 0`) and
+  `-payload` when invalid (`-256..=0`, always `<= 0`, `+0.0` for `0`), leaving
+  `MOTION.a` as exact `0.0` / `1.0` when no HDR effect runs and keeping every
+  existing temporal consumer's `motion.w > 0.0` validity check intact. Bind the
+  existing opaque normal, opaque depth, receiver normal, and motion textures at
+  HDR effect group 0 bindings 6–9 (7 built-in sampled textures total, leaving 9
+  game texture slots on the 16-texture Basic floor and 41 on the 48-texture
+  Extended threshold), sharing one clamped render-size texel helper across all
+  geometry accessors so FSR3 render-vs-scene scaling stays aligned. Both
+  `effect_normal` and `effect_mask` test reversed-Z surface depth `<= 0` before
+  decoding normals and return zero on sky and masked sprites; nearer blended
+  reflection receivers supply their traced-lobe normal and receiver mask.

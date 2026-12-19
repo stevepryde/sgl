@@ -51,7 +51,8 @@ goes beside it (AO-11).
 
 #### AO-3 Invalid depth motion
 
-- **Rule.** When the G-buffer's depth-motion validity is 0 or the expected previous depth
+- **Rule.** When the G-buffer's depth-motion validity (`MOTION.a`) is non-positive (`≤ 0`,
+  D-247) or the expected previous depth
   (`linear depth + motion.z`) is not positive, the temporal pass takes no history for that pixel.
 - **Raised by.** Surfaces behind the previous camera; anything geometry marks invalid.
 - **Stays triggered while.** Nothing in normal play.

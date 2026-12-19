@@ -31,6 +31,7 @@ pub(crate) static HDR_EFFECT_PASS: Module = Module {
         &super::SCENE_COLOR,
         &super::FINITE,
         &super::SCENE_COLOR_FILTER,
+        &super::GBUFFER,
     ],
 };
 /// The pass's fragment entry point.
@@ -40,8 +41,13 @@ pub(crate) const FRAGMENT_ENTRY: &str = "hdr_effect_fs";
 pub(crate) const CONTRACT_NAMES: [&str; 2] = ["EffectParams", "hdr_effect"];
 /// The contract's functions, which a game's module calls and does not
 /// define.
-pub(crate) const CONTRACT_FUNCTIONS: [&str; 3] =
-    ["effect_color", "effect_view_depth", "effect_distance"];
+pub(crate) const CONTRACT_FUNCTIONS: [&str; 5] = [
+    "effect_color",
+    "effect_view_depth",
+    "effect_distance",
+    "effect_normal",
+    "effect_mask",
+];
 
 /// An effect that returns the colour it is given, which SGL3D's own
 /// program is composed with where it needs one with no game's module: the
@@ -105,7 +111,7 @@ pub(crate) fn mirrors() -> Vec<super::layout_tests::Mirror> {
 }
 
 /// Group 0 shared by the pass and the game program's binding budget.
-pub(crate) fn frame_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+pub(crate) fn frame_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -122,6 +128,7 @@ pub(crate) fn frame_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
+    let unfiltered = texture(wgpu::TextureSampleType::Float { filterable: false });
     [
         entry(0, uniform),
         entry(1, uniform),
@@ -130,13 +137,14 @@ pub(crate) fn frame_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
             texture(wgpu::TextureSampleType::Float { filterable: true }),
         ),
         entry(3, texture(wgpu::TextureSampleType::Depth)),
-        entry(
-            4,
-            texture(wgpu::TextureSampleType::Float { filterable: false }),
-        ),
+        entry(4, unfiltered),
         entry(
             5,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         ),
+        entry(6, unfiltered),
+        entry(7, texture(wgpu::TextureSampleType::Depth)),
+        entry(8, unfiltered),
+        entry(9, unfiltered),
     ]
 }

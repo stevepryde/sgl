@@ -50,7 +50,10 @@ struct EffectParams {
 }
 fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
  let transmittance=exp(-params.absorption*ctx.distance);
- return color*transmittance+params.scatter*(1.-transmittance);
+ let normal=effect_normal(ctx.uv);
+ let mask=effect_mask(ctx.uv);
+ let floor_caustic=select(0.,max(normal.y,0.)*0.03,mask==0u);
+ return (color+vec3(floor_caustic))*transmittance+params.scatter*(1.-transmittance);
 }
 "#;
 
@@ -120,9 +123,10 @@ fn place(
     scene: &mut Scene,
     asset: Asset,
     pose: Mat4,
+    mask: u8,
 ) -> Result<(), Box<dyn Error>> {
     let ids = scene.add_asset(device, queue, asset)?;
-    scene.add_instance(
+    let instance = scene.add_instance(
         device,
         queue,
         InstanceState {
@@ -131,6 +135,7 @@ fn place(
         },
         Mobility::Static,
     )?;
+    scene.set_instance_effect_mask(instance, mask)?;
     Ok(())
 }
 
@@ -192,6 +197,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &mut scene,
         card(200., 200., true, [0.35, 0.3, 0.22, 1.]),
         Mat4::from_translation(Vec3::new(0., 0., 2.)),
+        0,
     )?;
     for (index, &depth) in PILLARS.iter().enumerate() {
         let [r, g, b] = WHITE;
@@ -200,6 +206,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut scene,
             card(0.12 * depth, 2.5, false, [r, g, b, 1.]),
             Mat4::from_translation(Vec3::new(pillar_x(index), 0., -depth)),
+            1,
         )?;
     }
     let effect = scene.add_hdr_effect(ShaderSource {

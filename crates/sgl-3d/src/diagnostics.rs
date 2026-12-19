@@ -181,7 +181,11 @@ pub enum DiagnosticTarget {
     Normal,
     /// Rgba16Float: RG is current minus previous unjittered UV, +y down;
     /// B is previous-minus-current perspective view depth in metres; A is
-    /// 1 when depth motion is valid (0 for sky or a previous point behind the camera).
+    /// positive (`> 0`) when depth motion is valid and `<= 0` when invalid
+    /// (sky or a previous point behind the camera). Without an active HDR
+    /// effect, A is `1` (valid) or `0` (invalid); with an active HDR effect,
+    /// A encodes `1 + payload` when valid and `-payload` when invalid for
+    /// surface mask payloads `0..=255` and masked sprites (`256`).
     Motion,
     /// R8Unorm local temporal history rejection, absent without writers.
     TemporalComposition,

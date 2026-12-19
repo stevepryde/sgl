@@ -41,6 +41,9 @@ pub(crate) struct Instance {
     /// carries to the camera, the casters and the rays; none for the
     /// materials as they are.
     pub material_override: Option<MaterialOverride>,
+    /// Per-instance 8-bit surface mask (`Scene::set_instance_effect_mask`),
+    /// carried in the object record for HDR effects; zero by default.
+    pub effect_mask: u8,
     /// The data its materials' shaders read (`Scene::set_instance_shader_data`),
     /// and as it was in the last submitted frame, none before it was in one.
     pub shader_data: [f32; 4],
@@ -82,6 +85,7 @@ impl Instance {
             deformation,
             displaced: None,
             material_override: None,
+            effect_mask: 0,
             shader_data: [0.; 4],
             submitted_shader_data: None,
             shader_stale: false,
@@ -201,7 +205,7 @@ impl Instance {
             deformed_normals,
             override_tint: [red, green, blue, over.applied_alpha()],
             override_emission: over.emissive,
-            padding_override: 0,
+            effect_mask: u32::from(self.effect_mask),
         }
     }
 
@@ -967,6 +971,27 @@ impl Scene {
         self.instances.write(id);
         // Its shading changed where it stands still (M-23).
         self.footprint_stands(id);
+        Ok(())
+    }
+
+    /// Sets an instance's 8-bit surface mask for HDR effects
+    /// (`effect_mask(uv)` in `hdr_effect_contract.wgsl`).
+    ///
+    /// Every bit is owned by the game; new instances start at `0`. The mask
+    /// applies to every mesh of the instance, survives changes to state, pose,
+    /// model and material override, and is discarded on removal and slot reuse.
+    /// Setting the same value again does nothing.
+    pub fn set_instance_effect_mask(&mut self, id: InstanceId, mask: u8) -> Result<(), SceneError> {
+        let instance = self
+            .instances
+            .slots
+            .get_mut(id)
+            .ok_or(SceneError::UnknownInstance)?;
+        if instance.effect_mask == mask {
+            return Ok(());
+        }
+        instance.effect_mask = mask;
+        self.instances.write(id);
         Ok(())
     }
 }

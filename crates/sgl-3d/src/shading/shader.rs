@@ -73,7 +73,7 @@ pub(crate) const CONTRACT_NAMES: [&str; 3] =
     ["ShaderParams", "material_vertex", "material_surface"];
 
 #[cfg(test)]
-mod hdr_effect_tests;
+pub(crate) mod hdr_effect_tests;
 #[cfg(test)]
 mod sky_layer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

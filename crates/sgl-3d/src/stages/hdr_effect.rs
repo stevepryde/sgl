@@ -18,9 +18,11 @@
 //! (`examples/shader_advanced/custom_post_processing.rs`, unordered).
 //!
 //! Reads: the antialiased HDR frame (`Completed`) at the scene size, each
-//! texel at most `shading::SCENE_COLOR`'s bound, the surface's depth at the
-//! render size (the Surface contract), the frame's exposure multiplier
-//! (`stages::exposure`), the camera, the time and the effect's parameters.
+//! texel at most `shading::SCENE_COLOR`'s bound, the surface's depth and
+//! receiver layer at the render size (the Surface contract), the opaque
+//! G-buffer's normals, depth and motion (whose alpha carries the surface mask
+//! payload), the frame's exposure multiplier (`stages::exposure`), the camera,
+//! the time and the effect's parameters.
 //! Writes: the effect's frame, Rgba16Float at the scene size.
 //! Honours: `FrameInput::hdr_effect` (the effective configuration's
 //! `hdr_effect`). A view that never applies one holds nothing of it; a
@@ -64,9 +66,10 @@ struct Pass {
     output: Option<wgpu::TextureView>,
     /// The output was made or let go since `take_replaced`.
     replaced: bool,
-    /// The group for each frame view (TAA alternates two), surface depth
-    /// and exposure view bound, until the target or the views are replaced.
-    groups: Vec<([wgpu::TextureView; 3], wgpu::BindGroup)>,
+    /// The group for each combination of frame view (TAA alternates two),
+    /// surface depth, exposure, opaque normal, opaque depth, receiver layer
+    /// and motion bound, until the target or the views are replaced.
+    groups: Vec<([wgpu::TextureView; 7], wgpu::BindGroup)>,
 }
 
 impl Pass {
@@ -288,7 +291,19 @@ impl Pass {
             self.replaced = true;
             self.groups.clear();
         }
-        let group = self.group(ctx.device, [frame, ctx.surface.depth, exposure]);
+        self.prune(ctx.targets);
+        let group = self.group(
+            ctx.device,
+            [
+                frame,
+                ctx.surface.depth,
+                exposure,
+                &ctx.targets.normal,
+                &ctx.targets.depth,
+                ctx.surface.receivers,
+                &ctx.targets.motion,
+            ],
+        );
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("HDR effect"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -311,10 +326,18 @@ impl Pass {
         pass.draw(0..3, 0..1);
     }
 
-    /// The group for `views`, the frame, the surface depth (the opaque
-    /// depth, or the receivers') and the exposure, made once while they are
-    /// those bound.
-    fn group(&mut self, device: &wgpu::Device, views: [&wgpu::TextureView; 3]) -> wgpu::BindGroup {
+    /// Drops cached groups whose bound surface or opaque depth view was
+    /// retired when depth history turned off.
+    fn prune(&mut self, targets: &crate::view::targets::SharedTargets) {
+        self.groups.retain(|(bound, _)| {
+            targets.holds_surface_depth(&bound[1]) && targets.holds_depth(&bound[4])
+        });
+    }
+
+    /// The group for `views` (antialiased frame, surface depth, exposure,
+    /// opaque normal, opaque depth, receiver layer and motion), made once
+    /// while they are those bound.
+    fn group(&mut self, device: &wgpu::Device, views: [&wgpu::TextureView; 7]) -> wgpu::BindGroup {
         if let Some((_, group)) = self
             .groups
             .iter()
@@ -322,7 +345,15 @@ impl Pass {
         {
             return group.clone();
         }
-        let [frame, depth, exposure] = views;
+        let [
+            frame,
+            depth,
+            exposure,
+            opaque_normal,
+            opaque_depth,
+            receiver_normal,
+            motion,
+        ] = views;
         let view = wgpu::BindingResource::TextureView;
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -335,6 +366,10 @@ impl Pass {
                 entry(3, view(depth)),
                 entry(4, view(exposure)),
                 entry(5, wgpu::BindingResource::Sampler(&self.sampler)),
+                entry(6, view(opaque_normal)),
+                entry(7, view(opaque_depth)),
+                entry(8, view(receiver_normal)),
+                entry(9, view(motion)),
             ],
         });
         self.groups.push((views.map(Clone::clone), group.clone()));

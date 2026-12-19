@@ -155,6 +155,9 @@ const FRAME_SOFT_SHADOW_FILTER:u32=512u;
 // The viewer-distance-attenuated ambient floor for sky-occluded interiors is
 // active (FrameInput::ambient_floor).
 const FRAME_AMBIENT_FLOOR:u32=2048u;
+// The view's frame applies an HDR effect, so geometry and masked sprites
+// encode their surface mask payload into MOTION.a.
+const FRAME_HDR_EFFECT_MASK:u32=4096u;
 // One instance's record, at its index in the scene's object buffer. That
 // index plus one is the source identity the G-buffer stores.
 struct Object {
@@ -172,6 +175,9 @@ struct Object {
  // alpha, and the light added to what they emit.
  override_tint:vec4<f32>,
  override_emission:vec3<f32>,
+ // Per-instance 8-bit surface mask (Scene::set_instance_effect_mask) in the
+ // low 8 bits; high 24 bits zero.
+ effect_mask:u32,
 }
 // Object.flags: a static instance (a moving one has the bit clear); the
 // main camera draws it (InstanceState::visible); the other views show it

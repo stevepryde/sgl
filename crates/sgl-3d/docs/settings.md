@@ -64,7 +64,7 @@ Per-frame authored look on `FrameInput` (`src/frame_input.rs`) and scene content
 | `bloom` | Scattering intensity (limited angle, firefly-damped) |
 | `depth_of_field` | Thin lens: `focus_distance` (10 m), `f_number` (1), `sensor_height` (0.01866 m, Super 35) |
 | `motion_blur` | Shutter angle fraction (default `0.5`) |
-| `hdr_effect`, `outline` | Optional per-view [`Scene::hdr_effect`](../README.md#hdr-effects) and [`Outline`](../README.md#outlines) (default width 2 px, max 32 px; `None` = zero cost) |
+| `hdr_effect`, `outline` | Optional per-view [`Scene::hdr_effect`](../README.md#hdr-effects) (reads `effect_normal`/`effect_mask` with `Scene::set_instance_effect_mask`) and [`Outline`](../README.md#outlines) (default width 2 px, max 32 px; `None` = zero cost) |
 | `color_grading` | White balance, hue (radians), post-saturation, shadows/midtones/highlights (saturation, contrast, gamma `>= 1e-4`, gain, lift), `AgxLook::{None, Punchy, Golden}` |
 | `ambient_occlusion_radius`, `shadow_softness` | AO reach in metres (default `0.5`, clamped `0.01..=10000`); penumbra multiplier (default `1.0`, `0` = hard) |
 | `directional_lights`, `hemisphere_light`, `ambient_floor` | Up to 2 directional lights (`DirectionalShadow::default()` = 150 m, 4 cascades; `fog_energy`, `shadow_opacity` default `1.0`; first active light supplies `SurfaceContext`/`EffectContext` `sun_dir` and `sun_color`), hemisphere fill, and camera-only `AmbientFloor` (off by default) |
