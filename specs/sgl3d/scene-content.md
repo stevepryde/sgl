@@ -596,6 +596,10 @@ of a model it shows, a material edit that changes what its model draws, or a
 material override edit on a live opaque/masked instance) leaves its stand
 footprint (`scene::footprints`, the history register's M-23, [D-157](../decisions.md)):
 its `InstanceId`, retired when a frame begun after the edit is finished.
+Changing the effective packed toon response, including enabling or disabling it,
+marks the submitted opaque and masked mesh bounds that used that material. An
+equivalent write marks nothing. A toon-only change alters no coverage, caster
+geometry or dynamic GI transport.
 Base RGB, emission and unlit mode edits also invalidate the submitted
 bounds of the meshes using that material (D-218). They share the same
 budget as departures. Hiding, removal and emptying a model keep only the vacated meshes'

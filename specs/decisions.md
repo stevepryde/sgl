@@ -1578,3 +1578,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   4323a33's trail blend choices with SGL's particle states and mask conventions.
   A fragment contract avoids inventing mesh attributes and history for trails.
   Sort whole blended batches alongside sprites, leaving finer splits to games.
+
+- **D-251 — Lit toon materials (2026-12-19, #1148).**
+  Adapt Three.js r185's diffuse gradient to incident light after visibility.
+  Cap both bands at the physical response to avoid grazing and shadow leaks.
+  Spend only remaining diffuse energy on a fixed Fresnel rim under the first
+  sun. Split ambient inline for reduced screen AO to preserve map occlusion
+  without enlarging the G-buffer. Keep physical DDGI transport so bands
+  neither compound across bounces nor bias delayed shadow sampling.

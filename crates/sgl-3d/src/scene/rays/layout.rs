@@ -188,6 +188,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
             material(offset_of!(MaterialUniform, map_uv_bits)),
         ),
         (
+            "SCENE_MATERIAL_TOON_SHADOW",
+            material(offset_of!(MaterialUniform, toon_shadow)),
+        ),
+        (
             "SCENE_MATERIAL_ATTENUATION",
             material(offset_of!(MaterialUniform, attenuation)),
         ),
@@ -206,6 +210,10 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
         (
             "SCENE_MATERIAL_DISPERSION",
             material(offset_of!(MaterialUniform, dispersion)),
+        ),
+        (
+            "SCENE_MATERIAL_TOON_RIM",
+            material(offset_of!(MaterialUniform, toon_rim)),
         ),
         (
             "SCENE_MATERIAL_SHEEN",

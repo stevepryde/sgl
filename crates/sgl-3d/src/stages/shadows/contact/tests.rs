@@ -87,8 +87,16 @@ impl Post {
 
 /// A scene of a floor of `half` metres and `post`, where one stands.
 fn scene((device, queue): (&wgpu::Device, &wgpu::Queue), half: f32, post: Option<Post>) -> Scene {
+    with_floor((device, queue), floor(half), post)
+}
+
+fn with_floor(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    ground: Asset,
+    post: Option<Post>,
+) -> Scene {
     let mut scene = Scene::new(device, queue);
-    test_support::add_static(device, queue, &mut scene, floor(half));
+    test_support::add_static(device, queue, &mut scene, ground);
     if let Some(post) = post {
         let cube = scene
             .add_asset(device, queue, test_support::cube())
@@ -1434,5 +1442,66 @@ fn pre_march_superseding_is_race_free_across_converging_diverging_and_parallel_r
             max_delta, 0,
             "{label} regime had non-deterministic mask flicker (max_delta={max_delta})"
         );
+    }
+}
+
+mod toon_tests {
+    use super::*;
+
+    #[test]
+    fn half_opaque_contact_crosses_the_band_once() {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let mut ground = floor(20.);
+        ground.materials[0] = crate::asset::Material {
+            base: [1.; 4],
+            metallic: 0.,
+            specular: 0.,
+            toon: Some(crate::ToonShading {
+                shadow_tint: [1.; 3],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gpu = (&device, &queue);
+        let mut scene = with_floor(gpu, ground, Some(POST));
+        let camera = camera(EYE, Vec3::ZERO, SIZE);
+        let sun = toward(35_f32.to_radians(), 40_f32.to_radians());
+        let mut input = input(
+            camera,
+            sun,
+            DirectionalShadow {
+                distance: 1000.,
+                cascades: 1,
+            },
+            0.5,
+        );
+        input.directional_lights[0].as_mut().unwrap().illuminance = std::f32::consts::PI;
+        let settings = settings(ContactShadows::Medium);
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        let frame = render(gpu, &mut renderer, &mut scene, &input, &settings);
+        // At 35 degrees the exposed floor is above the step. Under
+        // the post half its incident light remains, on the dark plateau.
+        let mut shadow = 0;
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let p = [x, y];
+                if frame.floor(&camera, p, POST, 2e-3).is_none() {
+                    continue;
+                }
+                let want = match frame.mask(p) {
+                    0..=10 => {
+                        shadow += 1;
+                        0.2
+                    }
+                    255 => 0.4,
+                    _ => continue,
+                };
+                let lit = frame.red[frame.index(p)];
+                assert!((lit - want).abs() < 0.002, "{p:?} {lit} vs {want}");
+            }
+        }
+        assert!(shadow >= 5, "missing contact shadow");
     }
 }

@@ -4004,3 +4004,75 @@ fn displaced_ray_emission_follows_finite_reflection_reach() {
     assert!(level.scene.ray_emission.reflects(reach));
     assert_eq!(level.scene.diagnostic_resources().ray_source_live, live);
 }
+
+mod toon_tests {
+    use super::*;
+
+    // Begin with toon enabled so the ordinary world trace cannot be cached.
+    // A mixed-capable trace also shades PBR correctly, so colour alone cannot
+    // detect keeping that specialisation after the last toon material leaves.
+    #[test]
+    fn disabling_last_toon_requests_the_ordinary_world_trace() {
+        let mut cube = test_support::cube();
+        cube.materials[0].toon = Some(crate::ToonShading::default());
+        let Some(mut level) = Level::with_opaque(cube) else {
+            return;
+        };
+        let input = Level::input(0.);
+        level.settings.screen_space_reflections = crate::settings::ScreenSpaceReflections::Full;
+        level.settings.world_space_reflections = crate::settings::WorldSpaceReflections::All;
+        level.compile_all(&input);
+        let mut values = level.scene.material(level.opaque).unwrap();
+        values.toon = None;
+        level
+            .scene
+            .set_material(&level.queue, level.opaque, values)
+            .unwrap();
+        let jobs = level.compile_in_jobs("last toon disabled", &input);
+        assert!(
+            jobs.iter().any(|job| job == "world-space reflection rays"),
+            "{jobs:?}"
+        );
+        level.creates_nothing("ordinary world trace", |l| l.render(&input));
+    }
+
+    #[test]
+    fn first_use_queues_jobs_and_parameter_edits_reuse_them() {
+        let Some(mut level) = Level::new() else {
+            return;
+        };
+        let input = Level::input(0.);
+        level.compile_in_jobs("physical", &input);
+        for _ in 0..2 {
+            level.render(&input);
+        }
+        level.compile_in_jobs("physical", &input);
+        let initial = level.held();
+        for (index, toon) in [
+            Some(crate::ToonShading::default()),
+            Some(crate::ToonShading {
+                softness: 1.,
+                ..Default::default()
+            }),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut values = level.scene.material(level.opaque).unwrap();
+            values.toon = toon;
+            level
+                .scene
+                .set_material(&level.queue, level.opaque, values)
+                .unwrap();
+            let jobs = level.compile_in_jobs("toon edit", &input);
+            assert_eq!(jobs.is_empty(), index != 0, "{jobs:?}");
+            level.creates_nothing("warm mixed frame", |l| l.render(&input));
+            let live = level.held();
+            assert_eq!(
+                (live.textures, live.buffers),
+                (initial.textures, initial.buffers)
+            );
+        }
+    }
+}

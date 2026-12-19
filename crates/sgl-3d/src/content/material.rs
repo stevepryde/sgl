@@ -166,6 +166,31 @@ impl MaterialOverride {
     }
 }
 
+/// Two-band lit diffuse shading. Components are linear, finite in
+/// `0..=1` and stored at eight-bit normalized precision on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonShading {
+    /// Colour of the dark band and indirect fill in sun shadow.
+    pub shadow_tint: [f32; 3],
+    /// Band transition width, zero for a hard step.
+    pub softness: f32,
+    /// Screen-space diffuse occlusion only. Material occlusion still applies.
+    pub diffuse_ao_strength: f32,
+    /// Grazing highlight under the first active directional light.
+    pub rim_color: [f32; 3],
+}
+
+impl Default for ToonShading {
+    fn default() -> Self {
+        Self {
+            shadow_tint: [0.7; 3],
+            softness: 0.,
+            diffuse_ao_strength: 1.,
+            rim_color: [0.; 3],
+        }
+    }
+}
+
 /// A material's values, read by [`Scene::material`](crate::Scene::material)
 /// and replaced by [`Scene::set_material`](crate::Scene::set_material).
 /// Author initial content with [`asset::Material`](crate::asset::Material);
@@ -291,6 +316,8 @@ pub struct SurfaceMaterial {
     pub visibility_group: u32,
     /// Whether the material bypasses lighting.
     pub unlit: bool,
+    /// Optional two-band diffuse shading. Incompatible with unlit.
+    pub toon: Option<crate::ToonShading>,
     /// Whether global illumination gathers the light the material gives off
     /// itself (its emission, and an unlit material's whole colour): today
     /// the dynamic GI volume's probe rays. Set it false on a fixture that a
@@ -416,6 +443,7 @@ impl SurfaceMaterial {
             environment_scale: 1.,
             visibility_group: m.visibility_group,
             unlit: m.unlit,
+            toon: m.toon,
             emits_into_gi: m.emits_into_gi,
             double_sided: m.double_sided,
             alpha: m.alpha,
@@ -464,6 +492,14 @@ impl SurfaceMaterial {
         self.double_sided && !self.volume()
     }
 
+    /// Toon changes only visible light, after coverage and GI transport.
+    pub(crate) fn transport_changed(&self, other: &Self) -> bool {
+        Self {
+            toon: other.toon,
+            ..*self
+        } != *other
+    }
+
     /// Whether `other`'s meshes are drawn as other geometry than its, so
     /// surfaces may appear or depart where nothing moved: other faces, its
     /// visibility group, alpha mode or cutoff, a masked base alpha, whether
@@ -471,7 +507,7 @@ impl SurfaceMaterial {
     /// (which writes the G-buffer's motion), or its shader, whose vertex
     /// function places vertices and whose surface function may cut texels
     /// out. A masked shader can derive coverage from every evaluated
-    /// material field, so any edit of such a material counts. Shadow
+    /// material field. Toon shading runs later and cannot affect it. Shadow
     /// casters' caches and the camera's view-wide temporal signal
     /// (`Scene::set_material`) both take it.
     pub(crate) fn draws_other_geometry(&self, other: &Self) -> bool {
@@ -500,7 +536,7 @@ impl SurfaceMaterial {
                 values.shader,
             )
         };
-        self != other
+        self.transport_changed(other)
             && (drawn(self) != drawn(other)
                 || (other.shader.is_some() && matches!(other.alpha, AlphaMode::Mask { .. })))
     }

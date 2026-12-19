@@ -768,7 +768,7 @@ const PROBE_HIT_DRAW_MOST:f32=.99999994;
 fn probe_hit_light(s:Surface,list:ClusterRange,random:vec3<f32>)->vec3<f32> {
  // The surface's reflectance as shade_lit derives it, its DFG lookup at the
  // view included, so each light is shaded as every receiver's lights are.
- return probe_hit_light_reflecting(s,surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness)),list,random);
+ return probe_hit_light_reflecting(s,surface_view_reflectance(s),list,random);
 }
 // probe_hit_light with the surface's reflectance as shade_lit derives it,
 // which shade_ray_hit finds once for both. Each light's diffuse light alone
@@ -945,10 +945,11 @@ fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_sp
  }
  let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_PROBE_HIT,false,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
  let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,true);
- let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let reflectance=surface_view_reflectance(s);
  let color=shade_lit_reflecting(s,context,reflectance).color;
  return probe_hit_light_plan(color,s,reflectance,context.clusters,random);
 }
+override ray_toon_enabled:bool=false;
 // Radiance leaving a ray hit toward `outgoing` as `receiver`, a world-space
 // reflection ray's hit (SHADOW_RECEIVER_CAPTURE) or a dynamic GI probe
 // ray's (SHADOW_RECEIVER_PROBE_HIT), its ambient light unoccluded by the
@@ -999,7 +1000,11 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  }
  let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
  let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,probe_hit);
- let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let reflectance=surface_view_reflectance(s);
+ if ray_toon_enabled && !probe_hit && (material.values.flags&MATERIAL_TOON)!=0u {
+  let toon=decode_toon(scene_source[hit.material_word+SCENE_MATERIAL_TOON_SHADOW],scene_source[hit.material_word+SCENE_MATERIAL_TOON_RIM]);
+  return max(vec3(0.),shade_visible(s,context,reflectance,toon).color);
+ }
  var color=shade_lit_reflecting(s,context,reflectance).color;
  if probe_hit {
   color+=probe_hit_light_reflecting(s,reflectance,context.clusters,random);

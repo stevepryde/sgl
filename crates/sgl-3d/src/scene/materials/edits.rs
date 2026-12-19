@@ -4,6 +4,7 @@ use super::super::{Scene, SceneError};
 use crate::asset::{Image, Material as AuthoredMaterial};
 use crate::content::identity::{MaterialId, ModelId};
 use crate::content::material::SurfaceMaterial;
+use crate::shading::material::pack_toon;
 
 impl Scene {
     /// Adds `materials`, whose texture indices index `images`. Materials
@@ -42,7 +43,7 @@ impl Scene {
     /// and `planar_reflector` a planar reflector of this scene or none
     /// (`UnknownPlanarReflector`), on an opaque or masked material or a lit transmitting Blend receiver
     /// (`BlendedPlanarReflector`).
-    /// Non-finite `normal_scale`, `coat_normal_scale` or `bump_scale`
+    /// Invalid toon shading or a non-finite normal, coat-normal or bump scale
     /// returns `SceneError::InvalidMaterialFactors` without changing the material.
     pub fn set_material(
         &mut self,
@@ -56,9 +57,6 @@ impl Scene {
         if let Some(m) = self.water_medium.filter(|m| m.surface == id) {
             m.validate_bound(values, m.bound(self))?;
             crate::WaterMedium::validate_surface(values)?;
-        }
-        if old != values {
-            self.edited();
         }
         // Blended and transmissive meshes have no draw candidates: a
         // material that becomes or stops being either adds or removes its
@@ -102,6 +100,9 @@ impl Scene {
             id,
             values,
         )?;
+        if old.transport_changed(&values) {
+            self.edited();
+        }
         let shader = |values: &SurfaceMaterial| values.shader.map(|shader| shader.shader);
         if shader(&old) != shader(&values) {
             self.materials
@@ -133,7 +134,8 @@ impl Scene {
         }
         self.candidates
             .material_changed(id, super::super::candidates::look(self.materials.get(id)?));
-        if old.base[..3] != values.base[..3]
+        if old.toon.map(pack_toon) != values.toon.map(pack_toon)
+            || old.base[..3] != values.base[..3]
             || old.emission != values.emission
             || old.unlit != values.unlit
             || modifiers_changed

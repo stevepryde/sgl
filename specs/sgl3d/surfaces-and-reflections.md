@@ -49,6 +49,18 @@ shadows and at ray hits: Bevy's `alpha_discard` and its shadow casters'
 traversal's one acceptance predicate rejects cut-out texels, so nearest,
 any-hit and visibility queries agree.
 
+Both opaque lighting forms evaluate the draw's material at geometry depth. Toon
+shading requires no material lookup or G-buffer extension. An opaque toon material
+with reduced diffuse screen occlusion takes its indirect light inline and records
+only the screen-occludable diffuse share for completion. The remaining diffuse
+share takes material occlusion alone. Both shares use the same packed material
+visibility, scalar bounce albedo and reconstructed multiple-scattering split as
+the unsplit light, so changing the strength with screen AO off preserves colour.
+With screen AO on, completion applies its existing G-buffer luminance split to
+the remaining ambient light. Specular occlusion and bent normals are unchanged. Blended surfaces, reflected views and probe captures use the same
+visible response with their existing visibility inputs. Ordinary draws retain
+their existing programs and resource budgets in mixed scenes.
+
 ## Water caustics
 
 `Settings::water_caustics` selects Off, Low or High. Each source sample

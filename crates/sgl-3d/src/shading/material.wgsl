@@ -51,6 +51,7 @@ struct Material {
  // the rest are in the word of the map bindings past them
  // (material_more_map_*).
  map_uv_bits:u32,
+ toon_shadow:u32,
  // KHR_materials_volume's Beer-Lambert attenuation coefficient per metre on
  // each channel, -ln(attenuation colour) / attenuation distance, finite
  // (shading::material::attenuation_coefficient), and
@@ -65,6 +66,7 @@ struct Material {
  thickness:f32,
  ior:f32,
  dispersion:f32,
+ toon_rim:u32,
  // KHR_materials_sheen's linear colour (0 none) and perceptual roughness.
  sheen:vec3<f32>,
  sheen_roughness:f32,
@@ -97,6 +99,7 @@ const MATERIAL_KEEPS_SPECULAR:u32=1024u;
 // A transmissive material (SurfaceMaterial::transmission above 0), drawn
 // with the blended surfaces whatever its alpha mode, which rays pass through.
 const MATERIAL_TRANSMISSIVE:u32=2048u;
+const MATERIAL_TOON:u32=4096u;
 // Its maps in effect (shading::bind::group2::MaterialMap::bit): those it
 // was added with whose binding the device binds, a bump map only without a
 // normal map, and an occlusion map either in the red channel of its

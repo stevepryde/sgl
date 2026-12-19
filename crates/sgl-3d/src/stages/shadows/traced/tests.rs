@@ -126,8 +126,17 @@ fn scene(
     blocks: &[Block],
     lights: &[Light],
 ) -> (Scene, Vec<LightId>) {
+    with_floor((device, queue), quad(half, false), blocks, lights)
+}
+
+fn with_floor(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    ground: Asset,
+    blocks: &[Block],
+    lights: &[Light],
+) -> (Scene, Vec<LightId>) {
     let mut scene = Scene::new(device, queue);
-    test_support::add_static(device, queue, &mut scene, quad(half, false));
+    test_support::add_static(device, queue, &mut scene, ground);
     let cube = scene
         .add_asset(device, queue, test_support::cube())
         .unwrap()
@@ -3663,5 +3672,55 @@ fn each_shadow_ray_follows_its_floor_pixel() {
                 );
             }
         }
+    }
+}
+
+mod toon_tests {
+    use super::*;
+
+    #[test]
+    fn a_plate_beyond_the_cascades_blocks_the_band_and_rim() {
+        let Some((device, queue)) = test_support::ray_tracing_device(|limits| limits) else {
+            return;
+        };
+        let gpu = (&device, &queue);
+        let size = [256, 192];
+        let camera = camera(Vec3::new(0., 7., 7.), Vec3::ZERO, size);
+        let block = Block::new(
+            Vec3::new(0., 4., -2.),
+            Vec3::new(3., 0.1, 2.5),
+            Mobility::Static,
+        );
+        let mut ground = quad(8., false);
+        ground.materials[0] = crate::asset::Material {
+            base: [1.; 4],
+            metallic: 0.,
+            specular: 0.,
+            toon: Some(crate::ToonShading {
+                rim_color: [1.; 3],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (mut scene, _) = with_floor(gpu, ground, &[block], &[]);
+        let sun = DirectionalLight {
+            direction: Vec3::new(0.3, -1., 0.8),
+            shadow: Some(DirectionalShadow {
+                distance: 1.,
+                cascades: 1,
+            }),
+            angular_diameter: 0.,
+            ..Default::default()
+        };
+        let to_sun = -sun.direction.as_dvec3().normalize();
+        let samples = lit_with_and_without(
+            gpu,
+            (&mut scene, &input(camera, Some(sun))),
+            size,
+            |position| {
+                occluded(&[block], position, to_sun, (0.01, f64::from(f32::MAX))).map(|o| !o)
+            },
+        );
+        assert_rays_alone_shadow(&samples, "toon directional light beyond cascades");
     }
 }

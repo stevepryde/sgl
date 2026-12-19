@@ -104,7 +104,7 @@
     "component": "Three.js (SMAA, mist noise, shading, ACES Filmic, PMREMGenerator, sprite, local water and offline SSAA ports)",
     "path": "crates/sgl-3d/src/stages/post/smaa/LICENSE-three.txt",
     "url": "https://raw.githubusercontent.com/mrdoob/three.js/2431a09f46f34c560bc8e44b33be0e567723d5b9/LICENSE",
-    "note": "r185 (2431a09) also supplies ACESFilmicToneMapping and RRTAndODTFit in stages/post/tone_map.wgsl, and PMREMGenerator.js's GGX filter, planes and getDirection in shading/pmrem_filter.wgsl. r187 (7e89746) supplies examples/webgl_gpgpu_water.html in stages/water.wgsl, ShaderLib/sprite.glsl.js's sprite vertex stage (pivot, rotation, size attenuation) in shading/sprite.wgsl and examples/jsm/postprocessing/SSAARenderPass.js's jittered pass structure in view/capture.rs and stages/accumulate.rs (7e89746a687bb88271253698fa108b1dd59825d0)."
+    "note": "r185 (2431a09) also supplies ACESFilmicToneMapping and RRTAndODTFit in stages/post/tone_map.wgsl, and PMREMGenerator.js's GGX filter, planes and getDirection in shading/pmrem_filter.wgsl. The toon ramp in shading/surface.wgsl adapts r185 src/renderers/shaders/ShaderChunk/gradientmap_pars_fragment.glsl.js and lights_toon_pars_fragment.glsl.js. r187 (7e89746) supplies examples/webgl_gpgpu_water.html in stages/water.wgsl, ShaderLib/sprite.glsl.js's sprite vertex stage (pivot, rotation, size attenuation) in shading/sprite.wgsl and examples/jsm/postprocessing/SSAARenderPass.js's jittered pass structure in view/capture.rs and stages/accumulate.rs (7e89746a687bb88271253698fa108b1dd59825d0)."
   },
   {
     "component": "Wicked Engine",

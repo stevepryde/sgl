@@ -37,6 +37,22 @@ Hold a `Scene` (retained content), `Renderer` (shared pipelines, dynamic GI, fra
 
 See [SGL3D agent guide](docs/README.md#a-frame) for full lifecycle details, multi-view, retry/abandon semantics, micro-detail/wetness, mirrors, underwater rendering, and `CaptureSession`.
 
+## Lit toon materials
+
+Set `asset::Material::toon` or `SurfaceMaterial::toon` to
+`Some(ToonShading::default())` for two diffuse bands. Use `None` for PBR
+(the default, including glTF imports). Unlit materials reject toon shading.
+
+- `shadow_tint` defaults to linear RGB `[0.7; 3]` and colours the dark band and indirect fill in sun shadow.
+- `softness` defaults to a hard edge (`0.`).
+- `diffuse_ao_strength` defaults to `1.`. Reducing it affects screen AO alone and moves opaque indirect lighting into the draw.
+- `rim_color` defaults to black. The first active directional light supplies the rim.
+
+Each component must be finite in `0..=1` and renders at eight-bit normalized
+precision. Reflections and specular captures see the bands. Dynamic GI
+bounces physical diffuse light. Specular, transmission and emission keep
+their ordinary controls. See the [outline example](../../examples/sgl-3d/examples/outline.rs).
+
 ## Programmable surfaces
 
 Attach custom WGSL vertex and surface functions via `Scene::add_shader(ShaderSource)` and `SurfaceMaterial::shader` (`MaterialShader { shader, displacement_bound }`). Composed into all raster, shadow, receiver, and capture passes over [`src/shading/shader_contract.wgsl`](src/shading/shader_contract.wgsl) (compile-time loop budget: `shader::SHADER_LOOP_BUDGET` = 256):

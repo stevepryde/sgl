@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `asset::Material` and `SurfaceMaterial` gain optional lit `toon` shading. Add `toon: None` to exhaustive literals to retain PBR.
+
 - `sgl-3d` now rejects shader inputs that alias a view's composite or temporal composition mask. Copy diagnostic textures before using them as inputs.
 
 - `sgl-3d` `Scene::update_effects` takes additive or blended `GlowBatch`es with optional WGSL shading. Wrap existing vertices in `&[GlowBatch::new(&vertices)]`, move tapered `uv` to `Glow`, and set other vertices' `uv` to `[0.; 2]`.

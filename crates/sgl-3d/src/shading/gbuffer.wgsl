@@ -257,12 +257,21 @@ const GBUFFER_SHARE_STEPS:f32=23.;
 const GBUFFER_ALBEDO_STATES:u32=20u;
 const GBUFFER_ALBEDO_STEPS:f32=18.;
 const GBUFFER_SKY_STEPS:f32=63.;
+fn gbuffer_albedo_code(albedo:f32)->u32 {
+ if albedo<0. {
+  return 0u;
+ }
+ return 1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
+}
+fn gbuffer_albedo(code:u32)->f32 {
+ if code==0u {
+  return -1.;
+ }
+ return f32(code-1u)/GBUFFER_ALBEDO_STEPS;
+}
 fn gbuffer_encode_ambient_split(diffuse:vec3<f32>,multi:vec3<f32>,albedo:f32,sky_visibility:f32)->f32 {
  let share=u32(round(gbuffer_multiscatter_share(diffuse,multi)*GBUFFER_SHARE_STEPS));
- var albedo_code=0u;
- if albedo>=0. {
-  albedo_code=1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
- }
+ let albedo_code=gbuffer_albedo_code(albedo);
  let sky=u32(round(saturate(sky_visibility)*GBUFFER_SKY_STEPS));
  let code=GBUFFER_SPLIT_BASE+((sky*GBUFFER_ALBEDO_STATES+albedo_code)*GBUFFER_SHARE_STATES+share);
  return unpack2x16float(code).x;
@@ -281,10 +290,7 @@ fn gbuffer_decode_ambient_split(split:f32)->GBufferAmbientSplit {
  let share=f32(packed%GBUFFER_SHARE_STATES)/GBUFFER_SHARE_STEPS;
  let rest=packed/GBUFFER_SHARE_STATES;
  let albedo_code=rest%GBUFFER_ALBEDO_STATES;
- var albedo=-1.;
- if albedo_code>0u {
-  albedo=f32(albedo_code-1u)/GBUFFER_ALBEDO_STEPS;
- }
+ let albedo=gbuffer_albedo(albedo_code);
  let sky=f32(rest/GBUFFER_ALBEDO_STATES)/GBUFFER_SKY_STEPS;
  return GBufferAmbientSplit(share,albedo,sky);
 }

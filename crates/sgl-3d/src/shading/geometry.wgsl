@@ -143,6 +143,13 @@ fn camera_color(shaded:Shaded)->vec4<f32> {
 fn camera_ambient(shaded:Shaded)->vec4<f32> {
  return gbuffer_encode_ambient(shaded.ambient,shaded.multi);
 }
+override raster_toon_enabled:bool=false;
+fn raster_shade(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance)->Shaded {
+ if raster_toon_enabled {
+  return shade_visible(s,context,reflectance,decode_toon(material.toon_shadow,material.toon_rim));
+ }
+ return shade_lit_reflecting(s,context,reflectance);
+}
 fn shade_surface(i:Fragment,raster_front:bool,camera_only:bool)->ShadedFragment {
  let front=object_front_face(i,raster_front);
  // Skip lighting and decals for unlit draws. Only plain dry surfaces
@@ -159,7 +166,7 @@ fn shade_surface(i:Fragment,raster_front:bool,camera_only:bool)->ShadedFragment 
  }
  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
  material_alpha_discard(s.base.a);
- return ShadedFragment(shade_lit(s,context),s.base.a,fragment_velocity(i));
+ return ShadedFragment(raster_shade(s,context,surface_view_reflectance(s)),s.base.a,fragment_velocity(i));
 }
 // Probe captures, which keep their ambient light, occluded by their
 // material's occlusion, in color.
@@ -291,9 +298,9 @@ struct FusedOpaqueOutput {
  let context=camera_raster_context(i);
  let s=raster_surface(i,front,raster_material(i,front),context.clusters);
  material_alpha_discard(s.base.a);
- let reflectance=surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let reflectance=surface_view_reflectance(s);
  let m=stable_material_reflecting(s,reflectance);
- let shaded=shade_lit_reflecting(s,context,reflectance);
+ let shaded=raster_shade(s,context,reflectance);
  return FusedOpaqueOutput(m.normal,m.material,fragment_velocity(i),m.f0,camera_color(shaded),camera_ambient(shaded),i.source_id,m.anisotropy);
 }
 
@@ -465,7 +472,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  if s.unlit {
   shaded=shade_unlit(s);
  } else {
-  shaded=shade_lit(s,context);
+  shaded=raster_shade(s,context,surface_view_reflectance(s));
   if keeps_specular {
    own=1.-(1.-own_share)*(1.-blended_reflectance(s));
   }

@@ -39,7 +39,7 @@ pub use content::lighting::{
 pub use content::live_specular_probe::{LiveSpecularProbe, ProbeRefresh, ProbeRefreshPace};
 pub use content::material::{
     AlphaMode, DetailProjection, MaterialOverride, MicroDetail, NormalLayer, SurfaceMaterial,
-    Wetness,
+    ToonShading, Wetness,
 };
 pub use content::model::{AssetIds, ModelMesh};
 pub use content::ocean::Ocean;

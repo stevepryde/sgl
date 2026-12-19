@@ -11,6 +11,7 @@ pub(crate) struct Counts {
     moving: usize,
     moving_records: usize,
     films: usize,
+    toon: usize,
     sheens: usize,
     clearcoats: usize,
     anisotropy_or_env_scale: usize,
@@ -38,6 +39,10 @@ impl Counts {
     /// Whether a ray-visible record moves, including opted-in blends.
     pub fn holds_moving_records(&self) -> bool {
         self.moving_records > 0
+    }
+
+    pub fn holds_toon(&self) -> bool {
+        self.toon > 0
     }
 
     /// Whether a material has an iridescent film: the lit pipelines
@@ -102,6 +107,9 @@ impl Counts {
         let add = |count: &mut usize| *count = count.checked_add_signed(by).unwrap();
         if values.iridescence > 0. {
             add(&mut self.films);
+        }
+        if values.toon.is_some() {
+            add(&mut self.toon);
         }
         if values.sheen_color.iter().any(|&channel| channel > 0.) {
             add(&mut self.sheens);

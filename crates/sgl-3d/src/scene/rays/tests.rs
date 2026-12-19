@@ -298,6 +298,7 @@ fn material(double_sided: bool) -> Material {
         dispersion: 0.,
         double_sided,
         unlit: false,
+        toon: None,
         emits_into_gi: true,
         alpha: crate::AlphaMode::Opaque,
     }

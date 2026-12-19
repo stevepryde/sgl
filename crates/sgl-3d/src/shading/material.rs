@@ -37,6 +37,17 @@ pub(crate) const MATERIAL_NORMAL_LAYERS: u32 = 256;
 pub(crate) const MATERIAL_EMITS_INTO_GI: u32 = 512;
 pub(crate) const MATERIAL_KEEPS_SPECULAR: u32 = 1024;
 pub(crate) const MATERIAL_TRANSMISSIVE: u32 = 2048;
+pub(crate) const MATERIAL_TOON: u32 = 4096;
+
+/// Same effective values for raster, secondary hits and temporal invalidation.
+pub(crate) fn pack_toon(t: crate::ToonShading) -> [u32; 2] {
+    let pack =
+        |[r, g, b]: [f32; 3], a| u32::from_le_bytes([r, g, b, a].map(|x| (x * 255.).round() as u8));
+    [
+        pack(t.shadow_tint, t.softness),
+        pack(t.rim_color, t.diffuse_ao_strength),
+    ]
+}
 
 /// The attenuation coefficient the record holds for a channel that turns
 /// white light black at any distance (`attenuation_coefficient`): large and
@@ -184,7 +195,7 @@ pub(crate) struct MaterialUniform {
     pub iridescence_thickness: [f32; 2],
     /// Where its first sixteen map bindings sample (`MapUvs::bits`).
     pub map_uv_bits: u32,
-    pub padding: u32,
+    pub toon_shadow: u32,
     /// Beer-Lambert's attenuation coefficient per metre on each channel
     /// (`attenuation_coefficient`).
     pub attenuation: [f32; 3],
@@ -198,7 +209,7 @@ pub(crate) struct MaterialUniform {
     pub ior: f32,
     /// KHR_materials_dispersion's 20 over the Abbe number.
     pub dispersion: f32,
-    pub volume_padding: u32,
+    pub toon_rim: u32,
     /// KHR_materials_sheen's linear colour (0 none) and perceptual
     /// roughness.
     pub sheen: [f32; 3],
@@ -222,6 +233,7 @@ impl MaterialUniform {
         uvs: &MapUvs,
     ) -> Self {
         let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+        let [toon_shadow, toon_rim] = values.toon.map(pack_toon).unwrap_or_default();
         let (alpha_cutoff, alpha) = match values.alpha {
             AlphaMode::Opaque => (0., 0),
             AlphaMode::Mask { cutoff } => (cutoff, MATERIAL_ALPHA_MASK),
@@ -257,6 +269,7 @@ impl MaterialUniform {
                 | bit(values.normal_layers.is_some(), MATERIAL_NORMAL_LAYERS)
                 | bit(values.emits_into_gi, MATERIAL_EMITS_INTO_GI)
                 | bit(values.transmissive(), MATERIAL_TRANSMISSIVE)
+                | bit(values.toon.is_some(), MATERIAL_TOON)
                 | alpha,
             occlusion_strength: values.occlusion_strength,
             specular_f0: values.specular_color.map(|tint| ior_f0(values.ior) * tint),
@@ -272,7 +285,7 @@ impl MaterialUniform {
             iridescence_ior: values.iridescence_ior,
             iridescence_thickness: values.iridescence_thickness,
             map_uv_bits: uvs.bits(),
-            padding: 0,
+            toon_shadow,
             attenuation: values
                 .attenuation_color
                 .map(|color| attenuation_coefficient(color, values.attenuation_distance)),
@@ -284,7 +297,7 @@ impl MaterialUniform {
                 0.
             },
             dispersion: values.dispersion,
-            volume_padding: 0,
+            toon_rim,
             sheen: values.sheen_color,
             sheen_roughness: values.sheen_roughness,
             diffuse_transmission_color: values.diffuse_transmission_color,

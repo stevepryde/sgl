@@ -1246,6 +1246,10 @@ deformation and skips exchanging position slots.
   that drew with that material (D-218). Zero level or strength counts as
   off. Plain unlit surfaces use only wet darkening. A solid metal without
   a metallic map ignores wetness.
+  Changing the effective packed toon response, including enabling or disabling it,
+  marks the submitted opaque and masked mesh bounds that used that material. An
+  equivalent write marks nothing. A toon-only change alters no coverage, caster
+  geometry or dynamic GI transport.
   These changes can occur without a depth or motion change. A repeated
   write of the same values marks nothing.
   Publishing a live reflection cube can also replace a receiver's light at

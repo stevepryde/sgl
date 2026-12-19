@@ -2105,10 +2105,25 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
 // wgpu's staging and encoding allocations.
 #[test]
 fn shader_modifiers_reuse_warm_bindings_while_wetness_changes() {
+    warm_shader_bindings(None);
+}
+
+mod toon_tests {
+    #[test]
+    fn a_toon_material_reuses_its_shader_bindings() {
+        super::warm_shader_bindings(Some(crate::ToonShading::default()));
+    }
+}
+
+fn warm_shader_bindings(toon: Option<crate::ToonShading>) {
     use super::shader_tests::{Harness, settings};
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp")
-        .join(format!("sgl-modifiers-{}", std::process::id()));
+        .join(format!(
+            "sgl-modifiers-{}-{}",
+            std::process::id(),
+            toon.is_some()
+        ));
     std::fs::create_dir_all(&directory).unwrap();
     let Some((instance, device, queue)) = traced_device(&directory) else {
         return;
@@ -2118,6 +2133,7 @@ fn shader_modifiers_reuse_warm_bindings_while_wetness_changes() {
     let mut asset = test_support::cube();
     test_support::add_detail(&mut asset);
     asset.materials[0].metallic = 0.;
+    asset.materials[0].toon = toon;
     asset.materials[0].wetness = Some(crate::Wetness {
         level: 0.5,
         porosity: 0.5,
@@ -2141,6 +2157,9 @@ fn shader_modifiers_reuse_warm_bindings_while_wetness_changes() {
         let scene = &mut h.scene;
         let mut next = scene.material(id).unwrap();
         next.wetness.as_mut().unwrap().level = level;
+        if let Some(response) = &mut next.toon {
+            response.softness = level;
+        }
         let allocations = test_support::allocations(|| {
             scene
                 .materials

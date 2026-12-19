@@ -347,6 +347,15 @@ transparent stage's depth tests and the diagnostics read the opaque depth.
 
 ## Surface shading
 
+The shared surface library evaluates the optional two-band response on the front
+diffuse lobe using the light's incident direction or integrated rectangle and its
+existing visibility. A directional rim uses the first active directional light and
+remaining diffuse energy. Shadow tint filters the shadowed band and its indirect
+diffuse fill. Specular lobes, transmission, emission, light reach, shadow
+ownership and coverage retain their existing definitions. World reflection hits
+use recorded material values. Dynamic GI probe hits retain the physical diffuse
+transport response.
+
 One evaluated `Surface` and one set of functions for direct, environment and dynamic GI light,
 and one for the decals that change a lit surface before it is lit. Raster shading, probe
 captures and ray hits call the same functions (S3D-5). A raster surface's view vector, and
@@ -628,6 +637,16 @@ normal, a coatless surface's geometry normal, so it is never narrower than the p
 lighting, and its texel, carried onto neighbours, reaches as far as the geometry normal.
 
 ## Material records
+
+`asset::Material::toon` and `SurfaceMaterial::toon` are `Option<ToonShading>`,
+absent by default and on glTF import. `ToonShading` holds linear RGB `shadow_tint`
+and `rim_color`, `softness` and `diffuse_ao_strength`, each component finite in
+`0..=1`. Their defaults are `[0.7; 3]`, `[0.; 3]`, `0.` and `1.` respectively.
+Unlit materials cannot enable toon shading. Invalid values return
+`InvalidMaterialFactors` without replacing retained content. The material record
+uses `MATERIAL_TOON` and two existing alignment words for the four quantities at
+eight-bit normalized precision. Raster and ray-visible material edits share the
+packing and layout.
 
 A material's values reach the GPU as one record, `Material` in `shading/material.wgsl` ,
 mirrored by `MaterialUniform` : named fields, flags as integer `MATERIAL_*` bits (unlit,

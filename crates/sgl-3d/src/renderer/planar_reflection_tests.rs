@@ -1599,3 +1599,50 @@ fn coplanar_opaque_blocker_keeps_ssr_and_gets_no_mirror_picture() {
         ssr_result[center]
     );
 }
+
+mod toon_tests {
+    use super::*;
+
+    // A white Lambert card behind the eye is visible only in the mirror.
+    // At normal incidence its reflected radiance must drop to 40% of PBR.
+    #[test]
+    fn reflected_view_uses_the_edited_band() {
+        let Some(mut stage) = Stage::counted() else {
+            return;
+        };
+        let corner = |x, y| (Vec3::new(x, y, 1.), Vec3::NEG_Z);
+        let card = quad(
+            [
+                corner(-2., -2.),
+                corner(-2., 2.),
+                corner(2., 2.),
+                corner(2., -2.),
+            ],
+            crate::asset::Material {
+                base: [1.; 4],
+                metallic: 0.,
+                specular: 0.,
+                ..Default::default()
+            },
+        );
+        let id = test_support::add_static(&stage.device, &stage.queue, &mut stage.scene, card)
+            .0
+            .materials[0];
+        let mut input = input(false);
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::Z,
+            ..Default::default()
+        });
+        let [plain, band] = [None, Some(crate::ToonShading::default())].map(|toon| {
+            let mut m = stage.scene.material(id).unwrap();
+            m.toon = toon;
+            stage.scene.set_material(&stage.queue, id, m).unwrap();
+            stage.frame_seen(&input, PlanarReflections::Full);
+            stage.composite()[32 * 64 + 32][0]
+        });
+        assert!(
+            plain > 0.9 && (band / plain - 0.4).abs() < 0.01,
+            "{plain} -> {band}"
+        );
+    }
+}

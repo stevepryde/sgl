@@ -201,6 +201,7 @@ pub(super) fn read_material(
         dispersion,
         double_sided: material.double_sided(),
         unlit: material.unlit(),
+        toon: None,
         // glTF has no such property: whether a light stands for a surface
         // is the game's.
         emits_into_gi: true,

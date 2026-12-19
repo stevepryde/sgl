@@ -129,13 +129,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         ground,
         Mat4::from_translation(Vec3::NEG_Y * 0.1),
     )?;
-    let stone = scene
-        .add_asset(
-            &device,
-            &queue,
-            block(Vec3::splat(0.8), [0.6, 0.62, 0.65, 1.]),
-        )?
-        .model;
+    // Give the selectable blocks stepped diffuse light against the PBR ground.
+    let mut blocks_asset = block(Vec3::splat(0.8), [0.6, 0.62, 0.65, 1.]);
+    blocks_asset.materials[0].metallic = 0.;
+    blocks_asset.materials[0].toon = Some(sgl_3d::ToonShading::default());
+    let stone = scene.add_asset(&device, &queue, blocks_asset)?.model;
     let mut blocks = Vec::new();
     for index in 0..GRID * GRID {
         let at = Vec3::new(

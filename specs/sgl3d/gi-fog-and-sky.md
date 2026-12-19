@@ -747,11 +747,9 @@ fading to nothing over the one probe spacing past its edge, as RTXGI's
 volume blend weight fades, so no seam shows there. Where a view defers
 the sample (`Effective::deferred_gi`: dynamic GI in effect, a volume in
 the scene and `DisabledLayers::deferred_gi` clear), the opaque lighting
-pass leaves it out at each static fragment whose clearcoat does not map
-its own normal (a clearcoat normal map occupies the G-buffer's second normal
-slot in place of the unmapped geometry normal, so those fragments sample
-inline): it writes the fragment's
-diffuse response under any coat to the ambient texel and marks the lit
+pass defers a static opaque fragment only if it has no mapped clearcoat
+normal and either uses PBR or has toon `diffuse_ao_strength = 1`.
+It writes the fragment's diffuse response under any coat to the ambient texel and marks the lit
 alpha negative. The reflection stage's completion then samples the
 volumes once for each such visible pixel, from the depth, the G-buffer's
 normal and environment scale. Like inline shading, it samples along the mapped base
@@ -773,11 +771,13 @@ method's result is composed, so composition reads that fallback directly
 without re-evaluating probes, sky, AO, or fog; `DiagnosticTarget::DynamicGiLight` is a target
 completion writes only under `Diagnostics::capture_dynamic_gi_light`. The
 sample finds every probe's weight before it fetches any irradiance and
-fetches none for a probe whose weight is under 10⁻⁵ of the cell's. Every other receiver samples inline in
-`shade_lit` including probe captures, ray hits,
-transparent and moving surfaces (a planar reflection's view defers as
-the camera's does, at the plain normal, since it runs no ambient
-occlusion); a scenario test
+fetches none for a probe whose weight is under 10⁻⁵ of the cell's.
+Probe captures, ray hits, transparent and moving surfaces sample inline.
+So do static opaque surfaces with a mapped clearcoat normal (which occupies
+the G-buffer's second normal slot in place of the geometry normal) or toon
+`diffuse_ao_strength < 1` (which splits indirect light before completion,
+[D-251](../decisions.md)). A planar reflection's view defers as the camera's
+does, at the plain normal, since it runs no ambient occlusion. A scenario test
 holds the two paths within three half-float roundings with ambient
 occlusion off. `DynamicGiQuality::Ultra` is `High` with up to
 `DDGI_MOST_RAYS` (512) rays a probe and 65,536 a frame; the ray list and

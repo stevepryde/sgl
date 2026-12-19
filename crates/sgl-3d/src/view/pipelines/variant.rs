@@ -104,6 +104,7 @@ pub(crate) struct Variant {
     pub uv1: u32,
     pub transformed: u32,
     pub occlusion_specular: bool,
+    pub toon: bool,
     pub modifiers: crate::shading::material::Modifiers,
 }
 
@@ -121,6 +122,7 @@ impl Variant {
             && self.uv1 == 0
             && self.transformed == 0
             && !self.occlusion_specular
+            && !self.toon
             && self.modifiers == Default::default())
         .then(|| (usize::from(self.deformed) * 3 + self.cull as usize) * 3 + self.alpha as usize)
     }

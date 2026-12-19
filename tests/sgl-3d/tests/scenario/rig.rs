@@ -236,7 +236,7 @@ impl Shape {
             .collect()
     }
 
-    fn asset(&self, group: u32) -> Asset {
+    pub(crate) fn asset(&self, group: u32) -> Asset {
         let materials = self
             .quads
             .iter()

@@ -83,7 +83,8 @@ pub enum SceneError {
     /// emission or its environment scale is negative or not finite.
     /// Also returned for a non-finite normal, coat-normal or bump scale, or
     /// a map's transform (`asset::UvTransform`) that is not finite.
-    /// Also returned for invalid detail scale, strength, fade or wetness.
+    /// Also returned for invalid detail scale, strength, fade or wetness,
+    /// toon components outside 0..=1 or toon shading on an unlit material.
     InvalidMaterialFactors,
     /// Anisotropy strength is outside 0..=1 or its rotation is not finite.
     InvalidAnisotropy,
@@ -286,7 +287,7 @@ impl std::fmt::Display for SceneError {
             }
             Self::InvalidPose => "a pose must be finite and invertible",
             Self::InvalidMaterialFactors => {
-                "metallic, roughness, clearcoat, clearcoat roughness and base alpha must be in 0..1, base colour, emission and environment scale finite and nonnegative, normal, coat-normal and bump scales and map transforms finite, detail scale positive, strength nonnegative, fade distances nonnegative and increasing, wetness and porosity in 0..1"
+                "metallic, roughness, clearcoat, clearcoat roughness and base alpha must be in 0..1, base colour, emission and environment scale finite and nonnegative, normal, coat-normal and bump scales and map transforms finite, detail scale positive, strength nonnegative, fade distances nonnegative and increasing, wetness, porosity and toon components in 0..=1, toon shading requires a lit material"
             }
             Self::InvalidAnisotropy => {
                 "anisotropy strength must be finite in 0..1 and rotation finite"

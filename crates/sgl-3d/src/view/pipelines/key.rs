@@ -109,6 +109,8 @@ pub(crate) struct LitConstants {
     pub occlusion_specular: bool,
     /// Only the two hit-shading pipelines take this override.
     pub ray_hdr: bool,
+    /// Only world reflection rays shade visible toon hits.
+    pub ray_toon: bool,
 }
 
 impl LitConstants {
@@ -124,6 +126,7 @@ impl LitConstants {
             light_cookies: scene.lights.holds_cookie(),
             occlusion_specular: scene.materials.counts.holds_occlusion_specular(),
             ray_hdr: false,
+            ray_toon: false,
         }
     }
 
@@ -259,6 +262,14 @@ impl PipelineKey {
                 } else {
                     0
                 },
+                toon: variant.toon
+                    && matches!(
+                        pass,
+                        GeometryPass::Forward
+                            | GeometryPass::Fused { .. }
+                            | GeometryPass::Lighting { .. }
+                            | GeometryPass::Blended { .. }
+                    ),
                 occlusion_specular: variant.occlusion_specular && reads_occlusion_specular,
                 ..variant
             },
@@ -277,6 +288,7 @@ impl PipelineKey {
                 LitConstants {
                     occlusion_specular: false,
                     ray_hdr: false,
+                    ray_toon: false,
                     ..lit
                 }
             },
@@ -390,6 +402,9 @@ impl PipelineKey {
         }
         if self.pass.pulled() {
             constants.push(deformed);
+        }
+        if self.variant.toon {
+            constants.push(("raster_toon_enabled", 1.));
         }
         if self.pass == GeometryPass::WaterReceiver {
             constants.push(("water_receiver", 1.));

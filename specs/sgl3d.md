@@ -297,8 +297,13 @@ settings SGL3D has today.
    thread (FSR's upscaler apart, which creates its own pipelines:
    [architecture](sgl3d-architecture.md), Shape). Drawing without it, or
    before it is ready, creates what is missing in place.
-5. **S3D-5 — Coherent shading.** One physically based material and lighting
-   model serves primary shading, reflections, probes, bakes and GI. Fix a wrong
+5. **S3D-5 — Coherent shading.** One material and lighting model serves primary
+   shading, reflections, probes, bakes and GI. Its default response is physically
+   based. A lit material may author a two-band diffuse response for visible
+   radiance, including reflected views,
+   specular captures and world-space reflection hits. Dynamic diffuse GI
+   transports the underlying physical diffuse response so an artistic viewing
+   response does not compound across bounces. Fix a wrong
    result at its cause (units, double-counted energy, broken normals, ownership
    between passes) instead of masking it with a compensating gain, clamp or
    per-content exception. Artistic parameters such as exposure, bloom, emissive
@@ -321,7 +326,11 @@ settings SGL3D has today.
    is a diagnostics switch, otherwise a field of `FrameInput` (the per-frame
    look) or of the scene type it belongs to (content). A material's shader
    is content: it changes what a surface is, never how SGL3D renders it,
-   and nothing about it is a setting. How a feature is done
+   and nothing about it is a setting.
+   A material's optional toon response is authored content. Games choose shadow
+   colour, transition softness, diffuse screen occlusion strength and rim colour.
+   SGL3D owns band placement, light integration and the rim profile.
+   How a feature is done
    is SGL3D's: its algorithm, kernels, thresholds, history weights and other
    internal parameters are chosen by SGL3D for each level and are never game
    fields. A game need not set any control: a setting defaults as

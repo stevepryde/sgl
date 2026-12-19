@@ -196,7 +196,13 @@ pub(crate) fn observe_ray_hits(
         ),
         module: &shader,
         entry_point: Some("observe"),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[(
+                "ray_toon_enabled",
+                f64::from(scene.materials.counts.holds_toon()),
+            )],
+            ..Default::default()
+        },
         cache: None,
     });
     let bytes = (outputs * 16) as u64;
@@ -826,6 +832,7 @@ pub(crate) fn cube() -> crate::asset::Asset {
             dispersion: 0.,
             double_sided: true,
             unlit: false,
+            toon: None,
             emits_into_gi: true,
             alpha: crate::AlphaMode::Opaque,
         }],

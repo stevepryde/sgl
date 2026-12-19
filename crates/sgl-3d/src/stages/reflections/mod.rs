@@ -353,6 +353,7 @@ impl Reflections {
         let reach = ctx.effective.world_space;
         let lit = (reach != WorldSpaceReflections::Off).then(|| LitConstants {
             ray_hdr: ctx.scene.ray_emission.reflects(reach),
+            ray_toon: ctx.scene.materials.counts.holds_toon(),
             ..LitConstants::of(ctx.scene)
         });
         if reach == WorldSpaceReflections::Off {

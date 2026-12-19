@@ -279,6 +279,8 @@ pub struct Material {
     pub double_sided: bool,
     /// Whether the material bypasses lighting (`KHR_materials_unlit`).
     pub unlit: bool,
+    /// Optional two-band diffuse shading. Incompatible with unlit.
+    pub toon: Option<crate::ToonShading>,
     /// Whether global illumination gathers the light the material gives off
     /// itself
     /// ([`SurfaceMaterial::emits_into_gi`](crate::SurfaceMaterial::emits_into_gi)).
@@ -392,6 +394,7 @@ impl Material {
             dispersion: _,
             double_sided: _,
             unlit: _,
+            toon: _,
             emits_into_gi: _,
             alpha: _,
         } = self;
@@ -490,6 +493,7 @@ impl Default for Material {
             dispersion: 0.0,
             double_sided: false,
             unlit: false,
+            toon: None,
             emits_into_gi: true,
             alpha: AlphaMode::Opaque,
         }

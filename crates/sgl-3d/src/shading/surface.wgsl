@@ -1,3 +1,7 @@
+// Diffuse ramp adapted from three.js 2431a09f46f34c560bc8e44b33be0e567723d5b9
+// src/renderers/shaders/ShaderChunk/{gradientmap_pars_fragment,lights_toon_pars_fragment}.glsl.js
+// Copyright © 2010-2026 three.js authors, MIT (../stages/post/smaa/LICENSE-three.txt).
+// D-251 uses visible cosine, authored width and energy-limited bands and rim.
 // One evaluated surface and the shading every view gives it: rasterized
 // fragments (main view and probe captures, surface_raster.wgsl) and
 // world-space ray hits (surface_ray.wgsl). The builders evaluate materials;
@@ -370,6 +374,50 @@ fn surface_ibl_weights(surface:Surface,reflectance:SurfaceReflectance)->PbrIblWe
  let diffuse=surface.base.rgb*(1.-surface.diffuse_transmission);
  return pbr_ibl_weights(diffuse,surface.metallic,reflectance.f0s.dielectric,reflectance.f0s.metal,reflectance.f90,reflectance.view_dfg);
 }
+// A zero-initialized response is physical. The raster pipeline or the
+// visible hit dispatch supplies a constant enabled bit to the light loops.
+struct ToonResponse {
+ enabled:bool,
+ shadow:vec4<f32>,
+ rim:vec4<f32>,
+}
+fn decode_toon(shadow:u32,rim:u32)->ToonResponse {
+ return ToonResponse(true,unpack4x8unorm(shadow),unpack4x8unorm(rim));
+}
+// Three.js's mapped transition at 0.7 corresponds to cosine 0.4.
+const TOON_THRESHOLD:f32=0.4;
+struct ToonBand {
+ cosine:f32,
+ visible:f32,
+ weight:f32,
+}
+// Direct diffuse and the first sun's indirect tint share this sample,
+// including a fully shadowed sun that contributes no direct light.
+fn toon_band(toon:ToonResponse,cosine:f32,visibility:f32)->ToonBand {
+ let x=cosine*saturate(visibility);
+ let w=TOON_THRESHOLD*toon.shadow.w;
+ if w==0. {
+  return ToonBand(cosine,x,step(TOON_THRESHOLD,x));
+ }
+ return ToonBand(cosine,x,smoothstep(TOON_THRESHOLD-w,TOON_THRESHOLD+w,x));
+}
+fn toon_diffuse(toon:ToonResponse,band:ToonBand,rim:bool,nv:f32)->vec3<f32> {
+ let x=band.visible;
+ let q=min(vec3(x),TOON_THRESHOLD*mix(0.5*toon.shadow.rgb,vec3(1.),band.weight));
+ if rim {
+  let f=1.-saturate(nv);
+  let f2=f*f;
+  return q+(vec3(x)-q)*toon.rim.rgb*(f2*f2*f);
+ }
+ return q;
+}
+fn toon_rectangle(toon:ToonResponse,form:vec3<f32>,integral:f32,visibility:f32)->vec3<f32> {
+ let area=min(1.,length(form));
+ if area<=0. {
+  return vec3(0.);
+ }
+ return area*toon_diffuse(toon,toon_band(toon,saturate(integral/area),visibility),false,0.);
+}
 // The light one sample brings to a surface, as Filament's
 // surfaceShading(PixelParams, Light), its front lobes at the sample's
 // visibility, each micro-shadowed by its material's occlusion at its own
@@ -378,25 +426,39 @@ fn surface_ibl_weights(surface:Surface,reflectance:SurfaceReflectance)->PbrIblWe
 // alone (LightSample.transmitted_visibility); a rectangle's integrated over
 // its face (surface_rect_light, surface_rect_light_transmitted).
 fn surface_direct_light(surface:Surface,reflectance:SurfaceReflectance,light:LightSample)->vec3<f32> {
+ return surface_visible_light(surface,reflectance,light,ToonResponse(),false).radiance;
+}
+struct VisibleLight {
+ radiance:vec3<f32>,
+ band:f32,
+}
+fn surface_visible_light(surface:Surface,reflectance:SurfaceReflectance,light:LightSample,toon:ToonResponse,first_sun:bool)->VisibleLight {
+ // For toon, visibility enters diffuse inside the band and the remaining
+ // lobes separately. Physical shading weights the combined BRDF as usual.
+ let combined=select(light.visibility,1.,toon.enabled);
  var lit=vec3(0.);
  let front=light.visibility;
  if light.rect!=NO_RECT_LIGHT {
   let rect=lights[light.rect];
   if front>0. {
-   lit+=surface_rect_light(surface,reflectance,rect,light.direction,light.specular)*front;
+   lit+=surface_rect_light(surface,reflectance,rect,light.direction,light.specular,toon,front)*combined;
   }
   if light.transmitted_visibility>0. {
    lit+=surface_rect_light_transmitted(surface,reflectance,rect,light.direction,light.specular)*light.transmitted_visibility;
   }
-  return lit*light.radiance;
+  return VisibleLight(lit*light.radiance,0.);
+ }
+ var band:ToonBand;
+ if toon.enabled {
+  band=toon_band(toon,saturate(dot(surface.normal,light.direction)),front);
  }
  if front>0. {
-  lit+=surface_direct_brdf(surface,reflectance,light.direction,light.size,light.specular)*front;
+  lit+=surface_direct_brdf(surface,reflectance,light.direction,light.size,light.specular,toon,front,first_sun,band)*combined;
  }
  if light.transmitted_visibility>0. {
   lit+=surface_transmitted_brdf(surface,reflectance,light.direction,light.specular)*light.transmitted_visibility;
  }
- return lit*light.radiance;
+ return VisibleLight(lit*light.radiance,band.weight);
 }
 // surface_direct_light for a diffuse-only light (LightSample.specular 0),
 // which lights the base whole: its Lambertian lobe coupled to the specular
@@ -532,19 +594,27 @@ fn surface_diffuse_coupling(surface:Surface,reflectance:SurfaceReflectance,direc
 // sheen at the centre's, the base specular at its representative point's,
 // the coat's on the coat normal (D-66, D-125), so a lobe a light reaches
 // is shadowed less as the occlusion nears 1, and whole at 1.
-fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,size:f32,specular:f32)->vec3<f32> {
+fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_direction:vec3<f32>,size:f32,specular:f32,toon:ToonResponse,visibility:f32,first_sun:bool,band:ToonBand)->vec3<f32> {
  let shadowed_cosine=surface_shadowed_cosine(surface,light_direction);
- var base=surface_diffuse_brdf(surface,reflectance,light_direction,shadowed_cosine);
+ var base:vec3<f32>;
+ var visible_specular=specular;
+ if toon.enabled {
+  visible_specular*=visibility;
+  let response=toon_diffuse(toon,band,first_sun,dot(surface.normal,surface.view));
+  base=surface_diffuse_brdf(surface,reflectance,light_direction,occlusion_micro_shadow(band.cosine,surface.occlusion))*response;
+ } else {
+  base=surface_diffuse_brdf(surface,reflectance,light_direction,shadowed_cosine);
+ }
  if specular>0. {
   let alphas=pbr_anisotropic_alphas(surface.roughness,surface.anisotropy.w);
   let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,alphas);
   let lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,sized.alphas,reflectance.f0,reflectance.f90,surface.anisotropy);
   let lobe_cosine=clamp(dot(surface.normal,sized.direction),0.,1.);
-  base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*occlusion_micro_shadow(lobe_cosine,surface.occlusion)*specular;
+  base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*occlusion_micro_shadow(lobe_cosine,surface.occlusion)*visible_specular;
  }
  if sheens_enabled && any(surface.sheen>vec3(0.)) {
   let sheen=sheen_lobe(surface.sheen,surface.sheen_roughness,surface.normal,surface.view,light_direction);
-  base=base*surface_sheen_dimming(reflectance,specular)+sheen*shadowed_cosine*specular;
+  base=base*surface_sheen_dimming(reflectance,specular)+sheen*shadowed_cosine*visible_specular;
  }
  if surface.coat<=0. {
   return base;
@@ -555,7 +625,7 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,coat_normal),surface.view,vec2(surface.coat_roughness*surface.coat_roughness));
   let coat_specular=pbr_ggx_specular(coat_normal,surface.view,sized.direction,surface.coat_roughness,vec3(.04),1.);
   let coat_cosine=clamp(dot(coat_normal,sized.direction),0.,1.);
-  coat=surface.coat*coat_specular*sized.intensity*coat_cosine*occlusion_micro_shadow(coat_cosine,surface.occlusion)*specular;
+  coat=surface.coat*coat_specular*sized.intensity*coat_cosine*occlusion_micro_shadow(coat_cosine,surface.occlusion)*visible_specular;
  }
  return base*surface_coat_dimming(reflectance,specular)+coat;
 }
@@ -606,15 +676,22 @@ fn surface_rect_specular(n:vec3<f32>,view_direction:vec3<f32>,roughness:f32,f0:v
 // diffuse lobe's clipped form factor does not tell: it is 0 for a large
 // face whose centre lies well below the horizon though an edge the lobe
 // mirrors stands above it.
-fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,center_direction:vec3<f32>,specular:f32)->vec3<f32> {
+fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,center_direction:vec3<f32>,specular:f32,toon:ToonResponse,visibility:f32)->vec3<f32> {
  let center=rect.position-surface.position;
  let half_height=light_rect_half_height(rect);
  let form=rect_light_form(center,rect.half_width,half_height);
- // Its diffuse lobe unshadowed: the micro-shadowing below takes the base's
+ // The integrated front lobe. Micro-shadowing below takes the base's
  // lobes together.
- var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
+ let integral=ltc_horizon_clip(form,dot(surface.normal,form));
+ var response=vec3(integral);
+ var visible_specular=specular;
+ if toon.enabled {
+  visible_specular*=visibility;
+  response=toon_rectangle(toon,form,integral,visibility);
+ }
+ var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*response;
  if specular>0. && rect_light_rises(center,rect.half_width,half_height,surface.normal) {
-  base+=surface_rect_specular(surface.normal,surface.view,surface.roughness,reflectance.f0,reflectance.f90,center,rect.half_width,half_height)*reflectance.multiscatter*specular;
+  base+=surface_rect_specular(surface.normal,surface.view,surface.roughness,reflectance.f0,reflectance.f90,center,rect.half_width,half_height)*reflectance.multiscatter*visible_specular;
  }
  base*=surface_rect_micro_shadow(surface,form,surface.normal);
  // A diffuse-only light takes nothing for the coat either
@@ -626,7 +703,7 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
  if !rect_light_rises(center,rect.half_width,half_height,surface.coat_normal) {
   return base;
  }
- let coat=surface.coat*specular*surface_rect_specular(surface.coat_normal,surface.view,surface.coat_roughness,vec3(.04),1.,center,rect.half_width,half_height);
+ let coat=surface.coat*visible_specular*surface_rect_specular(surface.coat_normal,surface.view,surface.coat_roughness,vec3(.04),1.,center,rect.half_width,half_height);
  return base+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
 }
 // The diffuse lobe of surface_rect_light alone, for a face of vector form
@@ -745,13 +822,19 @@ fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec
  let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false,field);
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
+fn surface_view_reflectance(s:Surface)->SurfaceReflectance {
+ return surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+}
 fn shade_lit(s:Surface,context:ShadeContext)->Shaded {
- return shade_lit_reflecting(s,context,surface_reflectance(s,surface_dfg(specular_nv(s.normal,s.view),s.roughness)));
+ return shade_lit_reflecting(s,context,surface_view_reflectance(s));
 }
 // shade_lit with the surface's reflectance as surface_reflectance derives
 // it at its view's DFG lookup, which a caller that shades the surface's
 // lights again finds once for both (surface_ray.wgsl's shade_ray_hit).
 fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance)->Shaded {
+ return shade_visible(s,context,reflectance,ToonResponse());
+}
+fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,toon:ToonResponse)->Shaded {
  let base=s.base;
  let metallic=s.metallic;
  let n=s.normal;
@@ -792,13 +875,14 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  let base_share=select(reflectance.sheen_scaling,1.,probe_hit);
  let sheen=s.sheen*select(reflectance.sheen_albedo,0.,probe_hit);
  let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
- let diffuse=ibl.diffuse*base_share+sheen;
- let response=diffuse+multi;
+ var diffuse=ibl.diffuse*base_share+sheen;
+ let reduced_ao=toon.enabled && !context.material_occlusion && toon.rim.w<1.;
+ let deferred_candidate=deferred_gi_enabled && !probe_hit && !s.moving && !s.coat_normal_mapped;
  // Grid visibility belongs to the receiver, independent of light direction.
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
  let field=grid_sample(s.position,s.geometry_normal);
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_gi_enabled && !probe_hit,field);
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_candidate && !reduced_ao,field);
  // What the material's occlusion lets reach the surface, where this view
  // occludes by it (ShadeContext.material_occlusion).
  let visibility=select(1.,s.occlusion,context.material_occlusion);
@@ -806,11 +890,16 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  // surfaces that hide it (occlusion_diffuse), Filament's pixel.diffuseColor
  // (ef1a133 shaders/src/surface_shading_lit.fs getCommonPixelParams).
  let albedo=saturate(base.rgb*(1.-metallic));
- var color=response*irradiance.light;
+ var color=vec3(0.);
+ if !toon.enabled {
+  color=(diffuse+multi)*irradiance.light;
+ }
  // The ambient light that ambient occlusion occludes: the environment's and
  // hemisphere fill's, or dynamic GI in their place, its
  // diffuse share and its multiple scattering apart (occlusion_ambient).
+ var unsplit_diffuse=diffuse;
  var ambient=diffuse*irradiance.light;
+ var unsplit_ambient=ambient;
  var ambient_multi=multi*irradiance.light;
  // The base lobe the environment, probes and reflections light
  // (surface_environment_lobe), whose F0 its occlusion also reads.
@@ -829,10 +918,30 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
   // The transmitted lobe takes each light's shadow at its own point; the
   // light's direction and fall-off are the surface's.
   let dir_count=select(select(0u,1u,frame.directional_lights[0].illuminance>0.),FRAME_DIRECTIONAL_LIGHTS,frame.directional_lights[1].illuminance>0.);
+  var first_sun=true;
+  var tint=vec3(1.);
   for (var dir_i=0u;dir_i<dir_count;dir_i++) {
    if frame.directional_lights[dir_i].illuminance>0. {
-    color+=surface_direct_light(s,reflectance,directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back,sun));
+    let light=directional_light_sample(dir_i,s.position,n,coat_n,s.geometry_normal,context,transmits,back,sun);
+    let visible=surface_visible_light(s,reflectance,light,toon,first_sun);
+    color+=visible.radiance;
+    if toon.enabled && first_sun {
+     tint=mix(toon.shadow.rgb,vec3(1.),visible.band);
+     first_sun=false;
+    }
    }
+  }
+  if toon.enabled {
+   let tinted=ibl.diffuse*base_share*tint;
+   diffuse=tinted+sheen;
+   unsplit_diffuse=diffuse;
+   unsplit_ambient=diffuse*irradiance.light;
+   if reduced_ao {
+    // Completion occludes only this fraction of the base and all sheen.
+    diffuse=tinted*toon.rim.w+sheen;
+   }
+   ambient=diffuse*irradiance.light;
+   color+=(diffuse+multi)*irradiance.light;
   }
   let cluster=context.clusters;
   let end=cluster.first+cluster.lights;
@@ -842,7 +951,7 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
    for (var at=cluster.first;at<end;at++) {
     let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,&shadow_pixel);
     if light.visibility>0. || light.transmitted_visibility>0. {
-     color+=surface_direct_light(s,reflectance,light);
+     color+=surface_visible_light(s,reflectance,light,toon,false).radiance;
     }
    }
   }
@@ -893,6 +1002,23 @@ fn shade_lit_reflecting(s:Surface,context:ShadeContext,reflectance:SurfaceReflec
  }
  // Source completion's occlusion of the ambient diffuse bounces on the one
  // albedo that stands for the diffuse colour in that light.
- let completion_albedo=occlusion_albedo(albedo,ambient);
+ let completion_albedo=occlusion_albedo(albedo,select(unsplit_ambient,unsplit_diffuse,reduced_ao && deferred_candidate));
+ if reduced_ao {
+  // Match completion's packed material visibility, scalar bounce albedo,
+  // and luminance-split reconstruction so changing diffuse_ao_strength
+  // with screen AO off preserves every channel.
+  let encoded_f0=gbuffer_encode_f0(base_lobe.f0,true,s.occlusion);
+  let material_vis=gbuffer_occlusion(encoded_f0);
+  let bounce=gbuffer_albedo(gbuffer_albedo_code(completion_albedo));
+  let full_diffuse=select(unsplit_ambient,unsplit_diffuse,deferred_candidate);
+  let full_multi=select(ambient_multi,multi,deferred_candidate);
+  let full_split=gbuffer_encode_ambient_split(full_diffuse,full_multi,completion_albedo,irradiance.sky_visibility);
+  let part_split=gbuffer_encode_ambient_split(ambient,ambient_multi,completion_albedo,irradiance.sky_visibility);
+  let full=gbuffer_ambient(gbuffer_encode_ambient(unsplit_ambient,ambient_multi),full_split);
+  let part=gbuffer_ambient(gbuffer_encode_ambient(ambient,ambient_multi),part_split);
+  let diff_occ=occlusion_diffuse(material_vis,vec3(bounce));
+  let multi_occ=occlusion_multiscatter(specular_nv(n,v),rough,material_vis,encoded_f0.rgb);
+  color+=(full.diffuse-part.diffuse)*diff_occ+(full.multi-part.multi)*multi_occ;
+ }
  return Shaded(color,ambient,ambient_multi,irradiance.sky_visibility,completion_albedo,false);
 }

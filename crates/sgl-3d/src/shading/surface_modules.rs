@@ -69,6 +69,7 @@ pub(crate) static SURFACE: Module = Module {
         &DFG,
         &SPECULAR_LOBES,
         &OCCLUSION,
+        &GBUFFER,
         &LIGHT_SAMPLE,
         &RECT_LIGHT,
         &ENVIRONMENT,

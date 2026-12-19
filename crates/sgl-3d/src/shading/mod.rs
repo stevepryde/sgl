@@ -745,3 +745,6 @@ pub(crate) fn lit_compute_with_maps(arrays: bool) -> String {
         arrays,
     )
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod toon_tests;

@@ -92,7 +92,13 @@ pub(super) fn validate_values(
 fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> {
     let unit = |value: f32| (0.0..=1.0).contains(&value);
     let nonnegative = |value: &f32| value.is_finite() && *value >= 0.;
-    if unit(values.metallic)
+    if values.toon.is_none_or(|t| {
+        !values.unlit
+            && t.shadow_tint.into_iter().all(unit)
+            && t.rim_color.into_iter().all(unit)
+            && unit(t.softness)
+            && unit(t.diffuse_ao_strength)
+    }) && unit(values.metallic)
         && unit(values.roughness)
         && unit(values.clearcoat)
         && unit(values.coat_roughness)
