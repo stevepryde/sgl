@@ -6,11 +6,12 @@
 
 #![cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 
+use crate::PcmChannels;
 use crate::engine::{Bus, ClipId};
 use crate::hrtf::{BinauralFilter, HrtfSet, pack_direction};
 use crate::reverb::{Reverb, StereoReverb};
 use crate::spatial::LOWPASS_MAX_HZ;
-use crate::voice::{GAIN_RAMP_MICROS, VoiceMix, VoiceParams, VoiceStart};
+use crate::voice::{Cue, GAIN_RAMP_MICROS, VoiceMix, VoiceParams, VoiceStart};
 use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -59,12 +60,6 @@ impl Pcm {
 
     fn frames(&self) -> usize {
         self.samples.len() / usize::from(self.channels.get())
-    }
-
-    /// [`Self::frames`], to step a fractional cursor over.
-    #[allow(clippy::cast_precision_loss)] // Exact below 2^53 frames.
-    fn frames_f64(&self) -> f64 {
-        self.frames() as f64
     }
 
     /// The pair `(x0, x1)` a voice plays for `frame` (see [`crate::voice`]).
@@ -335,6 +330,7 @@ struct VoiceFrame {
 /// allocation and no lock.
 struct VoiceSource {
     pcm: Pcm,
+    first: usize,
     frames: usize,
     /// `frames`, to compare the cursor with.
     length: f64,
@@ -383,8 +379,8 @@ fn gains_of(word: u64) -> [f32; 4] {
 impl VoiceSource {
     fn new(
         pcm: Pcm,
-        looping: bool,
-        start_phase: f32,
+        cue: Cue,
+        region: core::ops::Range<usize>,
         control: Arc<VoiceControl>,
         paused: Arc<AtomicU8>,
         output_rate: SampleRate,
@@ -402,20 +398,22 @@ impl VoiceSource {
         let send_seen = control.reverb.load(Ordering::Relaxed);
         let send = f32::from_bits(send_seen);
         let ramp_frames = u64::from(output_rate.get()) * u64::from(GAIN_RAMP_MICROS) / 1_000_000;
-        let frames = pcm.frames();
-        let length = pcm.frames_f64();
-        let position = (f64::from(start_phase) * length)
+        let frames = region.len();
+        #[allow(clippy::cast_precision_loss)] // Exact below 2^53 frames.
+        let length = frames as f64;
+        let position = (f64::from(cue.phase) * length)
             .floor()
             .clamp(0.0, length - 1.0);
         let step = f64::from(pcm.sample_rate.get()) / f64::from(output_rate.get());
         let lowpass = Lowpass::new(control.cutoff.load(Ordering::Relaxed), output_rate);
         Self {
             pcm,
+            first: region.start,
             frames,
             length,
             position,
             step,
-            looping,
+            looping: cue.looping,
             control,
             paused,
             seen,
@@ -456,11 +454,11 @@ impl VoiceSource {
         } else {
             index
         };
-        let (a0, a1) = self.pcm.pair(index);
+        let (a0, a1) = self.pcm.pair(self.first + index);
         if next == index {
             return (a0, a1);
         }
-        let (b0, b1) = self.pcm.pair(next);
+        let (b0, b1) = self.pcm.pair(self.first + next);
         let fraction = narrow(self.position.fract());
         (a0 + (b0 - a0) * fraction, a1 + (b1 - a1) * fraction)
     }
@@ -868,6 +866,28 @@ impl NativeBackend {
         self.clips.insert(id, CachedClip { revision, pcm });
     }
 
+    pub(crate) fn load_pcm(
+        &mut self,
+        id: ClipId,
+        revision: u64,
+        samples: Vec<Sample>,
+        channels: PcmChannels,
+        rate: u32,
+    ) {
+        let pcm = Pcm {
+            samples: Arc::from(samples),
+            channels: ChannelCount::new(channels.count()).expect("mono or stereo"),
+            sample_rate: SampleRate::new(rate).expect("validated PCM rate"),
+        };
+        self.clips.insert(
+            id,
+            CachedClip {
+                revision,
+                pcm: Some(pcm),
+            },
+        );
+    }
+
     pub(crate) fn remove_clip(&mut self, id: ClipId) {
         self.clips.remove(&id);
     }
@@ -878,8 +898,7 @@ impl NativeBackend {
         &self,
         clip: ClipId,
         revision: u64,
-        looping: bool,
-        start_phase: f32,
+        cue: Cue,
         params: VoiceParams,
         _transient: bool,
     ) -> VoiceStart<NativeVoice> {
@@ -891,13 +910,21 @@ impl NativeBackend {
         else {
             return VoiceStart::Unavailable;
         };
+        let region = if let Some(region) = cue.region {
+            let Some(frames) = region.resolve(pcm.frames(), pcm.sample_rate.get()) else {
+                return VoiceStart::Unavailable;
+            };
+            frames
+        } else {
+            0..pcm.frames()
+        };
         let control = Arc::new(VoiceControl::new(params));
         // Without a master (its device is gone) the voice is dropped here,
         // which marks it finished.
         let _ = self.voices.send(VoiceSource::new(
             pcm.clone(),
-            looping,
-            start_phase,
+            cue,
+            region,
             Arc::clone(&control),
             Arc::clone(&self.paused),
             self.sample_rate,

@@ -238,7 +238,7 @@ if (task === "mutants") {
 
 // --- Browser lane (testing.md 5): the browser-only code paths run in
 // headless Chromium under Playwright: the WebSocket probe against a native
-// fixture server, SGL3D's smoke test on the page's WebGPU device, and
+// fixture server, Web Audio playback, SGL3D's smoke test on WebGPU, and
 // sgl-webgpu's backend checks.
 // `check` runs it after its other steps; `check-browser` runs it alone. It
 // needs Playwright's browser build and a GPU.
@@ -255,6 +255,7 @@ async function checkBrowser(): Promise<void> {
   const steps: string[][] = [
     ["bun", "install", "--frozen-lockfile"],
     ["cargo", "build", "-p", "sgl-net-examples", "--example", "browser_probe", "--target", "wasm32-unknown-unknown"],
+    ["cargo", "build", "-p", "sgl-audio-examples", "--example", "browser_audio", "--target", "wasm32-unknown-unknown"],
     // `cargo rustc` passes the link argument to the example alone.
     [
       "cargo", "rustc", "-p", "sgl-3d-examples", "--example", "browser_smoke", "--target", "wasm32-unknown-unknown",
@@ -270,7 +271,7 @@ async function checkBrowser(): Promise<void> {
     ["cargo", "build", "-p", "sgl-3d-examples", "--example", "browser_loading", "--target", "wasm32-unknown-unknown"],
     // Built, not run: `measure-browser --sprites` runs it.
     ["cargo", "build", "-p", "sgl-3d-examples", "--example", "browser_sprites", "--target", "wasm32-unknown-unknown"],
-    ...["browser_probe", "browser_smoke", "browser_baseline", "browser_backend"].map((example) => [
+    ...["browser_probe", "browser_audio", "browser_smoke", "browser_baseline", "browser_backend"].map((example) => [
       "wasm-bindgen",
       "--target",
       "web",

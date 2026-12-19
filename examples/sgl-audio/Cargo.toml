@@ -1,0 +1,20 @@
+[package]
+name = "sgl-audio-examples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+sgl-audio.workspace = true
+sgl-core.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen.workspace = true
+
+[[example]]
+name = "browser_audio"
+crate-type = ["cdylib"]

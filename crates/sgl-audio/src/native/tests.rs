@@ -6,10 +6,12 @@
 //! Clips are 8 kHz, where the 5 ms gain ramp is exactly 40 frames. A 16-bit
 //! sample `s` decodes to `s / 32768`, so 16384 is 0.5 and -8192 is -0.25.
 
+mod regions;
+
 use super::{NativeBackend, VoiceControl, pack, unpack};
 use crate::engine::is_positional;
 use crate::reverb::{COMB_LENGTHS, impulse_response, scaled_length};
-use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
+use crate::voice::{Cue, VoiceMix, VoiceParams, VoiceStart};
 use crate::{
     AudioEngine, Bus, ClipId, EmitterState, LOWPASS_MAX_HZ, Listener3d, Oneshot, Reverb,
     SpatialMix, Spatialization, spatialize,
@@ -19,6 +21,11 @@ use core::sync::atomic::Ordering;
 use glam::Vec3;
 use std::sync::Arc;
 
+const LOOP: Cue = Cue {
+    looping: true,
+    region: None,
+    phase: 0.0,
+};
 const RATE: u32 = 8_000;
 /// Frames in the 5 ms gain ramp at [`RATE`].
 const RAMP: usize = 40;
@@ -227,7 +234,7 @@ fn clip_with_more_than_two_channels_folds_to_its_mean() {
         binaural: false,
     };
     for (mix, expected) in [(centered, (0.375, 0.375)), (hard_left, (0.375, 0.0))] {
-        let VoiceStart::Started(voice) = backend.start(CLIP, 1, false, 0.0, params(mix), true)
+        let VoiceStart::Started(voice) = backend.start(CLIP, 1, Cue::default(), params(mix), true)
         else {
             panic!("a cached clip starts");
         };
@@ -332,7 +339,7 @@ fn removed_emitter_fades_out_and_its_voice_ends() {
         positional: false,
         binaural: false,
     };
-    let VoiceStart::Started(voice) = backend.start(CLIP, 1, true, 0.0, params(mix), false) else {
+    let VoiceStart::Started(voice) = backend.start(CLIP, 1, LOOP, params(mix), false) else {
         panic!("a decoded clip starts");
     };
     output.pull(10);
@@ -373,7 +380,7 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
         binaural: false,
     };
     let voices: Vec<_> = (0..3)
-        .map(|_| backend.start(CLIP, 7, true, 0.0, params(mix), true))
+        .map(|_| backend.start(CLIP, 7, LOOP, params(mix), true))
         .collect();
     assert!(
         voices
@@ -390,7 +397,7 @@ fn clip_is_decoded_once_and_shared_by_every_voice() {
 
     // Another revision's voices cannot start from this one's samples.
     assert!(matches!(
-        backend.start(CLIP, 8, true, 0.0, params(mix), true),
+        backend.start(CLIP, 8, LOOP, params(mix), true),
         VoiceStart::Unavailable
     ));
 }

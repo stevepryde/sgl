@@ -1487,3 +1487,13 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   batched to ~5–10 indirect commands per cascade and unsupported on Metal/WebGPU,
   `D-180`) and `SUBGROUP` (Defer: `naga 30.0.1` marks `enable subgroups;`
   unimplemented and `sgl-webgpu` omits subgroup mapping).
+
+- **D-245 — Generated audio and clip regions.** A game can synthesize a
+  finite buffer or select several hits from one file. Register PCM in the
+  same named clip cache as decoded files and select a half-open interval per
+  voice. Store time so a browser that resamples a file during decode still
+  selects the intended hit. Resolve to the nearest available frame at play
+  time. The game supplies the source rate for frame-based cues and owns
+  synthesis, randomness and layering. Chromium can interpolate into the next
+  hit at fractional rates even with a scheduled end. Isolate partial regions
+  in bounded, reusable Web Audio buffers. Native voices share the original PCM.

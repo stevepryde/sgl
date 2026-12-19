@@ -102,6 +102,14 @@ impl VoiceGains {
     }
 }
 
+/// Set only at voice creation. The phase is relative to the selected region.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cue {
+    pub region: Option<crate::ClipRegion>,
+    pub looping: bool,
+    pub phase: f32,
+}
+
 /// Everything a live voice follows besides its clip: its mix, its source's
 /// direction, the bus whose pause holds it, its playback rate, its low-pass
 /// cutoff and its reverb send.

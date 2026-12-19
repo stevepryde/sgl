@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-audio` adds `AudioEngine::load_pcm` for generated mono or interleaved stereo samples. No game-code changes are needed.
+- `sgl-audio` on Web Audio now plays clips shorter than one pitched output step instead of dropping them. No game-code changes are needed.
+- `sgl-audio` adds `ClipRegion` to select part of a clip for playback or looping. Add `region: None` to complete `Oneshot` and `EmitterState` literals to keep whole-clip playback.
+
 ## 0.21.0 — 2026-12-19
 
 Move every SGL crate to `0.21.0` together and commit the updated `Cargo.lock`.

@@ -70,7 +70,12 @@ library; their rules, content, and process layouts stay with the games.
      start phase, low-pass muffling and reverb send, one shared Freeverb room
      reverb (run live natively, rendered to a `ConvolverNode` impulse response
      in browsers), and a transparent master peak limiter
-     ([package guide](../crates/sgl-audio/README.md))
+     ([package guide](../crates/sgl-audio/README.md)).
+     Games may register encoded audio or generated mono/stereo PCM as named
+     clips and play whole clips or bounded regions through the same voices.
+     Games own synthesis, sound selection, variation, layering and trigger
+     timing. Headless operation retains clip metadata and deterministic mixing
+     without decoding or playing audio ([D-245](decisions.md)).
    - `sgl-input` — controller discovery, normalized events/state and rumble, independent
      of rendering; games retain focus, assignment and binding policy
    - `sgl-net` — opaque UDP, WebSocket, in-memory, and simulated transports

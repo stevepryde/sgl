@@ -13,11 +13,15 @@
 
 #![cfg(all(feature = "playback", target_arch = "wasm32"))]
 
+mod regions;
+
 use crate::engine::{Bus, ClipId};
 use crate::reverb::{Reverb, impulse_response};
-use crate::voice::{GAIN_RAMP_MICROS, VoiceGains, VoiceMix, VoiceParams, VoiceStart};
+use crate::voice::{Cue, GAIN_RAMP_MICROS, VoiceGains, VoiceMix, VoiceParams, VoiceStart};
+use crate::{PcmChannels, PcmError};
 use core::cell::{Cell, RefCell};
 use glam::Vec3;
+use regions::Regions;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
@@ -67,6 +71,7 @@ fn pause_bit(bus: Bus) -> u8 {
 struct DecodedClipEntry {
     revision: u64,
     state: DecodedClipState,
+    regions: Regions,
 }
 
 enum DecodedClipState {
@@ -113,6 +118,7 @@ struct Binaural {
 pub(crate) struct WebVoice {
     context: AudioContext,
     source: AudioBufferSourceNode,
+    buffer_output_frames: f64,
     filter: BiquadFilterNode,
     /// The share of the voice sent to the room reverb.
     reverb_send: GainNode,
@@ -241,9 +247,6 @@ impl WebVoice {
         let source = context.create_buffer_source()?;
         source.set_buffer(Some(buffer));
         source.set_loop(looping);
-        source
-            .playback_rate()
-            .set_value(if held { 0.0 } else { params.rate });
 
         let filter = context.create_biquad_filter()?;
         filter.set_type(BiquadFilterType::Lowpass);
@@ -279,6 +282,8 @@ impl WebVoice {
         let voice = Self {
             context: context.clone(),
             source,
+            buffer_output_frames: f64::from(buffer.length()) * f64::from(context.sample_rate())
+                / f64::from(buffer.sample_rate()),
             filter,
             reverb_send,
             dry: outputs.dry.clone(),
@@ -299,6 +304,10 @@ impl WebVoice {
             place(&binaural.panner, params.direction, None);
             voice.binaural.replace(Some(binaural));
         }
+        voice
+            .source
+            .playback_rate()
+            .set_value(voice.rate(params.rate, held));
         let duration = buffer.duration();
         if duration > 0.0 {
             voice
@@ -306,6 +315,12 @@ impl WebVoice {
                 .start_with_when_and_grain_offset(0.0, f64::from(start_phase) * duration)?;
         } else {
             voice.source.start()?;
+        }
+        // A stride covering the entire one-shot emits exactly one output
+        // frame. The f32 rate can round just short of its end across rates.
+        if !looping && !held && f64::from(params.rate) > voice.buffer_output_frames {
+            let end = context.current_time() + 1.0 / f64::from(context.sample_rate());
+            AudioScheduledSourceNode::stop_with_when(&voice.source, end)?;
         }
         Ok(voice)
     }
@@ -333,6 +348,31 @@ impl WebVoice {
         Ok(Binaural { input, panner })
     }
 
+    /// Chromium silences a source if a single step exceeds its entire buffer.
+    /// A one-shot then has just one sample left to emit. For a loop, skipping
+    /// whole cycles leaves the same cursor at the next output sample.
+    #[allow(clippy::cast_possible_truncation)] // AudioParam takes f32.
+    fn rate(&self, pitch: f32, held: bool) -> f32 {
+        if held {
+            return 0.0;
+        }
+        let span = self.buffer_output_frames;
+        if f64::from(pitch) <= span {
+            return pitch;
+        }
+        let step = if self.source.loop_() {
+            f64::from(pitch) % span
+        } else {
+            span
+        };
+        let rate = step as f32;
+        if f64::from(rate) > span {
+            rate.next_down()
+        } else {
+            rate
+        }
+    }
+
     /// Moves the voice towards `params`, smoothly. While its bus is paused,
     /// its (silent) gains fade out and its playback rate falls to zero,
     /// holding its place in the clip.
@@ -343,10 +383,7 @@ impl WebVoice {
         let approach = |param: AudioParam, value: f32| {
             let _ = param.set_target_at_time(value, now, time_constant);
         };
-        approach(
-            self.source.playback_rate(),
-            if held { 0.0 } else { params.rate },
-        );
+        approach(self.source.playback_rate(), self.rate(params.rate, held));
         approach(self.filter.frequency(), params.cutoff_hz);
         approach(self.reverb_send.gain(), params.reverb);
         if params.mix.binaural && self.binaural.borrow().is_none() {
@@ -619,13 +656,15 @@ impl WebAudioBackend {
         &self,
         clip: ClipId,
         revision: u64,
-        looping: bool,
-        start_phase: f32,
+        cue: Cue,
         params: VoiceParams,
         transient: bool,
     ) -> VoiceStart<WebVoice> {
-        let map = self.decoded_clips.borrow();
-        let Some(entry) = map.get(&clip).filter(|entry| entry.revision == revision) else {
+        let mut map = self.decoded_clips.borrow_mut();
+        let Some(entry) = map
+            .get_mut(&clip)
+            .filter(|entry| entry.revision == revision)
+        else {
             return VoiceStart::Unavailable;
         };
         let buffer = match &entry.state {
@@ -633,17 +672,36 @@ impl WebAudioBackend {
             DecodedClipState::Failed => return VoiceStart::Unavailable,
             DecodedClipState::Ready(buffer) => buffer,
         };
+        let region = if let Some(region) = cue.region {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rate = buffer.sample_rate() as u32;
+            let Some(frames) = region.resolve(buffer.length() as usize, rate) else {
+                return VoiceStart::Unavailable;
+            };
+            let index = |n| u32::try_from(n).expect("within AudioBuffer length");
+            Some(index(frames.start)..index(frames.end))
+        } else {
+            None
+        };
         if self.desired_paused.get()
             || (transient && self.context.state() == AudioContextState::Suspended)
         {
             return VoiceStart::Pending;
         }
+        let selected = if let Some(frames) = region {
+            let Ok(slice) = entry.regions.select(&self.context, buffer, frames) else {
+                return VoiceStart::Unavailable;
+            };
+            Some(slice)
+        } else {
+            None
+        };
         match WebVoice::start(
             &self.context,
             &self.master.outputs(),
-            buffer,
-            looping,
-            start_phase,
+            selected.as_ref().unwrap_or(buffer),
+            cue.looping,
+            cue.phase,
             params,
             Rc::clone(&self.paused_buses),
         ) {
@@ -744,6 +802,49 @@ impl WebAudioBackend {
         });
     }
 
+    /// Build the entire buffer before replacing the old revision. Web Audio
+    /// takes planar samples and may reject a rate unsupported by the browser.
+    pub(crate) fn prepare_pcm(
+        &self,
+        samples: &[f32],
+        channels: PcmChannels,
+        rate: u32,
+    ) -> Result<AudioBuffer, PcmError> {
+        let count = u32::from(channels.count());
+        let frames = u32::try_from(samples.len()).expect("wasm32 sample count") / count;
+        let error = |err| PcmError::Buffer(js_error_message(&err));
+        #[allow(clippy::cast_precision_loss)] // All Web Audio rates fit exactly.
+        let buffer = self
+            .context
+            .create_buffer(count, frames, rate as f32)
+            .map_err(error)?;
+        match channels {
+            PcmChannels::Mono => buffer.copy_to_channel(samples, 0).map_err(error)?,
+            PcmChannels::Stereo => {
+                let mut plane = Vec::with_capacity(frames as usize);
+                for channel in 0_u16..2 {
+                    plane.clear();
+                    plane.extend(samples[usize::from(channel)..].iter().step_by(2).copied());
+                    buffer
+                        .copy_to_channel(&plane, i32::from(channel))
+                        .map_err(error)?;
+                }
+            }
+        }
+        Ok(buffer)
+    }
+
+    pub(crate) fn load_pcm(&self, id: ClipId, revision: u64, buffer: AudioBuffer) {
+        self.decoded_clips.borrow_mut().insert(
+            id,
+            DecodedClipEntry {
+                revision,
+                state: DecodedClipState::Ready(buffer),
+                regions: Regions::default(),
+            },
+        );
+    }
+
     /// Starts asynchronous decoding of `bytes` for `(id, revision)` into the
     /// per-engine cache.
     #[allow(clippy::needless_pass_by_value)] // The native backend keeps the bytes.
@@ -753,6 +854,7 @@ impl WebAudioBackend {
             DecodedClipEntry {
                 revision,
                 state: DecodedClipState::Decoding,
+                regions: Regions::default(),
             },
         );
 

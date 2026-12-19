@@ -34,16 +34,18 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   pose, master and bus controls, the room reverb, the spatialization mode,
   emitters, and computed `SpatialMix` (with each source's listener-space
   `direction`), low-pass cutoffs (`emitter_cutoff_hz`) and reverb sends
-  (`emitter_reverb`) without opening an audio output device or decoding
-  anything.
+  (`emitter_reverb`) without opening an audio output device. It decodes nothing
+  and keeps no clip bytes: generated PCM clips keep only frame-count and
+  sample-rate metadata for region bounds checks, while encoded clips stay
+  opaque.
 
 ## Playback
 
-- **Clips are named once.** `load_clip(name, bytes)` returns the name's
-  `ClipId`, the same on every reload; emitters and one-shots take it, so
-  `EmitterState` is `Copy` and syncing one every frame allocates nothing.
-  `remove_clip` leaves the `ClipId` playing nothing until the name is loaded
-  again; `clip_id(name)` finds a loaded clip's.
+- **Clips are named once.** `load_clip` and `load_pcm` share the same names.
+  Reloading a name keeps its `ClipId`. Playing one-shots finish on the old
+  samples and queued requests for the old revision are discarded.
+  `remove_clip` leaves the ID silent until its name is loaded again.
+  `clip_id(name)` finds a loaded clip.
 - **Clips are decoded once**, by `load_clip`: natively before it returns, so
   load long clips outside gameplay, and in a browser in the background. Every
   play reads the decoded samples, which a native engine holds as 32-bit
@@ -59,13 +61,35 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
 - **Gains never step.** A voice reaches newly set gains over 5 ms, so a moving
   source, a volume change, a mute, a pause and a stop are free of clicks. A
   paused voice fades out, holds its place in its clip, and fades back in.
-- **A non-looping emitter plays its clip once.** Its voice is released when
-  the clip ends, and it plays again when `playing` goes `false` and `true`, or
-  its clip changes. Changing an emitter's clip or looping mode restarts it;
-  every other field reaches the playing voice without a restart.
+- **A non-looping emitter plays once.** Toggle `playing` off and on to replay
+  it. Changing `clip`, `region` or `looping`, or reloading the clip, restarts
+  playback on the next sync or update. Changing `start_phase` only affects
+  the next start. Live controls update the current voice in place.
 - **At most 64 one-shots sound at once.** Past that, a new one takes the place
   of the quietest when it is louder, and is otherwise not played
   (`play_oneshot` returns `false`). Emitters are the game's to count.
+
+## Generated PCM and clip regions
+
+`load_pcm(name, samples, channels, sample_rate_hz)` synchronously registers
+a `Vec<f32>` as `PcmChannels::Mono` or interleaved left/right
+`PcmChannels::Stereo`. Supply at least one complete frame, finite samples in
+`-1.0..=1.0` and a nonzero rate. Invalid input or a Web Audio buffer error
+returns `PcmError` and leaves any previous registration intact.
+
+Set `Oneshot::region` or `EmitterState::region` to `Some(ClipRegion { start,
+end })` using `Duration` offsets, or use `ClipRegion::from_frames(start..end,
+rate)` with the source rate as a `NonZeroU32`. `None` plays the whole clip.
+The voice starts inside the selection and stops at its exclusive end or
+loops back to the selection's beginning. Choose clean loop boundaries.
+
+Offsets round to the nearest decoded frame (ties up). The end is capped at
+the clip length. Empty selections play nothing. `play_oneshot_with` rejects
+them immediately when known or drops the request after browser decoding.
+Headless checks PCM bounds but knows only whether `start < end` for encoded
+clips. Native voices interpolate within shared samples. Browsers isolate
+partial regions in separate buffers so interpolation cannot pick up the
+next hit. Each clip caches up to 64 regions totaling at most its own length.
 
 ## Buses
 
@@ -83,11 +107,12 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   `0.5` an octave down in twice the time. It is clamped to
   `MIN_PITCH..=MAX_PITCH` (`1/16..=16`); zero, negative or not finite holds
   the voice silent in place. Natively a voice steps a fractional cursor
-  through its clip, interpolating linearly between frames; a browser sets the
-  `AudioBufferSourceNode`'s `playbackRate`.
-- `start_phase` is where a starting voice begins, as a share of its clip in
-  `0.0..1.0` (wrapped; `0.0` when not finite). Give emitters sharing a loop
-  different phases so they do not play it in step.
+  through its clip or selected region, interpolating linearly between frames;
+  a browser sets the `AudioBufferSourceNode`'s `playbackRate`.
+- `start_phase` is where a starting voice begins, as a share of its selected
+  region (or the whole clip when `region` is `None`) in `0.0..1.0` (wrapped;
+  `0.0` when not finite), applied only when starting. Give emitters sharing a
+  loop different phases so they do not play it in step.
 - `doppler_pitch(listener, listener_velocity, source_position,
   source_velocity, speed_of_sound)` gives the classical Doppler shift
   `(c + v_l) / (c + v_s)` along the line between them (`v_l` the listener's
@@ -159,10 +184,11 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
   unpaused playback is active (`play_oneshot`, `sync_emitter`, `update`).
   Until the context runs, emitters wait and start with it, and one-shots are
   dropped (`play_oneshot` returns `false`): none is kept to play late.
-- **Asynchronous decoding & same-tick play**: `load_clip` starts decoding
-  asynchronously via `AudioContext::decodeAudioData`. Emitters and one-shots
+- **Asynchronous decoding & synchronous PCM**: `load_clip` starts decoding
+  asynchronously via `AudioContext::decodeAudioData`; emitters and one-shots
   triggered on the same tick before decoding finishes are queued and start
-  automatically on `update()` once decoded.
+  automatically on `update()` once decoded. `load_pcm` populates an
+  `AudioBuffer` synchronously so generated clips play immediately.
 - **Supported formats**: on native targets, WAV, PCM, and MP3 are decoded via
   `rodio`/`symphonia`. In browsers, decoding is delegated to the browser's
   `AudioContext::decodeAudioData`, supporting standard browser-decoded formats
@@ -232,3 +258,13 @@ Deterministic 3D spatialization and safe audio playback for SGL games.
 - The KEMAR data is free to use provided its authors are cited:
   `src/LICENSE-mit-kemar.txt` carries the notice, which ships with any game
   using the native `playback` feature.
+
+## Examples
+
+The procedural example generates a bank of footsteps, chooses a region
+with a seeded RNG and layers a gravel sound over each step.
+
+```sh
+cargo run -p sgl-audio-examples --example procedural
+cargo run -p sgl-audio-examples --example procedural -- --headless
+```

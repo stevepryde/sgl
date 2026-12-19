@@ -1,6 +1,7 @@
 //! Retained audio engine supporting live native playback, browser Web Audio
 //! playback (`wasm32`), and deterministic headless mode.
 
+use crate::clip::{ClipRegion, PcmChannels, PcmError, validate_pcm};
 use crate::reverb::Reverb;
 #[cfg(feature = "playback")]
 use crate::spatial::sanitize_phase;
@@ -15,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
 use crate::native::{NativeBackend as LiveBackend, NativeVoice as Voice};
 #[cfg(feature = "playback")]
-use crate::voice::{VoiceMix, VoiceParams, VoiceStart};
+use crate::voice::{Cue, VoiceMix, VoiceParams, VoiceStart};
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
 use crate::web::{WebAudioBackend as LiveBackend, WebVoice as Voice};
 
@@ -37,7 +38,7 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
-/// A loaded clip's handle, from [`AudioEngine::load_clip`].
+/// A loaded clip's handle, from [`AudioEngine::load_clip`] or [`AudioEngine::load_pcm`].
 ///
 /// A name keeps its `ClipId` for the engine's life: reloading it gives the
 /// same one, and a removed clip's `ClipId` plays nothing until its name is
@@ -106,11 +107,11 @@ impl BusControls {
 
 /// Desired state of a tracked emitter passed to [`AudioEngine::sync_emitter`].
 ///
-/// Changing `clip` or `looping` restarts the emitter's clip; every other
-/// field reaches its playing voice without a restart.
+/// Changing `clip`, `region` or `looping` restarts playback. `start_phase` applies
+/// only when starting. Other controls update the active voice in place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EmitterState {
-    /// Clip loaded via [`AudioEngine::load_clip`].
+    /// A registered encoded or PCM clip.
     pub clip: ClipId,
     /// Optional 3D world position; `None` plays as centered non-attenuated 2D audio.
     pub position: Option<Vec3>,
@@ -126,10 +127,12 @@ pub struct EmitterState {
     /// [`crate::MIN_PITCH`]`..=`[`crate::MAX_PITCH`]; zero, negative or not
     /// finite holds the clip silent in place.
     pub pitch: f32,
-    /// Where in the clip a starting voice begins, as a share of its length
+    /// Where in the region a starting voice begins, as a share of its length
     /// in `0.0..1.0` (wrapped; `0.0` when not finite), so emitters sharing a
     /// loop do not play it in step.
     pub start_phase: f32,
+    /// Play just this interval. Defaults to the whole clip.
+    pub region: Option<ClipRegion>,
     /// How much an obstacle muffles the emitter, in `0.0..=1.0`: see
     /// [`crate::lowpass_cutoff_hz`].
     pub occlusion: f32,
@@ -144,7 +147,7 @@ pub struct EmitterState {
     pub playing: bool,
     /// Whether the emitter loops continuously while playing. A non-looping
     /// emitter plays its clip once and then stays silent until `playing`
-    /// goes `false` and `true` again, or its clip changes.
+    /// goes `false` and `true` again, or its clip, region or loop mode changes.
     pub looping: bool,
 }
 
@@ -158,6 +161,7 @@ impl Default for EmitterState {
             bus: Bus::Sfx,
             pitch: 1.0,
             start_phase: 0.0,
+            region: None,
             occlusion: 0.0,
             air_absorption: 0.0,
             reverb: 0.0,
@@ -192,6 +196,8 @@ pub struct Oneshot {
     pub bus: Bus,
     pub pitch: f32,
     pub start_phase: f32,
+    /// Play just this interval. Defaults to the whole clip.
+    pub region: Option<ClipRegion>,
     pub occlusion: f32,
     pub air_absorption: f32,
     pub reverb: f32,
@@ -205,6 +211,7 @@ impl Default for Oneshot {
             bus: Bus::Sfx,
             pitch: 1.0,
             start_phase: 0.0,
+            region: None,
             occlusion: 0.0,
             air_absorption: 0.0,
             reverb: 0.0,
@@ -214,6 +221,14 @@ impl Default for Oneshot {
 
 #[cfg(feature = "playback")]
 impl Oneshot {
+    fn cue(self) -> Cue {
+        Cue {
+            looping: false,
+            region: self.region,
+            phase: sanitize_phase(self.start_phase),
+        }
+    }
+
     fn sound(&self) -> Sound {
         Sound {
             volume: self.volume,
@@ -250,12 +265,17 @@ struct Heard {
     binaural: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LoadedClip {
+    revision: u64,
+    /// Only headless PCM needs metadata here. Live backends own their buffers.
+    pcm: Option<(usize, u32)>,
+}
+
 /// Loaded clips, by name and by [`ClipId`].
 struct Clips {
     ids: HashMap<String, ClipId>,
-    /// The revision of each named clip's loaded bytes, at its id less one;
-    /// `None` once removed.
-    revisions: Vec<Option<u64>>,
+    entries: Vec<Option<LoadedClip>>,
     next_revision: u64,
 }
 
@@ -265,15 +285,36 @@ impl Clips {
         usize::try_from(clip.0).ok()?.checked_sub(1)
     }
 
+    fn entry(&self, clip: ClipId) -> Option<LoadedClip> {
+        self.entries.get(Self::slot(clip)?).copied().flatten()
+    }
+
+    #[cfg(feature = "playback")]
     fn revision(&self, clip: ClipId) -> Option<u64> {
-        self.revisions.get(Self::slot(clip)?).copied().flatten()
+        Some(self.entry(clip)?.revision)
+    }
+
+    fn register(&mut self, id: &str, pcm: Option<(usize, u32)>) -> (ClipId, u64) {
+        let clip = if let Some(&clip) = self.ids.get(id) {
+            clip
+        } else {
+            let next = u32::try_from(self.entries.len() + 1).expect("fewer than 2^32 clip names");
+            let clip = ClipId(next);
+            self.ids.insert(id.to_owned(), clip);
+            self.entries.push(None);
+            clip
+        };
+        let revision = self.next_revision;
+        self.next_revision = revision.wrapping_add(1).max(1);
+        self.entries[Self::slot(clip).expect("registered id")] = Some(LoadedClip { revision, pcm });
+        (clip, revision)
     }
 
     fn loaded(&self, id: &str) -> Option<ClipId> {
         self.ids
             .get(id)
             .copied()
-            .filter(|&clip| self.revision(clip).is_some())
+            .filter(|&clip| self.entry(clip).is_some())
     }
 }
 
@@ -289,6 +330,7 @@ struct Playback {
     clip: ClipId,
     revision: u64,
     looping: bool,
+    region: Option<ClipRegion>,
     /// `None` once a non-looping clip has played to its end.
     voice: Option<Voice>,
 }
@@ -320,6 +362,7 @@ impl TrackedEmitter {
             && playback.clip == self.state.clip
             && playback.revision == revision
             && playback.looping == self.state.looping
+            && playback.region == self.state.region
         {
             if playback.voice.as_ref().is_some_and(Voice::has_ended) {
                 playback.voice = None;
@@ -335,8 +378,11 @@ impl TrackedEmitter {
         if let VoiceStart::Started(voice) = live.start(
             self.state.clip,
             revision,
-            self.state.looping,
-            sanitize_phase(self.state.start_phase),
+            Cue {
+                looping: self.state.looping,
+                region: self.state.region,
+                phase: sanitize_phase(self.state.start_phase),
+            },
             params,
             false,
         ) {
@@ -344,6 +390,7 @@ impl TrackedEmitter {
                 clip: self.state.clip,
                 revision,
                 looping: self.state.looping,
+                region: self.state.region,
                 voice: Some(voice),
             });
         }
@@ -393,8 +440,7 @@ impl ActiveOneshot {
                 if clips.revision(*clip) != Some(*revision) {
                     return false;
                 }
-                let phase = sanitize_phase(self.options.start_phase);
-                match live.start(*clip, *revision, false, phase, params, true) {
+                match live.start(*clip, *revision, self.options.cue(), params, true) {
                     VoiceStart::Started(voice) => voice,
                     VoiceStart::Pending => return true,
                     VoiceStart::Unavailable => return false,
@@ -514,7 +560,7 @@ impl AudioEngine {
         Self {
             clips: Clips {
                 ids: HashMap::new(),
-                revisions: Vec::new(),
+                entries: Vec::new(),
                 next_revision: 1,
             },
             listener: Listener3d::default(),
@@ -570,29 +616,47 @@ impl AudioEngine {
     /// before decoding finishes starting on [`Self::update`] once it has.
     #[cfg_attr(not(feature = "playback"), allow(clippy::needless_pass_by_value))]
     pub fn load_clip(&mut self, id: impl AsRef<str>, bytes: Vec<u8>) -> ClipId {
-        let id = id.as_ref();
-        let clip = if let Some(&clip) = self.clips.ids.get(id) {
-            clip
-        } else {
-            let next =
-                u32::try_from(self.clips.revisions.len() + 1).expect("fewer than 2^32 clip names");
-            let clip = ClipId(next);
-            self.clips.ids.insert(id.to_owned(), clip);
-            self.clips.revisions.push(None);
-            clip
-        };
-        let revision = self.clips.next_revision;
-        self.clips.next_revision = self.clips.next_revision.wrapping_add(1).max(1);
+        let (clip, revision) = self.clips.register(id.as_ref(), None);
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &mut self.backend {
             live.load_clip(clip, revision, bytes);
         }
         #[cfg(not(feature = "playback"))]
-        let _ = bytes;
-        if let Some(slot) = Clips::slot(clip) {
-            self.clips.revisions[slot] = Some(revision);
-        }
+        let _ = (bytes, revision);
         clip
+    }
+
+    /// Registers generated mono or interleaved left/right stereo PCM. Samples
+    /// must be finite in `-1.0..=1.0`, with at least one complete frame and
+    /// a nonzero rate. An error leaves the previous registration untouched.
+    /// Ready synchronously, including in browsers. Headless keeps only bounds.
+    #[cfg_attr(
+        any(not(feature = "playback"), target_arch = "wasm32"),
+        allow(clippy::needless_pass_by_value)
+    )]
+    pub fn load_pcm(
+        &mut self,
+        name: impl AsRef<str>,
+        samples: Vec<f32>,
+        channels: PcmChannels,
+        sample_rate_hz: u32,
+    ) -> Result<ClipId, PcmError> {
+        let frames = validate_pcm(&samples, channels, sample_rate_hz)?;
+        #[cfg(feature = "playback")]
+        if let Backend::Live(live) = &mut self.backend {
+            #[cfg(target_arch = "wasm32")]
+            let buffer = live.prepare_pcm(&samples, channels, sample_rate_hz)?;
+            let (clip, revision) = self.clips.register(name.as_ref(), None);
+            #[cfg(target_arch = "wasm32")]
+            live.load_pcm(clip, revision, buffer);
+            #[cfg(not(target_arch = "wasm32"))]
+            live.load_pcm(clip, revision, samples, channels, sample_rate_hz);
+            return Ok(clip);
+        }
+        Ok(self
+            .clips
+            .register(name.as_ref(), Some((frames, sample_rate_hz)))
+            .0)
     }
 
     /// Returns whether a clip named `id` is currently loaded.
@@ -613,10 +677,8 @@ impl AudioEngine {
         let Some(&clip) = self.clips.ids.get(id) else {
             return;
         };
-        if let Some(revision) =
-            Clips::slot(clip).and_then(|slot| self.clips.revisions.get_mut(slot))
-        {
-            *revision = None;
+        if let Some(entry) = Clips::slot(clip).and_then(|slot| self.clips.entries.get_mut(slot)) {
+            *entry = None;
         }
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &mut self.backend {
@@ -740,8 +802,9 @@ impl AudioEngine {
         self.spatialization
     }
 
-    /// Creates, updates, restarts (if the clip or looping mode changed), or
-    /// stops the emitter identified by `id`. Allocates only when `id` is new.
+    /// Creates, updates, restarts (if the clip, region or looping mode changed), or
+    /// stops the emitter identified by `id`. Changes to live controls reuse
+    /// the playing voice.
     pub fn sync_emitter(&mut self, id: u64, state: EmitterState) {
         let heard = self.mix_inputs().emitter(&state);
         let emitter = self.emitters.entry(id).or_insert_with(|| TrackedEmitter {
@@ -799,18 +862,29 @@ impl AudioEngine {
     /// asks. Its voice follows its bus's controls and the listener until it
     /// ends.
     ///
-    /// Returns `true` if the one-shot will be heard (it is playing, or queued
-    /// until its clip finishes decoding or the engine is resumed), and always
-    /// for a loaded clip in headless mode. Returns `false` if the clip is
+    /// Returns `true` when accepted (playing or queued
+    /// until its clip finishes decoding or the engine is resumed). A region
+    /// known to be empty returns `false`. Pending requests with no frames after
+    /// decoding are discarded. Headless checks bounds only for generated PCM.
+    /// Returns `false` if the clip is
     /// missing or failed to decode, if 64 one-shots are already sounding and
     /// none is quieter than this one (a louder one replaces the quietest), or
     /// if a browser has not yet let the page play audio: a one-shot triggered
     /// then is dropped, not kept to play late.
     #[cfg_attr(not(feature = "playback"), allow(clippy::unused_self))]
     pub fn play_oneshot_with(&mut self, clip: ClipId, options: Oneshot) -> bool {
-        let Some(revision) = self.clips.revision(clip) else {
+        let Some(entry) = self.clips.entry(clip) else {
             return false;
         };
+        if let Some(region) = options.region
+            && (region.start >= region.end
+                || entry
+                    .pcm
+                    .is_some_and(|(frames, rate)| region.resolve(frames, rate).is_none()))
+        {
+            return false;
+        }
+        let revision = entry.revision;
 
         #[cfg(feature = "playback")]
         if let Backend::Live(live) = &self.backend {
@@ -825,9 +899,8 @@ impl AudioEngine {
             let Some(slot) = oneshot_slot(&mut self.oneshots, heard.mix.gain) else {
                 return false;
             };
-            let phase = sanitize_phase(options.start_phase);
             let params = voice_params(&sound, heard);
-            let state = match live.start(clip, revision, false, phase, params, true) {
+            let state = match live.start(clip, revision, options.cue(), params, true) {
                 VoiceStart::Started(voice) => OneshotState::Playing(voice),
                 VoiceStart::Pending => OneshotState::Pending { clip, revision },
                 VoiceStart::Unavailable => return false,

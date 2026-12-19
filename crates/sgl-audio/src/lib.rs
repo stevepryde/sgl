@@ -7,9 +7,10 @@
 //! - [`Spatialization::Binaural`] plays positional sources through measured
 //!   head filters (HRTFs) of their direction for headphones, so ahead,
 //!   behind, above and below sound apart.
-//! - [`AudioEngine`] manages audio clips decoded once, tracked looping and
-//!   one-shot emitters, and live playback on native targets (`rodio`'s mixer)
-//!   and browsers (`wasm32` Web Audio API), with the same gains on both and
+//! - [`AudioEngine`] plays encoded clips and generated PCM as whole clips or
+//!   [regions](ClipRegion). Tracked emitters and one-shots play on native
+//!   targets (`rodio`'s mixer) and browsers (`wasm32` Web Audio API) with
+//!   the same gains on both and
 //!   zero `unsafe` code. Emitters and one-shots play on a [`Bus`] with its
 //!   own volume, mute and pause, at a pitch and start phase of their own,
 //!   muffled by a low-pass filter for occlusion and air absorption, and
@@ -19,6 +20,7 @@
 //! - [`doppler_pitch`] and [`lowpass_cutoff_hz`] are the pure formulas
 //!   behind moving and muffled sources.
 
+mod clip;
 mod engine;
 mod hrtf;
 #[cfg(all(feature = "playback", not(target_arch = "wasm32")))]
@@ -30,6 +32,7 @@ mod voice;
 #[cfg(all(feature = "playback", target_arch = "wasm32"))]
 mod web;
 
+pub use clip::{ClipRegion, PcmChannels, PcmError};
 pub use engine::{AudioEngine, AudioError, Bus, ClipId, EmitterState, Oneshot};
 pub use reverb::Reverb;
 pub use spatial::{

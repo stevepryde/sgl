@@ -32,7 +32,8 @@ check, run once before a release or over a batch of landed changes
    `#[test]` under a `not(target_arch = "wasm32")` gate. GPU tests must run, not skip,
    on any host with a wgpu adapter: `check` sets `SGL_REQUIRE_GPU=1` on macOS
    and honours it elsewhere, turning a missing adapter into a failure.
-   Browser-only code (`websocket/browser.rs`), SGL3D on WebGPU (the
+   The browser WebSocket client (`websocket/browser.rs`),
+   Web Audio sample output (`browser_audio`), SGL3D on WebGPU (the
    `browser_smoke` example, which also requests `sgl-2d`'s canvas device and
    draws its HUD over an SGL3D view on one device) and the `sgl-webgpu`
    backend checks SGL3D does not reach (`browser_backend`) run in headless

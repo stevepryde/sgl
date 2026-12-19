@@ -2726,7 +2726,17 @@ dependencies = [
  "rodio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "web-sys",
+]
+
+[[package]]
+name = "sgl-audio-examples"
+version = "0.21.0"
+dependencies = [
+ "sgl-audio",
+ "sgl-core",
+ "wasm-bindgen",
 ]
 
 [[package]]

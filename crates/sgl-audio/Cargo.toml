@@ -70,3 +70,6 @@ web-sys = { workspace = true, optional = true, features = [
     "PannerNode",
     "PanningModelType",
 ] }
+
+[dev-dependencies]
+wasm-bindgen-test.workspace = true
