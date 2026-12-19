@@ -27,7 +27,8 @@ pub(super) fn draw(
         list.planar_receiver(scene, i)
             .is_some_and(|id| views.mirrors.contains(&id))
     };
-    // Restore the groups after a sprite batch. Only a composite that
+    // Soft sprites replace material group 3 with opaque depth. Restore
+    // it before each surface run. Only a composite that
     // shows transmitting reflectors splits runs by the pipeline variant.
     let mut surfaces = |pass: &mut wgpu::RenderPass<'_>, mut range: std::ops::Range<usize>| {
         let Some(group) = group.filter(|_| !range.is_empty()) else {

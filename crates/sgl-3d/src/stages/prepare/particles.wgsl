@@ -12,6 +12,7 @@ struct NextParticles {
 @group(0) @binding(4) var<storage,read> bursts:array<Burst>;
 @group(0) @binding(5) var flow:texture_3d<f32>;
 override PARTICLE_LANES:u32;
+override extended_appearance:bool;
 
 fn advection(p:vec3f)->vec3f {
  let size=textureDimensions(flow);
@@ -30,7 +31,7 @@ fn advance(p:Particle,wind:vec3f) {
  // Emission admits at most capacity - live.count. Every old or
  // admitted particle appends at most once, so both arrays always fit.
  let slot=atomicAdd(&output_particles.count,1u);
- output_particles.particles[slot]=Particle(position,age,velocity,p.size_factor,p.position,p.brightness);
+ output_particles.particles[slot]=Particle(position,age,velocity,p.size_factor,p.position,p.appearance);
  if slot%PARTICLE_LANES==0u {
   atomicAdd(&groups[0],1u);
  }
@@ -54,18 +55,16 @@ fn burst_index(index:u32)->u32 {
  return select(params.burst_count,lo,lo==hi);
 }
 
-// PCG RXS-M-XS permutation. Independent words for each component.
-fn variation(word:u32)->f32 {
- let state=word*747796405u+2891336453u;
- let mixed=((state>>((state>>28u)+4u))^state)*277803737u;
- return f32((mixed>>22u)^mixed)*(2./4294967296.)-1.;
-}
 fn birth(index:u32,b:Burst)->Particle {
- let word=(params.seed+index)*5u;
+ let birth_word=params.seed+index;
+ let word=particle_words(birth_word);
  let noise=vec3f(variation(word),variation(word+1u),variation(word+2u));
  let scale=1.+variation(word+3u)*params.size_jitter;
- let brightness=1.+variation(word+4u)*params.brightness_jitter;
- return Particle(b.position,0.,b.velocity+noise*b.spread,scale,b.position,brightness);
+ var appearance=birth_word;
+ if !extended_appearance {
+  appearance=bitcast<u32>(particle_brightness(birth_word,params.brightness_jitter));
+ }
+ return Particle(b.position,0.,b.velocity+noise*b.spread,scale,b.position,appearance);
 }
 
 @compute @workgroup_size(PARTICLE_LANES)

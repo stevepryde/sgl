@@ -443,6 +443,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             crate::stages::transparent::particles::DRAW.name,
             vec![
                 "particle_vs",
+                "particle_image_vs",
+                "particle_orb_vs",
                 "orb_fs",
                 "orb_masked_fs",
                 "orb_depth_fs",
@@ -477,6 +479,12 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             sprites::SPRITES.name,
             vec![
                 sprites::VS_ENTRY,
+                "sprite_velocity_vs",
+                "sprite_ordered_velocity_vs",
+                "sprite_soft_blended_fs",
+                "sprite_soft_additive_fs",
+                "sprite_soft_blended_masked_fs",
+                "sprite_soft_additive_masked_fs",
                 sprites::ORDERED_VS_ENTRY,
                 sprites::DEPTH_FS_ENTRY,
                 sprites::MASKED_FS_ENTRY,
@@ -1290,6 +1298,21 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain([
         mirror!(
             "particle simulation",
+            "ParticleAppearance",
+            super::particles::ParticleAppearance,
+            [
+                rotation,
+                rotation_jitter,
+                angular_velocity,
+                angular_velocity_jitter,
+                color_end,
+                atlas_mode,
+                columns,
+                rows
+            ]
+        ),
+        mirror!(
+            "particle simulation",
             "ParticleParams",
             super::particles::Params,
             [
@@ -1323,7 +1346,7 @@ fn rust_mirrors_match_wgsl_layouts() {
             "particle simulation",
             "Particle",
             super::particles::Particle,
-            [position, age, velocity, size_factor, previous, brightness]
+            [position, age, velocity, size_factor, previous, appearance]
         ),
     ])
     .chain(crate::shading::deformation::mirrors())

@@ -2518,8 +2518,7 @@ fn a_compiled_levels_mip_chains_are_jobs_and_built_before_its_first_frame() {
     }
 }
 
-// Plausible defect: sprite batches, whose pipelines are one program set
-// of the transparent stage, left out of the planning pass (their passes
+// Plausible defect: sprite batches in the transparent stage left out of the planning pass (their passes
 // skipped before asking the slot, or the slot asked only in a frame), so a
 // level with hit markers, foliage cards or particles compiles on the
 // window thread at its first frame. The oracle is wgpu's count of the
@@ -2530,9 +2529,12 @@ fn a_compiled_levels_mip_chains_are_jobs_and_built_before_its_first_frame() {
 #[test]
 fn a_compiled_level_with_sprites_creates_no_program_at_its_first_frame() {
     use crate::sprite::{Sprite, SpriteBatch, SpriteBlend};
-    let Some(mut level) = Level::new() else {
+    let Some(mut level) = Level::without_mask_writers() else {
         return;
     };
+    let input = Level::input(0.);
+    let opaque = level.compile_in_jobs("opaque", &input);
+    assert!(!opaque.iter().any(|label| label == "soft sprites"));
     let image = level
         .scene
         .add_sprite_image(
@@ -2541,6 +2543,7 @@ fn a_compiled_level_with_sprites_creates_no_program_at_its_first_frame() {
             &crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([255; 4]))),
         )
         .unwrap();
+    let mut modules = None;
     for (blend, x) in [
         (SpriteBlend::Masked { cutoff: 0.5 }, 0.),
         (SpriteBlend::Blended, 1.5),
@@ -2549,6 +2552,18 @@ fn a_compiled_level_with_sprites_creates_no_program_at_its_first_frame() {
             .scene
             .add_sprite_batch(&SpriteBatch {
                 blend,
+                facing: if x == 0. {
+                    crate::sprite::SpriteFacing::Camera
+                } else {
+                    crate::sprite::SpriteFacing::Velocity {
+                        stretch_seconds: 0.15,
+                    }
+                },
+                soft_distance: if matches!(blend, crate::sprite::SpriteBlend::Masked { .. }) {
+                    0.
+                } else {
+                    0.25
+                },
                 ..SpriteBatch::new(image)
             })
             .unwrap();
@@ -2557,9 +2572,20 @@ fn a_compiled_level_with_sprites_creates_no_program_at_its_first_frame() {
             .scene
             .set_sprites(&level.device, &level.queue, batch, &[sprite])
             .unwrap();
+        let jobs = level.compile_in_jobs("sprite batches", &input);
+        let soft = jobs.iter().any(|label| label == "soft sprites");
+        if let Some(count) = modules {
+            assert!(soft, "{jobs:?}");
+            assert_eq!(
+                level.programs().1,
+                count,
+                "the two vertex layouts share WGSL"
+            );
+        } else {
+            assert!(!soft, "{jobs:?}");
+            modules = Some(level.programs().1);
+        }
     }
-    let input = Level::input(0.);
-    level.compile_all(&input);
     let before = level.programs();
     level.render(&input);
     assert_eq!(level.programs(), before);
@@ -3303,6 +3329,66 @@ fn particles_compaction_survives_planning_and_releases_its_buffers() {
     level.render(&input);
     assert_eq!(level.held().compute_pipelines, active.compute_pipelines);
     assert_eq!(level.held().render_pipelines, active.render_pipelines);
+}
+
+// Neither visible colour nor a retry alone distinguishes a pool that
+// consistently uses the wrong encoding on both sides of the GPU boundary.
+#[test]
+fn particles_keep_birth_identity_for_every_extended_look() {
+    let Some(mut level) = Level::new() else {
+        return;
+    };
+    let image = level
+        .scene
+        .add_sprite_image(
+            &level.device,
+            &level.queue,
+            &crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([255; 4]))),
+        )
+        .unwrap();
+    let base = crate::ParticlePool {
+        image: Some(image),
+        seed: u32::MAX,
+        gravity: Vec3::ZERO,
+        ..crate::ParticlePool::new(2, [Vec3::splat(-4.), Vec3::splat(4.)])
+    };
+    for pool in [
+        crate::ParticlePool {
+            color_end: Some([0.; 3]),
+            ..base
+        },
+        crate::ParticlePool {
+            angular_velocity: 1.,
+            ..base
+        },
+        crate::ParticlePool {
+            atlas: Some(crate::ParticleAtlas {
+                columns: 2,
+                rows: 2,
+                mode: crate::ParticleAtlasMode::Flipbook,
+            }),
+            ..base
+        },
+    ] {
+        let id = level.scene.add_particle_pool(pool).unwrap();
+        let burst = crate::ParticleBurst {
+            count: 2,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            spread: 0.,
+        };
+        for bursts in [&[burst][..], &[][..]] {
+            level.scene.step_particle_pool(id, 0.25, bursts).unwrap();
+            level.render(&Level::input(0.));
+            let live = &level.scene.particles.get(id).unwrap().current().live;
+            let words = test_support::read_words(&level.device, &level.queue, live);
+            assert_eq!(words[0], 2);
+            let mut births = [words[15], words[27]];
+            births.sort_unstable();
+            assert_eq!(births, [0, u32::MAX]);
+        }
+        level.scene.remove_particle_pool(id).unwrap();
+    }
 }
 
 #[test]

@@ -1100,7 +1100,7 @@ deformation and skips exchanging position slots.
 
 -  **Rule.** GPU particles write no primary depth or motion. Both blends mark
   reactive (capped at 0.9) and composition by final opacity, including profile
-  or image, lifetime and soft intersection, wherever visible (as sprites).
+  or image (including the rotated atlas cell), lifetime opacity and soft intersection.
   Zero coverage leaves both masks alone. Only displaced reflector pictures
   receive particle depth at positive profile or image and lifetime opacity.
   Current and previous centres stay relative to the same simulation box, which
@@ -1156,8 +1156,9 @@ deformation and skips exchanging position slots.
   view only translates; off by the facing's turn while the view rotates, and for a sprite
   kept on screen (`SpriteSizing::Fixed`) by its scaling with view depth while the view moves
   along it, both sub-pixel at a walking camera's speed, which TAA's rectification absorbs;
-  it never carries the sprite's own movement, which SGL3D does not know. So, while the frame
-  has the temporal masks, a batch whose look or sprites changed since the last submitted
+  velocity facing only places corners. Retain the old velocity stream and stretch
+  for previous and departed masked footprints. Motion never integrates sprite
+  velocity. While the frame has the temporal masks, a batch whose look or sprites changed since the last submitted
   frame, or that no submitted frame drew, marks transparency and composition 1, leaving
   reactivity, over its sprites where they pass the cutoff; and a masked batch whose sprites
   changed marks it over the whole quads of the last submitted frame's sprites where they
@@ -1168,7 +1169,8 @@ deformation and skips exchanging position slots.
   Removing a masked batch a submitted or rendered frame drew with sprites, or changing its
   look (its facing, sizing, cutoff or image may move or cut out what it showed), marks the
   whole quads it drew under its old look the same way (`Sprites::departed`: the scene keeps
-  their buffers, and an old look's own placement where its facing or sizing changed, until a
+  their own placement buffers across all later edits and removals, shifting their
+  records and bounds with the render origin, until a
   frame begun after the edit is finished, then frees them), and raises nothing view-wide.
   Scope: the batch's pixels, this frame's and the last's. Recovery: the frame after the
   batch stops changing, TAA clears the vacated pixels on the next frame (T-7).
@@ -1187,6 +1189,8 @@ deformation and skips exchanging position slots.
 -  **Guard.** `a_masked_sprite_writes_the_motion_of_its_own_point` ,
   `sprites_mark_the_temporal_masks_as_they_change` ,
   `a_changed_masked_batch_marks_where_its_sprites_stood` ,
+  `velocity_restyle_keeps_old_masked_footprints_and_rejects_overflow`,
+  `departed_masked_quads_follow_the_origin_even_after_removal`,
   `an_edit_before_finish_frame_keeps_what_the_frame_drew_for_the_marks` ,
   `removing_or_restyling_a_masked_batch_marks_what_it_drew_and_nothing_else`
   (`stages/transparent/sprites_tests.rs`);
@@ -1197,8 +1201,9 @@ deformation and skips exchanging position slots.
 
 #### M-22 Blended sprites write masks, not motion
 
--  **Rule.** Blended sprites (`SpriteBlend::Blended`) write no depth and no motion, so their
-  pixels reproject by what lies behind them; while the frame has the temporal masks, each
+-  **Rule.** Blended and additive sprites write no depth or motion. Their
+  pixels reproject by what lies behind them. Alpha includes the texture,
+  tint and soft fade. While the frame has the temporal masks, each
   writes reactive = its alpha, capped at 0.9, and transparency and composition = its alpha,
   accumulated as the blended draws accumulate theirs (M-11). Moving, removing or restyling a
   blended batch needs nothing more: every frame that drew a pixel of it marked that pixel,
@@ -1208,7 +1213,8 @@ deformation and skips exchanging position slots.
 -  **Source.** As M-11 (AMD FidelityFX SDK 1.1.4: alpha as reactivity for alpha-blended
   objects, the translucent sample's alpha as transparency and composition). Code:
   `stages/transparent/sprites.wgsl` (`sprite_blended_masked_fs`).
--  **Guard.** `sprites_mark_the_temporal_masks_as_they_change`
+-  **Guard.** `sprites_mark_the_temporal_masks_as_they_change` and
+  `soft_sprite_masks_use_final_coverage`
   (`stages/transparent/sprites_tests.rs`);
   `a_moving_sprite_shows_itself_and_leaves_no_ghost`
   (`tests/sgl-3d/tests/scenario_sprites.rs`).

@@ -283,6 +283,7 @@ impl Fixture {
             scene
                 .add_particle_pool(crate::ParticlePool {
                     image,
+                    rotation_jitter: 0.5,
                     blend,
                     ..crate::ParticlePool::new(128, [Vec3::splat(-4.), Vec3::splat(4.)])
                 })
@@ -295,6 +296,14 @@ impl Fixture {
             let batch = scene
                 .add_sprite_batch(&SpriteBatch {
                     blend,
+                    facing: crate::sprite::SpriteFacing::Velocity {
+                        stretch_seconds: 0.15,
+                    },
+                    soft_distance: if matches!(blend, crate::sprite::SpriteBlend::Masked { .. }) {
+                        0.
+                    } else {
+                        0.25
+                    },
                     ..SpriteBatch::new(image)
                 })
                 .unwrap();

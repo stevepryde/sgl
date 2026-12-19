@@ -94,7 +94,7 @@ fn glow_color(i:Glow)->vec4<f32> {
 
 fn glow_soft_color(i:Glow)->vec4<f32> {
  let color=glow_color(i);
- return vec4(color.rgb,color.a*soft_fade(i.clip,i.view_depth,i.soft_distance));
+ return vec4(color.rgb,color.a*soft_fade(effect_depth,i.clip,i.view_depth,i.soft_distance));
 }
 @fragment fn glow_soft_fs(i:Glow)->@location(0) vec4<f32> {
  return glow_soft_color(i);
@@ -125,3 +125,5 @@ struct GlowMasked {
  let exposed=color.rgb*textureLoad(effect_exposure,vec2(0),0).r;
  return GlowMasked(color,temporal_reactive(max(exposed.r,max(exposed.g,exposed.b))*color.a),0.);
 }
+
+@group(1) @binding(1) var effect_depth:texture_depth_2d;

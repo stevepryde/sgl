@@ -1291,12 +1291,25 @@ immediately before redraw so abandoned writes cannot leak stale depth. A materia
 shader parameter block and an instance's shader data of the last submitted frame are scene
 history, committed at `finish_frame` and uploaded before the next frame; the last submitted
 frame's time is view history, beside its camera (`HistoryFrame::previous_elapsed_seconds`),
-this frame's after a reset. Particle state is scene history. Prepare
-reads the committed dense list and writes the other list and indirect dispatch.
+this frame's after a reset. Particle state is scene history.
+The 48-byte record keeps previous position and a final word for brightness
+bits in ordinary pools. Every pool with the appearance uniform stores
+immutable birth identity (seed plus emission index, wrapping at 32 bits)
+instead, including colour-only, deterministic rotation and flipbook pools.
+Their draw reconstructs brightness from that identity. Shared particle shading owns PCG and the optional 48-byte draw
+uniform (group 2 binding 5). Simulation parameters and bursts stay 112 and
+32 bytes. Prepare reads the committed dense list and writes the other list and indirect dispatch.
 Only the matching finish swaps them and consumes each stepped pool’s bursts and advances its seed. A retry, including
 a planning pass, always starts from committed state. Transparent owns visibility
 for one view at a time. The pool lends the same scratch indices and indirect
 draw arguments to successive views in encoder order, retaining no camera data.
+
+Sprite records stay 64 bytes. Batch uniforms store soft distance and
+stretch at bytes 20 and 24. Only velocity batches bind 16-byte velocity records
+at group 1 binding 4, including retained masked footprints. Only soft sprite
+colour binds read-only opaque depth at group 3 binding 0. Cache by live depth
+identity and retire with targets.
+
 **What a frame commits.** `render` commits nothing: the scene
 records what the frame draws, and each view and stage what the frame would leave.
 `finish_frame` commits those records, and nothing the game edited since. A frame rendered

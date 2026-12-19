@@ -180,8 +180,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     })?;
     // An explosion's flipbook, advanced by the game.
     let sheet = scene.add_sprite_image(&device, &queue, &flipbook())?;
-    let explosion = scene.add_sprite_batch(&SpriteBatch::new(sheet))?;
-    // Glowing additive orbs and textured alpha-blended mist simulated on the GPU.
+    let explosion = scene.add_sprite_batch(&SpriteBatch {
+        facing: SpriteFacing::Velocity {
+            stretch_seconds: 0.15,
+        },
+        soft_distance: 0.4,
+        ..SpriteBatch::new(sheet)
+    })?;
+    // Glowing animated sparks and textured alpha-blended mist simulated on the GPU.
     let mut sparks = sgl_3d::ParticlePool::new(512, [Vec3::splat(-4.), Vec3::splat(4.)]);
     sparks.seed = 17;
     sparks.size = 0.08;
@@ -190,6 +196,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     sparks.brightness_jitter = 0.25;
     sparks.color = [6., 2., 0.35, 0.85];
     sparks.drag = 0.8;
+    sparks.color_end = Some([1., 0.15, 0.02]);
+    sparks.image = Some(sheet);
+    sparks.atlas = Some(sgl_3d::ParticleAtlas {
+        columns: 4,
+        rows: 4,
+        mode: sgl_3d::ParticleAtlasMode::Flipbook,
+    });
+    sparks.rotation_jitter = std::f32::consts::PI;
+    sparks.angular_velocity_jitter = 4.;
     let sparks = scene.add_particle_pool(sparks)?;
     let puff_image = scene.add_sprite_image(&device, &queue, &mist_puff())?;
     let mut mist = sgl_3d::ParticlePool::new(256, [Vec3::splat(-4.), Vec3::splat(4.)]);
@@ -293,6 +308,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             if frame % 3 == 0 { &mist_bursts } else { &[] },
         )?;
         let blast = Sprite {
+            velocity: Vec3::new(0.5, 1., 0.),
             region: SpriteRegion::cell(4, 4, frame / 3),
             tint: [3., 3., 3., 1.],
             ..Sprite::new(Vec3::new(0., 1.2, 0.), Vec2::splat(2.))

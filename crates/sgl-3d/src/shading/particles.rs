@@ -46,7 +46,62 @@ pub(crate) struct Particle {
     pub velocity: [f32; 3],
     pub size_factor: f32,
     pub previous: [f32; 3],
-    pub brightness: f32,
+    pub appearance: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ParticleAppearance {
+    pub rotation: f32,
+    pub rotation_jitter: f32,
+    pub angular_velocity: f32,
+    pub angular_velocity_jitter: f32,
+    pub color_end: [f32; 3],
+    pub atlas_mode: u32,
+    pub columns: u32,
+    pub rows: u32,
+    padding: [u32; 2],
+}
+
+const RANDOM_CELL: u32 = 1;
+
+impl ParticleAppearance {
+    pub fn new(pool: &crate::ParticlePool) -> Option<Self> {
+        use crate::ParticleAtlasMode;
+        if !Self::rotates(pool) && pool.atlas.is_none() && pool.color_end.is_none() {
+            return None;
+        }
+        let (columns, rows, atlas_mode) = pool.atlas.map_or((1, 1, 0), |a| {
+            (
+                a.columns,
+                a.rows,
+                match a.mode {
+                    ParticleAtlasMode::RandomCell => RANDOM_CELL,
+                    ParticleAtlasMode::Flipbook => 2,
+                },
+            )
+        });
+        Some(Self {
+            rotation: pool.rotation,
+            rotation_jitter: pool.rotation_jitter,
+            angular_velocity: pool.angular_velocity,
+            angular_velocity_jitter: pool.angular_velocity_jitter,
+            color_end: pool
+                .color_end
+                .unwrap_or([pool.color[0], pool.color[1], pool.color[2]]),
+            atlas_mode,
+            columns,
+            rows,
+            padding: [0; 2],
+        })
+    }
+
+    pub fn rotates(p: &crate::ParticlePool) -> bool {
+        p.rotation != 0.
+            || p.angular_velocity != 0.
+            || p.rotation_jitter != 0.
+            || p.angular_velocity_jitter != 0.
+    }
 }
 
 // LiveParticles: a counter padded to the alignment of the first vec3,
@@ -82,7 +137,7 @@ pub(crate) struct Layouts {
     pub draw: wgpu::BindGroupLayout,
 }
 impl Layouts {
-    pub fn new(device: &wgpu::Device, field: bool, textured: bool) -> Self {
+    pub fn new(device: &wgpu::Device, field: bool, textured: bool, extended: bool) -> Self {
         let layout = |label, entries| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -111,13 +166,17 @@ impl Layouts {
             },
         ];
         let fragment = Stage::FRAGMENT;
-        let draw = [
+        let mut draw = [
             entry(0, vertex, Ty::Uniform),
             entry(1, vertex, read),
             entry(2, vertex, read),
             Entry {
                 binding: 3,
-                visibility: fragment,
+                visibility: if extended {
+                    Stage::VERTEX_FRAGMENT
+                } else {
+                    fragment
+                },
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -131,11 +190,16 @@ impl Layouts {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            entry(5, vertex, Ty::Uniform),
         ];
+        let count = if textured { 5 } else { 3 };
+        if extended {
+            draw.swap(count, 5);
+        }
         Self {
             simulation: layout("particle simulation", &entries[..5 + usize::from(field)]),
             cull: layout("particle culling", &entries[..4]),
-            draw: layout("particle draw", &draw[..if textured { 5 } else { 3 }]),
+            draw: layout("particle draw", &draw[..count + usize::from(extended)]),
         }
     }
 }

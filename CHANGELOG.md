@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` extends `ParticlePool` with spin, lifetime colour, and atlas animation, and sprites with soft intersections and velocity facing. Use constructor defaults for new fields in complete literals and handle `SpriteFacing::Velocity` in exhaustive matches.
+
 - `sgl-audio` adds `AudioEngine::load_pcm` for generated mono or interleaved stereo samples. No game-code changes are needed.
 - `sgl-audio` on Web Audio now plays clips shorter than one pitched output step instead of dropping them. No game-code changes are needed.
 - `sgl-audio` adds `ClipRegion` to select part of a clip for playback or looping. Add `region: None` to complete `Oneshot` and `EmitterState` literals to keep whole-clip playback.

@@ -1124,7 +1124,39 @@ impl CompileLevel {
         // Exercise indirect particle dispatch and glow on WebGPU both
         // with and without ahead-of-time pipeline jobs.
         let mut sparks = sgl_3d::ParticlePool::new(8, [Vec3::splat(-5.), Vec3::splat(5.)]);
+        let sheet = scene
+            .add_sprite_image(
+                device,
+                queue,
+                &Image::Rgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([255; 4]))),
+            )
+            .map_err(|e| e.to_string())?;
+        let batch = scene
+            .add_sprite_batch(&sgl_3d::sprite::SpriteBatch {
+                facing: sgl_3d::sprite::SpriteFacing::Velocity {
+                    stretch_seconds: 0.2,
+                },
+                soft_distance: 0.25,
+                ..sgl_3d::sprite::SpriteBatch::new(sheet)
+            })
+            .map_err(|e| e.to_string())?;
+        let streak = sgl_3d::sprite::Sprite {
+            velocity: Vec3::X,
+            ..sgl_3d::sprite::Sprite::new(Vec3::Y, sgl_3d::glam::Vec2::splat(0.1))
+        };
+        scene
+            .set_sprites(device, queue, batch, &[streak])
+            .map_err(|e| e.to_string())?;
         sparks.size = 0.3;
+        sparks.image = Some(sheet);
+        sparks.atlas = Some(sgl_3d::ParticleAtlas {
+            columns: 2,
+            rows: 2,
+            mode: sgl_3d::ParticleAtlasMode::RandomCell,
+        });
+        sparks.rotation_jitter = 1.;
+        sparks.angular_velocity = 2.;
+        sparks.color_end = Some([1., 0., 0.]);
         let id = scene.add_particle_pool(sparks).map_err(|e| e.to_string())?;
         scene
             .step_particle_pool(

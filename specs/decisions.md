@@ -1564,3 +1564,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   (including in sheet restoration rounds and interpolated pose output), so
   bone length and `max_angle` take deterministic precedence whenever a
   collider and cone limit conflict.
+
+- **D-249 — Particle appearance and velocity sprites (2026-12-19, #1151).**
+  Extend D-238's dense list without increasing bandwidth or losing previous
+  positions. Reconstruct independent birth variation only where needed from
+  the emission word, never a compacted index. Keep velocity in a separate
+  stream so ordinary sprites retain their layout. Project onto the camera
+  plane to keep the existing sort order and share the metric intersection
+  fade with glow. Use the existing billboard and particle maths on both tiers.

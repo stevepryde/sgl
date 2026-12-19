@@ -20,10 +20,17 @@ pub struct SpriteBatch {
     pub sampler: Sampler,
     pub facing: SpriteFacing,
     pub blend: SpriteBlend,
+    /// View-depth gap in metres for full opacity. Zero disables fading.
+    /// Must be zero for masked sprites.
+    pub soft_distance: f32,
     pub sizing: SpriteSizing,
 }
 
 impl SpriteBatch {
+    pub(crate) fn velocity_facing(&self) -> bool {
+        matches!(self.facing, SpriteFacing::Velocity { .. })
+    }
+
     /// Sprites of `image`, sampled with glTF's default sampler, in the
     /// view's image plane, blended and sized in metres.
     pub fn new(image: SpriteImageId) -> Self {
@@ -32,13 +39,14 @@ impl SpriteBatch {
             sampler: Sampler::default(),
             facing: SpriteFacing::default(),
             blend: SpriteBlend::default(),
+            soft_distance: 0.,
             sizing: SpriteSizing::default(),
         }
     }
 }
 
-/// How a batch's sprites face the view that draws them. Either way every
-/// sprite of a batch lies in a plane parallel to the others', so the view
+/// How a batch's sprites face the view that draws them. Every
+/// sprite in a batch lies in a plane parallel to the others', so the view
 /// orders blended ones exactly.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SpriteFacing {
@@ -51,6 +59,9 @@ pub enum SpriteFacing {
     /// it to face the view's backward axis: Godot's `BILLBOARD_FIXED_Y`
     /// about any axis. For foliage cards and trees that stay upright.
     Axis(Vec3),
+    /// Align up with projected world velocity, adding projected speed times
+    /// this nonnegative duration to height. End-on or still uses Camera.
+    Velocity { stretch_seconds: f32 },
 }
 
 /// How a batch's sprites cover what lies behind them.
@@ -87,6 +98,8 @@ pub enum SpriteSizing {
 pub struct Sprite {
     /// Where its pivot stands in the world.
     pub position: Vec3,
+    /// World velocity in m/s for velocity facing only. Does not move the pivot.
+    pub velocity: Vec3,
     /// Its width and height (`SpriteSizing`), finite and nonnegative.
     pub size: Vec2,
     /// The point of the quad at `position`: (0, 0) its bottom left, (1, 1)
@@ -108,6 +121,7 @@ impl Sprite {
     pub fn new(position: Vec3, size: Vec2) -> Self {
         Self {
             position,
+            velocity: Vec3::ZERO,
             size,
             pivot: Vec2::splat(0.5),
             rotation: 0.,
@@ -163,18 +177,22 @@ impl SpriteRegion {
 pub(crate) fn batch_valid(batch: &SpriteBatch) -> bool {
     let facing = match batch.facing {
         SpriteFacing::Camera => true,
+        SpriteFacing::Velocity { stretch_seconds } => {
+            stretch_seconds.is_finite() && stretch_seconds >= 0.
+        }
         SpriteFacing::Axis(axis) => axis.is_finite() && axis.length_squared() > 0.,
     };
     let blend = match batch.blend {
         SpriteBlend::Blended | SpriteBlend::Additive => true,
-        SpriteBlend::Masked { cutoff } => (0.0..=1.).contains(&cutoff),
+        SpriteBlend::Masked { cutoff } => batch.soft_distance == 0. && (0.0..=1.).contains(&cutoff),
     };
-    facing && blend
+    facing && blend && batch.soft_distance.is_finite() && batch.soft_distance >= 0.
 }
 
 /// Whether `sprite`'s values are ones a scene draws.
 pub(crate) fn sprite_valid(sprite: &Sprite) -> bool {
     sprite.position.is_finite()
+        && sprite.velocity.is_finite()
         && sprite.size.is_finite()
         && sprite.size.min_element() >= 0.
         && sprite.pivot.is_finite()

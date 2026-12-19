@@ -287,6 +287,14 @@ fn heaviest_frame(limits: wgpu::Limits, trace: wgpu::Trace) -> (BindingTier, Dyn
         let batch = scene
             .add_sprite_batch(&crate::sprite::SpriteBatch {
                 blend,
+                facing: crate::sprite::SpriteFacing::Velocity {
+                    stretch_seconds: 0.15,
+                },
+                soft_distance: if matches!(blend, crate::sprite::SpriteBlend::Masked { .. }) {
+                    0.
+                } else {
+                    0.25
+                },
                 ..crate::sprite::SpriteBatch::new(sprite_image)
             })
             .unwrap();

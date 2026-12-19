@@ -541,10 +541,11 @@ fn both_blends_use_coverage_and_only_alpha_over_adds_in_scattering() {
 fn birth_jitter_is_stable_and_repeats_after_a_submitted_retry() {
     let Some(gpu) = gpu() else { return };
     let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
-    let mut run = |seed, retry| {
+    let mut run = |seed, retry, atlas| {
         let id = square(
             &mut rig,
             ParticlePool {
+                atlas,
                 size_jitter: 0.5,
                 brightness_jitter: 0.5,
                 seed,
@@ -580,11 +581,25 @@ fn birth_jitter_is_stable_and_repeats_after_a_submitted_retry() {
         assert_ne!(brightness, frame.value([120, 54]));
         (width, brightness, frame.value([120, 54]), next)
     };
-    let first = run(7, true);
-    assert_eq!(first, run(7, false));
-    let other = run(8, false);
+    let first = run(7, true, None);
+    // A one-cell random atlas exercises the immutable word without changing
+    // the white square. Size and brightness must match the ordinary path.
+    assert_eq!(
+        first,
+        run(
+            7,
+            true,
+            Some(sgl_3d::ParticleAtlas {
+                columns: 1,
+                rows: 1,
+                mode: sgl_3d::ParticleAtlasMode::RandomCell
+            })
+        )
+    );
+    assert_eq!(first, run(7, false, None));
+    let other = run(8, false, None);
     assert_eq!(first.2, other.1);
-    assert_eq!(first.3, run(9, false).1);
+    assert_eq!(first.3, run(9, false, None).1);
     assert_ne!(first.0, other.0);
     assert_ne!(first.1, other.1);
 }
@@ -698,4 +713,470 @@ fn fractional_steps_expire_on_the_same_frame_as_gpu_f32_age() {
         0.,
         "particle should expire on step 61 when f32 age >= lifetime"
     );
+}
+
+const QUADRANTS: [[f32; 3]; 4] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1.; 3]];
+
+fn sheet_pool(rig: &mut Rig, side: u32) -> ParticlePool {
+    let image = sgl_3d::asset::Image::Rgba8(image::RgbaImage::from_fn(side, side, |x, y| {
+        let [r, g, b] =
+            QUADRANTS[(x * 2 / side + y * 2 / side * 2) as usize].map(|v| (255. * v) as u8);
+        image::Rgba([r, g, b, 255])
+    }));
+    ParticlePool {
+        image: Some(
+            rig.scene
+                .add_sprite_image(&rig.gpu.device, &rig.gpu.queue, &image)
+                .unwrap(),
+        ),
+        gravity: Vec3::ZERO,
+        size: 1.6,
+        fade_in: 0.,
+        fade_out: 0.,
+        ..pool(8)
+    }
+}
+
+#[test]
+fn image_quadrants_turn_about_the_centre_in_both_directions() {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let p = sheet_pool(&mut rig, 16);
+    let mut ids = Vec::new();
+    for (x, spin) in [(-1., TAU), (1., -TAU)] {
+        let id = rig
+            .scene
+            .add_particle_pool(ParticlePool {
+                rotation: FRAC_PI_2,
+                angular_velocity: spin,
+                ..p
+            })
+            .unwrap();
+        rig.scene
+            .step_particle_pool(id, 0., &[stationary(x, 1)])
+            .unwrap();
+        ids.push(id);
+    }
+    // A positive quarter turn puts green at top left. Another brings
+    // white there, while a reverse turn restores red.
+    for (frame, expected) in [[1, 1], [3, 0]].into_iter().enumerate() {
+        if frame > 0 {
+            for &id in &ids {
+                rig.scene.step_particle_pool(id, 0.25, &[]).unwrap();
+            }
+        }
+        rig.render(frame as u32);
+        let image = rig.read(Composite);
+        for (x, index) in [61, 111].into_iter().zip(expected) {
+            assert_eq!(image.at([x, 44])[..3], QUADRANTS[index]);
+        }
+    }
+}
+
+#[test]
+fn seeded_angles_repeat_and_spin_jitter_only_acts_after_birth() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let p = sheet_pool(&mut rig, 16);
+    let mut run = |rotation_jitter, angular_velocity_jitter, seed| {
+        let id = rig
+            .scene
+            .add_particle_pool(ParticlePool {
+                rotation_jitter,
+                angular_velocity_jitter,
+                seed,
+                ..p
+            })
+            .unwrap();
+        rig.scene
+            .step_particle_pool(id, 0., &[stationary(0., 1)])
+            .unwrap();
+        rig.render(0);
+        let birth = rig.read(Composite);
+        rig.scene.step_particle_pool(id, 0.5, &[]).unwrap();
+        rig.render(1);
+        rig.scene.remove_particle_pool(id).unwrap();
+        (birth, rig.read(Composite))
+    };
+    let still = run(0., 0., 7);
+    let turned = run(2., 0., 7);
+    assert!(turned.0 != still.0 && turned.0 == turned.1);
+    assert!(turned == run(2., 0., 7) && turned != run(2., 0., 8));
+    let spinning = run(0., 4., 7);
+    assert!(spinning.0 == still.0 && spinning.1 != still.1 && spinning.1 != turned.1);
+}
+
+#[test]
+fn appearance_jitter_is_independent_of_the_next_births_velocity() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let p = ParticlePool {
+        seed: 1561,
+        ..sheet_pool(&mut rig, 16)
+    };
+    // PCG RXS-M-XS reference outputs for the next birth's velocity
+    // (inputs 7810..7812) are 58319163, 738648191, 654565620. All turn
+    // clockwise as signed noise, and select cells 3, 3, 0 modulo four.
+    // A quadrant probe above and slightly left of the first centre sees
+    // green only for a positive turn. Its independent cell is blue.
+    for (pool, expected) in [
+        (
+            ParticlePool {
+                rotation_jitter: std::f32::consts::FRAC_PI_2,
+                ..p
+            },
+            QUADRANTS[1],
+        ),
+        (
+            ParticlePool {
+                angular_velocity_jitter: std::f32::consts::PI,
+                ..p
+            },
+            QUADRANTS[1],
+        ),
+        (
+            ParticlePool {
+                atlas: Some(sgl_3d::ParticleAtlas {
+                    columns: 2,
+                    rows: 2,
+                    mode: sgl_3d::ParticleAtlasMode::RandomCell,
+                }),
+                ..p
+            },
+            QUADRANTS[2],
+        ),
+    ] {
+        let id = rig.scene.add_particle_pool(pool).unwrap();
+        let next = ParticleBurst {
+            spread: 2.,
+            ..stationary(2., 1)
+        };
+        rig.scene
+            .step_particle_pool(id, 0.5, &[stationary(-1.5, 1), next])
+            .unwrap();
+        rig.render(0);
+        let image = rig.read(Composite);
+        assert_eq!(image.at([55, 43])[..3], expected);
+        // The adjacent burst drifts to (1.027, -0.656, -4.695).
+        // Its projected centre is the midpoint of the rotated square.
+        let mut min = Vec2::INFINITY;
+        let mut max = Vec2::NEG_INFINITY;
+        for y in 0..108 {
+            for x in 90..192 {
+                if image.value([x, y]) > 0. {
+                    let xy = Vec2::new(x as f32, y as f32);
+                    min = min.min(xy);
+                    max = max.max(xy);
+                }
+            }
+        }
+        let centre = (min + max) * 0.5;
+        assert!(centre.distance(Vec2::new(117.1, 67.3)) < 1., "{centre}");
+        rig.scene.remove_particle_pool(id).unwrap();
+    }
+}
+
+#[test]
+fn lifetime_hdr_colour_and_opacity_are_independent() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let id = square(
+        &mut rig,
+        ParticlePool {
+            gravity: Vec3::ZERO,
+            color: [4., 0., 2., 0.5],
+            color_end: Some([0., 8., 2.]),
+            fade_out: 0.5,
+            ..pool(1)
+        },
+    );
+    rig.scene
+        .step_particle_pool(id, 0., &[stationary(0., 1)])
+        .unwrap();
+    // Half opacity until midlife, then a further half at 3/4 life.
+    for (frame, rgb) in [[2., 0., 1.], [1.5, 1., 1.], [1., 2., 1.], [0.25, 1.5, 0.5]]
+        .into_iter()
+        .enumerate()
+    {
+        if frame > 0 {
+            rig.scene.step_particle_pool(id, 0.25, &[]).unwrap();
+        }
+        rig.render(frame as u32);
+        assert_eq!(rig.read(Composite).at([96, 54])[..3], rgb);
+    }
+}
+
+#[test]
+fn one_texel_flipbook_cells_do_not_bleed_or_wrap() {
+    let Some(gpu) = floor_gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let p = sheet_pool(&mut rig, 2);
+    let id = rig
+        .scene
+        .add_particle_pool(ParticlePool {
+            atlas: Some(sgl_3d::ParticleAtlas {
+                columns: 2,
+                rows: 2,
+                mode: sgl_3d::ParticleAtlasMode::Flipbook,
+            }),
+            ..p
+        })
+        .unwrap();
+    rig.scene
+        .step_particle_pool(id, 0., &[stationary(0., 1)])
+        .unwrap();
+    for (frame, index) in [0, 1, 2, 3, 3].into_iter().enumerate() {
+        if frame > 0 {
+            rig.scene
+                .step_particle_pool(id, if frame == 4 { 0.249 } else { 0.25 }, &[])
+                .unwrap();
+        }
+        rig.render(frame as u32);
+        let image = rig.read(Composite);
+        for point in [[78, 36], [96, 54], [113, 71]] {
+            assert_eq!(image.at(point)[..3], QUADRANTS[index]);
+        }
+    }
+}
+
+// The first boundary of cell 4095 rounds down a texel when the
+// 4095 × 4099 product is formed in f32 before dividing by 4099.
+#[test]
+fn large_odd_flipbook_keeps_both_edges_on_the_selected_texel() {
+    let Some(gpu) = floor_gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let strip = image::RgbaImage::from_fn(4099, 1, |x, _| {
+        image::Rgba(match x {
+            4095 => [0, 255, 0, 255],
+            4096.. => [0, 0, 255, 255],
+            _ => [255, 0, 0, 255],
+        })
+    });
+    let image = rig
+        .scene
+        .add_sprite_image(&gpu.device, &gpu.queue, &sgl_3d::asset::Image::Rgba8(strip))
+        .unwrap();
+    let id = rig
+        .scene
+        .add_particle_pool(ParticlePool {
+            image: Some(image),
+            atlas: Some(sgl_3d::ParticleAtlas {
+                columns: 4099,
+                rows: 1,
+                mode: sgl_3d::ParticleAtlasMode::Flipbook,
+            }),
+            size: 1.6,
+            gravity: Vec3::ZERO,
+            fade_out: 0.,
+            ..pool(1)
+        })
+        .unwrap();
+    rig.scene
+        .step_particle_pool(id, 4095.5 / 4099., &[stationary(0., 1)])
+        .unwrap();
+    rig.render(0);
+    let frame = rig.read(Composite);
+    for x in [77, 96, 114] {
+        let [r, g, b, _] = frame.at([x, 54]);
+        assert!(r < 0.002 && g > 0.998 && b < 0.002, "{x}: {r} {g} {b}");
+    }
+}
+
+// 4099 × 4099 = 16_801_801 exceeds f32's exact 24-bit integer range and
+// rounds to 16_801_800, selecting cell 9_451_012 instead of 9_451_013 at
+// age 0.5625 unless floor(t * count) avoids narrowing count to f32.
+#[test]
+fn large_grid_flipbook_selects_exact_cell_past_f32_precision() {
+    let Some(gpu) = floor_gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let side = 4099u32;
+    let mut sheet = image::RgbaImage::from_raw(side, side, vec![0; (side * side * 4) as usize])
+        .expect("exact 4099x4099 RGBA buffer");
+    for (cell, rgba) in [
+        (9_451_012u32, [255, 0, 0, 255]),
+        (9_451_013, [0, 255, 0, 255]),
+        (9_451_014, [0, 0, 255, 255]),
+    ] {
+        sheet.put_pixel(cell % side, cell / side, image::Rgba(rgba));
+    }
+    let image = rig
+        .scene
+        .add_sprite_image(&gpu.device, &gpu.queue, &sgl_3d::asset::Image::Rgba8(sheet))
+        .unwrap();
+    let id = rig
+        .scene
+        .add_particle_pool(ParticlePool {
+            image: Some(image),
+            atlas: Some(sgl_3d::ParticleAtlas {
+                columns: side,
+                rows: side,
+                mode: sgl_3d::ParticleAtlasMode::Flipbook,
+            }),
+            lifetime: 1.,
+            size: 1.6,
+            gravity: Vec3::ZERO,
+            fade_out: 0.,
+            ..pool(1)
+        })
+        .unwrap();
+    rig.scene
+        .step_particle_pool(id, 0.5625, &[stationary(0., 1)])
+        .unwrap();
+    rig.render(0);
+    let frame = rig.read(Composite);
+    for point in [[77, 54], [96, 54], [114, 54]] {
+        let [r, g, b, _] = frame.at(point);
+        assert!(
+            r < 0.002 && g > 0.998 && b < 0.002,
+            "{point:?}: {r} {g} {b}"
+        );
+    }
+}
+
+#[test]
+fn random_cells_stay_with_births_through_retry_and_compaction() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    rig.add_view(VIEW, Antialiasing::Off);
+    rig.look_view(1, Pose::at(Vec3::X));
+    let p = sheet_pool(&mut rig, 2);
+    let id = rig
+        .scene
+        .add_particle_pool(ParticlePool {
+            seed: u32::MAX,
+            size: 0.5,
+            atlas: Some(sgl_3d::ParticleAtlas {
+                columns: 2,
+                rows: 2,
+                mode: sgl_3d::ParticleAtlasMode::RandomCell,
+            }),
+            ..p
+        })
+        .unwrap();
+    rig.scene
+        .step_particle_pool(id, 0.75, &[stationary(-3., 4)])
+        .unwrap();
+    rig.render(0);
+    rig.scene
+        .step_particle_pool(id, 0., &[-1., 0., 1., 2.].map(|x| stationary(x, 1)))
+        .unwrap();
+    rig.render_unfinished(1);
+    rig.render_unsubmitted(1);
+    rig.render(1);
+    let image = rig.read(Composite);
+    let cells = [71, 96, 120, 145].map(|x| image.at([x, 54]));
+    assert!(cells.iter().any(|c| *c != cells[0]));
+    for c in cells {
+        assert!(QUADRANTS.iter().any(|rgb| c[..3] == *rgb));
+    }
+    rig.scene.step_particle_pool(id, 0.25, &[]).unwrap();
+    rig.render_order(2, &[1, 0]);
+    // New emissions append before survivors and displace every old slot.
+    rig.scene
+        .step_particle_pool(id, 0., &[stationary(-3., 4)])
+        .unwrap();
+    rig.render_order(3, &[1, 0]);
+    for (view, xs) in [(0, [71, 96, 120, 145]), (1, [46, 71, 96, 120])] {
+        let image = rig.read_view(view, Composite);
+        assert_eq!(xs.map(|x| image.at([x, 54])), cells);
+    }
+}
+
+#[test]
+fn rotated_corner_reaches_the_view_past_an_unrotated_edge() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    // Right plane at x=3.88. A unit square centred at 4.45 starts
+    // at 3.95 until turned, when its left corner reaches x=3.743.
+    let id = square(
+        &mut rig,
+        ParticlePool {
+            size: 1.,
+            rotation: std::f32::consts::FRAC_PI_4,
+            gravity: Vec3::ZERO,
+            ..pool(1)
+        },
+    );
+    rig.scene
+        .step_particle_pool(id, 0., &[stationary(4.45, 1)])
+        .unwrap();
+    rig.render(0);
+    assert_eq!(rig.read(Composite).value([191, 54]), 1.);
+}
+
+#[test]
+fn invalid_appearance_never_claims_the_image() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let p = sheet_pool(&mut rig, 2);
+    let grid = |columns, rows| {
+        Some(sgl_3d::ParticleAtlas {
+            columns,
+            rows,
+            mode: sgl_3d::ParticleAtlasMode::Flipbook,
+        })
+    };
+    for invalid in [
+        ParticlePool {
+            rotation: f32::NAN,
+            ..p
+        },
+        ParticlePool {
+            angular_velocity: f32::INFINITY,
+            ..p
+        },
+        ParticlePool {
+            rotation_jitter: -1.,
+            ..p
+        },
+        ParticlePool {
+            angular_velocity_jitter: f32::NAN,
+            ..p
+        },
+        ParticlePool {
+            angular_velocity: f32::MAX,
+            lifetime: 2.,
+            ..p
+        },
+        ParticlePool {
+            color_end: Some([-1.; 3]),
+            ..p
+        },
+        ParticlePool {
+            color_end: Some([f32::NAN; 3]),
+            ..p
+        },
+        ParticlePool {
+            image: None,
+            atlas: grid(1, 1),
+            ..p
+        },
+        ParticlePool {
+            atlas: grid(0, 1),
+            ..p
+        },
+        ParticlePool {
+            atlas: grid(1, 0),
+            ..p
+        },
+        ParticlePool {
+            atlas: grid(3, 1),
+            ..p
+        },
+        ParticlePool {
+            atlas: grid(1, 3),
+            ..p
+        },
+        ParticlePool {
+            atlas: grid(u32::MAX, 2),
+            ..p
+        },
+    ] {
+        assert!(matches!(
+            rig.scene.add_particle_pool(invalid),
+            Err(SceneError::InvalidParticle)
+        ));
+    }
+    rig.scene.remove_sprite_image(p.image.unwrap()).unwrap();
 }

@@ -66,6 +66,12 @@ impl Effects {
         let particles = particle.map(|p| &p.draw);
         let look = particle.map(|p| p.look);
         let blended = look.is_some_and(|l| l.blend == crate::ParticleBlend::Blended);
+        let vertex = match look {
+            None => GLOW_VS_ENTRY,
+            Some(l) if l.extended && l.textured => "particle_image_vs",
+            Some(l) if l.extended => "particle_orb_vs",
+            Some(_) => "particle_vs",
+        };
         let [plain, masked_entry, depth_entry] = match look {
             None => [
                 GLOW_SOFT_FS_ENTRY,
@@ -145,11 +151,7 @@ impl Effects {
                 layout: Some(&soft_layout),
                 vertex: wgpu::VertexState {
                     module: shader,
-                    entry_point: Some(if particles.is_some() {
-                        "particle_vs"
-                    } else {
-                        GLOW_VS_ENTRY
-                    }),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: if particles.is_some() { &[] } else { &buffers },
                 },
@@ -206,11 +208,7 @@ impl Effects {
             layout: Some(&depth_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: Some(if particles.is_some() {
-                    "particle_vs"
-                } else {
-                    GLOW_VS_ENTRY
-                }),
+                entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers: if particles.is_some() { &[] } else { &buffers },
             },

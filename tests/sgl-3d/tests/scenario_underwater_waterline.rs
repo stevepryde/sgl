@@ -548,7 +548,16 @@ fn blended_sprite(r: &mut Rig, at: Vec3, tint: [f32; 4]) {
         .scene
         .add_sprite_image(&g.device, &g.queue, &white)
         .unwrap();
-    let id = r.scene.add_sprite_batch(&SpriteBatch::new(image)).unwrap();
+    let id = r
+        .scene
+        .add_sprite_batch(&SpriteBatch {
+            soft_distance: 0.1,
+            facing: sgl_3d::sprite::SpriteFacing::Velocity {
+                stretch_seconds: 0.1,
+            },
+            ..SpriteBatch::new(image)
+        })
+        .unwrap();
     let sprite = Sprite {
         tint,
         ..Sprite::new(at, Vec2::splat(0.5))

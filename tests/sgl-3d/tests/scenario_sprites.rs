@@ -223,3 +223,71 @@ fn removing_a_masked_batch_keeps_the_rest_of_the_views_history() {
     failures.bounded(&rig, "a masked batch's removal");
     failures.assert();
 }
+
+// A black wall and half-opaque red sprite isolate a single alpha factor.
+// Sample off axis so oblique depth reconstruction must account for the ray.
+#[test]
+fn soft_sprites_measure_wall_gaps_in_metres() {
+    use sgl_3d::diagnostics::DiagnosticTarget::Composite;
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, VIEW, Antialiasing::Off, 0.);
+    let image = rig
+        .scene
+        .add_sprite_image(
+            &gpu.device,
+            &gpu.queue,
+            &sgl_3d::asset::Image::Rgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]))),
+        )
+        .unwrap();
+    let wall = rig.add(
+        &Shape::card(Vec2::splat(50.), 0., 0.),
+        Pose::at(-4. * Vec3::Z),
+        0,
+    );
+    let mut look = SpriteBatch {
+        soft_distance: 2.,
+        ..SpriteBatch::new(image)
+    };
+    let batch = rig.scene.add_sprite_batch(&look).unwrap();
+    let perspective = rig.views[0].input.camera.projection;
+    let mut oblique = perspective;
+    oblique.x_axis.z = 0.003;
+    let ortho = sgl_3d::glam::camera::rh::proj::directx::orthographic(-6., 6., -4., 4., 100., 0.1);
+    let mut frame = 0;
+    for projection in [perspective, ortho, oblique] {
+        rig.views[0].input.camera.projection = projection;
+        for blend in [SpriteBlend::Blended, SpriteBlend::Additive] {
+            look.blend = blend;
+            rig.scene
+                .set_sprite_batch(&gpu.device, &gpu.queue, batch, &look)
+                .unwrap();
+            for depth in [4., 12.] {
+                let sprite = Sprite {
+                    tint: [1., 0., 0., 0.5],
+                    ..Sprite::new(-depth * Vec3::Z, Vec2::splat(12.))
+                };
+                rig.scene
+                    .set_sprites(&gpu.device, &gpu.queue, batch, &[sprite])
+                    .unwrap();
+                for (gap, expected) in [
+                    (-1., 0.),
+                    (0., 0.),
+                    (0.5, 0.125),
+                    (1., 0.25),
+                    (2., 0.5),
+                    (3., 0.5),
+                ] {
+                    rig.place(wall, Pose::at(-(depth + gap) * Vec3::Z));
+                    rig.set_visible(wall, gap != 3.);
+                    rig.render(frame);
+                    frame += 1;
+                    let got = rig.read(Composite).at([118, 54])[0];
+                    assert!(
+                        (got - expected).abs() < 0.004,
+                        "{blend:?} depth {depth} gap {gap} got {got} expected {expected} projection {projection:?}"
+                    );
+                }
+            }
+        }
+    }
+}

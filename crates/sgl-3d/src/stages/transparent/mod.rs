@@ -319,6 +319,7 @@ impl Transparent {
         self.waterline.release();
         self.glow_group.forget();
         self.particles.resize();
+        self.sprites.resize();
         for heat in &mut self.heat {
             if let Some(heat) = heat.ready_mut() {
                 heat.release();

@@ -17,7 +17,7 @@ pub(crate) static SIMULATION: shading::Module = shading::Module {
 #[derive(Default)]
 pub(crate) struct Simulation {
     shader: Option<SharedModule>,
-    programs: [Compiled<[wgpu::ComputePipeline; 2]>; 2],
+    programs: [Compiled<[wgpu::ComputePipeline; 2]>; 4],
 }
 
 impl Simulation {
@@ -34,43 +34,46 @@ impl Simulation {
         for (_, pool) in scene.particles.iter() {
             let Some(count) = pool.step() else { continue };
             let field = pool.field.is_some();
-            let Some([emit, simulate]) =
-                self.programs[usize::from(field)].get(compiler, "particle simulation", || {
-                    let shader = self
-                        .shader
-                        .get_or_insert_with(|| SharedModule::composed(SIMULATION.name, &SIMULATION))
-                        .clone();
-                    let group = pool.gpu().layouts.simulation.clone();
-                    move |creator: &Creator<'_>| {
-                        let entries = if field {
-                            ["emit_field", "simulate_field"]
-                        } else {
-                            ["emit", "simulate"]
-                        };
-                        let device = creator.device();
-                        let shader = shader.get(device);
-                        let layout =
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("particle simulation"),
-                                bind_group_layouts: &[Some(&group)],
-                                immediate_size: 0,
-                            });
-                        crate::view::compile::Creation::array(entries.map(|entry| {
-                            creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                                label: Some(entry),
-                                layout: Some(&layout),
-                                module: shader,
-                                entry_point: Some(entry),
-                                compilation_options: wgpu::PipelineCompilationOptions {
-                                    constants: &[("PARTICLE_LANES", f64::from(LANES))],
-                                    ..Default::default()
-                                },
-                                cache: None,
-                            })
-                        }))
-                    }
-                })
-            else {
+            let extended = pool.appearance().is_some();
+            let Some([emit, simulate]) = self.programs
+                [usize::from(field) + 2 * usize::from(extended)]
+            .get(compiler, "particle simulation", || {
+                let shader = self
+                    .shader
+                    .get_or_insert_with(|| SharedModule::composed(SIMULATION.name, &SIMULATION))
+                    .clone();
+                let group = pool.gpu().layouts.simulation.clone();
+                move |creator: &Creator<'_>| {
+                    let entries = if field {
+                        ["emit_field", "simulate_field"]
+                    } else {
+                        ["emit", "simulate"]
+                    };
+                    let device = creator.device();
+                    let shader = shader.get(device);
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("particle simulation"),
+                        bind_group_layouts: &[Some(&group)],
+                        immediate_size: 0,
+                    });
+                    crate::view::compile::Creation::array(entries.map(|entry| {
+                        creator.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(entry),
+                            layout: Some(&layout),
+                            module: shader,
+                            entry_point: Some(entry),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &[
+                                    ("PARTICLE_LANES", f64::from(LANES)),
+                                    ("extended_appearance", f64::from(extended)),
+                                ],
+                                ..Default::default()
+                            },
+                            cache: None,
+                        })
+                    }))
+                }
+            }) else {
                 continue;
             };
             let next = pool.rendered();

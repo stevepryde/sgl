@@ -52,9 +52,20 @@ Environment and probe specular always apply; additional layers stack in priority
 - **Post chain:** `exposure` (fixed or log-luminance auto histogram) → `TAA`/`FSR3` → custom [`HDR effect`](../README.md#hdr-effects) → `depth_of_field` (half-res tiled thin-lens gather, `<= 32` px blur) → `motion_blur` (tile-max shutter reconstruction) → energy-conserving `bloom` (firefly-damped) → `local_exposure` → `color_grading` + `tone_mapping` (`KhronosPbrNeutral` default, `AcesFilmic`, `Agx` + `AgxLook`, always 8-bit dithered) → `SMAA` → optional spatial `upscaling` → AMD RCAS `sharpening` → [`outline`](../README.md#outlines).
 - **Atmosphere & effects:** volumetric froxel fog (`FrameInput::{atmosphere, fog}`, `Scene::update_fog_volumes` up to 1,024 boxes, shadowed directional/clustered lights + cookies), 3D textured fog fields (`Scene::update_fog_fields`, up to 5 `Rgba8Unorm`/`Rgba8Snorm`/`Rgba16Float` `Texture3d`s, `Settings::fog_fields`), world-space `sprite::Sprite` batches (`Scene::add_sprite_batch`), `Mist` billboards (`Scene::update_mist`), additive depth-faded `effects::Glow` (`Scene::update_effects`), and `heat_distortion` (`Scene::update_heat_distortion`). Fog/mist/glow updates return `Result<(), SceneError>` (`DeviceLimit` preserves prior data).
 
+### Sprite batches
+
+Set `SpriteFacing::Velocity { stretch_seconds }` to align each sprite's up
+axis with its world-space `velocity` projected onto the camera plane.
+Projected speed times the duration adds to height before pivot rotation
+and `Fixed` sizing. A still or end-on sprite uses camera facing. The game
+moves the pivot. Only velocity batches need the extra 16 bytes per sprite.
+On blended or additive batches, set `soft_distance` in metres to fade
+against opaque depth. Zero disables the fade and is required for masked
+batches. Invalid uploads and restyles leave the previous batch intact.
+
 ### GPU particles
 
-Create one pool per look/bounds (`Scene::add_particle_pool`, 132 B/slot + 184 B/pool) and queue bursts once per finished frame before rendering (`Scene::step_particle_pool`, retry-safe until `finish_frame`; duplicate pending steps return `ParticleStepPending`). See [`examples/sgl-3d/examples/sprites.rs`](../../../examples/sgl-3d/examples/sprites.rs).
+Create one pool per look/bounds (`Scene::add_particle_pool`, 132 B/slot + 184 B/pool, plus 48 B/pool for optional appearance) and queue bursts once per finished frame before rendering (`Scene::step_particle_pool`, retry-safe until `finish_frame`; duplicate pending steps return `ParticleStepPending`). See [`examples/sgl-3d/examples/sprites.rs`](../../../examples/sgl-3d/examples/sprites.rs).
 
 ```rust,ignore
 use sgl_3d::{ParticleBlend, ParticleBurst, ParticlePool, glam::Vec3};
@@ -71,6 +82,8 @@ scene.step_particle_pool(sparks, dt, &[burst])?;
 ```
 
 - Default `ParticlePool::new` renders additive soft radial orbs with no image; supplying `image` tints the full sprite. Pools draw in slot order (use `sprite::Sprite` for per-particle depth sorting).
+- Set `rotation` in anticlockwise radians and `angular_velocity` in radians per second. Their nonnegative `rotation_jitter` and `angular_velocity_jitter` are independent ± ranges sampled at birth. All four default to zero. Set `color_end` to interpolate linear HDR RGB before brightness variation. Alpha keeps its own ramps.
+- With an image, `atlas: Some(ParticleAtlas { columns, rows, mode })` selects equal cells in top-left row-major order. `ParticleAtlasMode::RandomCell` chooses once per birth. `Flipbook` plays once over life. Use at least one base texel per cell dimension and pad artwork for lower mips.
 - `fade_in`/`fade_out` (defaults `0.1`/`0.2`), linear `size_scale`, birth-fixed `size_jitter`/`brightness_jitter` (`0..=1`), ballistic gravity + `exp(-drag * dt)`, optional 3D `velocity_field` (`ShaderResource::Texture3d` in m/s), soft depth intersections, fog, and temporal masks. No shadows or motion vectors. Pass `&[]` to advance without spawning; skip to pause; `move_origin` shifts boxes; `remove_particle_pool` frees storage.
 
 ## Tools

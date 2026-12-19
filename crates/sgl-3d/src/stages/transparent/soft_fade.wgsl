@@ -1,5 +1,4 @@
-@group(1) @binding(1) var effect_depth:texture_depth_2d;
-fn soft_fade(clip:vec4f,view_depth:f32,soft_distance:f32)->f32 {
+fn soft_fade(effect_depth:texture_depth_2d,clip:vec4f,view_depth:f32,soft_distance:f32)->f32 {
  if soft_distance<=0. {
   return 1.;
  }

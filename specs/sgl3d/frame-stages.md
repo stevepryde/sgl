@@ -498,7 +498,12 @@ retires the view's projection. Removing a field evicts its input groups.
    Once per admitted view, compact live indices against its jittered clip planes
    (`particle culling`). Reuse that list for indirect particle quads beside glow
    in both beauty draws, in scene slot order without sorting within a pool.
-   Soft intersections attenuate opacity. Apply fog and masks as for sprites
+   Expand the maximum side by √2 for potentially rotated image particles.
+   Glow, particles and soft sprites share the metric opaque-depth fade.
+   Clamp the scene minus fragment view depth divided by soft distance to
+   [0,1], using one for sky or zero distance. Apply once to alpha before
+   premultiplication and fog coverage or additive source-alpha blending.
+   Displaced-reflector depth ignores the fade. Apply fog and masks as for sprites
    of the same blend. Displaced reflector depth discards zero coverage. Draw
    blended surfaces, transmissive ones among them,
    additive effects and mist, each fogged where it lies, then distortion. It

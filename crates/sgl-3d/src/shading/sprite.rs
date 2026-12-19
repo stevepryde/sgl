@@ -48,7 +48,9 @@ pub(crate) struct SpriteBatchUniform {
     pub axis: [f32; 3],
     pub flags: u32,
     pub cutoff: f32,
-    pub padding: [f32; 3],
+    pub soft_distance: f32,
+    pub stretch_seconds: f32,
+    pub padding: f32,
 }
 
 /// `SPRITE_FIXED_SIZE`.
@@ -58,7 +60,7 @@ impl SpriteBatchUniform {
     pub fn new(batch: &SpriteBatch) -> Self {
         Self {
             axis: match batch.facing {
-                SpriteFacing::Camera => [0.; 3],
+                SpriteFacing::Camera | SpriteFacing::Velocity { .. } => [0.; 3],
                 SpriteFacing::Axis(axis) => axis.normalize().to_array(),
             },
             flags: match batch.sizing {
@@ -69,9 +71,21 @@ impl SpriteBatchUniform {
                 SpriteBlend::Blended | SpriteBlend::Additive => 0.,
                 SpriteBlend::Masked { cutoff } => cutoff,
             },
-            padding: [0.; 3],
+            soft_distance: batch.soft_distance,
+            stretch_seconds: match batch.facing {
+                SpriteFacing::Velocity { stretch_seconds } => stretch_seconds,
+                _ => 0.,
+            },
+            padding: 0.,
         }
     }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct SpriteVelocity {
+    pub velocity: [f32; 3],
+    pub padding: f32,
 }
 
 /// The bindings of a batch's group (`SPRITE_DRAW`'s group 1).
@@ -80,6 +94,7 @@ pub(crate) mod group {
     pub const RECORDS: u32 = 1;
     pub const IMAGE: u32 = 2;
     pub const SAMPLER: u32 = 3;
+    pub const VELOCITY: u32 = 4;
     /// A blended batch's order in a view, in its own group 2.
     pub const ORDER: u32 = 0;
 }
@@ -98,7 +113,7 @@ fn storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// A batch's group: its look, its records, its image and its sampler.
-pub(crate) fn batch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+pub(crate) fn batch_layout(device: &wgpu::Device, velocity: bool) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sprite batch"),
         entries: &[
@@ -129,7 +144,8 @@ pub(crate) fn batch_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-        ],
+            storage(group::VELOCITY),
+        ][..4 + usize::from(velocity)],
     })
 }
 
@@ -197,7 +213,7 @@ pub(crate) fn order_key(position: Vec3, normal: Vec3, eye: Vec3, eye_matters: bo
 }
 
 #[cfg(test)]
-pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
+pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 3] {
     use crate::shading::layout_tests::mirror;
     [
         mirror!(
@@ -210,7 +226,8 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 2] {
             "sprites",
             "SpriteBatch",
             SpriteBatchUniform,
-            [axis, flags, cutoff]
+            [axis, flags, cutoff, soft_distance, stretch_seconds]
         ),
+        mirror!("sprites", "SpriteVelocity", SpriteVelocity, [velocity]),
     ]
 }

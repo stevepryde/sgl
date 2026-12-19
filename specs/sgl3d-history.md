@@ -83,7 +83,8 @@ contract a game follows:
   reach antialiasing's resting stability: they are marked as changing every
   frame (M-11, M-16, M-17a to M-17c, M-22). Blended receivers that own the
   surface depth and motion at their pixel (`M-12`) leave both temporal masks
-  unmarked (U-12). Set a masked sprite batch's
+  unmarked (U-12). Use final faded coverage for soft sprites and animated particles (M-22, M-17b).
+  Velocity facing affects masked footprints, never simulation. Set a masked sprite batch's
   sprites only when they change (M-21). Set a shader's parameters and an
   instance's shader data only when they change: each change marks the
   material's surfaces for that frame (M-16); writing the values in effect

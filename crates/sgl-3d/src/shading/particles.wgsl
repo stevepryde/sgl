@@ -31,9 +31,38 @@ struct Particle {
  velocity:vec3f,
  size_factor:f32,
  previous:vec3f,
- brightness:f32,
+ appearance:u32,
 }
 struct LiveParticles {
  count:u32,
  particles:array<Particle>,
+}
+
+struct ParticleAppearance {
+ rotation:f32,
+ rotation_jitter:f32,
+ angular_velocity:f32,
+ angular_velocity_jitter:f32,
+ color_end:vec3f,
+ atlas_mode:u32,
+ columns:u32,
+ rows:u32,
+}
+
+const RANDOM_CELL=1u;
+
+// PCG RXS-M-XS. Preserve the five original inputs per birth.
+fn particle_random(word:u32)->u32 {
+ let state=word*747796405u+2891336453u;
+ let mixed=((state>>((state>>28u)+4u))^state)*277803737u;
+ return (mixed>>22u)^mixed;
+}
+fn variation(word:u32)->f32 {
+ return f32(particle_random(word))*(2./4294967296.)-1.;
+}
+fn particle_words(birth_word:u32)->u32 {
+ return birth_word*5u;
+}
+fn particle_brightness(birth_word:u32,jitter:f32)->f32 {
+ return 1.+variation(particle_words(birth_word)+4u)*jitter;
 }

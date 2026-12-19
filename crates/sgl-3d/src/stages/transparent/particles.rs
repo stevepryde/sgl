@@ -45,6 +45,7 @@ fn in_view(pool: &crate::scene::particles::Pool, views: &FrameViews) -> bool {
 pub(super) struct Look {
     pub blend: crate::ParticleBlend,
     pub textured: bool,
+    pub extended: bool,
 }
 
 pub(super) struct ParticleProgram {
@@ -118,6 +119,7 @@ impl Particles {
             let look = Look {
                 blend: pool.blend,
                 textured: pool.image.is_some(),
+                extended: pool.appearance().is_some(),
             };
             let index = self
                 .variants

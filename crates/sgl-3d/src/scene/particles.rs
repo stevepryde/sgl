@@ -1,7 +1,7 @@
 //! Scene-owned particle state. Only finish promotes the candidate, even if
 //! the abandoned encoder was submitted. No view or program retains a pool.
 use super::{Scene, SceneError, buffer};
-use crate::shading::particles::{Burst, LANES, Layouts, Params, state_bytes};
+use crate::shading::particles::{Burst, LANES, Layouts, Params, ParticleAppearance, state_bytes};
 use crate::{
     ParticleBlend, ParticleBurst, ParticlePool, ParticlePoolId, ShaderResourceId, SpriteImageId,
 };
@@ -13,6 +13,7 @@ pub(crate) struct Pool {
     pub field: Option<ShaderResourceId>,
     pub image: Option<SpriteImageId>,
     pub blend: ParticleBlend,
+    appearance: Option<ParticleAppearance>,
     bursts: Vec<Burst>,
     gpu: Option<Gpu>,
     params: Params,
@@ -65,8 +66,20 @@ impl Scene {
         }
         let [min, max] = p.bounds;
         let extent = max - min;
-        let max_size = p.size * p.size_scale[0].max(p.size_scale[1]) * (1. + p.size_jitter);
-        if !min.is_finite()
+        let mut max_size = p.size * p.size_scale[0].max(p.size_scale[1]) * (1. + p.size_jitter);
+        if p.image.is_some() && ParticleAppearance::rotates(&p) {
+            // Bound the projected sides of the square at every angle.
+            max_size *= std::f32::consts::SQRT_2;
+        }
+        let excursion = p.rotation.abs()
+            + p.rotation_jitter
+            + (p.angular_velocity.abs() + p.angular_velocity_jitter) * p.lifetime;
+        if !excursion.is_finite()
+            || p.rotation_jitter < 0.
+            || p.angular_velocity_jitter < 0.
+            || p.color_end
+                .is_some_and(|rgb| rgb.iter().any(|&v| !v.is_finite() || v < 0.))
+            || !min.is_finite()
             || !max_size.is_finite()
             || !p.size_scale.iter().all(|x| x.is_finite() && *x >= 0.)
             || ![p.fade_in, p.fade_out, p.size_jitter, p.brightness_jitter]
@@ -88,8 +101,17 @@ impl Scene {
         {
             return Err(SceneError::InvalidParticle);
         }
-        if let Some(id) = p.image {
-            self.sprites.image(id)?;
+        let image = p.image.map(|id| self.sprites.image(id)).transpose()?;
+        if let Some(a) = p.atlas {
+            let texture = image.ok_or(SceneError::InvalidParticle)?.texture();
+            if a.columns == 0
+                || a.rows == 0
+                || a.columns.checked_mul(a.rows).is_none()
+                || a.columns > texture.width()
+                || a.rows > texture.height()
+            {
+                return Err(SceneError::InvalidParticle);
+            }
         }
         p.velocity_field
             .map(|id| self.fields.velocity(id))
@@ -119,6 +141,7 @@ impl Scene {
             field: p.velocity_field,
             image: p.image,
             blend: p.blend,
+            appearance: ParticleAppearance::new(&p),
             params,
             bursts: Vec::new(),
             gpu: None,
@@ -209,6 +232,7 @@ impl Scene {
                 params,
                 field,
                 image,
+                pool.appearance.as_ref(),
             ));
         }
         params.dt = seconds;
@@ -228,6 +252,7 @@ impl Gpu {
         params: &Params,
         field: Option<&wgpu::TextureView>,
         image: Option<&wgpu::TextureView>,
+        appearance: Option<&ParticleAppearance>,
     ) -> Self {
         let bytes = state_bytes(capacity);
         let uniform = buffer(
@@ -236,7 +261,20 @@ impl Gpu {
             bytemuck::bytes_of(params),
             Usage::UNIFORM | Usage::COPY_DST,
         );
-        let layouts = Layouts::new(device, field.is_some(), image.is_some());
+        let layouts = Layouts::new(
+            device,
+            field.is_some(),
+            image.is_some(),
+            appearance.is_some(),
+        );
+        let appearance = appearance.map(|a| {
+            buffer(
+                device,
+                "particle appearance",
+                bytemuck::bytes_of(a),
+                Usage::UNIFORM,
+            )
+        });
         let storage = |label, size| {
             crate::counters::buffer(
                 device,
@@ -281,7 +319,8 @@ impl Gpu {
                          layout: &wgpu::BindGroupLayout,
                          buffers: &[&wgpu::Buffer],
                          texture: Option<&wgpu::TextureView>,
-                         sampler: Option<&wgpu::Sampler>| {
+                         sampler: Option<&wgpu::Sampler>,
+                         appearance: Option<&wgpu::Buffer>| {
                 let mut entries: Vec<_> = buffers
                     .iter()
                     .enumerate()
@@ -302,6 +341,12 @@ impl Gpu {
                         resource: wgpu::BindingResource::Sampler(sampler),
                     });
                 }
+                if let Some(a) = appearance {
+                    entries.push(Entry {
+                        binding: 5,
+                        resource: a.as_entire_binding(),
+                    });
+                }
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),
                     layout,
@@ -315,11 +360,13 @@ impl Gpu {
                     &[&uniform, &live[1 - i], &live[i], &dispatch, &bursts],
                     field,
                     None,
+                    None,
                 ),
                 cull: group(
                     "particle culling",
                     &layouts.cull,
                     &[&uniform, &live[i], &visible, &draw_args],
+                    None,
                     None,
                     None,
                 ),
@@ -329,6 +376,7 @@ impl Gpu {
                     &[&uniform, &live[i], &visible],
                     image,
                     sampler.as_ref(),
+                    appearance.as_ref(),
                 ),
                 live: live[i].clone(),
                 dispatch,
@@ -345,6 +393,10 @@ impl Gpu {
 }
 
 impl Pool {
+    pub fn appearance(&self) -> Option<&ParticleAppearance> {
+        self.appearance.as_ref()
+    }
+
     pub fn gpu(&self) -> &Gpu {
         self.gpu.as_ref().expect("active particle pool")
     }

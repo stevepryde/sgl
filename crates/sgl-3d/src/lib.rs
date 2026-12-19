@@ -44,7 +44,9 @@ pub use content::material::{
 pub use content::model::{AssetIds, ModelMesh};
 pub use content::ocean::Ocean;
 pub use content::outline::Outline;
-pub use content::particles::{ParticleBlend, ParticleBurst, ParticlePool};
+pub use content::particles::{
+    ParticleAtlas, ParticleAtlasMode, ParticleBlend, ParticleBurst, ParticlePool,
+};
 pub use content::planar_reflector::PlanarReflector;
 pub use content::render_texture::RenderTexture;
 pub use content::shader::{MaterialShader, ShaderProgram, ShaderSource};

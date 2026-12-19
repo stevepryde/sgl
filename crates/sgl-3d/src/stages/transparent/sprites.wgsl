@@ -9,6 +9,8 @@
 @group(1) @binding(1) var<storage,read> sprite_records:array<SpriteRecord>;
 @group(1) @binding(2) var sprite_image:texture_2d<f32>;
 @group(1) @binding(3) var sprite_sampler:sampler;
+@group(1) @binding(4) var<storage,read> sprite_velocities:array<SpriteVelocity>;
+@group(3) @binding(0) var sprite_depth:texture_depth_2d;
 // A blended batch's sprites back to front in this view (group 2).
 @group(2) @binding(0) var<storage,read> sprite_order:array<u32>;
 // Whether a masked batch's colour marks transparency and composition: its
@@ -24,10 +26,10 @@ struct SpriteFragment {
  @location(3) previous_clip:vec4<f32>,
 }
 // Sprite `index` of the batch, corner `vertex`.
-fn sprite_vertex(index:u32,vertex:u32)->SpriteFragment {
+fn sprite_vertex(index:u32,vertex:u32,velocity:vec3f)->SpriteFragment {
  let sprite=sprite_records[index];
  let corner=sprite_quad_corner(vertex);
- let world=vec4(sprite_corner(sprite,sprite_batch,view.view,view.projection,corner),1.);
+ let world=vec4(sprite_corner(sprite,sprite_batch,view.view,view.projection,corner,velocity),1.);
  var o:SpriteFragment;
  o.clip=view.view_projection*world;
  o.uv=sprite_uv(sprite,corner);
@@ -41,11 +43,18 @@ fn sprite_vertex(index:u32,vertex:u32)->SpriteFragment {
 }
 // A masked batch's instance i draws sprite i.
 @vertex fn sprite_vs(@builtin(vertex_index) vertex:u32,@builtin(instance_index) instance:u32)->SpriteFragment {
- return sprite_vertex(instance,vertex);
+ return sprite_vertex(instance,vertex,vec3f(0.));
 }
 // A blended batch's instance i draws the sprite the view's order names.
 @vertex fn sprite_ordered_vs(@builtin(vertex_index) vertex:u32,@builtin(instance_index) instance:u32)->SpriteFragment {
- return sprite_vertex(sprite_order[instance],vertex);
+ return sprite_vertex(sprite_order[instance],vertex,vec3f(0.));
+}
+@vertex fn sprite_velocity_vs(@builtin(vertex_index) vertex:u32,@builtin(instance_index) instance:u32)->SpriteFragment {
+ return sprite_vertex(instance,vertex,sprite_velocities[instance].velocity);
+}
+@vertex fn sprite_ordered_velocity_vs(@builtin(vertex_index) vertex:u32,@builtin(instance_index) instance:u32)->SpriteFragment {
+ let index=sprite_order[instance];
+ return sprite_vertex(index,vertex,sprite_velocities[index].velocity);
 }
 fn sprite_texel(i:SpriteFragment)->vec4<f32> {
  return textureSample(sprite_image,sprite_sampler,i.uv)*i.tint;
@@ -72,21 +81,23 @@ fn sprite_masked(i:SpriteFragment)->vec3<f32> {
 }
 // A blended sprite, premultiplied as blended surfaces are and fogged where
 // it lies.
-fn sprite_blended(i:SpriteFragment)->vec4<f32> {
- let texel=sprite_texel(i);
+fn sprite_blended(i:SpriteFragment,fade:f32)->vec4<f32> {
+ var texel=sprite_texel(i);
+ texel.a*=fade;
  return vec4(frame_fog_premultiplied(texel.rgb*texel.a,vec3(texel.a),i.clip.xy,fragment_view_depth(view.projection,i.clip)),texel.a);
 }
 @fragment fn sprite_blended_fs(i:SpriteFragment)->@location(0) vec4<f32> {
- return sprite_blended(i);
+ return sprite_blended(i,1.);
 }
 // An additive sprite: straight colour dimmed by fog transmittance alone
 // (as additive glow is, D-44), multiplied by alpha in the blend stage.
-fn sprite_additive(i:SpriteFragment)->vec4<f32> {
- let texel=sprite_texel(i);
+fn sprite_additive(i:SpriteFragment,fade:f32)->vec4<f32> {
+ var texel=sprite_texel(i);
+ texel.a*=fade;
  return vec4(frame_fog_premultiplied(texel.rgb,vec3(0.),i.clip.xy,fragment_view_depth(view.projection,i.clip)),texel.a);
 }
 @fragment fn sprite_additive_fs(i:SpriteFragment)->@location(0) vec4<f32> {
- return sprite_additive(i);
+ return sprite_additive(i,1.);
 }
 @fragment fn sprite_present_fs(i:SpriteFragment) {
  if sprite_texel(i).a<=0. {discard;}
@@ -106,11 +117,11 @@ struct SpriteMasked {
  @location(2) composition:f32,
 }
 @fragment fn sprite_blended_masked_fs(i:SpriteFragment)->SpriteMasked {
- let color=sprite_blended(i);
+ let color=sprite_blended(i,1.);
  return SpriteMasked(color,temporal_reactive(color.a),color.a);
 }
 @fragment fn sprite_additive_masked_fs(i:SpriteFragment)->SpriteMasked {
- let color=sprite_additive(i);
+ let color=sprite_additive(i,1.);
  return SpriteMasked(color,temporal_reactive(color.a),color.a);
 }
 @fragment fn sprite_masked_masked_fs(i:SpriteFragment)->SpriteMasked {
@@ -124,4 +135,22 @@ struct SpriteMasked {
 // an edit changes its coverage.
 @fragment fn sprite_footprint_fs(i:SpriteFragment)->SpriteMasked {
  return SpriteMasked(vec4(0.),vec4(0.),1.);
+}
+
+fn sprite_fade(i:SpriteFragment)->f32 {
+ return soft_fade(sprite_depth,i.clip,fragment_view_depth(view.projection,i.clip),sprite_batch.soft_distance);
+}
+@fragment fn sprite_soft_blended_fs(i:SpriteFragment)->@location(0) vec4f {
+ return sprite_blended(i,sprite_fade(i));
+}
+@fragment fn sprite_soft_additive_fs(i:SpriteFragment)->@location(0) vec4f {
+ return sprite_additive(i,sprite_fade(i));
+}
+@fragment fn sprite_soft_blended_masked_fs(i:SpriteFragment)->SpriteMasked {
+ let color=sprite_blended(i,sprite_fade(i));
+ return SpriteMasked(color,temporal_reactive(color.a),color.a);
+}
+@fragment fn sprite_soft_additive_masked_fs(i:SpriteFragment)->SpriteMasked {
+ let color=sprite_additive(i,sprite_fade(i));
+ return SpriteMasked(color,temporal_reactive(color.a),color.a);
 }

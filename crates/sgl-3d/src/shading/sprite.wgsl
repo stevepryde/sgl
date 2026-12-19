@@ -32,6 +32,11 @@ struct SpriteBatch {
  flags:u32,
  // A masked batch's alpha cutoff; 0 for a blended one.
  cutoff:f32,
+ soft_distance:f32,
+ stretch_seconds:f32,
+}
+struct SpriteVelocity {
+ velocity:vec3f,
 }
 const SPRITE_FIXED_SIZE:u32=1u;
 // A sprite's two axes in the world for a view whose world-to-view matrix is
@@ -67,18 +72,23 @@ fn sprite_axes(view_matrix:mat4x4<f32>,axis:vec3<f32>)->SpriteAxes {
 // size (times its view depth, or 0 behind the eye, under a perspective
 // projection with SPRITE_FIXED_SIZE), turned by its rotation
 // anticlockwise, and laid along the view's sprite axes.
-fn sprite_corner(sprite:SpriteRecord,batch:SpriteBatch,view_matrix:mat4x4<f32>,projection:mat4x4<f32>,corner:vec2<f32>)->vec3<f32> {
+fn sprite_corner(sprite:SpriteRecord,batch:SpriteBatch,view_matrix:mat4x4<f32>,projection:mat4x4<f32>,corner:vec2<f32>,velocity:vec3f)->vec3<f32> {
  var scale=sprite.size;
+ var axes=sprite_axes(view_matrix,batch.axis);
+ let v=vec2f(dot(velocity,axes.right),dot(velocity,axes.up));
+ // Reject residuals from projecting an end-on velocity in f32.
+ if dot(v,v)>1e-12*dot(velocity,velocity) {
+  let up=v/length(v);
+  axes=SpriteAxes(axes.right*up.y-axes.up*up.x,axes.right*up.x+axes.up*up.y);
+  scale.y+=length(v)*batch.stretch_seconds;
+ }
  if (batch.flags&SPRITE_FIXED_SIZE)!=0u && projection[2][3]!=0. {
   // None behind the eye: a negative depth would turn an axis-locked card
   // over, bringing a far corner back in front of the near plane.
   scale*=max(-(view_matrix*vec4(sprite.position,1.)).z,0.);
  }
  let aligned=(corner-(sprite.pivot-vec2(.5)))*scale;
- let c=cos(sprite.rotation);
- let s=sin(sprite.rotation);
- let turned=vec2(c*aligned.x-s*aligned.y,s*aligned.x+c*aligned.y);
- let axes=sprite_axes(view_matrix,batch.axis);
+ let turned=rotate_corner(aligned,sprite.rotation);
  return sprite.position+axes.right*turned.x+axes.up*turned.y;
 }
 // The quad's six corners, two triangles, y up.
@@ -86,8 +96,15 @@ fn sprite_quad_corner(vertex:u32)->vec2<f32> {
  let corners=array<vec2<f32>,6>(vec2(-.5,-.5),vec2(.5,-.5),vec2(.5,.5),vec2(-.5,-.5),vec2(.5,.5),vec2(-.5,.5));
  return corners[vertex];
 }
-// The image coordinate at `corner` of `sprite`: its region's top left at
-// the quad's top left.
+// Image coordinates run down from the top left.
+fn corner_uv(corner:vec2f)->vec2f {
+ return vec2f(corner.x+.5,.5-corner.y);
+}
+fn rotate_corner(point:vec2f,angle:f32)->vec2f {
+ let c=cos(angle);
+ let s=sin(angle);
+ return vec2f(c*point.x-s*point.y,s*point.x+c*point.y);
+}
 fn sprite_uv(sprite:SpriteRecord,corner:vec2<f32>)->vec2<f32> {
- return mix(sprite.region.xy,sprite.region.zw,vec2(corner.x+.5,.5-corner.y));
+ return mix(sprite.region.xy,sprite.region.zw,corner_uv(corner));
 }

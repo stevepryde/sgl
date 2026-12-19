@@ -263,7 +263,7 @@ Textured world-space quads drawn as one instanced draw (`SpriteBatch`): the imag
 its mips, which cannot be removed while a batch names it) with its sampler state
 (`asset::Sampler`), its facing (`SpriteFacing::Camera`, in the view's image plane; `Axis` ,
 upright along a world axis and turned about it to face the view), its blending (`Blended`,
-or `Masked` with a cutoff) and its sizing (`World` in metres, or `Fixed` , the size at 1 m
+`Additive` or `Masked` with a cutoff) and its sizing (`World` in metres, or `Fixed` , the size at 1 m
 of view depth at every depth), and its sprites (`Sprite`: the pivot's world position, width
 and height, the pivot in the quad, a rotation about it, an image region and a linear tint),
 set apart (`Scene::set_sprites`). Unlit, fogged where each lies, casting no shadow; probe
@@ -274,6 +274,15 @@ frame's sprites stay for the temporal masks (Frame item 9); a removed or restyle
 batch's drawn sprites stay for them likewise, until a frame begun after the edit is
 finished. A scene or batch without sprites holds no buffer for them.
 
+`SpriteFacing::Velocity { stretch_seconds }` aligns the up axis with the sprite's
+world velocity projected onto the view plane, extending height by projected
+speed times seconds before pivot rotation and sizing. Zero or effectively
+end-on velocity uses camera facing at original size. Velocity defaults to zero
+and never moves the pivot. Bound both sizing modes by full speed including
+off-centre pivots. Reject nonfinite velocity, dimensions or bounds on upload
+or restyle. Stretch and `soft_distance` are finite and nonnegative. Soft distance
+defaults to zero and must stay zero on masked batches. Invalid edits are atomic.
+
 - **`set_…` replaces:** Its look (`set_sprite_batch`); its sprites (`set_sprites`), uploaded whole, identical sprites uploading nothing.
 
 ### GPU particles
@@ -283,7 +292,15 @@ box, capacity (within storage, buffer and dispatch limits), lifetime, seed,
 gravity, drag, colour, size and soft distance. Retain its optional velocity
 volume and sprite image until `remove_particle_pool(id)`. Default to additive
 soft radial orbs, zero outside the inscribed circle, with no image allocation.
-An image replaces the profile with the whole sprite, top left at UV zero.
+An image replaces the radial profile with the whole sprite by default. Optional `ParticleAtlas` divides it
+into equal cells in top-left row-major order. Require an image, positive
+dimensions fitting its base texels and a cell count fitting u32. `RandomCell`
+retains a seeded cell from birth. `Flipbook` traverses once over life, clamped
+at the last cell. Map endpoints to base texel centres. Initial anticlockwise
+rotation (radians), signed angular velocity (radians/s) and their independent
+uniform ± birth jitters default to zero. Require finite angular excursion and
+nonnegative jitter magnitudes. Optional finite nonnegative linear HDR `color_end`
+interpolates RGB over life before brightness jitter, independently of opacity.
 `ParticleBlend::Blended` uses alpha over. Fade smoothly over the first and
 last 10% and 20% of life by default (zero disables either fade). Linearly
 interpolate size multipliers and retain independent seeded fractional size

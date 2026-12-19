@@ -493,7 +493,7 @@ fn a_blended_sprite_and_a_blended_surface_compose_by_depth() {
             tint: [1., 0., 0., 0.5],
             ..Sprite::new(Vec3::new(0., 0., z), Vec2::splat(2.))
         };
-        batch(
+        let id = batch(
             &device,
             &queue,
             &mut scene,
@@ -501,6 +501,12 @@ fn a_blended_sprite_and_a_blended_surface_compose_by_depth() {
             SpriteBlend::Blended,
             &[sprite],
         );
+        // The nearer material must restore group 3 after a soft sprite.
+        let look = SpriteBatch {
+            soft_distance: 0.5,
+            ..scene.sprites.batches.get(id).unwrap().look
+        };
+        scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
         let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Off));
         frames.render(&device, &queue, &mut scene, camera);
         let composite = frames.composite(&device, &queue);
@@ -1250,4 +1256,276 @@ fn additive_sprites_sum_their_light_without_writing_depth() {
         near(taa_actual, expected),
         "expected TAA additive sum {expected:?}, got {taa_actual:?}"
     );
+}
+
+// An anchored strip grows along the projected velocity. Its far end
+// reveals using full 3D speed, a flipped axis, or turning about its centre.
+#[test]
+fn velocity_stretches_from_the_pivot_and_falls_back_end_on() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let centre = Vec3::new(0., 0., -5.);
+    let mut sprite = Sprite {
+        pivot: Vec2::new(0.5, 0.),
+        ..Sprite::new(centre, Vec2::new(0.4, 0.6))
+    };
+    let id = batch(&device, &queue, &mut scene, &white(), MASKED, &[sprite]);
+    let look = SpriteBatch {
+        facing: SpriteFacing::Velocity {
+            stretch_seconds: 0.2,
+        },
+        ..scene.sprites.batches.get(id).unwrap().look
+    };
+    scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
+    let front = camera(Vec3::ZERO, centre);
+    let back = camera(-10. * Vec3::Z, centre);
+    let mirror = Camera {
+        view: glam::Mat4::from_scale(Vec3::new(-1., 1., 1.)) * front.view,
+        ..front
+    };
+    let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Off));
+    for (velocity, direction, height) in [
+        (5. * Vec3::X, Vec3::X, 1.6),
+        (5. * Vec3::Y, Vec3::Y, 1.6),
+        (Vec3::new(3., 4., 12.), Vec3::new(0.6, 0.8, 0.), 1.6),
+        (Vec3::ZERO, Vec3::Y, 0.6),
+        (10. * Vec3::Z, Vec3::Y, 0.6),
+    ] {
+        sprite.velocity = velocity;
+        scene.set_sprites(&device, &queue, id, &[sprite]).unwrap();
+        for camera in [front, back, mirror] {
+            frames.render(&device, &queue, &mut scene, camera);
+            let depth = frames.depth(&device, &queue);
+            for (along, inside) in [
+                (-0.25, false),
+                (0.2, true),
+                (height - 0.2, true),
+                (height + 0.25, false),
+            ] {
+                let p = pixel(&camera, centre + along * direction);
+                assert_eq!(
+                    at(&depth, p) > 0.,
+                    inside,
+                    "{velocity} at {along} in {camera:?}"
+                );
+            }
+        }
+    }
+    // A quarter turn takes the rightward strip up from its bottom pivot.
+    // At five metres the fixed strip is 0.5 m wide and 2 m tall.
+    let fixed = SpriteBatch {
+        sizing: SpriteSizing::Fixed,
+        ..look
+    };
+    scene.set_sprite_batch(&device, &queue, id, &fixed).unwrap();
+    sprite.rotation = std::f32::consts::FRAC_PI_2;
+    sprite.size = Vec2::new(0.1, 0.2);
+    sprite.velocity = Vec3::X;
+    scene.set_sprites(&device, &queue, id, &[sprite]).unwrap();
+    frames.render(&device, &queue, &mut scene, front);
+    let depth = frames.depth(&device, &queue);
+    for (x, y, inside) in [
+        (0., 1.8, true),
+        (0., -0.3, false),
+        (0., 2.2, false),
+        (0.5, 1., false),
+    ] {
+        let p = pixel(&front, centre + Vec3::new(x, y, 0.));
+        assert_eq!(at(&depth, p) > 0., inside, "fixed rotated strip at {x},{y}");
+    }
+}
+
+#[test]
+fn velocity_restyle_keeps_old_masked_footprints_and_rejects_overflow() {
+    use crate::SceneError::InvalidSprite;
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let camera = camera(Vec3::ZERO, Vec3::NEG_Z);
+    let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Taa));
+    // A pivot beyond the left plane reaches into view only after stretch.
+    let sprite = Sprite {
+        velocity: 4. * Vec3::X,
+        pivot: Vec2::new(0.5, 0.),
+        ..Sprite::new(Vec3::new(-4., 0., -5.), Vec2::splat(0.5))
+    };
+    let id = batch(&device, &queue, &mut scene, &white(), MASKED, &[sprite]);
+    let original = scene.sprites.batches.get(id).unwrap().look;
+    for stretch_seconds in [f32::MAX, -1., f32::NAN] {
+        let bad = SpriteBatch {
+            facing: SpriteFacing::Velocity { stretch_seconds },
+            ..original
+        };
+        assert!(matches!(
+            scene.set_sprite_batch(&device, &queue, id, &bad),
+            Err(InvalidSprite)
+        ));
+    }
+    for soft_distance in [-1., 1., f32::INFINITY] {
+        assert!(matches!(
+            scene.set_sprite_batch(
+                &device,
+                &queue,
+                id,
+                &SpriteBatch {
+                    soft_distance,
+                    ..original
+                }
+            ),
+            Err(InvalidSprite)
+        ));
+    }
+    let look = SpriteBatch {
+        facing: SpriteFacing::Velocity {
+            stretch_seconds: 0.5,
+        },
+        ..original
+    };
+    scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
+    for velocity in [Vec3::NAN, Vec3::splat(f32::MAX)] {
+        assert!(matches!(
+            scene.set_sprites(&device, &queue, id, &[Sprite { velocity, ..sprite }]),
+            Err(InvalidSprite)
+        ));
+    }
+    let p = pixel(&camera, Vec3::new(-2., 0., -5.));
+    frames.render(&device, &queue, &mut scene, camera);
+    assert!(at(&frames.depth(&device, &queue), p) > 0.);
+    scene
+        .set_sprites(
+            &device,
+            &queue,
+            id,
+            &[Sprite {
+                position: sprite.position + Vec3::Y,
+                ..sprite
+            }],
+        )
+        .unwrap();
+    frames.render(&device, &queue, &mut scene, camera);
+    assert_eq!(masks(&frames, &device, &queue, p), [0, 255]);
+    let q = pixel(&camera, Vec3::new(-2., 1., -5.));
+    // The first edit leaves placement alone. The second must not mutate
+    // the retained uniform even though both edits precede the next frame.
+    let cutoff = SpriteBatch {
+        blend: SpriteBlend::Masked { cutoff: 0.25 },
+        ..look
+    };
+    scene
+        .set_sprite_batch(&device, &queue, id, &cutoff)
+        .unwrap();
+    scene
+        .set_sprite_batch(&device, &queue, id, &original)
+        .unwrap();
+    frames.render(&device, &queue, &mut scene, camera);
+    assert_eq!(masks(&frames, &device, &queue, q), [0, 255]);
+    assert_eq!(at(&frames.depth(&device, &queue), q), 0.);
+    let fixed = SpriteBatch {
+        sizing: SpriteSizing::Fixed,
+        facing: SpriteFacing::Velocity {
+            stretch_seconds: 0.1,
+        },
+        ..original
+    };
+    scene.set_sprite_batch(&device, &queue, id, &fixed).unwrap();
+    scene
+        .set_sprites(
+            &device,
+            &queue,
+            id,
+            &[Sprite {
+                size: Vec2::splat(0.1),
+                ..sprite
+            }],
+        )
+        .unwrap();
+    frames.render(&device, &queue, &mut scene, camera);
+    assert!(at(&frames.depth(&device, &queue), p) > 0.);
+}
+
+#[test]
+fn departed_masked_quads_follow_the_origin_even_after_removal() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let shift = Vec3::X * 64.;
+    let centre = Vec3::NEG_Z * 5.;
+    for remove in [false, true] {
+        let mut scene = Scene::new(&device, &queue);
+        let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Taa));
+        let id = batch(
+            &device,
+            &queue,
+            &mut scene,
+            &white(),
+            MASKED,
+            &[Sprite::new(centre + shift, Vec2::splat(1.))],
+        );
+        let before = camera(shift, centre + shift);
+        frames.render(&device, &queue, &mut scene, before);
+        let edge_on = SpriteBatch {
+            facing: SpriteFacing::Axis(Vec3::Z),
+            ..scene.sprites.batches.get(id).unwrap().look
+        };
+        scene
+            .set_sprite_batch(&device, &queue, id, &edge_on)
+            .unwrap();
+        if remove {
+            scene.remove_sprite_batch(id).unwrap();
+        }
+        scene.move_origin(&device, &queue, shift).unwrap();
+        let after = camera(Vec3::ZERO, centre);
+        frames.render(&device, &queue, &mut scene, after);
+        let p = pixel(&after, centre + 0.25 * Vec3::X);
+        assert_eq!(at(&frames.depth(&device, &queue), p), 0.);
+        assert_eq!(
+            masks(&frames, &device, &queue, p),
+            [0, 255],
+            "removed={remove}"
+        );
+    }
+}
+
+#[test]
+fn soft_sprite_masks_use_final_coverage() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let camera = camera(Vec3::ZERO, Vec3::NEG_Z);
+    let mut frames = Frames::new(&device, &queue, settings(settings::Antialiasing::Taa));
+    batch(
+        &device,
+        &queue,
+        &mut scene,
+        &white(),
+        MASKED,
+        &[Sprite::new(-5. * Vec3::Z, Vec2::splat(6.))],
+    );
+    let half = image(1, 1, |_, _| [255, 255, 255, 128]);
+    for (x, blend) in [(-1., SpriteBlend::Blended), (1., SpriteBlend::Additive)] {
+        let sprite = Sprite {
+            tint: [1., 1., 1., 0.5],
+            ..Sprite::new(Vec3::new(x, 0., -4.), Vec2::splat(1.))
+        };
+        let id = batch(&device, &queue, &mut scene, &half, blend, &[sprite]);
+        let look = SpriteBatch {
+            soft_distance: 2.,
+            ..scene.sprites.batches.get(id).unwrap().look
+        };
+        scene.set_sprite_batch(&device, &queue, id, &look).unwrap();
+    }
+    for _ in 0..2 {
+        frames.render(&device, &queue, &mut scene, camera);
+    }
+    for x in [-1., 1.] {
+        let p = pixel(&camera, Vec3::new(x, 0., -4.));
+        // Texture alpha 128/255, half tint, half wall gap.
+        for value in masks(&frames, &device, &queue, p) {
+            assert!(value.abs_diff(32) <= 1, "{x}: {value}");
+        }
+    }
 }

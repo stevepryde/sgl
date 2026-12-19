@@ -5,16 +5,14 @@
 //! blended batch's sprites back to front along the batch's facing normal
 //! and uploads that order only when the batch changed or the view's eye or
 //! facing moved by more than rounding (`super::steady`). Nothing runs, and
-//! nothing is created, in a frame without sprites; the pipelines are one
-//! program set in a `Compiled` slot (AR-13).
+//! nothing is created, in a frame without sprites; the wet and dry pipelines for each
+//! vertex layout have their own `Compiled` slots (AR-13).
 use crate::content::identity::SpriteBatchId;
 use crate::content::sprite::{SpriteBlend, SpriteFacing};
-use crate::shading::gbuffer::{COLOR as HDR, DEPTH, MOTION};
 use crate::shading::sprite::{facing_normal, group, order_key};
-use crate::view::compile::{Compiled, Creation, Creator};
+use crate::view::compile::{Compiled, Creator, SharedModule};
 use crate::view::frame::FrameContext;
 use crate::view::sprites::{ListedBatch, Mark};
-use crate::view::targets::{composition_targets, mask_targets};
 use glam::Mat4;
 use std::collections::HashMap;
 
@@ -23,7 +21,7 @@ pub(crate) static SPRITES: crate::shading::Module = crate::shading::Module {
     name: "sprites",
     source: sgl_post_fx::embed_wgsl!("sprites.wgsl"),
     deps: &[
-        &crate::shading::BIND_UNLIT,
+        &super::effects::SOFT_FADE,
         &crate::shading::FRAME_FOG,
         &crate::shading::TEMPORAL_MASKS,
         &crate::shading::GBUFFER,
@@ -53,223 +51,8 @@ enum Marks {
     Marked,
 }
 
-/// Every sprite pipeline, compiled together.
-struct Programs {
-    /// A masked batch's depth and motion.
-    depth: wgpu::RenderPipeline,
-    /// A masked batch's colour, by `Marks`.
-    masked: [wgpu::RenderPipeline; 3],
-    /// A blended batch's colour, without and with the temporal masks.
-    blended: [wgpu::RenderPipeline; 2],
-    /// An additive batch's colour, without and with the temporal masks.
-    additive: [wgpu::RenderPipeline; 2],
-    /// A blended or additive batch's depth in a displaced planar reflector's picture.
-    blended_depth: wgpu::RenderPipeline,
-    /// A changed masked batch's last submitted sprites' quads, marking
-    /// transparency and composition 1 and nothing else.
-    footprint: wgpu::RenderPipeline,
-}
-
-impl Programs {
-    fn new(creator: &Creator<'_>, unlit: &wgpu::BindGroupLayout, water: bool) -> Creation<Self> {
-        let device = creator.device();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sprites"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::shading::compose_transparent(&[&SPRITES], water).into(),
-            ),
-        });
-        let batch = crate::shading::sprite::batch_layout(device);
-        let order = crate::shading::sprite::order_layout(device);
-        let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: groups,
-                immediate_size: 0,
-            })
-        };
-        let masked_layout = layout("masked sprites", &[Some(unlit), Some(&batch)]);
-        let wet = water.then(|| crate::shading::bind::water_frame(device, false));
-        let blended_layout = layout(
-            "blended sprites",
-            &[
-                Some(wet.as_ref().unwrap_or(unlit)),
-                Some(&batch),
-                Some(&order),
-            ],
-        );
-        let [reactive, composition] = mask_targets();
-        let [kept, marked] = composition_targets();
-        let color = |blend| {
-            Some(wgpu::ColorTargetState {
-                format: HDR,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
-        };
-        let pipeline = |label,
-                        layout: &wgpu::PipelineLayout,
-                        (vertex, entry),
-                        constants: &[(&str, f64)],
-                        targets: &[Option<wgpu::ColorTargetState>],
-                        depth_write| {
-            let compilation_options = wgpu::PipelineCompilationOptions {
-                constants,
-                ..Default::default()
-            };
-            creator.render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vertex),
-                    compilation_options: compilation_options.clone(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options,
-                    targets,
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let additive_blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        });
-        let depth = pipeline(
-            "masked sprite depth and motion",
-            &masked_layout,
-            (VS_ENTRY, DEPTH_FS_ENTRY),
-            &[],
-            &[Some(wgpu::ColorTargetState {
-                format: MOTION,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-        );
-        let masked = Creation::array([
-            pipeline(
-                "masked sprites",
-                &masked_layout,
-                (VS_ENTRY, MASKED_FS_ENTRY),
-                &[],
-                &[color(None)],
-                false,
-            ),
-            pipeline(
-                "masked sprites with temporal masks",
-                &masked_layout,
-                (VS_ENTRY, MASKED_MASKED_FS_ENTRY),
-                &[],
-                &[color(None), reactive.clone(), composition.clone()],
-                false,
-            ),
-            pipeline(
-                "changed masked sprites with temporal masks",
-                &masked_layout,
-                (VS_ENTRY, MASKED_MASKED_FS_ENTRY),
-                &[("sprite_marks", 1.)],
-                &[color(None), reactive.clone(), composition.clone()],
-                false,
-            ),
-        ]);
-        let blended = Creation::array([
-            pipeline(
-                "blended sprites",
-                &blended_layout,
-                (ORDERED_VS_ENTRY, BLENDED_FS_ENTRY),
-                &[],
-                &[color(premultiplied)],
-                false,
-            ),
-            pipeline(
-                "blended sprites with temporal masks",
-                &blended_layout,
-                (ORDERED_VS_ENTRY, BLENDED_MASKED_FS_ENTRY),
-                &[],
-                &[color(premultiplied), reactive.clone(), composition.clone()],
-                false,
-            ),
-        ]);
-        let additive = Creation::array([
-            pipeline(
-                "additive sprites",
-                &blended_layout,
-                (ORDERED_VS_ENTRY, ADDITIVE_FS_ENTRY),
-                &[],
-                &[color(additive_blend)],
-                false,
-            ),
-            pipeline(
-                "additive sprites with temporal masks",
-                &blended_layout,
-                (ORDERED_VS_ENTRY, ADDITIVE_MASKED_FS_ENTRY),
-                &[],
-                &[color(additive_blend), reactive, composition],
-                false,
-            ),
-        ]);
-        let blended_depth = pipeline(
-            "blended sprite depth",
-            &masked_layout,
-            (VS_ENTRY, PRESENT_FS_ENTRY),
-            &[],
-            &[],
-            true,
-        );
-        let footprint = pipeline(
-            "masked sprites' last footprint",
-            &masked_layout,
-            (VS_ENTRY, FOOTPRINT_FS_ENTRY),
-            &[],
-            &[
-                Some(wgpu::ColorTargetState {
-                    format: HDR,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::empty(),
-                }),
-                kept,
-                marked,
-            ],
-            false,
-        );
-        depth
-            .zip(masked)
-            .zip(blended)
-            .zip(additive)
-            .zip(blended_depth)
-            .zip(footprint)
-            .map(
-                move |(((((depth, masked), blended), additive), blended_depth), footprint)| Self {
-                    depth,
-                    masked,
-                    blended,
-                    additive,
-                    blended_depth,
-                    footprint,
-                },
-            )
-    }
-}
+mod programs;
+use programs::{Colors, Job, Programs};
 
 /// A view's order of a blended batch and what it was sorted for.
 struct Order {
@@ -303,8 +86,11 @@ impl OrderKey {
 
 #[derive(Default)]
 pub(crate) struct Sprites {
-    programs: Compiled<Programs>,
-    wet: Compiled<Programs>,
+    shaders: [Option<SharedModule>; 2],
+    programs: [[Compiled<Programs>; 2]; 2],
+    colors: [[[Compiled<Colors>; 2]; 2]; 2],
+    depths: [Option<(wgpu::TextureView, wgpu::BindGroup)>; 2],
+    depth_index: usize,
     /// The view's order of each blended batch it drew in its last frame.
     orders: HashMap<SpriteBatchId, Order>,
     order_epoch: u64,
@@ -315,24 +101,72 @@ pub(crate) struct Sprites {
     order: Vec<u32>,
 }
 
+fn job(
+    shader: &mut Option<SharedModule>,
+    ctx: &FrameContext<'_>,
+    water: bool,
+    velocity: bool,
+) -> Job {
+    Job {
+        shader: shader
+            .get_or_insert_with(|| {
+                SharedModule::new("sprites", move || {
+                    crate::shading::compose_transparent(&[&SPRITES], water)
+                })
+            })
+            .clone(),
+        unlit: ctx.bindings.unlit.clone(),
+        velocity,
+        water,
+    }
+}
+
 impl Sprites {
-    /// The programs, where the frame has them: none in a planning pass
-    /// whose job is still queued, which leaves the draws out.
-    fn programs(&mut self, ctx: &FrameContext<'_>, water: bool) -> Option<&Programs> {
-        let slot = if water {
-            &mut self.wet
-        } else {
-            &mut self.programs
-        };
-        slot.get(
-            ctx.compiler,
-            if water { "wet sprites" } else { "sprites" },
-            || {
-                let unlit = ctx.bindings.unlit.clone();
-                move |creator: &Creator<'_>| Programs::new(creator, &unlit, water)
-            },
-        )
-        .map(|programs| &*programs)
+    fn prepare(&mut self, ctx: &FrameContext<'_>, water: bool, velocity: bool) -> bool {
+        self.programs[water as usize][velocity as usize]
+            .get(
+                ctx.compiler,
+                if water { "wet sprites" } else { "sprites" },
+                || {
+                    let job = job(&mut self.shaders[water as usize], ctx, water, velocity);
+                    move |creator: &Creator<'_>| job.programs(creator)
+                },
+            )
+            .is_some()
+    }
+
+    fn ready(&self, water: bool, velocity: bool) -> Option<&Programs> {
+        self.programs[water as usize][velocity as usize].ready()
+    }
+
+    pub fn resize(&mut self) {
+        self.depths = [None, None];
+    }
+
+    fn prepare_depth(&mut self, ctx: &FrameContext<'_>) {
+        let depth = &ctx.targets.depth;
+        if let Some(i) = self
+            .depths
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(v, _)| v == depth))
+        {
+            self.depth_index = i;
+            return;
+        }
+        self.depth_index = self
+            .depths
+            .iter()
+            .position(Option::is_none)
+            .expect("at most two live depths");
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("soft sprite depth"),
+            layout: &programs::depth_layout(ctx.device),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth),
+            }],
+        });
+        self.depths[self.depth_index] = Some((depth.clone(), group));
     }
 
     /// Orders each of the camera's blended batches back to front from its
@@ -342,6 +176,35 @@ impl Sprites {
     /// orders of batches it no longer draws.
     pub fn order(&mut self, ctx: &FrameContext<'_>) {
         let listed = ctx.views.sprites.blended();
+        for slot in &mut self.depths {
+            if slot
+                .as_ref()
+                .is_some_and(|(v, _)| !ctx.targets.holds_depth(v))
+            {
+                *slot = None;
+            }
+        }
+        if listed.iter().any(|b| {
+            ctx.scene
+                .sprites
+                .batches
+                .get(b.id)
+                .unwrap()
+                .look
+                .soft_distance
+                > 0.
+        }) {
+            self.prepare_depth(ctx);
+        } else if self.depths.iter().any(Option::is_some)
+            && !ctx
+                .scene
+                .sprites
+                .batches
+                .iter()
+                .any(|(_, b)| b.look.soft_distance > 0. && !b.sprites().is_empty())
+        {
+            self.resize();
+        }
         if listed.is_empty() {
             self.orders.clear();
             return;
@@ -437,9 +300,13 @@ impl Sprites {
         if ctx.views.sprites.masked().is_empty() {
             return false;
         }
-        let Some(programs) = self.programs(ctx, false) else {
+        let mut ready = false;
+        for listed in ctx.views.sprites.masked() {
+            ready |= self.prepare(ctx, false, velocity(ctx.scene, listed));
+        }
+        if !ready {
             return false;
-        };
+        }
         let targets = ctx.targets;
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("masked sprite depth and motion"),
@@ -463,9 +330,13 @@ impl Sprites {
             timestamp_writes: ctx.timing.and_then(|t| t.render_pass("sprites")),
             ..Default::default()
         });
-        pass.set_pipeline(&programs.depth);
+
         pass.set_bind_group(0, ctx.bindings.camera_unlit(), &[]);
         for listed in ctx.views.sprites.masked() {
+            let Some(programs) = self.ready(false, velocity(ctx.scene, listed)) else {
+                continue;
+            };
+            pass.set_pipeline(&programs.depth);
             draw(&mut pass, ctx.scene, listed, None);
         }
         true
@@ -478,8 +349,16 @@ impl Sprites {
     /// planning pass whose job is still queued).
     pub fn ready_masked(&mut self, ctx: &FrameContext<'_>, masks: bool, water: bool) -> bool {
         let sprites = &ctx.views.sprites;
-        (!sprites.masked().is_empty() || (masks && !sprites.footprints.is_empty()))
-            && self.programs(ctx, water).is_some()
+        let mut ready = false;
+        for listed in sprites.masked() {
+            ready |= self.prepare(ctx, water, velocity(ctx.scene, listed));
+        }
+        if masks {
+            for mark in &sprites.footprints {
+                ready |= self.prepare(ctx, water, mark_velocity(ctx.scene, *mark));
+            }
+        }
+        ready
     }
 
     /// Frame item 9's masked colour, in the transparent stage's pass
@@ -498,15 +377,11 @@ impl Sprites {
         masks: bool,
         water: bool,
     ) {
-        let Some(programs) = (if water {
-            self.wet.ready()
-        } else {
-            self.programs.ready()
-        }) else {
-            return;
-        };
         pass.set_bind_group(0, camera_unlit, &[]);
         for listed in views.sprites.masked() {
+            let Some(programs) = self.ready(water, velocity(scene, listed)) else {
+                continue;
+            };
             let marks = match masks {
                 false => Marks::None,
                 true if batch_changed(scene, listed) => Marks::Marked,
@@ -520,8 +395,11 @@ impl Sprites {
         // (cleared, or moved out of view), and what removed or restyled
         // batches drew: what they may have left.
         if masks {
-            pass.set_pipeline(&programs.footprint);
             for mark in &views.sprites.footprints {
+                let Some(programs) = self.ready(water, mark_velocity(scene, *mark)) else {
+                    continue;
+                };
+                pass.set_pipeline(&programs.footprint);
                 let (group, count) = match *mark {
                     Mark::Previous(id) => {
                         let batch = scene.sprites.batches.get(id);
@@ -532,7 +410,7 @@ impl Sprites {
                     }
                     Mark::Departed(index) => {
                         let (footprint, _) = &scene.sprites.departed[index];
-                        (&footprint.group, footprint.count)
+                        (&footprint.group, footprint.count())
                     }
                 };
                 pass.set_bind_group(1, group, &[]);
@@ -545,7 +423,28 @@ impl Sprites {
     /// some and the programs are ready, compiled here where a frame needs
     /// them (none in a planning pass whose job is still queued).
     pub fn ready_blended(&mut self, ctx: &FrameContext<'_>, water: bool) -> bool {
-        !ctx.views.sprites.blended().is_empty() && self.programs(ctx, water).is_some()
+        let mut ready = false;
+        for listed in ctx.views.sprites.blended() {
+            let look = ctx.scene.sprites.batches.get(listed.id).unwrap().look;
+            let velocity = look.velocity_facing();
+            let soft = look.soft_distance > 0.;
+            if ctx.views.reflected.is_some_and(|r| r.crest > 0.) {
+                self.prepare(ctx, false, velocity);
+            }
+            let slot = &mut self.colors[water as usize][velocity as usize][soft as usize];
+            let label = if soft {
+                "soft sprites"
+            } else {
+                "blended sprites"
+            };
+            ready |= slot
+                .get(ctx.compiler, label, || {
+                    let job = job(&mut self.shaders[water as usize], ctx, water, velocity);
+                    move |creator| job.colors(creator, soft)
+                })
+                .is_some();
+        }
+        ready
     }
 
     /// Draws blended batch `listed` in the blended pass `pass`, with the
@@ -561,21 +460,23 @@ impl Sprites {
         masked: bool,
         water: bool,
     ) {
-        let (Some(order), Some(programs)) = (
-            self.orders.get(&listed.id),
-            if water {
-                self.wet.ready()
-            } else {
-                self.programs.ready()
-            },
-        ) else {
-            return;
-        };
         let batch = scene
             .sprites
             .batches
             .get(listed.id)
             .expect("a listed batch lives");
+        let soft = batch.look.soft_distance > 0.;
+        let colors =
+            &self.colors[water as usize][batch.look.velocity_facing() as usize][soft as usize];
+        let (Some(order), Some(programs)) = (self.orders.get(&listed.id), colors.ready()) else {
+            return;
+        };
+        if soft {
+            let (_, depth) = self.depths[self.depth_index]
+                .as_ref()
+                .expect("ordered soft batch");
+            pass.set_bind_group(3, depth, &[]);
+        }
         let pipeline = if batch.look.blend == SpriteBlend::Additive {
             &programs.additive[usize::from(masked)]
         } else {
@@ -593,7 +494,7 @@ impl Sprites {
         camera_unlit: &wgpu::BindGroup,
         listed: &ListedBatch,
     ) {
-        let Some(programs) = self.programs.ready() else {
+        let Some(programs) = self.ready(false, velocity(scene, listed)) else {
             return;
         };
         pass.set_pipeline(&programs.blended_depth);
@@ -630,4 +531,27 @@ fn draw(
         pass.set_bind_group(2, order, &[]);
     }
     pass.draw(0..6, 0..batch.sprites().len() as u32);
+}
+
+fn velocity(scene: &crate::Scene, listed: &ListedBatch) -> bool {
+    scene
+        .sprites
+        .batches
+        .get(listed.id)
+        .unwrap()
+        .look
+        .velocity_facing()
+}
+
+fn mark_velocity(scene: &crate::Scene, mark: Mark) -> bool {
+    match mark {
+        Mark::Previous(id) => scene
+            .sprites
+            .batches
+            .get(id)
+            .unwrap()
+            .look
+            .velocity_facing(),
+        Mark::Departed(index) => scene.sprites.departed[index].0.velocity(),
+    }
 }

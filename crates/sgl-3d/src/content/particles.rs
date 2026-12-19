@@ -13,6 +13,23 @@ pub enum ParticleBlend {
     Blended,
 }
 
+/// Which image cell a particle displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParticleAtlasMode {
+    /// Choose one seeded cell at birth.
+    RandomCell,
+    /// Play once from the first cell to the last over the particle's lifetime.
+    Flipbook,
+}
+
+/// Equal cells in top-left row-major order, at least one base texel per axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParticleAtlas {
+    pub columns: u32,
+    pub rows: u32,
+    pub mode: ParticleAtlasMode,
+}
+
 /// A fixed simulation box in render space.
 /// Values are finite, times in seconds and distances in metres.
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +53,18 @@ pub struct ParticlePool {
     pub size: f32,
     /// Whole sprite image, or a soft radial orb without a texture.
     pub image: Option<SpriteImageId>,
+    /// Optional grid within the image.
+    pub atlas: Option<ParticleAtlas>,
+    /// Anticlockwise angle at birth, in radians.
+    pub rotation: f32,
+    /// Independent uniform ±radians at birth.
+    pub rotation_jitter: f32,
+    /// Signed radians per second.
+    pub angular_velocity: f32,
+    /// Independent uniform ±radians per second at birth.
+    pub angular_velocity_jitter: f32,
+    /// Optional terminal linear RGB, interpolated before brightness jitter.
+    pub color_end: Option<[f32; 3]>,
     pub blend: ParticleBlend,
     /// Fractions of lifetime for smooth opacity ramps, each in 0..=1.
     /// Zero disables that ramp. Overlapping ramps multiply.
@@ -67,6 +96,12 @@ impl ParticlePool {
             velocity_field: None,
             size: 0.05,
             image: None,
+            atlas: None,
+            rotation: 0.,
+            rotation_jitter: 0.,
+            angular_velocity: 0.,
+            angular_velocity_jitter: 0.,
+            color_end: None,
             blend: ParticleBlend::Additive,
             fade_in: 0.1,
             fade_out: 0.2,

@@ -1,4 +1,5 @@
 // One compacted draw per camera. Test the extent of the largest possible quad
+// (params.max_size includes the diagonal for rotating images)
 // against each homogeneous clip plane, including an oblique near plane.
 @group(0) @binding(0) var<uniform> view:View;
 @group(1) @binding(0) var<uniform> params:ParticleParams;

@@ -4,16 +4,17 @@
 //! the `Scene` operations that add, change and remove them. A scene without
 //! sprites holds no layout, buffer or texture for them, and a batch without
 //! sprites holds no buffer.
+mod upload;
 use super::slots::Slots;
 use super::{Scene, SceneError};
-use crate::asset::{Image, Sampler};
+use crate::asset::Image;
 use crate::content::identity::{SpriteBatchId, SpriteImageId};
 use crate::content::sprite::{
     Sprite, SpriteBatch, SpriteBlend, SpriteSizing, batch_valid, sprite_valid,
 };
-use crate::shading::sprite::{SpriteBatchUniform, SpriteRecord, group};
+use crate::shading::sprite::SpriteRecord;
 use glam::Vec3;
-use std::collections::HashMap;
+use upload::{Uploads, anchors, bounds, fits};
 
 const RECORD: u64 = std::mem::size_of::<SpriteRecord>() as u64;
 
@@ -33,6 +34,7 @@ struct Slot {
     bounds: Option<[Vec3; 2]>,
     anchors: Option<Anchors>,
     records: Option<wgpu::Buffer>,
+    velocities: Option<wgpu::Buffer>,
     group: Option<wgpu::BindGroup>,
     content: u64,
 }
@@ -124,8 +126,8 @@ impl Batch {
     /// The last submitted frame's sprites, where an edit since replaced
     /// them.
     pub fn previous(&self) -> Option<Previous<'_>> {
-        let (_, content) = self.submitted?;
-        if content == self.sprites_revision {
+        let (look, content) = self.submitted?;
+        if look != self.look_revision || content == self.sprites_revision {
             return None;
         }
         let slot = self.holding(content)?;
@@ -136,23 +138,34 @@ impl Batch {
         })
     }
 
-    /// The sets of sprites the last submitted frame, and a frame rendered
-    /// and not yet finished, drew of it under `look`, where that was
-    /// masked.
-    fn drawn_masked(&self, look: &SpriteBatch) -> Vec<&Slot> {
-        if !matches!(look.blend, SpriteBlend::Masked { .. }) {
-            return Vec::new();
+    /// Transfer the drawn groups, including their uniform and velocity
+    /// stream, before any edit can overwrite their placement. Only the
+    /// current slot needs its CPU sprites again after a restyle.
+    fn depart(&mut self, departed: &mut Vec<(Footprint, bool)>) {
+        if !matches!(self.look.blend, SpriteBlend::Masked { .. }) {
+            return;
         }
-        let mut contents: Vec<u64> = [self.submitted, self.rendered]
-            .into_iter()
-            .flatten()
-            .map(|(_, content)| content)
-            .collect();
-        contents.dedup();
-        contents
-            .into_iter()
-            .filter_map(|content| self.holding(content))
-            .collect()
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let revision = Some((self.look_revision, slot.content));
+            if slot.sprites.is_empty() || (self.submitted != revision && self.rendered != revision)
+            {
+                continue;
+            }
+            let mut drawn = std::mem::take(slot);
+            if index == self.current {
+                slot.sprites.clone_from(&drawn.sprites);
+                slot.content = drawn.content;
+            }
+            self.uniform = None;
+            let footprint = Footprint {
+                group: drawn.group.take().expect("a drawn slot has its group"),
+                records: drawn.records.take().expect("a drawn slot has records"),
+                sprites: drawn.sprites,
+                bounds: drawn.bounds,
+                look: self.look,
+            };
+            departed.push((footprint, false));
+        }
     }
 
     /// The slot an edit of its sprites writes: the current one unless a
@@ -182,12 +195,20 @@ impl Batch {
 /// image it binds alive until then.
 pub(crate) struct Footprint {
     pub group: wgpu::BindGroup,
-    pub count: u32,
     pub bounds: Option<[Vec3; 2]>,
-    /// A removed batch's records and the sprites they hold, which no live
-    /// batch moves with the render origin (a restyled batch's slots move
-    /// with it).
-    owned: Option<(wgpu::Buffer, Vec<Sprite>, SpriteBatch)>,
+    records: wgpu::Buffer,
+    sprites: Vec<Sprite>,
+    look: SpriteBatch,
+}
+
+impl Footprint {
+    pub fn count(&self) -> u32 {
+        self.sprites.len() as u32
+    }
+
+    pub fn velocity(&self) -> bool {
+        self.look.velocity_facing()
+    }
 }
 
 #[derive(Default)]
@@ -198,13 +219,7 @@ pub(crate) struct Sprites {
     /// a frame begun since rendered it (`begin_frame`), which retires it
     /// when it is finished.
     pub departed: Vec<(Footprint, bool)>,
-    /// The batches' group layout, made with the first batch to have sprites.
-    layout: Option<wgpu::BindGroupLayout>,
-    /// One sampler for each state a batch samples with.
-    samplers: HashMap<Sampler, wgpu::Sampler>,
-    /// The records an edit writes, kept between edits so that a batch's
-    /// sprites set every frame allocate nothing once it has grown (AR-14).
-    records: Vec<SpriteRecord>,
+    uploads: Uploads,
 }
 
 impl Sprites {
@@ -238,8 +253,7 @@ impl Sprites {
         let departed = self
             .departed
             .iter()
-            .filter_map(|(footprint, _)| footprint.owned.as_ref())
-            .flat_map(|(_, sprites, _)| sprites);
+            .flat_map(|(footprint, _)| &footprint.sprites);
         let held = self
             .batches
             .iter()
@@ -255,13 +269,12 @@ impl Sprites {
     /// it, with no change of revision, so nothing is marked.
     pub fn move_origin(&mut self, queue: &wgpu::Queue, by: Vec3) {
         for (footprint, _) in &mut self.departed {
-            if let Some((records, sprites, look)) = &mut footprint.owned {
-                for sprite in sprites.iter_mut() {
-                    sprite.position -= by;
-                }
-                footprint.bounds = bounds(look, sprites);
-                write_records(queue, records, sprites, &mut self.records);
+            for sprite in &mut footprint.sprites {
+                sprite.position -= by;
             }
+            footprint.bounds = bounds(&footprint.look, &footprint.sprites);
+            self.uploads
+                .write_records(queue, &footprint.records, &footprint.sprites);
         }
         for (_, batch) in self.batches.iter_mut() {
             let look = batch.look;
@@ -272,125 +285,11 @@ impl Sprites {
                 slot.bounds = bounds(&look, &slot.sprites);
                 slot.anchors = anchors(&look, &slot.sprites);
                 if let Some(records) = &slot.records {
-                    write_records(queue, records, &slot.sprites, &mut self.records);
+                    self.uploads.write_records(queue, records, &slot.sprites);
                 }
             }
         }
     }
-
-    /// Makes slot `slot` of batch `id`'s group over its look, its records,
-    /// its image and its sampler, where the slot holds records.
-    fn regroup(&mut self, device: &wgpu::Device, id: SpriteBatchId, slot: usize) {
-        let batch = self.batches.get(id).expect("a regrouped batch lives");
-        let (Some(uniform), Some(records)) = (&batch.uniform, &batch.slots[slot].records) else {
-            return;
-        };
-        let (uniform, records, look) = (uniform.clone(), records.clone(), batch.look);
-        let group = self.group_over(device, &look, &uniform, &records);
-        self.batches.get_mut(id).expect("lives").slots[slot].group = Some(group);
-    }
-
-    /// A batch's group over `uniform`, `records`, and `look`'s image and
-    /// sampler.
-    fn group_over(
-        &mut self,
-        device: &wgpu::Device,
-        look: &SpriteBatch,
-        uniform: &wgpu::Buffer,
-        records: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        let layout = self
-            .layout
-            .get_or_insert_with(|| crate::shading::sprite::batch_layout(device));
-        let sampler = self.samplers.entry(look.sampler).or_insert_with(|| {
-            device.create_sampler(&crate::shading::samplers::descriptor(&look.sampler, 1))
-        });
-        let image = &self
-            .images
-            .get(look.image)
-            .expect("a batch's image lives")
-            .view;
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sprite batch"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: group::BATCH,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: group::RECORDS,
-                    resource: records.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: group::IMAGE,
-                    resource: wgpu::BindingResource::TextureView(image),
-                },
-                wgpu::BindGroupEntry {
-                    binding: group::SAMPLER,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
-    }
-}
-
-/// Writes `sprites`' records at the start of `buffer`, gathered in
-/// `records`.
-fn write_records(
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    sprites: &[Sprite],
-    records: &mut Vec<SpriteRecord>,
-) {
-    if sprites.is_empty() {
-        return;
-    }
-    records.clear();
-    records.extend(sprites.iter().map(SpriteRecord::new));
-    crate::counters::write_buffer(queue, buffer, 0, bytemuck::cast_slice(records));
-}
-
-/// The world box every corner of `sprites` lies in for any view, for a
-/// batch sized in metres: each sprite's position grown by the farthest its
-/// pivot lets a corner reach, whichever way it faces.
-fn bounds(look: &SpriteBatch, sprites: &[Sprite]) -> Option<[Vec3; 2]> {
-    if look.sizing != SpriteSizing::World || sprites.is_empty() {
-        return None;
-    }
-    let mut min = Vec3::INFINITY;
-    let mut max = Vec3::NEG_INFINITY;
-    for sprite in sprites {
-        let reach = ((sprite.pivot - 0.5).abs() + 0.5) * sprite.size;
-        let reach = Vec3::splat(reach.length());
-        min = min.min(sprite.position - reach);
-        max = max.max(sprite.position + reach);
-    }
-    Some([min, max])
-}
-
-/// Where `sprites` stand, for a batch kept its size on screen
-/// (`Anchors`): each sprite's reach is `bounds`'s, at one metre of view
-/// depth.
-fn anchors(look: &SpriteBatch, sprites: &[Sprite]) -> Option<Anchors> {
-    if look.sizing != SpriteSizing::Fixed || sprites.is_empty() {
-        return None;
-    }
-    let mut min = Vec3::INFINITY;
-    let mut max = Vec3::NEG_INFINITY;
-    let mut sum = Vec3::ZERO;
-    let mut reach = 0f32;
-    for sprite in sprites {
-        min = min.min(sprite.position);
-        max = max.max(sprite.position);
-        sum += sprite.position;
-        reach = reach.max((((sprite.pivot - 0.5).abs() + 0.5) * sprite.size).length());
-    }
-    Some(Anchors {
-        bounds: [min, max],
-        centre: sum / sprites.len() as f32,
-        reach,
-    })
 }
 
 impl Scene {
@@ -469,88 +368,28 @@ impl Scene {
         batch: &SpriteBatch,
     ) -> Result<(), SceneError> {
         let sprites = &mut self.sprites;
-        let old = sprites
+        let entry = sprites
             .batches
             .get(id)
-            .ok_or(SceneError::UnknownSpriteBatch)?
-            .look;
-        if !batch_valid(batch) {
+            .ok_or(SceneError::UnknownSpriteBatch)?;
+        let old = entry.look;
+        if old == *batch {
+            return Ok(());
+        }
+        if !batch_valid(batch) || !entry.sprites().iter().all(|s| fits(batch, s)) {
             return Err(SceneError::InvalidSprite);
         }
         if sprites.images.get(batch.image).is_none() {
             return Err(SceneError::UnknownSpriteImage);
         }
-        if old == *batch {
-            return Ok(());
-        }
         sprites.images.get_mut(old.image).expect("lives").users -= 1;
         sprites.images.get_mut(batch.image).expect("lives").users += 1;
-        let regroup = old.image != batch.image || old.sampler != batch.sampler;
-        // The old look's quads keep their own uniform where the facing or
-        // sizing moves them; otherwise the slot's group, whose quads the
-        // new look places the same, serves.
-        let moved = old.facing != batch.facing || old.sizing != batch.sizing;
-        let kept = moved.then(|| {
-            crate::counters::buffer_init(
-                device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("restyled sprite batch"),
-                    contents: bytemuck::bytes_of(&SpriteBatchUniform::new(&old)),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
-            )
-        });
-        let drawn: Vec<_> = sprites
-            .batches
-            .get(id)
-            .expect("checked above")
-            .drawn_masked(&old)
-            .into_iter()
-            .map(|slot| {
-                let group = slot.group.clone().expect("a drawn slot has its group");
-                let records = slot.records.clone().expect("a drawn slot has records");
-                (
-                    group,
-                    records,
-                    slot.sprites.len() as u32,
-                    bounds(&old, &slot.sprites),
-                )
-            })
-            .collect();
-        for (group, records, count, bounds) in drawn {
-            let group = match &kept {
-                Some(uniform) => sprites.group_over(device, &old, uniform, &records),
-                None => group,
-            };
-            let footprint = Footprint {
-                group,
-                count,
-                bounds,
-                owned: None,
-            };
-            sprites.departed.push((footprint, false));
-        }
         let entry = sprites.batches.get_mut(id).expect("checked above");
+        entry.depart(&mut sprites.departed);
         entry.look = *batch;
         entry.look_revision += 1;
-        for slot in &mut entry.slots {
-            slot.bounds = bounds(batch, &slot.sprites);
-            slot.anchors = anchors(batch, &slot.sprites);
-        }
-        if let Some(uniform) = &entry.uniform {
-            crate::counters::write_buffer(
-                queue,
-                uniform,
-                0,
-                bytemuck::bytes_of(&SpriteBatchUniform::new(batch)),
-            );
-        }
-        if regroup {
-            let slots = entry.slots.len();
-            for slot in 0..slots {
-                sprites.regroup(device, id, slot);
-            }
-        }
+        let image = &sprites.images.get(batch.image).expect("checked above").view;
+        sprites.uploads.restyle(device, queue, entry, old, image);
         Ok(())
     }
 
@@ -575,75 +414,42 @@ impl Scene {
         if batch.sprites() == sprites {
             return Ok(());
         }
-        if !sprites.iter().all(sprite_valid) {
+        if !sprites
+            .iter()
+            .all(|s| sprite_valid(s) && fits(&batch.look, s))
+        {
             return Err(SceneError::InvalidSprite);
         }
         let limits = device.limits();
         let limit = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        let bytes = u32::try_from(sprites.len())
+        u32::try_from(sprites.len())
             .ok()
             .and_then(|count| u64::from(count).checked_mul(RECORD))
             .filter(|&bytes| bytes <= limit)
             .ok_or(SceneError::DeviceLimit)?;
-        let look = self.sprites.batches.get(id).expect("lives").look;
+        let image = &self
+            .sprites
+            .images
+            .get(batch.look.image)
+            .expect("a batch's image lives")
+            .view;
         let batch = self.sprites.batches.get_mut(id).expect("lives");
-        let slot = batch.writable();
-        let held = batch.slots[slot]
-            .records
-            .as_ref()
-            .map_or(0, wgpu::Buffer::size);
-        if batch.uniform.is_none() && !sprites.is_empty() {
-            let uniform = crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("sprite batch"),
-                    size: std::mem::size_of::<SpriteBatchUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            );
-            crate::counters::write_buffer(
-                queue,
-                &uniform,
-                0,
-                bytemuck::bytes_of(&SpriteBatchUniform::new(&look)),
-            );
-            batch.uniform = Some(uniform);
-        }
-        if bytes > held {
-            batch.slots[slot].records = Some(crate::counters::buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("sprite records"),
-                    size: bytes.max(held.saturating_mul(2)).min(limit),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ));
-            self.sprites.regroup(device, id, slot);
-        }
-        let batch = self.sprites.batches.get_mut(id).expect("lives");
+        batch.current = batch.writable();
         batch.sprites_revision += 1;
-        let content = batch.sprites_revision;
-        let target = &mut batch.slots[slot];
+        let target = &mut batch.slots[batch.current];
         target.sprites.clear();
         target.sprites.extend_from_slice(sprites);
-        target.bounds = bounds(&look, sprites);
-        target.anchors = anchors(&look, sprites);
-        target.content = content;
-        if let Some(records) = &target.records {
-            write_records(queue, records, sprites, &mut self.sprites.records);
-        }
-        batch.current = slot;
+        target.content = batch.sprites_revision;
+        self.sprites.uploads.upload(device, queue, batch, image);
         Ok(())
     }
 
     /// Removes batch `id` with its buffers: those of the sprites a masked
     /// batch drew live until the next frame has marked where they stood.
     pub fn remove_sprite_batch(&mut self, id: SpriteBatchId) -> Result<(), SceneError> {
-        let batch = self
+        let mut batch = self
             .sprites
             .batches
             .remove(id)
@@ -651,25 +457,7 @@ impl Scene {
         if let Some(image) = self.sprites.images.get_mut(batch.look.image) {
             image.users -= 1;
         }
-        // What a masked batch drew is marked in the next frame, its group
-        // keeping its buffers alive until then; the rest is freed now.
-        let footprints: Vec<_> = batch
-            .drawn_masked(&batch.look)
-            .into_iter()
-            .map(|slot| Footprint {
-                group: slot.group.clone().expect("a drawn slot has its group"),
-                count: slot.sprites.len() as u32,
-                bounds: slot.bounds,
-                owned: Some((
-                    slot.records.clone().expect("a drawn slot has records"),
-                    slot.sprites.clone(),
-                    batch.look,
-                )),
-            })
-            .collect();
-        self.sprites
-            .departed
-            .extend(footprints.into_iter().map(|footprint| (footprint, false)));
+        batch.depart(&mut self.sprites.departed);
         Ok(())
     }
 }
