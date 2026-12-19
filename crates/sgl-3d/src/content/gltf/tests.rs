@@ -447,6 +447,144 @@ fn a_tangent_along_its_normal_is_absent_without_anisotropy() {
     }
 }
 
+/// A non-anisotropic triangle under the shear transform of `anisotropy_fixture`
+/// with per-vertex authored `TANGENT` entries and an optional `TANGENT` morph
+/// target.
+fn non_anisotropic_tangent_fixture(
+    tangents: [[f32; 4]; 3],
+    morph_tangents: Option<[[f32; 3]; 3]>,
+) -> Fixture {
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    let mut values = vec![
+        0., 0., 0., 1., 0., 0., 0., 1., 1., 0., -q, q, 0., -q, q, 0., -q, q,
+    ];
+    for tangent in tangents {
+        values.extend(tangent);
+    }
+    let mut document = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"uri": "fixture.bin", "byteLength": 120}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 48}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,1]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"}
+        ],
+        "materials": [{"name": "matte"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2}, "material": 0}]}],
+        "nodes": [{"mesh": 0, "matrix": [2,0,0,0, 1,3,0,0, 0,0,4,0, 0,0,0,1]}],
+        "scenes": [{"nodes": [0]}], "scene": 0
+    });
+    if let Some(deltas) = morph_tangents {
+        for delta in deltas {
+            values.extend(delta);
+        }
+        document["buffers"][0]["byteLength"] = 156.into();
+        document["bufferViews"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"buffer": 0, "byteOffset": 120, "byteLength": 36}));
+        document["accessors"].as_array_mut().unwrap().push(
+            serde_json::json!({"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"}),
+        );
+        document["meshes"][0]["primitives"][0]["targets"] = serde_json::json!([{"TANGENT": 3}]);
+        document["meshes"][0]["weights"] = serde_json::json!([0.5]);
+    }
+    Fixture::new(&serde_json::to_vec(&document).unwrap(), &values)
+}
+
+// Defects: a finite zero-length authored tangent (e.g. a collapsed UV polar cap
+// emitted by exporters) rejects an entire non-anisotropic glTF primitive
+// instead of falling back to an absent tangent like normal-collinear tangents,
+// or corrupts valid neighbour vertices' tangent frames (#1154).
+// Oracle: `Vertex::tangent` and `asset::tangent_frames`: finite zero-length
+// tangents become `[0.; 4]`, valid vertices keep their transformed orthonormal
+// tangent, and `tangent_frames` reports `false` for a mixed primitive.
+#[test]
+fn zero_length_authored_tangents_fall_back_to_absent_without_anisotropy() {
+    for tangent in [[0., 0., 0., 1.], [0., 0., 0., -1.]] {
+        let fixture = non_anisotropic_tangent_fixture([tangent; 3], None);
+        let asset = load(&fixture.path()).unwrap_or_else(|error| panic!("{error}"));
+        let mesh = &asset.meshes[0];
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.tangent, [0.; 4], "{tangent:?}");
+        }
+        assert!(!crate::asset::tangent_frames(&mesh.vertices));
+    }
+
+    // Mix valid tangents with a single zero-length polar-cap tangent vertex.
+    let q = 1.0 / 3.0_f32.sqrt();
+    let fixture =
+        non_anisotropic_tangent_fixture([[q, q, q, 1.], [q, q, q, -1.], [0., 0., 0., 1.]], None);
+    let asset = load(&fixture.path()).unwrap_or_else(|error| panic!("{error}"));
+    let mesh = &asset.meshes[0];
+    let expected_t = Vec3::new(3.0, 3.0, 4.0) / 34.0_f32.sqrt();
+    for (vertex, handedness) in mesh.vertices[..2].iter().zip([1.0, -1.0]) {
+        let t = Vec3::from_slice(&vertex.tangent[..3]);
+        assert!((t - expected_t).length() < 1e-6, "{:?}", vertex.tangent);
+        assert_eq!(vertex.tangent[3], handedness);
+    }
+    assert_eq!(mesh.vertices[2].tangent, [0.; 4]);
+    assert!(!crate::asset::tangent_frames(&mesh.vertices));
+}
+
+// Defects: allowing finite zero-length tangents weakens validation for
+// non-finite tangent components or invalid handedness (`w != ±1.0`) on
+// non-anisotropic primitives (#1154).
+// Oracle: glTF 2.0 `TANGENT` contract: components must be finite and `w` must
+// be +1 or -1.
+#[test]
+fn non_finite_or_invalid_handedness_tangents_still_fail_without_anisotropy() {
+    for tangent in [
+        [f32::NAN, 0., 0., 1.],
+        [f32::INFINITY, 0., 0., 1.],
+        [0., 0., 0., 0.],
+        [1., 0., 0., 0.],
+        [1., 0., 0., 2.],
+        [1., 0., 0., f32::NAN],
+    ] {
+        let fixture = non_anisotropic_tangent_fixture([tangent; 3], None);
+        let error = load(&fixture.path())
+            .err()
+            .unwrap_or_else(|| panic!("invalid tangent {tangent:?} loaded"))
+            .to_string();
+        assert!(error.contains("TANGENT"), "{tangent:?}: {error}");
+    }
+}
+
+// Defect: a morphed non-anisotropic primitive with a zero-length authored
+// tangent divides its morph target tangent delta by a zero projected tangent
+// length, producing NaN or Inf (#1154).
+// Oracle: `read_morph_targets` emits `[0.; 3]` for any vertex whose baked
+// tangent is absent while preserving transformed deltas for valid vertices.
+#[test]
+fn morphed_zero_length_tangent_produces_zero_morph_delta() {
+    let q = 1.0 / 3.0_f32.sqrt();
+    let fixture = non_anisotropic_tangent_fixture(
+        [[q, q, q, 1.], [q, q, q, -1.], [0., 0., 0., 1.]],
+        Some([[1., 0., 0.]; 3]),
+    );
+    let asset = load(&fixture.path()).unwrap_or_else(|error| panic!("{error}"));
+    let mesh = &asset.meshes[0];
+    assert_eq!(mesh.vertices[2].tangent, [0.; 4]);
+    let deltas = &mesh.deformation.morph_targets[0].deltas;
+    let expected_valid = Vec3::new(2.0 * (3.0_f32 / 34.0).sqrt(), 0., 0.);
+    for delta in &deltas[..2] {
+        let tangent = Vec3::from_array(delta.tangent);
+        assert!(tangent.is_finite(), "{:?}", delta.tangent);
+        assert!(
+            (tangent - expected_valid).length() < 1e-6,
+            "{:?}",
+            delta.tangent
+        );
+    }
+    assert_eq!(deltas[2].tangent, [0.; 3]);
+}
+
 // Defects: a valid file refused over a vertex attribute nothing SGL3D draws
 // reads (a third UV set, a second colour set, an application-specific
 // one), one left out without being listed in `Asset::ignored`, or COLOR_1

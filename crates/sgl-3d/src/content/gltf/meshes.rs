@@ -570,13 +570,11 @@ fn read_primitives(
                         let authored = tangents[i];
                         let direction = Vec3::new(authored[0], authored[1], authored[2]);
                         let invalid = || format!("{label}: vertex {i} has invalid TANGENT; export finite nonzero tangents perpendicular to NORMAL with handedness +1 or -1").into();
-                        if !direction.is_finite() || direction == Vec3::ZERO
-                            || !matches!(authored[3], -1.0 | 1.0)
-                        {
+                        if !direction.is_finite() || !matches!(authored[3], -1.0 | 1.0) {
                             return Err(invalid());
                         }
-                        // Valid glTF, but along the normal, as authored
-                        // or as the transform leaves it, it spans no
+                        // Zero-length or along the normal, as authored or as
+                        // the transform leaves it, a finite tangent spans no
                         // frame: absent, unless anisotropy needs it.
                         let tangent = tangent_off_normal(Vec3::from_array(normals[i]), direction)
                             .and(tangent_off_normal(normal, transform.transform_vector3(direction)));

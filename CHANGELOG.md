@@ -18,6 +18,7 @@ docs and specs the entry links.
 - `sgl-audio` adds `AudioEngine::load_pcm` for generated mono or interleaved stereo samples. No game-code changes are needed.
 - `sgl-audio` on Web Audio now plays clips shorter than one pitched output step instead of dropping them. No game-code changes are needed.
 - `sgl-audio` adds `ClipRegion` to select part of a clip for playback or looping. Add `region: None` to complete `Oneshot` and `EmitterState` literals to keep whole-clip playback.
+- `sgl-3d` glTF import now falls back to an absent vertex tangent (`[0.0; 4]`) for finite zero-length authored `TANGENT` entries on non-anisotropic materials instead of rejecting the asset. No game-code changes are needed.
 
 ## 0.21.0 — 2026-12-19
 

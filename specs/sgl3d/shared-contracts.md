@@ -172,9 +172,12 @@ colour with sRGB-encoded RGB and linear alpha, clamped to 0..1 as glTF's `COLOR_
 is a whole number of words, as the geometry buffers' allocator requires ([Raster
 geometry](shared-contracts.md)). The frame is made orthonormal before it is encoded: the
 tangent is projected onto the normal's plane and normalised, as `pbr_tangent_frame` does at
-shading; a tangent within 0.02° of its normal, which the projection would leave as rounding,
-or whose handedness is not ±1, is absent (`asset::tangent_frames`, whose
-`tangent_off_normal` is also glTF import's rule), and an absent one takes a unit tangent in
+shading; a zero-length tangent, a tangent within 0.02° of its normal (which the projection
+would leave as rounding), or one whose handedness is not ±1 is absent (`asset::tangent_frames`,
+whose `tangent_off_normal` is also glTF import's rule, so finite zero-length authored tangents
+with ±1 handedness are likewise treated as absent for non-anisotropic glTF primitives, while
+non-finite components and invalid handedness remain glTF import errors), and an absent one takes a
+unit tangent in
 the normal's plane, Duff et al.'s orthonormal vector (2017, glam's `any_orthonormal_vector`
 ), with handedness +1, which SGL3D's own shading does not read (its mesh counts as one
 without a vertex frame, whose material takes the derivative and triangle frames, and
