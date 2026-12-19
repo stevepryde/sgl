@@ -60,6 +60,7 @@ struct DrawnSet {
     index: u32,
     region: Range<u32>,
     variant: Variant,
+    mirrored: bool,
     material: MaterialId,
     positions: u32,
 }
@@ -162,6 +163,14 @@ pub(crate) enum LatePhase {
 }
 
 impl GpuList {
+    pub fn has_outlines(&self, scene: &Scene) -> bool {
+        !scene.outlines.groups.is_empty()
+            && self
+                .drawn
+                .iter()
+                .any(|s| scene.outlines.groups.contains_key(&s.material))
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let buffer = |label, size, usage| {
             crate::counters::buffer(
@@ -362,6 +371,7 @@ impl GpuList {
             self.drawn.push(DrawnSet {
                 index,
                 region,
+                mirrored: key.mirrored,
                 variant: camera_variant(material, key.mirrored, key.deforms),
                 material: key.material,
                 positions: key.positions,
@@ -589,7 +599,13 @@ impl GpuList {
         let mut positions = None;
         for &phase in phases {
             for set in sets.clone() {
-                let bound = binder.bind(pass, scene, set.variant, set.material);
+                let mut variant = set.variant;
+                if kind.outline() {
+                    use crate::view::pipelines::Cull;
+                    variant.cull = Cull::of(Cull::Front, false, set.mirrored);
+                    pass.set_bind_group(3, &scene.outlines.groups[&set.material], &[]);
+                }
+                let bound = binder.bind(pass, scene, variant, set.material);
                 if kind.binds_caster_positions() && positions != Some(set.positions) {
                     pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
                     positions = Some(set.positions);
@@ -666,6 +682,9 @@ pub(crate) fn camera_cull(view: &ViewData, size: [u32; 2], mask: u32, culling: b
         lod_magnitude: (absolute(projection) * absolute(camera))
             .as_mat4()
             .to_cols_array_2d(),
+        // WebGPU texture dimensions fit in sixteen bits.
+        output_size: view.uniform.output_size[0] as u32
+            | (view.uniform.output_size[1] as u32) << 16,
         lod_size: size.map(|side| side as f32),
         visibility_mask: mask,
         flags,

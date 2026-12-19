@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` material outlines → optional scene-linear ink on opaque and masked meshes.
+  Add `outline: None` to exhaustive `asset::Material` and `SurfaceMaterial` literals and
+  handle the new outline errors.
+
 - `sgl-3d` `asset::Material` and `SurfaceMaterial` gain optional lit `toon` shading. Add `toon: None` to exhaustive literals to retain PBR.
 
 - `sgl-3d` now rejects shader inputs that alias a view's composite or temporal composition mask. Copy diagnostic textures before using them as inputs.

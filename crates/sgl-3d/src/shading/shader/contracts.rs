@@ -183,6 +183,16 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
             },
         ),
     )];
+    programs.push((
+        "material outline".to_owned(),
+        geometry_program(
+            GeometryForm::Outline,
+            tier,
+            shader,
+            false,
+            Default::default(),
+        ),
+    ));
     for (label, shadows) in [
         ("geometry with the shadow mask", ShadowMask),
         // The wet provider declares a superset of the dry names. Include

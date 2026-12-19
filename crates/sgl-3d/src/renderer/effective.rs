@@ -718,7 +718,11 @@ mod ray_data_tests {
                 history,
                 &effective,
                 None,
-                [16; 2],
+                crate::view::targets::Sizes {
+                    render: [16; 2],
+                    scene: [16; 2],
+                    output: [16; 2],
+                },
                 &mut renderer.view.views,
             );
             crate::stages::prepare::Prepare::run_view(

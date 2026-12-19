@@ -85,7 +85,12 @@ pub enum SceneError {
     /// a map's transform (`asset::UvTransform`) that is not finite.
     /// Also returned for invalid detail scale, strength, fade or wetness,
     /// toon components outside 0..=1 or toon shading on an unlit material.
+    /// Also covers invalid outline colour, width or pixel limits.
     InvalidMaterialFactors,
+    /// A nonempty mesh or one of its alternatives lacks extrusion data.
+    MissingOutlineGeometry,
+    /// Blending, transmission or programmable displacement prevents outlining.
+    IncompatibleOutline,
     /// Anisotropy strength is outside 0..=1 or its rotation is not finite.
     InvalidAnisotropy,
     /// A mesh lacks tangent frames that its material needs: an anisotropic
@@ -286,8 +291,10 @@ impl std::fmt::Display for SceneError {
                 "vertex positions and UVs must be finite, a mesh's UVs span a finite extent, and normals finite and not zero"
             }
             Self::InvalidPose => "a pose must be finite and invertible",
+            Self::MissingOutlineGeometry => "prepare outline geometry for all drawn levels",
+            Self::IncompatibleOutline => "outlines require opaque or masked materials without vertex displacement",
             Self::InvalidMaterialFactors => {
-                "metallic, roughness, clearcoat, clearcoat roughness and base alpha must be in 0..1, base colour, emission and environment scale finite and nonnegative, normal, coat-normal and bump scales and map transforms finite, detail scale positive, strength nonnegative, fade distances nonnegative and increasing, wetness, porosity and toon components in 0..=1, toon shading requires a lit material"
+                "metallic, roughness, clearcoat, clearcoat roughness and base alpha must be in 0..1, base colour, emission and environment scale finite and nonnegative, normal, coat-normal and bump scales and map transforms finite, detail scale positive, strength nonnegative, fade distances nonnegative and increasing, wetness, porosity and toon components in 0..=1, toon shading requires a lit material, ink needs nonnegative RGB, positive width and ordered nonnegative pixel bounds with positive maximum"
             }
             Self::InvalidAnisotropy => {
                 "anisotropy strength must be finite in 0..1 and rotation finite"

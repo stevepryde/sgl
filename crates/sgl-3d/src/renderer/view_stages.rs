@@ -371,6 +371,7 @@ pub(super) fn encode_opaque(
         .or(contact.map(CameraMask::Contact));
     opaque.encode_lighting(ctx, mask);
     opaque.encode_ambient_occlusion(ctx);
+    crate::stages::opaque::material_outline::encode(ctx);
 }
 
 /// The view holding `kind`.

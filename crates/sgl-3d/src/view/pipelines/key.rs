@@ -194,7 +194,7 @@ impl PipelineKey {
         transmission: bool,
         soft_shadows: bool,
     ) -> Self {
-        let depth_only = pass.caster() || pass == GeometryPass::Depth;
+        let depth_only = pass.outline() || pass.caster() || pass == GeometryPass::Depth;
         let constant = depth_only || pass.volume();
         let shaded_mask = variant.alpha == Alpha::Mask && shader.is_some();
         // The map bindings the pass's programs sample: none for a caster or
@@ -275,7 +275,7 @@ impl PipelineKey {
             },
             layers: if pass.caster() && shaded_mask {
                 layers.material_maps()
-            } else if pass == GeometryPass::Depth && shaded_mask {
+            } else if (pass.outline() || pass == GeometryPass::Depth) && shaded_mask {
                 LayerConstants { ..layers }
             } else if constant {
                 LayerConstants::ALL
@@ -439,6 +439,6 @@ fn occlusion_specular_slots() -> u32 {
 /// `material_transforms_enabled` constants: every pass but a caster or the
 /// depth prepass of an opaque material, which reads no texel.
 fn samples_maps(pass: GeometryPass, alpha: Alpha) -> bool {
-    !(pass.caster() || (pass == GeometryPass::Depth && alpha == Alpha::Opaque))
+    !(pass.caster() || ((pass.outline() || pass == GeometryPass::Depth) && alpha == Alpha::Opaque))
         || alpha == Alpha::Mask
 }

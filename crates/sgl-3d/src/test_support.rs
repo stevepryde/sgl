@@ -833,6 +833,7 @@ pub(crate) fn cube() -> crate::asset::Asset {
             double_sided: true,
             unlit: false,
             toon: None,
+            outline: None,
             emits_into_gi: true,
             alpha: crate::AlphaMode::Opaque,
         }],

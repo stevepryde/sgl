@@ -544,7 +544,8 @@ impl ViewData {
                 jitter: [0.; 2],
                 viewport: [0.; 2],
                 flags: VIEW_PROBE_CAPTURE,
-                padding: [0; 3],
+                padding: 0,
+                output_size: [0.; 2],
             },
         }
     }

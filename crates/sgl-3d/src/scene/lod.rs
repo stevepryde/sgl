@@ -28,7 +28,6 @@ impl Scene {
         mesh: usize,
         alternatives: Vec<MeshLod>,
     ) -> Result<(), SceneError> {
-        self.edited();
         let owner = self.models.get(model)?;
         let base = owner.meshes.get(mesh).ok_or(SceneError::MissingMesh)?;
         // A deforming instance's vertices are its model's, deformed.
@@ -64,6 +63,12 @@ impl Scene {
                 .meshes
                 .get(lod.mesh)
                 .ok_or(SceneError::MissingMesh)?;
+            if self.materials.get(material)?.values.outline.is_some()
+                && alternative.count >= 3
+                && alternative.outline.is_none()
+            {
+                return Err(SceneError::MissingOutlineGeometry);
+            }
             if requires_tangents && !alternative.tangents {
                 return Err(SceneError::MissingAnisotropyTangents);
             }
@@ -76,6 +81,8 @@ impl Scene {
         if !self.candidates_fit(&[(model, &meshes, None)]) {
             return Err(SceneError::DeviceLimit);
         }
+        self.edited();
+        self.outlines.invalidate();
         let previous = std::mem::take(&mut self.models.get_mut(model)?.meshes[mesh].lods);
         self.models
             .clear_lods(&mut self.materials, material, &previous);

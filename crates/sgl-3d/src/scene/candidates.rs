@@ -484,6 +484,7 @@ pub(crate) fn look(material: &Material) -> SetLook {
         casts: material.casts_directional_shadows(),
         opaque: material.values.alpha == crate::AlphaMode::Opaque,
         displacement_bound: material.displacement_bound(),
+        outline_pixels: material.values.outline.map_or(0., |ink| ink.max_pixels),
     }
 }
 

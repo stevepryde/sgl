@@ -196,6 +196,7 @@ impl Scene {
         // screen. Only publication replaces the light seen by the view.
         let probe = held.live[index].probe;
         self.footprints.mark_bounds(Departure {
+            reach: 0.,
             bounds: [probe.influence.min, probe.influence.max],
             pose: probe.world_to_local.inverse(),
             group: 0,

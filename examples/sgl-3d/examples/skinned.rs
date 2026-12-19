@@ -255,7 +255,11 @@ async fn run(output_path: std::path::PathBuf, frames: u32) -> Result<(), Box<dyn
             ..Default::default()
         })
         .await?;
-    let tentacle = asset::load_slice(&tentacle())?;
+    let mut tentacle = asset::load_slice(&tentacle())?;
+    tentacle.materials[0].outline = Some(sgl_3d::MaterialOutline {
+        width: 0.016,
+        ..Default::default()
+    });
     let rig = tentacle.rig.clone();
     let mut scene = Scene::new(&device, &queue);
     let ground = scene.add_asset(&device, &queue, ground())?.model;

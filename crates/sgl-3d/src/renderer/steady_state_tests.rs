@@ -124,6 +124,37 @@ fn traced_device(trace: &std::path::Path) -> Option<(wgpu::Instance, wgpu::Devic
     Some((instance, device, queue))
 }
 
+fn steady_input() -> FrameInput {
+    let eye = Vec3::new(0., 1.2, 3.);
+    let mut input = FrameInput::new(Camera {
+        view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0.5, 0.), Vec3::Y),
+        projection: crate::perspective(1., 1., 0.1),
+        eye,
+    });
+    input.directional_lights[0] = Some(crate::DirectionalLight {
+        direction: Vec3::new(0.3, -1., 0.2).normalize(),
+        color: [1.; 3],
+        illuminance: 2.,
+        shadow: Some(crate::DirectionalShadow {
+            distance: 20.,
+            cascades: 2,
+        }),
+        ..Default::default()
+    });
+    input.local_exposure = crate::LocalExposure {
+        highlight_contrast: 0.5,
+        shadow_contrast: 0.5,
+    };
+    input.atmosphere = true;
+    input.mist = crate::Mist {
+        thin_color: [0.6; 3],
+        dense_color: [0.9; 3],
+        opacity: 0.5,
+        ..crate::Mist::default()
+    };
+    input
+}
+
 impl Fixture {
     fn new(trace: &std::path::Path) -> Option<Self> {
         let (instance, device, queue) = traced_device(trace)?;
@@ -131,6 +162,8 @@ impl Fixture {
             antialiasing: settings::Antialiasing::Taa,
             bloom: settings::Bloom::Off,
             heat_distortion: true,
+            // Exercise the same cascades and local atlas at mobile resolution.
+            shadow_quality: settings::ShadowQuality::Low,
             // World-space reflections trace where screen-space ones miss.
             screen_space_reflections: settings::ScreenSpaceReflections::Half,
             world_space_reflections: settings::WorldSpaceReflections::All,
@@ -258,6 +291,7 @@ impl Fixture {
         );
         // A cube skinned whole to one joint.
         let mut skinned = test_support::cube();
+        skinned.materials[0].outline = Some(Default::default());
         for mesh in &mut skinned.meshes {
             mesh.deformation.influences = vec![
                 crate::deformation::Influence {
@@ -343,33 +377,7 @@ impl Fixture {
                 },
             )
             .unwrap();
-        let eye = Vec3::new(0., 1.2, 3.);
-        let mut input = FrameInput::new(Camera {
-            view: glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0., 0.5, 0.), Vec3::Y),
-            projection: crate::perspective(1., 1., 0.1),
-            eye,
-        });
-        input.directional_lights[0] = Some(crate::DirectionalLight {
-            direction: Vec3::new(0.3, -1., 0.2).normalize(),
-            color: [1.; 3],
-            illuminance: 2.,
-            shadow: Some(crate::DirectionalShadow {
-                distance: 20.,
-                cascades: 2,
-            }),
-            ..Default::default()
-        });
-        input.local_exposure = crate::LocalExposure {
-            highlight_contrast: 0.5,
-            shadow_contrast: 0.5,
-        };
-        input.atmosphere = true;
-        input.mist = crate::Mist {
-            thin_color: [0.6; 3],
-            dense_color: [0.9; 3],
-            opacity: 0.5,
-            ..crate::Mist::default()
-        };
+        let input = steady_input();
         let output = crate::view::targets::target(
             &device,
             "steady frames",
@@ -581,7 +589,10 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         .join("../../target/tmp")
         .join(format!("sgl-steady-state-trace-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    // Record byte boundaries and read the trace once. Each snapshot
+    // otherwise copies the whole cold-start trace again.
+    let path = directory.join("trace.ron");
+    let offset = || std::fs::metadata(&path).unwrap().len() as usize;
     let Some(mut fixture) = Fixture::new(&directory) else {
         return;
     };
@@ -620,13 +631,48 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     assert_eq!(test_support::allocations(|| fixture.step_particles()), 0);
     fixture.frame(false);
     let held = fixture.held();
-    let warm = trace().len();
+    let warm = offset();
     let steady = 6;
     for _ in 0..steady {
         fixture.frame(true);
     }
-    let all = trace();
-    let frames = &all[warm..];
+    let after_steady = offset();
+    assert_eq!(
+        fixture.held(),
+        held,
+        "steady frames changed what the device holds"
+    );
+
+    fixture.frame(false);
+    let after_pause = offset();
+
+    // Stepping past the pool's lifetime stops culling and simulation work.
+    for id in fixture.pools {
+        fixture.scene.step_particle_pool(id, 10., &[]).unwrap();
+    }
+    fixture.frame(false);
+    let after_expiry = offset();
+    for id in fixture.pools {
+        fixture.scene.step_particle_pool(id, 1. / 60., &[]).unwrap();
+    }
+    fixture.frame(false);
+    let traced = offset();
+    fixture.resize([96, 80]);
+    for _ in 0..4 {
+        fixture.frame(true);
+    }
+    let resized = offset();
+    fixture.resize(SIZE);
+    fixture.frame(true);
+    let [_, _, textures, views] = fixture.held();
+    let [.., steady_textures, steady_views] = held;
+    assert!(
+        textures <= steady_textures && views <= steady_views,
+        "after a resize away and back, the device holds {textures} textures and {views} views, \
+         where the steady frames held {steady_textures} and {steady_views}"
+    );
+    let ordinary = std::fs::read_to_string(&path).unwrap();
+    let frames = &ordinary[warm..after_steady];
     for created in [
         "CreateBindGroup",
         "CreateBuffer",
@@ -643,57 +689,56 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     // creation when one happens (the resize's below).
     assert!(count(frames, "RunRenderPass") >= steady);
     assert!(count(frames, "RunComputePass") >= steady);
-    assert_eq!(
-        fixture.held(),
-        held,
-        "steady frames changed what the device holds"
-    );
-
     // Observe command recording, not just unchanged state. Dispatching
     // the integrator at dt=0 would otherwise look like a pause.
     assert!(frames.contains("particle simulation") && frames.contains("particle culling"));
-    fixture.frame(false);
-    let paused = trace();
-    let pause = &paused[all.len()..];
+    let pause = &ordinary[after_steady..after_pause];
     assert!(pause.contains("particle culling") && !pause.contains("particle simulation"));
-
-    // Stepping past the pool's lifetime stops culling and simulation work.
-    for id in fixture.pools {
-        fixture.scene.step_particle_pool(id, 10., &[]).unwrap();
-    }
-    fixture.frame(false);
-    let after_expiry = trace().len();
-    for id in fixture.pools {
-        fixture.scene.step_particle_pool(id, 1. / 60., &[]).unwrap();
-    }
-    fixture.frame(false);
-    let expired = trace();
-    let idle_slice = &expired[after_expiry..];
+    let idle_slice = &ordinary[after_expiry..traced];
     assert!(
         !idle_slice.contains("particle simulation") && !idle_slice.contains("particle culling"),
         "expired particle pool still scheduled simulation or culling"
     );
-    let traced = trace().len();
-    fixture.resize([96, 80]);
-    for _ in 0..4 {
-        fixture.frame(true);
+    assert!(count(&ordinary[traced..resized], "CreateTextureView") > 0);
+    // The offline test below observes the same events in a real capture.
+    for event in CAPTURE_EVENTS {
+        assert!(
+            !ordinary.contains(event),
+            "ordinary render recorded {event}"
+        );
     }
-    assert!(count(&trace()[traced..], "CreateTextureView") > 0);
-    fixture.resize(SIZE);
-    fixture.frame(true);
-    let [_, _, textures, views] = fixture.held();
-    let [.., steady_textures, steady_views] = held;
-    assert!(
-        textures <= steady_textures && views <= steady_views,
-        "after a resize away and back, the device holds {textures} textures and {views} views, \
-         where the steady frames held {steady_textures} and {steady_views}"
+    drop(fixture);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+const CAPTURE_EVENTS: [&str; 5] = [
+    "capture mean",
+    "capture HDR",
+    "capture accumulation",
+    "capture accumulate",
+    "capture resolve",
+];
+
+// Keep the 40-sample capture and the ordinary multi-view trace within
+// independent test budgets. Both use the same frame and output format.
+#[test]
+fn warmed_capture_reuses_gpu_objects_and_shader_edits_across_samples() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-offline-capture-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let trace = || std::fs::read_to_string(directory.join("trace.ron")).unwrap();
+    let Some((_instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let (device, queue) = (&device, &queue);
+    let input = steady_input();
+    let output = crate::view::targets::target(
+        device,
+        "steady frames",
+        SIZE,
+        crate::shading::gbuffer::COLOR,
     );
-    // Observe wgpu creation and pass events, including cold start. An
-    // ordinary frame compiling the offline slot, retaining the means or
-    // executing a resolve would show the same labels as the positive
-    // control on this device.
-    let ordinary = trace();
-    let (device, queue) = (&fixture.device, &fixture.queue);
     let mut scene = Scene::new(device, queue);
     let ids = scene
         .add_asset(device, queue, test_support::cube())
@@ -714,7 +759,7 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         device,
         queue,
         scene,
-        fixture.output.texture().format(),
+        output.texture().format(),
         SIZE,
         &Settings {
             preset: settings::RenderPreset::High,
@@ -724,48 +769,29 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     .unwrap();
     let mut render = |samples: u16, warm: bool| {
         let request = crate::CaptureRequest::still(1, 0., samples.try_into().unwrap());
-        pollster::block_on(
-            capture.capture(request, &fixture.output, None, |scene, sample| {
-                // Grow the budget after warmup. An edit log that survives each
-                // intermediate sample must reallocate inside this measured call.
-                let allocations = test_support::allocations(|| {
-                    for id in instances {
-                        scene
-                            .set_instance_shader_data(
-                                queue,
-                                id,
-                                [0., sample.index as f32 + 1., 0., 0.],
-                            )
-                            .unwrap();
-                    }
-                });
-                if warm {
-                    assert_eq!(allocations, 0, "shader edits at sample {}", sample.index);
+        pollster::block_on(capture.capture(request, &output, None, |scene, sample| {
+            // Grow the budget after warmup. An edit log that survives each
+            // intermediate sample must reallocate inside this measured call.
+            let allocations = test_support::allocations(|| {
+                for id in instances {
+                    scene
+                        .set_instance_shader_data(queue, id, [0., sample.index as f32 + 1., 0., 0.])
+                        .unwrap();
                 }
-                Ok::<_, ()>(fixture.input)
-            }),
-        )
+            });
+            if warm {
+                assert_eq!(allocations, 0, "shader edits at sample {}", sample.index);
+            }
+            Ok::<_, ()>(input)
+        }))
         .unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     };
     render(4, false);
     render(4, true);
     let active = trace();
-    for event in [
-        "capture mean",
-        "capture HDR",
-        "capture accumulation",
-        "capture accumulate",
-        "capture resolve",
-    ] {
-        assert!(
-            !ordinary.contains(event),
-            "ordinary render recorded {event}"
-        );
-        assert!(
-            active[ordinary.len()..].contains(event),
-            "wgpu did not record {event}"
-        );
+    for event in CAPTURE_EVENTS {
+        assert!(active.contains(event), "wgpu did not record {event}");
     }
     render(32, true);
     let final_trace = trace();
@@ -780,7 +806,7 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
         assert_eq!(count(warm, created), 0, "warm capture recorded {created}");
     }
     drop(capture);
-    drop(fixture);
+    drop(output);
     let _ = std::fs::remove_dir_all(&directory);
 }
 

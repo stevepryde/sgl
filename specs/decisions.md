@@ -1586,3 +1586,13 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   sun. Split ambient inline for reduced screen AO to preserve map occlusion
   without enlarging the G-buffer. Keep physical DDGI transport so bands
   neither compound across bounces nor bias delayed shadow sampling.
+
+- **D-252 — Material outlines (2026-12-19, #1150).**
+  Draw opted-in expanded back faces at the end of camera Opaque, after ambient
+  occlusion. Reuse the original geometry and deformation, with separately welded
+  extrusion directions and both submitted position slots for motion. This
+  preserves depth, fog and temporal processing without adding ink to shadowing or
+  ray geometry. Retain the selection overlay for view-local selection and leave
+  screen-space creases to HDR effects.
+  Adapt Three.js r187 projected back faces and Godot 4.7.2 equal-position
+  accumulation with deformation-aware welds and output-pixel clamps.

@@ -222,6 +222,13 @@ settings SGL3D has today.
    Selection policy is the game's too: which instances a view outlines,
    when, its width and colours (`Scene::add_selection`,
    `FrameInput::outline`); SGL3D owns how the outline is drawn.
+
+   A material may carry a `MaterialOutline`. Its scene-linear ink follows the contours
+   of the mesh’s back faces at a width in metres bounded in physical pixels of the
+   view’s output. It follows skinning and morphing and participates in camera depth, fog
+   and antialiasing. The selection outline remains a separate view overlay. Neither
+   requires an authored second mesh.
+
 3. **S3D-3 — Coordinates and state.** The boundary uses metres, +Y up,
    right-handed view/projection matrices, camera-local forward −Z, reversed-Z
    device depth (1 at the near plane, 0 at the far plane; `sgl_3d::perspective`

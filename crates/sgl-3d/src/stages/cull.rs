@@ -117,10 +117,17 @@ impl Phase {
         module: &SharedModule,
         layouts: &[wgpu::BindGroupLayout; 3],
         entries: [&'static str; 3],
+        outlines: bool,
     ) -> impl Fn(&Creator<'_>) -> Creation<Self> + use<> {
         let (module, layouts) = (module.clone(), layouts.clone());
         move |creator: &Creator<'_>| {
-            Self::new(creator, module.get(creator.device()), &layouts, entries)
+            Self::new(
+                creator,
+                module.get(creator.device()),
+                &layouts,
+                entries,
+                outlines,
+            )
         }
     }
 
@@ -129,6 +136,7 @@ impl Phase {
         module: &wgpu::ShaderModule,
         layouts: &[wgpu::BindGroupLayout; 3],
         entries: [&str; 3],
+        outlines: bool,
     ) -> Creation<Self> {
         let device = creator.device();
         Creation::array(std::array::from_fn(|i| {
@@ -144,7 +152,10 @@ impl Phase {
                 ),
                 module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("cull_material_outlines", u8::from(outlines) as f64)],
+                    ..Default::default()
+                },
                 cache: None,
             })
         }))
@@ -192,8 +203,8 @@ impl OcclusionPlan {
 
 pub(crate) struct Cull {
     module: SharedModule,
-    early: Compiled<Phase>,
-    late: Compiled<Phase>,
+    early: [Compiled<Phase>; 2],
+    late: [Compiled<Phase>; 2],
     builder: Compiled<Builder>,
     layouts: [wgpu::BindGroupLayout; 3],
     /// The camera's groups, then each cascade's.
@@ -302,8 +313,8 @@ impl Cull {
         let supported =
             device.limits().max_storage_textures_per_shader_stage >= SUPPORTED_STORAGE_TEXTURES;
         Self {
-            early: Compiled::default(),
-            late: Compiled::default(),
+            early: Default::default(),
+            late: Default::default(),
             builder: Compiled::default(),
             module: SharedModule::composed("cull", &CULL),
             layouts,
@@ -423,17 +434,22 @@ impl Cull {
             return;
         }
         self.encode_pyramid_build(ctx);
-        let late_compiled = self.late.get(ctx.compiler, "late cull", || {
-            Phase::job(
-                &self.module,
-                &self.layouts,
-                [
-                    CULL_INSTANCES_LATE_ENTRY,
-                    CULL_FINALIZE_LATE_ENTRY,
-                    CULL_SECTIONS_LATE_ENTRY,
-                ],
-            )
-        });
+        let late_compiled = self.late[usize::from(!ctx.scene.outlines.groups.is_empty())].get(
+            ctx.compiler,
+            "late cull",
+            || {
+                Phase::job(
+                    &self.module,
+                    &self.layouts,
+                    [
+                        CULL_INSTANCES_LATE_ENTRY,
+                        CULL_FINALIZE_LATE_ENTRY,
+                        CULL_SECTIONS_LATE_ENTRY,
+                    ],
+                    !ctx.scene.outlines.groups.is_empty(),
+                )
+            },
+        );
         let Some(late) = late_compiled else {
             return;
         };
@@ -472,17 +488,22 @@ impl Cull {
             return;
         }
         if ctx.compiler.planning() {
-            let _ = self.late.get(ctx.compiler, "late cull", || {
-                Phase::job(
-                    &self.module,
-                    &self.layouts,
-                    [
-                        CULL_INSTANCES_LATE_ENTRY,
-                        CULL_FINALIZE_LATE_ENTRY,
-                        CULL_SECTIONS_LATE_ENTRY,
-                    ],
-                )
-            });
+            let _ = self.late[usize::from(!ctx.scene.outlines.groups.is_empty())].get(
+                ctx.compiler,
+                "late cull",
+                || {
+                    Phase::job(
+                        &self.module,
+                        &self.layouts,
+                        [
+                            CULL_INSTANCES_LATE_ENTRY,
+                            CULL_FINALIZE_LATE_ENTRY,
+                            CULL_SECTIONS_LATE_ENTRY,
+                        ],
+                        !ctx.scene.outlines.groups.is_empty(),
+                    )
+                },
+            );
         }
         self.frame_builds |= self.encode_pyramid_build(ctx);
     }
@@ -579,17 +600,22 @@ impl Cull {
             }
             self.prepare_groups(device, scene, at, slot.list.buffers());
         }
-        let Some(early) = self.early.get(compiler, "cull", || {
-            Phase::job(
-                &self.module,
-                &self.layouts,
-                [
-                    CULL_INSTANCES_ENTRY,
-                    CULL_FINALIZE_ENTRY,
-                    CULL_SECTIONS_ENTRY,
-                ],
-            )
-        }) else {
+        let Some(early) = self.early[usize::from(!scene.outlines.groups.is_empty())].get(
+            compiler,
+            "cull",
+            || {
+                Phase::job(
+                    &self.module,
+                    &self.layouts,
+                    [
+                        CULL_INSTANCES_ENTRY,
+                        CULL_FINALIZE_ENTRY,
+                        CULL_SECTIONS_ENTRY,
+                    ],
+                    !scene.outlines.groups.is_empty(),
+                )
+            },
+        ) else {
             return;
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

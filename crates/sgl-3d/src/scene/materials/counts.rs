@@ -12,6 +12,7 @@ pub(crate) struct Counts {
     moving_records: usize,
     films: usize,
     toon: usize,
+    outlines: usize,
     sheens: usize,
     clearcoats: usize,
     anisotropy_or_env_scale: usize,
@@ -39,6 +40,10 @@ impl Counts {
     /// Whether a ray-visible record moves, including opted-in blends.
     pub fn holds_moving_records(&self) -> bool {
         self.moving_records > 0
+    }
+
+    pub fn holds_outlines(&self) -> bool {
+        self.outlines > 0
     }
 
     pub fn holds_toon(&self) -> bool {
@@ -107,6 +112,9 @@ impl Counts {
         let add = |count: &mut usize| *count = count.checked_add_signed(by).unwrap();
         if values.iridescence > 0. {
             add(&mut self.films);
+        }
+        if values.outline.is_some() {
+            add(&mut self.outlines);
         }
         if values.toon.is_some() {
             add(&mut self.toon);

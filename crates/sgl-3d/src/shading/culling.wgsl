@@ -98,12 +98,14 @@ struct LodChain {
 // GPU-built view's cluster list, its material's visibility group and
 // SET_* bits, and how far its material's shader moves a vertex in its
 // mesh's units, by which the cull grows its meshes' and sections' bounds.
+override cull_material_outlines:bool=false;
 struct DrawSet {
  region:u32,
  capacity:u32,
  visibility_group:u32,
  flags:u32,
  displacement_bound:f32,
+ outline_pixels:f32,
 }
 // A clip volume's planes, the near plane last.
 const CULL_PLANES:u32=6u;
@@ -129,6 +131,7 @@ struct CullView {
  queue_capacity:u32,
  paired_command:u32,
  paired_region:u32,
+ output_size:u32,
 }
 // The camera's occlusion test for a frame, the cull stage's own: the last
 // submitted frame's view-projection with that frame's jitter, which the
@@ -184,8 +187,9 @@ fn cull_plane_in_model(plane:vec4<f32>,model:mat4x4<f32>)->vec4<f32> {
 // applied here in f32, its rounding covered by the tolerance rows, which
 // allow twice what raster's own rounding needs (view::culling::Frustum::planes).
 // Nonfinite bounds never reject.
-fn cull_reaches(model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>)->bool {
- if !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
+fn cull_reaches(model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:vec2<f32>)->bool {
+ if (cull_material_outlines && any(reach>=vec2(1.))) ||
+    !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
   return true;
  }
  let center=vec4((lo+hi)*0.5,1.);
@@ -197,7 +201,13 @@ fn cull_reaches(model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>)->bool {
   if plane>=planes {
    break;
   }
-  let local=cull_plane_in_model(cull_view.planes[plane],model);
+  var row=cull_view.planes[plane];
+  // Left+right is twice clip W. Reach is a fraction of output width
+  // or height. Never change the depth planes or LOD transforms.
+  if cull_material_outlines && plane<4u {
+   row+=(cull_view.planes[0]+cull_view.planes[1])*reach[plane/2u];
+  }
+  let local=cull_plane_in_model(row,model);
   let tolerance=dot(cull_plane_in_model(cull_view.plane_errors[plane],absolute),largest);
   if dot(local,center)+dot(abs(local),extent)< -tolerance {
    return false;
@@ -225,8 +235,9 @@ const CULL_OCCLUSION_BLOCK:u32=4u;
 // facing the camera square on is not hidden by its own depth; a rectangle
 // that needs a level past the pyramid's built ones, and nonfinite bounds,
 // are kept.
-fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>)->bool {
- if !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
+fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:vec2<f32>)->bool {
+ if (cull_material_outlines && any(reach>=vec2(1.))) ||
+    !all_finite(vec4(lo,0.)) || !all_finite(vec4(hi,0.)) {
   return false;
  }
  let clip_from_local=clip_from_world*model;
@@ -255,8 +266,8 @@ fn cull_occluded(clip_from_world:mat4x4<f32>,model:mat4x4<f32>,lo:vec3<f32>,hi:v
   hi_ndc=max(hi_ndc,ndc);
  }
  // NDC to the pyramid's texture coordinates, y down.
- let uv_lo=vec2(lo_ndc.x,-hi_ndc.y)*0.5+0.5;
- let uv_hi=vec2(hi_ndc.x,-lo_ndc.y)*0.5+0.5;
+ let uv_lo=vec2(lo_ndc.x,-hi_ndc.y)*0.5+0.5-reach;
+ let uv_hi=vec2(hi_ndc.x,-lo_ndc.y)*0.5+0.5+reach;
  let size=vec2<f32>(textureDimensions(cull_pyramid));
  // Clamped as floats, so no conversion leaves u32's range.
  let min_texel=vec2<u32>(clamp(uv_lo*size,vec2(0.),size-1.));

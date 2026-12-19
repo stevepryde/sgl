@@ -190,6 +190,38 @@ pub(crate) struct PreparedDeformation {
 }
 
 impl PreparedDeformation {
+    pub(super) fn deforms(&self, index: usize) -> bool {
+        !self.meshes[index].is_rigid()
+    }
+
+    /// Canonical key of the inputs to position deformation alone.
+    pub(super) fn position_key(&self, index: usize, i: usize, key: &mut Vec<u32>) {
+        let m = &self.meshes[index];
+        if m.skinned {
+            let start = m.influences as usize + i * words::<InfluenceRecord>() as usize;
+            let record: &InfluenceRecord = bytemuck::from_bytes(bytemuck::cast_slice(
+                &self.words[start..start + words::<InfluenceRecord>() as usize],
+            ));
+            // `PreparedDeformation::new` combines repeated joints and normalises
+            // in f64 before writing the sorted active lanes into `InfluenceRecord`.
+            for (joint, weight) in record.joints.into_iter().zip(record.weights) {
+                if weight != 0. {
+                    key.extend([joint, weight.to_bits()]);
+                }
+            }
+        }
+        let targets = m.morph_target_count as usize;
+        for j in 0..targets {
+            let start = m.morph_targets as usize
+                + targets
+                + (j * m.vertex_count as usize + i) * words::<MorphDeltaRecord>() as usize;
+            let delta: &MorphDeltaRecord = bytemuck::from_bytes(bytemuck::cast_slice(
+                &self.words[start..start + words::<MorphDeltaRecord>() as usize],
+            ));
+            key.extend(delta.position.map(super::outline_geometry::coordinate));
+        }
+    }
+
     /// The deformation of validated `meshes`; none when every mesh is rigid.
     pub fn new(meshes: &[ModelMesh]) -> Option<Self> {
         if meshes.iter().all(|mesh| mesh.deformation.is_rigid()) {
@@ -217,11 +249,35 @@ impl PreparedDeformation {
             if !deformation.influences.is_empty() {
                 packed.influences = block.len() as u32;
                 for influence in &deformation.influences {
-                    let sum: f32 = influence.weights.iter().sum();
-                    let record = InfluenceRecord {
-                        joints: influence.joints,
-                        weights: influence.weights.map(|w| w / sum),
+                    // Combine repeated joint indices in f64 before normalising so
+                    // equivalent split/merged weights match bit-for-bit in both
+                    // skinning and outline weld keys.
+                    let mut combined = [(0u32, 0f64); 4];
+                    let mut count = 0usize;
+                    for (joint, weight) in influence.joints.into_iter().zip(influence.weights) {
+                        if weight == 0. {
+                            continue;
+                        }
+                        if let Some((_, total)) =
+                            combined[..count].iter_mut().find(|(id, _)| *id == joint)
+                        {
+                            *total += f64::from(weight);
+                        } else {
+                            combined[count] = (joint, f64::from(weight));
+                            count += 1;
+                        }
+                    }
+                    let active = &mut combined[..count];
+                    active.sort_unstable_by_key(|&(joint, _)| joint);
+                    let sum: f64 = active.iter().map(|(_, weight)| weight).sum();
+                    let mut record = InfluenceRecord {
+                        joints: [0; 4],
+                        weights: [0.; 4],
                     };
+                    for (slot, &(joint, weight)) in active.iter().enumerate() {
+                        record.joints[slot] = joint;
+                        record.weights[slot] = (weight / sum) as f32;
+                    }
                     block.extend_from_slice(bytemuck::cast_slice(&[record]));
                     joints = influence.joints.iter().fold(joints, |n, &j| n.max(j + 1));
                 }

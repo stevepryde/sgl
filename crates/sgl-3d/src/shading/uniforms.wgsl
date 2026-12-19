@@ -20,6 +20,7 @@ struct View {
  jitter:vec2<f32>,
  viewport:vec2<f32>,
  flags:u32,
+ output_size:vec2<f32>,
 }
 const VIEW_PROBE_CAPTURE:u32=1u;
 // A light at infinity (FrameInput::directional_lights).
@@ -194,3 +195,4 @@ const OBJECT_HAS_OVERRIDE:u32=16u;
 const OBJECT_OVERRIDE_BLENDED:u32=32u;
 const OBJECT_MIRRORED:u32=64u;
 const OBJECT_NO_GI_EMISSION:u32=128u;
+const OBJECT_PREVIOUS_MIRRORED:u32=256u;

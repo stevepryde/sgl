@@ -181,6 +181,14 @@ fn rebase_records(records: &mut [u32], base: u32, materials: &[u32]) {
 }
 
 impl PreparedRayModel {
+    pub(in crate::scene) fn vertices(
+        &self,
+        index: usize,
+    ) -> &[crate::shading::packed_vertex::PackedVertex] {
+        let mesh = self.mesh_words[index];
+        bytemuck::cast_slice(&self.words[mesh.vertices as usize..mesh.indices as usize])
+    }
+
     /// Its words, which the scene writes where `SceneRays::place_model`
     /// placed them.
     pub fn words(&self) -> &[u32] {

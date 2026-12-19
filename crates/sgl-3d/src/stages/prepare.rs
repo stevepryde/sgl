@@ -193,9 +193,10 @@ impl Prepare {
         history: HistoryFrame,
         effective: &Effective,
         jitter: Option<Jitter>,
-        render_size: [u32; 2],
+        sizes: crate::view::targets::Sizes,
         views: &mut FrameViews,
     ) {
+        let render_size = sizes.render;
         let camera = input.camera;
         // A reflected view's near plane is its reflector's (the
         // architecture's Frame, "Planar reflections"): raster, the cull's
@@ -227,7 +228,8 @@ impl Prepare {
             jitter: [0.; 2],
             viewport: [render_size[0] as f32, render_size[1] as f32],
             flags: 0,
-            padding: [0; 3],
+            padding: 0,
+            output_size: sizes.output.map(|n| n as f32),
         };
         // Reflections' camera unprojects the frame's depth: the clipped
         // projection where the view has one.

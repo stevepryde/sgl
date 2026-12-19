@@ -70,6 +70,7 @@ contract a game follows:
   strength where it stands (M-4, M-5, M-6, M-23).
 - Spawning, showing, hiding, removing and swapping models, replacing a model's
   geometry, material edits that change what is drawn or the packed toon response,
+  changes to outline ink or reach (including the previous rim),
   publishing a live specular probe, and edits of a live instance's material override cost history
   where the live instances or vacated bounds stand (M-23). Past 1024 footprint
   draws (one a mesh) pending before a frame, or for a live instance drawn with

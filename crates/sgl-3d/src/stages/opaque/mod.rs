@@ -53,6 +53,7 @@
 pub(crate) mod ambient_occlusion;
 pub(crate) mod backdrop;
 pub(crate) mod caustics;
+pub(crate) mod material_outline;
 
 use crate::counters::Moment;
 use crate::view::cached_group::CachedGroup;

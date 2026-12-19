@@ -66,11 +66,14 @@ impl FootprintList {
             return;
         }
         let stable = glam::Mat4::from_cols_array_2d(&view.uniform.stable_view_projection);
-        for mark in &footprints.departures {
+        for mark in footprints.bounds() {
             if crate::scene::materials::group_enabled(mark.group, Some(mask))
-                && let Some((rect, nearest)) = super::reflected_camera::projected_bounds(
+                && let Some((rect, nearest)) = super::reflected_camera::projected_with_margin(
                     stable,
                     std::iter::once((mark.pose, mark.bounds)),
+                    glam::Vec2::splat(mark.reach)
+                        / glam::Vec2::from(view.uniform.output_size).max(glam::Vec2::ONE)
+                        * 2.,
                 )
                 && nearest >= 0.
             {

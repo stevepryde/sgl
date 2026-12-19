@@ -42,6 +42,7 @@ pub(crate) struct SetLook {
     pub casts: bool,
     pub opaque: bool,
     pub displacement_bound: f32,
+    pub outline_pixels: f32,
 }
 
 /// A live set.
@@ -235,5 +236,6 @@ fn record(set: &Set) -> DrawSet {
             0
         } | if set.look.opaque { SET_PAIRS } else { 0 },
         displacement_bound: set.look.displacement_bound,
+        outline_pixels: set.look.outline_pixels,
     }
 }

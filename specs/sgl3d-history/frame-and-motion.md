@@ -692,6 +692,12 @@ M-17a–c).
 
 #### M-7 Deformation motion only from a visible last frame
 
+Material outline motion evaluates the welded extrusion at each position slot and pose,
+projected by the corresponding unjittered camera. A held deformation reuses its
+directions. A first or newly visible deformation uses current positions for both
+evaluations. Camera resets follow M-3. No outline history advances separately from the
+scene.
+
 Resubmitting the same joint matrices and morph weights keeps the current
 deformation and skips exchanging position slots.
 
@@ -704,7 +710,9 @@ deformation and skips exchanging position slots.
 -  **Source.** SGL3D's own (two position slots). Code: `scene/deformation.rs`
   (`InstanceDeformation::prepare`, `InstanceDeformation::finish` ),
   `shading/vertex_pull.wgsl` (`scene_source_vertex`).
--  **Guard.** `a_moving_joint_writes_its_screen_displacement_as_motion`
+-  **Guard.** `position_only_morph_turns_ink_at_fixed_xy_and_joint_motion_adds_to_it`
+  checks both slots, a discarded submission and a held pose in
+  `scenario_material_outlines`. `a_moving_joint_writes_its_screen_displacement_as_motion`
   (`scene/deformation/tests.rs`) covers motion being written; the first-frame zero is
   unguarded. `a_deforming_models_rigid_mesh_is_written_once_into_each_slot`
   also checks that a held pose dispatches no deformation.
@@ -1231,6 +1239,16 @@ deformation and skips exchanging position slots.
 
 #### M-23 Changed instances mark live and vacated coverage
 
+Enabling, disabling or changing material ink or its width marks the affected meshes’
+live and vacated projected bounds, padded by each recorded outline’s maximum output-
+pixel reach converted to the mask’s resolution. A model replacement, visibility change,
+removal or transition to or from blended drawing preserves the previous coverage’s
+reach. Resolve live bounds from the pose and deformation of each frame attempt.
+Coincident submitted and live rim bounds with the same reach and group count once.
+These marks use the existing depth test, overflow policy and finished-frame
+retirement. Repeating identical values marks nothing. Outline-only edits do not
+invalidate shadow caches.
+
 -  **Rule.** A change of a live visible instance that no motion vector describes leaves a
   stand footprint ([D-157](../decisions.md)): an instance added visible, shown, given another
   model, a static instance moved, a moving one moved where its last submitted pose does not
@@ -1305,7 +1323,9 @@ deformation and skips exchanging position slots.
   `scene/models.rs` (`Scene::set_model`), `scene/materials/edits.rs`
   (`Scene::set_material`), `view/footprints.rs` (`FootprintList::build`),
   `stages/transparent/footprints.rs` , `stages/transparent/footprints.wgsl` .
--  **Guard.** `a_changed_instance_marks_where_it_stands_and_nothing_else` ,
+-  **Guard.** `ink_edits_keep_vacated_reach_through_a_discarded_frame`
+  in `scenario_material_outlines` checks local rim coverage and retirement.
+  `a_changed_instance_marks_where_it_stands_and_nothing_else` ,
   `a_departure_marks_both_masks_except_in_front_of_the_card` ,
   `departures_use_submitted_geometry_after_intervening_edits` ,
   `departure_overflow_marks_one_fsr_frame` ,

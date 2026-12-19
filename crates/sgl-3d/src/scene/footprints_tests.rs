@@ -589,7 +589,7 @@ fn static_departure_follows_the_last_completed_frame() {
     assert!(scene.finish_frame(first));
     scene.test_frame(&device, &queue);
     scene.remove_instance(id).unwrap();
-    let [departed] = scene.footprints.departures.as_slice() else {
+    let [departed] = scene.footprints.current_departures() else {
         panic!("one vacated cube");
     };
     assert_eq!(departed.pose.transform_point3(Vec3::ZERO), Vec3::X * 4.);

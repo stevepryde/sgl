@@ -780,7 +780,10 @@ fn gbuffer_f90_is_the_specular_strength_mixed_toward_one_by_metallic() {
 /// A device with the renderer's limits but `budget` colour attachment bytes
 /// per sample: at 32, the G-buffer pass cannot write the anisotropy target,
 /// which a pass of its own then writes.
-fn device_at_budget(adapter: &wgpu::Adapter, budget: u32) -> (wgpu::Device, wgpu::Queue) {
+pub(super) fn device_at_budget(
+    adapter: &wgpu::Adapter,
+    budget: u32,
+) -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: crate::graphics_device::features(adapter),
         required_limits: wgpu::Limits {

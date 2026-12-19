@@ -179,6 +179,7 @@ pub(crate) struct DrawSet {
     pub visibility_group: u32,
     pub flags: u32,
     pub displacement_bound: f32,
+    pub outline_pixels: f32,
 }
 
 /// One GPU-built view's cull for a frame (`CullView` in culling.wgsl): what
@@ -222,7 +223,7 @@ pub(crate) struct CullView {
     /// s`, over the region at `paired_region` past the set's.
     pub paired_command: u32,
     pub paired_region: u32,
-    pub padding: u32,
+    pub output_size: u32,
 }
 
 /// The camera's occlusion test for a frame (`CullOcclusion` in
@@ -434,7 +435,8 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 7] {
                 capacity,
                 visibility_group,
                 flags,
-                displacement_bound
+                displacement_bound,
+                outline_pixels
             ]
         ),
         mirror!(
@@ -456,6 +458,7 @@ pub(crate) fn mirrors() -> [crate::shading::layout_tests::Mirror; 7] {
                 queue_capacity,
                 paired_command,
                 paired_region,
+                output_size,
             ]
         ),
         mirror!(

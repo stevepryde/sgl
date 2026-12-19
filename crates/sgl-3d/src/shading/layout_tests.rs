@@ -158,6 +158,16 @@ fn programs() -> Vec<(&'static str, String)> {
         };
         programs.extend([
             (
+                "material_outline",
+                geometry_program(
+                    super::programs::GeometryForm::Outline,
+                    Basic,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
+            ),
+            (
                 "geometry",
                 geometry_program(Plain, Extended, Ordinary, false, Default::default()),
             ),
@@ -387,6 +397,18 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             ],
         ),
         (view::GEOMETRY.name, geometry.clone()),
+        ("material_outline", {
+            let mut entries = geometry.clone();
+            entries.extend([
+                "ink_vs",
+                "ink_stable_fs",
+                "ink_legacy_fs",
+                "ink_color_fs",
+                "ink_fused_fs",
+                "ink_anisotropy_fs",
+            ]);
+            entries
+        }),
         ("geometry_basic", geometry.clone()),
         ("geometry_modifiers", geometry.clone()),
         ("geometry_shadow_mask", geometry.clone()),
@@ -1124,6 +1146,12 @@ fn rust_mirrors_match_wgsl_layouts() {
         #[cfg(feature = "diagnostics")]
         crate::view::ray_observation::mirror(),
         mirror!(
+            "material_outline",
+            "OutlineInk",
+            super::material_outline::OutlineInk,
+            [color, width, limits]
+        ),
+        mirror!(
             "geometry",
             "View",
             ViewUniform,
@@ -1139,6 +1167,7 @@ fn rust_mirrors_match_wgsl_layouts() {
                 jitter,
                 viewport,
                 flags,
+                output_size,
             ]
         ),
         mirror!(
@@ -1772,6 +1801,8 @@ fn rust_binding_names_match_wgsl_bindings() {
         (2, "specular_color_map", group2::SPECULAR_COLOR_MAP),
         (2, "shader_params", group2::SHADER_PARAMS),
         (2, "previous_shader_params", group2::PREVIOUS_SHADER_PARAMS),
+        (3, "outline_words", super::material_outline::GEOMETRY),
+        (3, "ink", super::material_outline::INK),
         (3, "blended_reflections", blended::REFLECTIONS),
         (3, "blended_surface_depth", blended::SURFACE_DEPTH),
         (3, "blended_trace", blended::TRACE),
@@ -1943,12 +1974,30 @@ fn rust_binding_names_match_wgsl_bindings() {
     for (label, source, group, mut layout) in layouts
         .into_iter()
         .map(|(label, modules, group, layout)| (label, compose(modules), group, layout))
-        .chain([(
-            "modified",
-            modified_program,
-            2,
-            numbers(&group2::entries_for(bind::BindingTier::Basic, modified)),
-        )])
+        .chain([
+            (
+                "material_outline",
+                super::programs::geometry_program(
+                    super::programs::GeometryForm::Outline,
+                    bind::BindingTier::Basic,
+                    super::programs::ProgramShader::Default,
+                    false,
+                    Default::default(),
+                ),
+                3,
+                {
+                    let mut slots = numbers(&bind::blended_entries(bind::BindingTier::Basic));
+                    slots.extend(numbers(&super::material_outline::entries()));
+                    slots
+                },
+            ),
+            (
+                "modified",
+                modified_program,
+                2,
+                numbers(&group2::entries_for(bind::BindingTier::Basic, modified)),
+            ),
+        ])
     {
         let mut declared = declared_bindings(label, &source, group);
         for (name, binding) in &declared {
@@ -2007,6 +2056,21 @@ fn rust_constants_match_wgsl_twins() {
     let max_probes = u32::try_from(crate::baked_specular_probe::MAX_PROBES).unwrap();
     let constants = [
         Constant::new(
+            "material_outline",
+            "OUTLINE_DIRECTORY_STRIDE",
+            naga::Literal::U32(super::material_outline::DIRECTORY_STRIDE as u32),
+        ),
+        Constant::new(
+            "material_outline",
+            "OUTLINE_MAX_INCIDENT_FACES",
+            naga::Literal::U32(super::material_outline::MAX_INCIDENT_FACES as u32),
+        ),
+        Constant::new(
+            "material_outline",
+            "OUTLINE_ZERO_DIRECTION",
+            naga::Literal::F32(super::material_outline::ZERO_DIRECTION),
+        ),
+        Constant::new(
             "water shore",
             "SHORE_SIDE",
             naga::Literal::U32(crate::scene::water::SHORE_SIDE),
@@ -2055,6 +2119,11 @@ fn rust_constants_match_wgsl_twins() {
             "geometry",
             "OBJECT_MIRRORED",
             naga::Literal::U32(crate::shading::uniforms::OBJECT_MIRRORED),
+        ),
+        Constant::new(
+            "geometry",
+            "OBJECT_PREVIOUS_MIRRORED",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_PREVIOUS_MIRRORED),
         ),
         Constant::new(
             "cull",

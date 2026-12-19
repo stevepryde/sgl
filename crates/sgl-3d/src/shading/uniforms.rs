@@ -48,6 +48,9 @@ pub(crate) const OBJECT_OVERRIDE_BLENDED: u32 = 32;
 pub(crate) const OBJECT_MIRRORED: u32 = 64;
 /// An analytic light supplies this instance's glow to diffuse GI.
 pub(crate) const OBJECT_NO_GI_EMISSION: u32 = 128;
+/// `Object::flags`: its previous pose mirrors, classified by the same CPU
+/// determinant check (`object_mirrored`) as its current pose (D-180).
+pub(crate) const OBJECT_PREVIOUS_MIRRORED: u32 = 256;
 
 /// `OBJECT_MIRRORED` where `pose` mirrors, else 0: the one test of a pose's
 /// mirroring that its object record and its pipeline variant share.
@@ -79,7 +82,8 @@ pub(crate) struct ViewUniform {
     pub viewport: [f32; 2],
     pub flags: u32,
     /// WGSL rounds `View` up to its 16-byte alignment.
-    pub padding: [u32; 3],
+    pub padding: u32,
+    pub output_size: [f32; 2],
 }
 
 /// One directional light (`DirectionalLight` in uniforms.wgsl).

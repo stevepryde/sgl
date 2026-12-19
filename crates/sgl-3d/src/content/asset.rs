@@ -281,6 +281,8 @@ pub struct Material {
     pub unlit: bool,
     /// Optional two-band diffuse shading. Incompatible with unlit.
     pub toon: Option<crate::ToonShading>,
+    /// Optional scene-linear contour on opaque or masked geometry.
+    pub outline: Option<crate::MaterialOutline>,
     /// Whether global illumination gathers the light the material gives off
     /// itself
     /// ([`SurfaceMaterial::emits_into_gi`](crate::SurfaceMaterial::emits_into_gi)).
@@ -395,6 +397,7 @@ impl Material {
             double_sided: _,
             unlit: _,
             toon: _,
+            outline: _,
             emits_into_gi: _,
             alpha: _,
         } = self;
@@ -494,6 +497,7 @@ impl Default for Material {
             double_sided: false,
             unlit: false,
             toon: None,
+            outline: None,
             emits_into_gi: true,
             alpha: AlphaMode::Opaque,
         }

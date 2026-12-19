@@ -318,6 +318,8 @@ pub struct SurfaceMaterial {
     pub unlit: bool,
     /// Optional two-band diffuse shading. Incompatible with unlit.
     pub toon: Option<crate::ToonShading>,
+    /// Optional scene-linear contour on opaque or masked geometry.
+    pub outline: Option<crate::MaterialOutline>,
     /// Whether global illumination gathers the light the material gives off
     /// itself (its emission, and an unlit material's whole colour): today
     /// the dynamic GI volume's probe rays. Set it false on a fixture that a
@@ -444,6 +446,7 @@ impl SurfaceMaterial {
             visibility_group: m.visibility_group,
             unlit: m.unlit,
             toon: m.toon,
+            outline: m.outline,
             emits_into_gi: m.emits_into_gi,
             double_sided: m.double_sided,
             alpha: m.alpha,
@@ -492,10 +495,11 @@ impl SurfaceMaterial {
         self.double_sided && !self.volume()
     }
 
-    /// Toon changes only visible light, after coverage and GI transport.
+    /// Toon shading and camera ink do not change GI transport.
     pub(crate) fn transport_changed(&self, other: &Self) -> bool {
         Self {
             toon: other.toon,
+            outline: other.outline,
             ..*self
         } != *other
     }
@@ -539,5 +543,28 @@ impl SurfaceMaterial {
         self.transport_changed(other)
             && (drawn(self) != drawn(other)
                 || (other.shader.is_some() && matches!(other.alpha, AlphaMode::Mask { .. })))
+    }
+}
+
+/// Ink along expanded back faces. Requires prepared outline geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialOutline {
+    /// Nonnegative scene-linear RGB.
+    pub color: [f32; 3],
+    /// Positive nominal width in metres.
+    pub width: f32,
+    /// Minimum width in physical output pixels.
+    pub min_pixels: f32,
+    /// Positive maximum width in physical output pixels.
+    pub max_pixels: f32,
+}
+impl Default for MaterialOutline {
+    fn default() -> Self {
+        Self {
+            color: [0.; 3],
+            width: 0.003,
+            min_pixels: 0.5,
+            max_pixels: 4.,
+        }
     }
 }

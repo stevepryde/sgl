@@ -32,6 +32,7 @@ pub(crate) struct Mesh {
     pub lods: Vec<MeshLod>,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
+    pub outline: Option<crate::shading::material_outline::Stream>,
     /// Every section's triangles pair (`scene::rays::paired`).
     pub pairs: bool,
     /// None without triangles.
@@ -340,6 +341,7 @@ impl Models {
                 pairs: mesh.pairs,
                 lods: Vec::new(),
                 tangents: mesh.tangents,
+                outline: mesh.outline,
                 clusters: mesh
                     .clusters
                     .zip(placed.clusters)
@@ -412,6 +414,7 @@ impl Scene {
         if model.ray_data() != self.ray_data() {
             return Err(SceneError::RayDataMismatch);
         }
+        self.validate_outline_model(&model)?;
         self.edited();
         let model = Models::place(
             device,
@@ -429,6 +432,7 @@ impl Scene {
             .expect("a model just added")
             .meshes;
         Models::take_materials(&mut self.materials, id, meshes);
+        self.outlines.invalidate();
         Ok(id)
     }
 
@@ -446,6 +450,7 @@ impl Scene {
         if model.ray_data() != self.ray_data() {
             return Err(SceneError::RayDataMismatch);
         }
+        self.validate_outline_model(&model)?;
         self.edited();
         if self.models.get(id)?.in_use(true) {
             return Err(SceneError::ModelInUse);
@@ -566,6 +571,7 @@ impl Scene {
             }
         }
         self.footprint_model_stands(id);
+        self.outlines.invalidate();
         Ok(())
     }
 
@@ -583,6 +589,7 @@ impl Scene {
             &mut self.geometry,
             (model.ray_ranges, model.deformation, &model.meshes),
         );
+        self.outlines.invalidate();
         Ok(())
     }
 
@@ -617,6 +624,20 @@ impl Scene {
         let options = PreparedModelOptions {
             ray_data: self.ray_data(),
         };
+        let outlined: Vec<_> = materials
+            .iter()
+            .copied()
+            .zip(&asset.materials)
+            .filter_map(|(id, m)| m.outline.map(|_| id))
+            .collect();
+        let prepare = |meshes| {
+            let prepared = PreparedModel::with_options(meshes, options)?;
+            if outlined.is_empty() {
+                Ok(prepared)
+            } else {
+                prepared.with_material_outlines(&outlined)
+            }
+        };
         let model_meshes: Vec<Vec<ModelMesh>> = models
             .into_iter()
             .map(|meshes| {
@@ -636,7 +657,7 @@ impl Scene {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = model_meshes
                     .into_iter()
-                    .map(|meshes| scope.spawn(move || PreparedModel::with_options(meshes, options)))
+                    .map(|meshes| scope.spawn(move || prepare(meshes)))
                     .collect();
                 handles
                     .into_iter()
@@ -644,16 +665,11 @@ impl Scene {
                     .collect()
             })
         } else {
-            model_meshes
-                .into_iter()
-                .map(|meshes| PreparedModel::with_options(meshes, options))
-                .collect()
+            model_meshes.into_iter().map(prepare).collect()
         };
         #[cfg(target_arch = "wasm32")]
-        let prepared: Result<Vec<PreparedModel>, SceneError> = model_meshes
-            .into_iter()
-            .map(|meshes| PreparedModel::with_options(meshes, options))
-            .collect();
+        let prepared: Result<Vec<PreparedModel>, SceneError> =
+            model_meshes.into_iter().map(prepare).collect();
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {

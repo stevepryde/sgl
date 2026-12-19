@@ -154,6 +154,19 @@ inputs of the vertex entry points that read it.
 
 ## Vertex encoding
 
+Material outlines leave the shared packed vertex, mesh record, tangent frame, morph
+targets and deformation slots unchanged. Opted-in rigid meshes carry a separate packed
+unit extrusion direction per vertex, including in a deforming model. The directory
+identifies the representation per mesh. Deforming meshes carry welded incident-triangle
+references, shared by their instances. The outline vertex program derives each pose’s
+direction from that pose’s position slot, using the same bounded incident list for all
+copies of a welded vertex. Degenerate faces contribute nothing. Both rigid and
+deforming sums accumulate in local space and zero any component whose magnitude
+falls below `1e-12` of the sum of its incident magnitudes
+(`shading::material_outline::ZERO_DIRECTION`); a group with no remaining
+direction contributes no expansion. `shading::material_outline` owns the stream
+layout and its WGSL decoder.
+
 A game gives vertices as `asset::Vertex`, 72 bytes of `f32`. The ray source keeps each in
 seven words (28 bytes), packed where its model is prepared ([Prepared
 geometry](scene-content.md)). Its UV and colour follow Godot's attribute
@@ -241,6 +254,12 @@ packed vertex is unchanged, so a mesh with one set pays that word a mesh ([Mater
 coordinates](../sgl3d-architecture.md#designs-that-span-stages)).
 
 ## G-buffer
+
+An outline pixel is an unlit opaque pixel with the drawn instance and primitive’s source
+identity, a finite geometry normal, neutral material and anisotropy, zero ambient light
+and its ink in scene colour. Its raster depth is the expanded back face’s depth. Its
+motion uses the current and preceding unjittered expanded positions through the common
+velocity encoder. Source completion applies fog as for other unlit opaque surfaces.
 
 Motion (`MOTION`, Rgba16Float) stores current-minus-previous unjittered UV in RG,
 previous-minus-current perspective view depth in B, and depth-motion validity by sign in A
@@ -1112,6 +1131,14 @@ the most recent completed frame (none before one completes) and `diagnostic_draw
 commands encoded.
 
 ## Geometry pipelines
+
+Only material-outline geometry pipelines bind the outline data at group 3. The mesh
+stream is vertex-readable. Ink and width are material data. Ordinary geometry pipelines
+acquire no outline binding or variant. The camera executor issues the outlined sets from
+its existing indirect lists. The outline keeps CCW raster fronts and rejects the
+authored front under either pose winding. It uses the existing attachment-budget
+selection and invariant placement for depth-equal replays. An attachment-limited outline
+does not change the camera’s ordinary opaque pass selection.
 
 One cache keyed by pass and by what the material and instance require (face culling; the
 alpha mode: opaque, masked or blended; for pulled passes whether the instance deforms; and

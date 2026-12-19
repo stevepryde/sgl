@@ -45,6 +45,7 @@ pub(crate) struct GeometryPipelines {
     /// `lit`'s, then the blended group 3.
     blended: PassLayout,
     wet: Option<PassLayout>,
+    outline: Option<PassLayout>,
     scene_layout: wgpu::BindGroupLayout,
     /// `lit`'s, then the shadow mask's group 3.
     shadow_masked: PassLayout,
@@ -186,6 +187,7 @@ impl GeometryPipelines {
             scene: scene.clone(),
             water: HashMap::new(),
             wet: None,
+            outline: None,
             scene_layout: scene.clone(),
             blended: layout("blended scene geometry", &[lit, scene, material, blended]),
             shadow_masked: layout(
@@ -413,6 +415,33 @@ impl GeometryPipelines {
                 &self.lit,
                 "temporal composition of moving surfaces",
             ),
+            p if p.outline() => {
+                let device = scene.materials.device();
+                let layout = self.outline.get_or_insert_with(|| {
+                    let extra = shading::material_outline::layout(device);
+                    let ordinary = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("material outline"),
+                        bind_group_layouts: &[
+                            Some(&self.lit.frame),
+                            Some(&self.scene_layout),
+                            Some(&self.lit.material),
+                            Some(&extra),
+                        ],
+                        immediate_size: 0,
+                    });
+                    PassLayout {
+                        frame: self.lit.frame.clone(),
+                        ordinary,
+                        material: self.lit.material.clone(),
+                        extra: Some(extra),
+                    }
+                });
+                (
+                    Program::Geometry(GeometryForm::Outline),
+                    &*layout,
+                    "material outline",
+                )
+            }
             PlanarCoverage => (
                 Program::Geometry(GeometryForm::Plain),
                 &self.lit,

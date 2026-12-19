@@ -16,7 +16,8 @@ use crate::content::instance::{InstanceState, Mobility};
 use crate::content::material::{AlphaMode, MaterialOverride, SurfaceMaterial};
 use crate::shading::uniforms::{
     OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE, OBJECT_NO_GI_EMISSION,
-    OBJECT_OVERRIDE_BLENDED, OBJECT_STATIC, OBJECT_VISIBLE, ObjectUniform, object_mirrored,
+    OBJECT_OVERRIDE_BLENDED, OBJECT_PREVIOUS_MIRRORED, OBJECT_STATIC, OBJECT_VISIBLE,
+    ObjectUniform, object_mirrored,
 };
 use glam::{Mat4, Vec3};
 
@@ -122,6 +123,10 @@ impl Instance {
                 OBJECT_NO_GI_EMISSION,
             )
             | object_mirrored(self.state.pose)
+            | bit(
+                object_mirrored(self.previous_pose()) != 0,
+                OBJECT_PREVIOUS_MIRRORED,
+            )
     }
 
     /// Whether its material override fades it (`MaterialOverride::fades`).
@@ -172,19 +177,26 @@ impl Instance {
         }
     }
 
-    /// A frame already submitted can finish after a material edit, hide or
-    /// removal. Cover both histories if their poses or meshes differ.
-    pub(super) fn departures(
+    /// Bounds from the last finished frame (`drawn`).
+    pub(super) fn drawn_departures(
         &self,
         material: Option<crate::MaterialId>,
     ) -> impl Iterator<Item = super::footprints::Departure> {
-        self.coverage.marks(
-            self.drawn.map(|(pose, _)| pose),
-            self.rendered
-                .filter(|shown| shown.visible)
-                .map(|shown| shown.pose),
-            material,
-        )
+        self.coverage
+            .old_marks(self.drawn.map(|(pose, _)| pose), material)
+    }
+
+    /// Bounds from the currently in-flight frame (`rendered`, falling back to
+    /// `drawn` when the instance was already settled before `begin_frame`).
+    pub(super) fn rendered_departures(
+        &self,
+        material: Option<crate::MaterialId>,
+    ) -> impl Iterator<Item = super::footprints::Departure> {
+        let rendered = match self.rendered {
+            Some(shown) => shown.visible.then_some(shown.pose),
+            None => self.drawn.map(|(pose, _)| pose),
+        };
+        self.coverage.new_marks(rendered, material)
     }
 
     /// Its object record.

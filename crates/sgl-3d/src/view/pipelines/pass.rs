@@ -5,6 +5,15 @@ use crate::shading::gbuffer;
 /// What a geometry pass writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GeometryPass {
+    OutlineFused(gbuffer::GBufferTargets),
+    OutlineStable {
+        coated: bool,
+        anisotropy: bool,
+    },
+    OutlineAnisotropy,
+    OutlineColor {
+        source_id: bool,
+    },
     /// Lit colour and motion with depth: probe captures and standalone
     /// camera draws.
     Forward,
@@ -110,6 +119,15 @@ pub(crate) enum GeometryPass {
 }
 
 impl GeometryPass {
+    pub fn outline(self) -> bool {
+        matches!(
+            self,
+            Self::OutlineFused(_)
+                | Self::OutlineStable { .. }
+                | Self::OutlineAnisotropy
+                | Self::OutlineColor { .. }
+        )
+    }
     pub(super) fn caster(self) -> bool {
         matches!(
             self,
@@ -190,8 +208,13 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::GBuffer { .. } | GeometryPass::Depth => (true, GreaterEqual),
-        GeometryPass::GBufferAnisotropy
+        GeometryPass::OutlineFused(_)
+        | GeometryPass::OutlineStable { .. }
+        | GeometryPass::GBuffer { .. }
+        | GeometryPass::Depth => (true, GreaterEqual),
+        GeometryPass::OutlineColor { .. }
+        | GeometryPass::OutlineAnisotropy
+        | GeometryPass::GBufferAnisotropy
         | GeometryPass::Lighting { .. }
         | GeometryPass::Fused { .. }
         | GeometryPass::TemporalComposition { footprint: false }
@@ -213,7 +236,7 @@ pub(crate) fn targets(
     use GeometryPass::*;
     match pass {
         Forward => vec![Some(gbuffer::COLOR), Some(gbuffer::MOTION)],
-        GBuffer { coated, anisotropy } => {
+        OutlineStable { coated, anisotropy } | GBuffer { coated, anisotropy } => {
             let mut targets = vec![
                 Some(gbuffer::NORMAL),
                 Some(gbuffer::material_format(coated)),
@@ -225,14 +248,14 @@ pub(crate) fn targets(
             }
             targets
         }
-        GBufferAnisotropy => vec![Some(gbuffer::ANISOTROPY)],
-        Lighting { source_id, .. } => vec![
+        OutlineAnisotropy | GBufferAnisotropy => vec![Some(gbuffer::ANISOTROPY)],
+        OutlineColor { source_id } | Lighting { source_id, .. } => vec![
             Some(gbuffer::COLOR),
             Some(ambient),
             Some(gbuffer::MOTION),
             source_id.then_some(gbuffer::SOURCE_ID),
         ],
-        Fused { targets, .. } => vec![
+        OutlineFused(targets) | Fused { targets, .. } => vec![
             Some(gbuffer::NORMAL),
             Some(gbuffer::material_format(targets.coated)),
             Some(gbuffer::MOTION),
@@ -394,6 +417,15 @@ pub(super) fn entries(
         GBuffer {
             anisotropy: false, ..
         } => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
+        OutlineFused(_) => ("ink_vs", Some("ink_fused_fs")),
+        OutlineStable {
+            anisotropy: true, ..
+        } => ("ink_vs", Some("ink_stable_fs")),
+        OutlineStable {
+            anisotropy: false, ..
+        } => ("ink_vs", Some("ink_legacy_fs")),
+        OutlineAnisotropy => ("ink_vs", Some("ink_anisotropy_fs")),
+        OutlineColor { .. } => ("ink_vs", Some("ink_color_fs")),
         GBufferAnisotropy => (SOURCE_VS_ENTRY, Some(ANISOTROPY_FS_ENTRY)),
         Lighting { .. } => (SOURCE_VS_ENTRY, Some(SOURCE_FS_ENTRY)),
         Fused { .. } => (SOURCE_VS_ENTRY, Some(FUSED_OPAQUE_FS_ENTRY)),

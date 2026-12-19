@@ -299,6 +299,7 @@ fn material(double_sided: bool) -> Material {
         double_sided,
         unlit: false,
         toon: None,
+        outline: None,
         emits_into_gi: true,
         alpha: crate::AlphaMode::Opaque,
     }

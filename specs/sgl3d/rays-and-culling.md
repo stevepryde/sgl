@@ -508,6 +508,11 @@ The baseline form and its Mac validation landed first (#188); the
 candidate specialisation is a separate change after it.
 ## GPU draw lists and occlusion culling
 
+A camera conservatively admits an outlined set’s geometry wherever its maximum projected
+ink reach can enter the image or escape occlusion. This applies to chain, candidate and
+section bounds and both occlusion phases. It does not change the level-of-detail error,
+caster bounds or ray bounds.
+
 The camera's opaque and masked
 surfaces and each directional shadow cascade draw from lists the GPU
 builds, in the form of Bevy's meshlet hardware raster (9d12036

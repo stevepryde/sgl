@@ -145,6 +145,7 @@ impl CameraShadows {
 /// (shader_scene_depth.wgsl).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GeometryForm {
+    Outline,
     Plain,
     Camera { shadows: CameraShadows },
     Blended,
@@ -158,7 +159,7 @@ impl GeometryForm {
     pub fn distinct(self, tier: BindingTier, shader: ProgramShader<'_>) -> bool {
         match self {
             Self::Plain => false,
-            Self::WaterBlended => true,
+            Self::Outline | Self::WaterBlended => true,
             Self::Camera { shadows } => shadows != CameraShadows::Maps,
             Self::Blended => {
                 tier == BindingTier::Extended && matches!(shader, ProgramShader::Game(_))
@@ -171,6 +172,11 @@ impl GeometryForm {
 /// with one shadow-mask provider, one contact provider,
 /// one material-map provider and one transmission provider
 /// (`geometry_program`).
+static OUTLINE: Module = Module {
+    name: "material_outline",
+    source: sgl_post_fx::embed_wgsl!("material_outline.wgsl"),
+    deps: &[&GEOMETRY, &super::material_outline::PROJECTION],
+};
 pub(crate) static GEOMETRY: Module = Module {
     name: "geometry",
     source: sgl_post_fx::embed_wgsl!("geometry.wgsl"),
@@ -260,7 +266,11 @@ pub(crate) fn geometry_program(
     };
     compose_shaded(
         &[
-            &GEOMETRY,
+            if form == GeometryForm::Outline {
+                &OUTLINE
+            } else {
+                &GEOMETRY
+            },
             mask,
             contact,
             super::material_provider(tier),

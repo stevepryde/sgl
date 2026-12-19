@@ -274,7 +274,7 @@ impl TestRenderer {
             history,
             &effective,
             None,
-            view.sizes.render,
+            view.sizes,
             &mut view.views,
         );
         let occlusion_plan = view.cull.plan_occlusion(

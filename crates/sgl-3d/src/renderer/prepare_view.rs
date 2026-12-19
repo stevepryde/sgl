@@ -88,7 +88,7 @@ pub(super) fn begin(
         history,
         &effective,
         jitter,
-        view.sizes.render,
+        view.sizes,
         &mut view.views,
     );
     effective.waterline = waterline;

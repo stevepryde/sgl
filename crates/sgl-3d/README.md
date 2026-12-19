@@ -143,6 +143,20 @@ Run a full-screen WGSL pass on resolved linear HDR (after TAA/FSR3, before DoF/m
 - Define `struct EffectParams` (up to `shader::HDR_EFFECT_PARAMS_MAX_BYTES` = 256; check with `hdr_effect_parameters_layout`) and `fn hdr_effect(color: vec3f, ctx: EffectContext, params: EffectParams) -> vec3f`.
 - `color` and return are pre-exposure linear RGB (clamped `0..=65504`); sample neighbours via `effect_color(uv)`, `effect_view_depth(uv)`, `effect_distance(uv)`, `effect_normal(uv)` (world-space unit normal; `vec3f(0)` on sky/masked sprites), and `effect_mask(uv)` (8-bit per-instance game mask via `Scene::set_instance_effect_mask`; `0u` on sky/masked sprites), and read `ctx.sun_dir` and `ctx.sun_color` for the view's first active directional light (both zero when none reaches the view). Built-in bindings use 7 sampled textures (leaving 9 game textures on the 16-texture `Basic` floor and 41 on `Extended`). Example: [`hdr_effect.rs`](../../examples/sgl-3d/examples/hdr_effect.rs).
 
+## Material outlines
+
+Set `asset::Material::outline = Some(MaterialOutline::default())` before
+`Scene::add_asset` to draw black ink 0.003 m wide, clamped to 0.5–4 physical
+output pixels. Set `color` in linear RGB. Defaults and glTF imports leave it off.
+For runtime edits via `Scene::set_material`, prepare each affected mesh and LOD
+with `PreparedModel::with_material_outlines(&[material])` or enable ink at import.
+
+Opaque and masked surfaces support skinning, morphs, fog, antialiasing and
+planar reflections. Fading an opaque instance hides its ink. Transmission,
+blending and shader displacement are incompatible. Use closed meshes for
+continuous contours. Open sheets and intersecting parts can expose back faces.
+Ink adds no shadow or ray geometry. See [skinned.rs](../../examples/sgl-3d/examples/skinned.rs).
+
 ## Outlines
 
 Highlight selected instances over the finished display image (before HUDs) with visible and occluded colours via `Scene::add_selection`, `Scene::set_selection`, and `FrameInput::outline` (`Outline { selection, width, visible_color, hidden_color }`, width `<= 32` output pixels). Follows skinning, morphs, and alpha masking; `None` allocates nothing. Example: [`outline.rs`](../../examples/sgl-3d/examples/outline.rs).

@@ -339,6 +339,16 @@ fn basic_rejects_a_second_fragment_texture_even_on_a_larger_device() {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
+fn outline_helpers_are_reserved_at_registration() {
+    assert_eq!(
+        refused(&with("fn ink_color()->vec4f{return vec4f(1.);}")),
+        ShaderError::NameTaken {
+            name: "ink_color".into()
+        }
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
 fn a_water_only_helper_is_reserved_before_the_first_dive() {
     assert_eq!(
         refused(&with("fn air_to()->f32{return 1.;}")),

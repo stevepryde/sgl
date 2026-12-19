@@ -434,6 +434,22 @@ submitted frame, this frame's for a block that was in none, so a material
 that gains or changes its shader, which gives it a new block, writes no
 motion from its parameters in its first frame.
 
+`asset::Material::outline` and `SurfaceMaterial::outline` default to `None`.
+`Scene::add_asset` prepares outline geometry for the materials that request it.
+`PreparedModel::with_material_outlines` requests it for the named materials of an
+otherwise prepared model. Preparation preserves authored shading frames and generates
+shared extrusion directions for coincident vertices of each mesh whose position
+deformation agrees. The scene retains this capability across material edits. A material
+with an outline requires it on every nonempty mesh and registered alternative it draws.
+An incompatible replacement or activation returns `SceneError::MissingOutlineGeometry`
+without changing the scene.
+
+Ink is finite nonnegative linear RGB. Width is finite and positive in metres. Pixel
+bounds are finite, nonnegative and ordered, with a positive maximum. Blended and
+transmissive materials and materials with programmable vertex displacement cannot carry
+an outline. A faded opaque instance omits its outline while it draws blended. Masked ink
+respects the material’s cut-out coverage.
+
 **Prepared geometry.** A model's geometry reaches `add_model` and
 `set_model` prepared, a model at a time. `PreparedModel::new(meshes)` needs
 no device and no scene and returns a `Send` value, so the game runs it on

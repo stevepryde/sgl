@@ -37,6 +37,7 @@ pub(crate) struct Stand {
 /// edit can change even a static mesh's bounds, group or opacity.
 #[derive(Clone, Copy, PartialEq)]
 struct Coverage {
+    reach: f32,
     material: MaterialId,
     bounds: [Vec3; 2],
     group: u32,
@@ -76,6 +77,43 @@ impl CoverageHistory {
         }
     }
 
+    pub(super) fn old_marks(
+        &self,
+        pose: Option<Mat4>,
+        material: Option<MaterialId>,
+    ) -> impl Iterator<Item = Departure> {
+        let old = &self.meshes[..self.finished];
+        pose.into_iter().flat_map(move |pose| {
+            old.iter()
+                .filter(move |m| material.is_none_or(|id| m.material == id))
+                .map(move |m| Departure {
+                    bounds: m.bounds,
+                    reach: m.reach,
+                    group: m.group,
+                    pose,
+                })
+        })
+    }
+
+    pub(super) fn new_marks(
+        &self,
+        pose: Option<Mat4>,
+        material: Option<MaterialId>,
+    ) -> impl Iterator<Item = Departure> {
+        let (old, new) = self.meshes.split_at(self.finished);
+        let new = if self.pending { new } else { old };
+        pose.into_iter().flat_map(move |pose| {
+            new.iter()
+                .filter(move |m| material.is_none_or(|id| m.material == id))
+                .map(move |m| Departure {
+                    bounds: m.bounds,
+                    reach: m.reach,
+                    group: m.group,
+                    pose,
+                })
+        })
+    }
+
     pub(super) fn marks(
         &self,
         last: Option<Mat4>,
@@ -94,6 +132,7 @@ impl CoverageHistory {
                         .filter(move |m| material.is_none_or(|id| m.material == id))
                         .map(move |m| Departure {
                             bounds: m.bounds,
+                            reach: m.reach,
                             group: m.group,
                             pose,
                         })
@@ -123,6 +162,7 @@ impl Instance {
                 return None;
             }
             Some(Coverage {
+                reach: material.values.outline.map_or(0., |ink| ink.max_pixels),
                 material: mesh.material,
                 bounds: super::static_edits::grown(
                     self.mesh_bounds(model, index)?,
@@ -136,24 +176,92 @@ impl Instance {
 }
 
 /// Bounds of a vacated mesh or an area whose shading has been replaced.
+#[derive(PartialEq)]
 pub(crate) struct Departure {
+    pub reach: f32,
     pub bounds: [Vec3; 2],
     pub pose: Mat4,
     pub group: u32,
 }
 
-/// The scene's pending footprints. Each entry carries whether a frame begun
-/// since it was made rendered it, which retires it when that frame is
-/// finished, as `Sprites::departed` does.
+#[derive(Default)]
+struct FootprintWindow {
+    departures: Vec<Departure>,
+    rims: Vec<(InstanceId, Option<MaterialId>)>,
+    overflow: bool,
+}
+
+impl FootprintWindow {
+    fn clear(&mut self) {
+        self.departures.clear();
+        self.rims.clear();
+        self.overflow = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.departures.is_empty() && self.rims.is_empty() && !self.overflow
+    }
+
+    fn push_departure(&mut self, mark: Departure) {
+        if self.overflow {
+            return;
+        }
+        if let Some(existing) = self
+            .departures
+            .iter_mut()
+            .find(|d| d.bounds == mark.bounds && d.group == mark.group && d.pose == mark.pose)
+        {
+            existing.reach = existing.reach.max(mark.reach);
+            return;
+        }
+        if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
+            self.overflow = true;
+        } else {
+            self.departures.push(mark);
+        }
+    }
+
+    fn push_rim(&mut self, id: InstanceId, only: Option<MaterialId>) {
+        if self.overflow {
+            return;
+        }
+        let mut merged = only;
+        let mut idx = 0;
+        while idx < self.rims.len() {
+            let (eid, eonly) = self.rims[idx];
+            if eid == id && (eonly == merged || eonly.is_none() || merged.is_none()) {
+                if eonly.is_none() {
+                    merged = None;
+                }
+                self.rims.remove(idx);
+                continue;
+            }
+            idx += 1;
+        }
+        if self.rims.len() >= MAX_FOOTPRINT_DRAWS {
+            self.overflow = true;
+        } else {
+            self.rims.push((id, merged));
+        }
+    }
+}
+
+/// The scene's pending footprints. Two independent windows separate the
+/// currently pending/in-flight frame (`current`, against `drawn`) from edits
+/// made after `begin_frame` (`next`, against `rendered`), so finishing retires
+/// `current` cleanly while a discarded retry drops `next` without leaking
+/// abandoned poses or reaches.
 #[derive(Default)]
 pub(crate) struct Footprints {
     /// Where changed live instances stand (at most one entry per live id).
     pub stands: Vec<(Stand, bool)>,
-    pub departures: Vec<Departure>,
-    submitted: usize,
-    /// The two windows can overlap when an edit follows frame submission.
-    overflow: bool,
-    submitted_overflow: bool,
+    current: FootprintWindow,
+    next: FootprintWindow,
+    in_flight: bool,
+    live: Vec<Departure>,
+    /// Per-attempt overflow from combining `current` departures with live rims;
+    /// cleared on each new attempt so a discarded frame cannot poison a retry.
+    live_overflow: bool,
     /// The pending footprints' draws and triangles.
     draws: usize,
     triangles: u64,
@@ -162,11 +270,14 @@ pub(crate) struct Footprints {
 impl Footprints {
     /// Whether no footprint is pending: a frame then draws none.
     pub fn is_empty(&self) -> bool {
-        self.stands.is_empty() && self.departures.is_empty() && !self.overflowed()
+        self.stands.is_empty()
+            && self.current.is_empty()
+            && self.next.is_empty()
+            && !self.live_overflow
     }
 
     pub fn overflowed(&self) -> bool {
-        self.overflow || self.submitted_overflow
+        self.current.overflow || self.live_overflow
     }
 
     /// Whether `draws` more footprint draws of `triangles` more triangles fit.
@@ -176,29 +287,65 @@ impl Footprints {
     }
 
     pub(super) fn mark(&mut self, instance: &Instance, material: Option<MaterialId>) {
-        if !instance.state.visible || self.overflow {
+        if !instance.state.visible {
             return;
         }
-        for mark in instance.departures(material) {
-            self.mark_bounds(mark);
-            if self.overflow {
-                return;
+        for mark in instance.drawn_departures(material) {
+            self.current.push_departure(mark);
+        }
+        if self.in_flight {
+            for mark in instance.rendered_departures(material) {
+                self.next.push_departure(mark);
             }
         }
     }
 
     pub(super) fn mark_bounds(&mut self, mark: Departure) {
-        if self.departures.len() >= MAX_FOOTPRINT_DRAWS {
-            self.overflow = true;
-        } else if !self.overflow {
-            self.departures.push(mark);
+        if self.in_flight {
+            self.next.push_departure(Departure {
+                reach: mark.reach,
+                bounds: mark.bounds,
+                pose: mark.pose,
+                group: mark.group,
+            });
+        }
+        self.current.push_departure(mark);
+    }
+
+    pub(crate) fn move_origin(&mut self, to: Vec3) {
+        for mark in &mut self.current.departures {
+            mark.pose = super::origin::translated(mark.pose, to);
+        }
+        for mark in &mut self.next.departures {
+            mark.pose = super::origin::translated(mark.pose, to);
+        }
+        for mark in &mut self.live {
+            mark.pose = super::origin::translated(mark.pose, to);
         }
     }
 
+    pub(crate) fn moves_finitely(&self, to: Vec3) -> bool {
+        self.current
+            .departures
+            .iter()
+            .chain(self.next.departures.iter())
+            .chain(self.live.iter())
+            .all(|mark| super::origin::translated(mark.pose, to).is_finite())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn departure_count(&self) -> usize {
+        self.current.departures.len() + self.next.departures.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_departures(&self) -> &[Departure] {
+        &self.current.departures
+    }
+
     /// Removes any pending stand for `id`, releasing its draw and triangle
-    /// budget immediately (e.g. when the instance is removed, hidden, faded,
-    /// or escalates to the view-wide signal).
-    pub fn remove(&mut self, id: InstanceId) {
+    /// budget immediately without touching live rim entries.
+    fn remove_stand(&mut self, id: InstanceId) {
         if let Some(pos) = self.stands.iter().position(|(s, _)| s.id == id) {
             let (removed, _) = self.stands.swap_remove(pos);
             self.draws -= removed.draws;
@@ -206,10 +353,82 @@ impl Footprints {
         }
     }
 
+    /// Removes any pending stand and live rim entries for `id` when it is
+    /// hidden or removed, releasing budget immediately.
+    pub fn remove(&mut self, id: InstanceId) {
+        self.remove_stand(id);
+        self.current.rims.retain(|&(eid, _)| eid != id);
+        self.next.rims.retain(|&(eid, _)| eid != id);
+    }
+
+    pub fn bounds(&self) -> impl Iterator<Item = &Departure> {
+        self.live.iter()
+    }
+
+    fn push_live(&mut self, mark: Departure) {
+        if self.live_overflow {
+            return;
+        }
+        if let Some(existing) = self
+            .live
+            .iter_mut()
+            .find(|d| d.bounds == mark.bounds && d.group == mark.group && d.pose == mark.pose)
+        {
+            existing.reach = existing.reach.max(mark.reach);
+            return;
+        }
+        if self.live.len() >= MAX_FOOTPRINT_DRAWS {
+            self.live_overflow = true;
+        } else {
+            self.live.push(mark);
+        }
+    }
+
     /// Begins a frame: each pending footprint is the frame's.
-    pub fn begin_frame(&mut self) {
-        self.submitted = self.departures.len();
-        self.submitted_overflow |= std::mem::take(&mut self.overflow);
+    pub fn begin_frame(&mut self, instances: &super::instances::Instances) {
+        if self.in_flight {
+            // The previous attempt was discarded without finishing; drop its
+            // counterfactual `rendered`-pose window while keeping `current`.
+            self.next.clear();
+        }
+        self.in_flight = true;
+        self.live.clear();
+        self.live_overflow = false;
+        for i in 0..self.current.departures.len() {
+            let mark = Departure {
+                reach: self.current.departures[i].reach,
+                bounds: self.current.departures[i].bounds,
+                pose: self.current.departures[i].pose,
+                group: self.current.departures[i].group,
+            };
+            self.push_live(mark);
+            if self.live_overflow {
+                break;
+            }
+        }
+        if !self.live_overflow {
+            for i in 0..self.current.rims.len() {
+                let (id, only) = self.current.rims[i];
+                let Some(instance) = instances.slots.get(id) else {
+                    continue;
+                };
+                if !instance.state.visible {
+                    continue;
+                }
+                for mark in instance
+                    .coverage
+                    .marks(None, Some(instance.state.pose), only)
+                {
+                    self.push_live(mark);
+                    if self.live_overflow {
+                        break;
+                    }
+                }
+                if self.live_overflow {
+                    break;
+                }
+            }
+        }
         for (_, rendered) in &mut self.stands {
             *rendered = true;
         }
@@ -217,8 +436,11 @@ impl Footprints {
 
     /// Finishes the frame last begun: the footprints it rendered retire.
     pub fn finish_frame(&mut self) {
-        self.departures.drain(..std::mem::take(&mut self.submitted));
-        self.submitted_overflow = false;
+        self.current.clear();
+        std::mem::swap(&mut self.current, &mut self.next);
+        self.in_flight = false;
+        self.live.clear();
+        self.live_overflow = false;
         if self.stands.is_empty() {
             return;
         }
@@ -283,9 +505,72 @@ impl Scene {
             for &id in self.instances.of_model(model) {
                 let instance = self.instances.get(id).expect("a listed instance");
                 self.footprints.mark(instance, Some(material));
-                if self.footprints.overflow {
+                if self.footprints.current.overflow
+                    && (!self.footprints.in_flight || self.footprints.next.overflow)
+                {
                     return;
                 }
+            }
+        }
+    }
+
+    /// Retain the submitted rim and the new projected reach separately.
+    /// A live triangle footprint by itself misses the expanded back faces.
+    fn mark_rims(&mut self, id: InstanceId, only: Option<MaterialId>) {
+        let Some(instance) = self.instances.slots.get(id) else {
+            return;
+        };
+        if !instance.state.visible {
+            return;
+        }
+        let model = self.models.get(instance.state.model).expect("live model");
+        let has_rim = model.meshes.iter().any(|mesh| {
+            let material = &self.drawn_material(mesh.material).values;
+            mesh.count > 0
+                && only.is_none_or(|id| id == mesh.material)
+                && material.outline.is_some()
+                && !instance.draws_blended(material)
+        });
+        let mut had_drawn_rim = false;
+        for mark in instance.drawn_departures(only) {
+            if mark.reach > 0. {
+                had_drawn_rim = true;
+                self.footprints.current.push_departure(mark);
+            } else if has_rim {
+                self.footprints.current.push_departure(mark);
+            }
+        }
+        if had_drawn_rim || has_rim {
+            self.footprints.current.push_rim(id, only);
+        }
+        if self.footprints.in_flight {
+            let mut had_rendered_rim = false;
+            for mark in instance.rendered_departures(only) {
+                if mark.reach > 0. {
+                    had_rendered_rim = true;
+                    self.footprints.next.push_departure(mark);
+                } else if has_rim {
+                    self.footprints.next.push_departure(mark);
+                }
+            }
+            if had_rendered_rim || has_rim {
+                self.footprints.next.push_rim(id, only);
+            }
+        }
+    }
+
+    pub(super) fn footprint_ink(&mut self, id: MaterialId, models: &[ModelId]) {
+        for &model in models {
+            let count = self.models.get(model).expect("live model").meshes.len();
+            for instance in self.instances.showing(model) {
+                self.mark_rims(instance, Some(id));
+                self.instances
+                    .slots
+                    .get_mut(instance)
+                    .unwrap()
+                    .coverage
+                    .changed(count);
+                self.instances.activate(instance);
             }
         }
     }
@@ -298,6 +583,9 @@ impl Scene {
     /// shader, removes any prior stand for `id` and raises the view-wide
     /// signal (M-9).
     pub(crate) fn footprint_stands(&mut self, id: InstanceId) {
+        if self.materials.counts.holds_outlines() {
+            self.mark_rims(id, None);
+        }
         let Some(instance) = self.instances.slots.get_mut(id) else {
             self.footprints.remove(id);
             return;
@@ -328,7 +616,7 @@ impl Scene {
         // Release any prior stand budget for `id` before checking caps or
         // updating its entry, so follow-up edits in the same window or after
         // an unfinished frame never double-count or bypass escalation.
-        self.footprints.remove(id);
+        self.footprints.remove_stand(id);
         let footprints = &mut self.footprints;
         if view_wide || !footprints.fit(draws, triangles) {
             self.instances.raise_view_wide();

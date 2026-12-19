@@ -248,6 +248,7 @@ fn alpha_content(bc: bool) -> Result<Asset, String> {
     bars.base_texture = Some(MaterialTexture::new(0));
     bars.emissive_texture = black_emission_map();
     bars.double_sided = true;
+    bars.outline = Some(Default::default());
     bars.alpha = AlphaMode::Mask { cutoff: 0.5 };
     let mut glass = material([0.2, 0.5, 1., 0.4], 0., 0.05);
     glass.double_sided = true;
@@ -345,7 +346,10 @@ fn deforming() -> Asset {
     };
     Asset {
         meshes: vec![mesh],
-        materials: vec![material([0.3, 0.6, 0.3, 1.], 0., 0.4)],
+        materials: vec![Material {
+            outline: Some(Default::default()),
+            ..material([0.3, 0.6, 0.3, 1.], 0., 0.4)
+        }],
         images: Vec::new(),
         rig: Rig {
             nodes: vec![Node {

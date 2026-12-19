@@ -92,6 +92,21 @@ pub(super) fn validate_values(
 fn validate_core(values: &SurfaceMaterial) -> Result<(), SceneError> {
     let unit = |value: f32| (0.0..=1.0).contains(&value);
     let nonnegative = |value: &f32| value.is_finite() && *value >= 0.;
+    if let Some(ink) = values.outline {
+        if !(ink.color.iter().all(nonnegative)
+            && ink.width.is_finite()
+            && ink.width > 0.
+            && nonnegative(&ink.min_pixels)
+            && ink.max_pixels.is_finite()
+            && ink.max_pixels > 0.
+            && ink.min_pixels <= ink.max_pixels)
+        {
+            return Err(SceneError::InvalidMaterialFactors);
+        }
+        if values.blended() || values.shader.is_some_and(|s| s.displacement_bound > 0.) {
+            return Err(SceneError::IncompatibleOutline);
+        }
+    }
     if values.toon.is_none_or(|t| {
         !values.unlit
             && t.shadow_tint.into_iter().all(unit)

@@ -45,6 +45,7 @@ type Slot = Option<SharedModule>;
 #[derive(Default)]
 struct Programs {
     geometry: Slot,
+    outline: Slot,
     /// The camera lighting's, one for each combination of what it binds
     /// at group 3, indexed by `camera_slot`.
     camera: [Slot; CAMERA_SLOTS],
@@ -118,6 +119,7 @@ impl ProgramSet {
         };
         let programs = &mut sets[usize::from(occlusion_specular)];
         let (slot, name) = match program {
+            Program::Geometry(GeometryForm::Outline) => (&mut programs.outline, "material outline"),
             Program::Geometry(GeometryForm::Plain) => (&mut programs.geometry, "geometry"),
             Program::Geometry(GeometryForm::Camera { shadows }) => {
                 let name = match shadows {
@@ -166,6 +168,7 @@ impl ProgramSet {
             .flat_map(|programs| {
                 [
                     &programs.geometry,
+                    &programs.outline,
                     &programs.blended,
                     &programs.wet,
                     &programs.caster,

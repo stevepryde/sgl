@@ -30,6 +30,7 @@ pub(crate) mod named_surfaces;
 pub(crate) mod objects;
 pub(crate) mod ocean;
 pub(crate) mod origin;
+pub(crate) mod outline_geometry;
 pub(crate) mod particles;
 pub(crate) mod planar_reflectors;
 pub(crate) mod prepared;
@@ -127,6 +128,7 @@ pub struct Scene {
     pub(crate) render_textures: render_textures::RenderTextures,
     pub(crate) planar_reflectors: planar_reflectors::PlanarReflectors,
     pub(crate) models: models::Models,
+    pub(crate) outlines: outline_geometry::Outlines,
     pub(crate) instances: Box<instances::Instances>,
     /// Each instance's draw candidates, with the sets and level chains they
     /// name, which the GPU draw lists cull.
@@ -265,6 +267,7 @@ impl Scene {
             render_textures: render_textures::RenderTextures::default(),
             planar_reflectors: planar_reflectors::PlanarReflectors::default(),
             models: models::Models::default(),
+            outlines: Default::default(),
             candidates: Box::new(candidates::Candidates::new(&device.limits())),
             lights: lights::Lights::new(device),
             decals: Box::new(decals::Decals::new(device, queue)),
@@ -457,6 +460,7 @@ impl Scene {
     /// change what it draws, and are not allowed.
     pub(crate) fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> u64 {
         self.upload_decals(device, queue);
+        self.prepare_outlines(device);
         self.candidates.upload(device, queue);
         self.begin_shader_inputs();
         self.materials.prepare_frame(queue, &self.rays);
@@ -469,7 +473,7 @@ impl Scene {
                 pool.begin(queue);
             }
         }
-        self.footprints.begin_frame();
+        self.footprints.begin_frame(&self.instances);
         let attempt = next_generation();
         for id in self.transient.batches.iter().filter_map(|b| b.shader) {
             self.glow_shaders.prepare(id, attempt);

@@ -425,6 +425,16 @@ retires the view's projection. Removing a field evicts its input groups.
    complete, so while the scene holds a decal it first runs once before the
    G-buffer pass over a depth of the sky alone, which leaves every tile its
    frustum list.
+   After ambient occlusion, Opaque draws the camera’s outlined material sets over the
+   completed opaque depth. It draws their expanded back faces from the same selected
+   geometry and deformation, writing depth, unlit scene colour, motion and the
+   corresponding G-buffer values wherever they pass. This work follows the depth
+   pyramid, lighting, shadow visibility and ambient occlusion, and precedes fog and the
+   receiver copy. Planar reflected views draw it with their own camera and exclusions.
+   Shadow and probe captures omit it. An outline contributes no geometry to a ray
+   source. Without outlined sets no outline pass runs. Time these draws under `material
+   outline`.
+
 6. **Volumetric fog**: the camera's froxel volume, lit by the frame's lights
    through the shadows, and its integration with the sky's aerial volume
    into the frame's one fog volume. Next after Opaque, whose depth it

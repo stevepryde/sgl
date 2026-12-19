@@ -122,6 +122,13 @@ pub(super) fn projected_bounds(
     view_projection: Mat4,
     boxes: impl Iterator<Item = (Mat4, [Vec3; 2])>,
 ) -> Option<(Rect, f32)> {
+    projected_with_margin(view_projection, boxes, Vec2::ZERO)
+}
+pub(super) fn projected_with_margin(
+    view_projection: Mat4,
+    boxes: impl Iterator<Item = (Mat4, [Vec3; 2])>,
+    margin: Vec2,
+) -> Option<(Rect, f32)> {
     let mut nearest = f32::NEG_INFINITY;
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
@@ -165,8 +172,8 @@ pub(super) fn projected_bounds(
             }
         }
     }
-    let min = min.max(Vec2::splat(-1.));
-    let max = max.min(Vec2::splat(1.));
+    let min = (min - margin).max(Vec2::splat(-1.));
+    let max = (max + margin).min(Vec2::splat(1.));
     (min.x < max.x && min.y < max.y).then_some((Rect { min, max }, nearest))
 }
 

@@ -1330,6 +1330,7 @@ impl Level {
             scene.set_instance(queue, instance, state).unwrap();
         };
         let mut cliff = test_support::cube();
+        cliff.materials[0].outline = Some(Default::default());
         test_support::add_detail(&mut cliff);
         let (_, cliff) = test_support::add_static(device, queue, scene, cliff);
         place(scene, cliff, Vec3::new(-0.75, -1.5, 0.));

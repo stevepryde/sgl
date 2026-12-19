@@ -43,7 +43,9 @@ impl Scene {
     /// and `planar_reflector` a planar reflector of this scene or none
     /// (`UnknownPlanarReflector`), on an opaque or masked material or a lit transmitting Blend receiver
     /// (`BlendedPlanarReflector`).
-    /// Invalid toon shading or a non-finite normal, coat-normal or bump scale
+    /// Outline activation needs prepared geometry at every level. Blended,
+    /// transmissive and vertex-displaced surfaces cannot carry ink.
+    /// Invalid outline factors, toon shading or a non-finite normal, coat-normal or bump scale
     /// returns `SceneError::InvalidMaterialFactors` without changing the material.
     pub fn set_material(
         &mut self,
@@ -53,6 +55,31 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let material = self.materials.get(id)?;
         let old = material.values;
+        if values.outline.is_some() && old.outline.is_none() {
+            self.materials.validate_edit(
+                (
+                    &self.shaders,
+                    &self.render_textures,
+                    &self.planar_reflectors,
+                ),
+                id,
+                &values,
+            )?;
+            for &model in material.users.keys() {
+                for mesh in self
+                    .models
+                    .get(model)?
+                    .meshes
+                    .iter()
+                    .filter(|m| m.material == id)
+                {
+                    mesh.require_outline()?;
+                    for level in &mesh.lods {
+                        self.models.get(level.model)?.meshes[level.mesh].require_outline()?;
+                    }
+                }
+            }
+        }
         let modifiers_changed = material.modifier_shading_changed(&values);
         if let Some(m) = self.water_medium.filter(|m| m.surface == id) {
             m.validate_bound(values, m.bound(self))?;
@@ -61,9 +88,13 @@ impl Scene {
         // Blended and transmissive meshes have no draw candidates: a
         // material that becomes or stops being either adds or removes its
         // users' instances' ones.
+        // Faded instances omit opaque meshes but retain masked ones.
         let blending = old.blended() != values.blended();
+        let population_changed = blending
+            || (old.alpha == crate::AlphaMode::Opaque)
+                != (values.alpha == crate::AlphaMode::Opaque);
         let users: Vec<ModelId> = self.materials.get(id)?.users.keys().copied().collect();
-        if blending {
+        if population_changed {
             // Each user model's instances, in the order they are placed
             // again below, take the material's meshes as blended or not.
             let meshes: Vec<Vec<CandidateMesh>> = users
@@ -74,6 +105,7 @@ impl Scene {
                     for (mesh, shape) in owner.iter().zip(&mut meshes) {
                         if mesh.material == id {
                             shape.blended = values.blended();
+                            shape.look.opaque = values.alpha == crate::AlphaMode::Opaque;
                         }
                     }
                     meshes
@@ -100,6 +132,10 @@ impl Scene {
             id,
             values,
         )?;
+        if old.outline != values.outline {
+            self.outlines.invalidate();
+            self.footprint_ink(id, &users);
+        }
         if old.transport_changed(&values) {
             self.edited();
         }
@@ -129,7 +165,7 @@ impl Scene {
             // portable BVH covers.
             self.ray_instances.rebuild_statics();
         }
-        if blending {
+        if population_changed {
             self.place_candidates_of(&users);
         }
         self.candidates

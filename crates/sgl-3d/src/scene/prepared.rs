@@ -42,6 +42,7 @@ pub(super) struct PreparedMesh {
     pub material: MaterialId,
     /// Every vertex has an authored tangent frame.
     pub tangents: bool,
+    pub outline: Option<crate::shading::material_outline::Stream>,
     /// Its shadow casters' positions; none when its model deforms, whose
     /// instances' casters read their deformed positions from the ray source.
     pub positions: Vec<CasterVertex>,
@@ -94,6 +95,22 @@ pub(crate) fn fits_sections(triangles: usize) -> bool {
 }
 
 impl PreparedModel {
+    /// Prepare extrusion data for all meshes using these materials, including
+    /// materials that will only acquire an outline through a later edit.
+    pub fn with_material_outlines(mut self, materials: &[MaterialId]) -> Result<Self, SceneError> {
+        for (i, m) in self.meshes.iter_mut().enumerate() {
+            if m.indices.len() >= 3 && materials.contains(&m.material) && m.outline.is_none() {
+                m.outline = Some(super::outline_geometry::prepare(
+                    self.rays.vertices(i),
+                    &m.indices,
+                    self.deformation.as_ref().filter(|d| d.deforms(i)),
+                    i,
+                )?);
+            }
+        }
+        Ok(self)
+    }
+
     /// `meshes`, an ordered list each drawn with a material of the scene
     /// that will take them, prepared: validated (indices name vertices,
     /// positions, UVs and normals are as `Vertex` requires, a deformation
@@ -295,6 +312,7 @@ impl PreparedModel {
                 PreparedMesh {
                     material: mesh.material,
                     tangents,
+                    outline: None,
                     positions,
                     ranges,
                     pairs,

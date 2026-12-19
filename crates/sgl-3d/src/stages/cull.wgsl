@@ -64,12 +64,25 @@ fn cull_population(flags:u32,draw_set:DrawSet)->bool {
 // extra_cull_margin (renderer_scene_cull.cpp 2010–2081). Every test of a
 // candidate's or a section's bounds takes them grown.
 struct CullBounds {
+ reach:vec2<f32>,
  lo:vec3<f32>,
  hi:vec3<f32>,
 }
 fn cull_grown(lo:vec3<f32>,hi:vec3<f32>,draw_set:u32)->CullBounds {
  let bound=cull_sets[draw_set].displacement_bound;
- return CullBounds(lo-vec3(bound),hi+vec3(bound));
+ var reach=vec2(0.);
+ if cull_material_outlines && (cull_view.flags&CULL_CAMERA)!=0u {
+  let size=vec2<f32>(f32(cull_view.output_size&65535u),f32(cull_view.output_size>>16u));
+  let pixels=cull_sets[draw_set].outline_pixels;
+  // At a full image axis, keep the candidate instead of multiplying
+  // an arbitrarily large authored clamp into the frustum planes.
+  if pixels>=max(1.,min(size.x,size.y)) {
+   reach=vec2(1.);
+  } else {
+   reach=pixels/max(size,vec2(1.));
+  }
+ }
+ return CullBounds(reach,lo-vec3(bound),hi+vec3(bound));
 }
 
 // A candidate's chosen level: its index in its chain (NO_LEVEL, its own
@@ -132,7 +145,7 @@ fn cull_chain_reaches(candidate:DrawCandidate,model:mat4x4<f32>)->bool {
  let lo=min(candidate.bounds_min,cull_chains[candidate.chain].bounds_min);
  let hi=max(candidate.bounds_max,cull_chains[candidate.chain].bounds_max);
  let bounds=cull_grown(lo,hi,candidate.draw_set);
- return cull_reaches(model,bounds.lo,bounds.hi);
+ return cull_reaches(model,bounds.lo,bounds.hi,bounds.reach);
 }
 
 // Appends candidate slot `index`, drawing the mesh record `mesh`, to the
@@ -196,10 +209,10 @@ fn cull_instances(@builtin(workgroup_id) workgroup:vec3<u32>,@builtin(local_invo
  }
  let level=cull_level(candidate,model);
  let bounds=cull_grown(level.lo,level.hi,candidate.draw_set);
- if (cull_view.flags&CULL_FRUSTUM)!=0u && !cull_reaches(model,bounds.lo,bounds.hi) {
+ if (cull_view.flags&CULL_FRUSTUM)!=0u && !cull_reaches(model,bounds.lo,bounds.hi,bounds.reach) {
   return;
  }
- if cull_occludes_early() && cull_occluded(cull_occlusion.previous,cull_objects[candidate.object].previous_model,bounds.lo,bounds.hi) {
+ if cull_occludes_early() && cull_occluded(cull_occlusion.previous,cull_objects[candidate.object].previous_model,bounds.lo,bounds.hi,bounds.reach) {
   let slot=atomicAdd(&cull_lists.late_count,1u);
   if slot<cull_view.candidates {
    cull_lists.entries[cull_view.candidates+slot]=vec2(index,level.level);
@@ -340,10 +353,10 @@ fn cull_section_early(entry:CullEntry,section:u32) {
  let at=cull_section_words(entry.mesh,section);
  if (cull_view.flags&CULL_FRUSTUM)!=0u && (entry.flags&OBJECT_DEFORMING)==0u {
   let bounds=cull_section_bounds(at,entry.candidate.draw_set);
-  if !cull_reaches(entry.model,bounds.lo,bounds.hi) {
+  if !cull_reaches(entry.model,bounds.lo,bounds.hi,bounds.reach) {
    return;
   }
-  if cull_occludes_early() && cull_occluded(cull_occlusion.previous,cull_objects[entry.candidate.object].previous_model,bounds.lo,bounds.hi) {
+  if cull_occludes_early() && cull_occluded(cull_occlusion.previous,cull_objects[entry.candidate.object].previous_model,bounds.lo,bounds.hi,bounds.reach) {
    let slot=atomicAdd(&cull_lists.queue_count,1u);
    if slot<cull_view.queue_capacity {
     cull_lists.entries[3u*cull_view.candidates+slot]=vec2(entry.at,section);
@@ -427,7 +440,7 @@ fn cull_instances_late(@builtin(workgroup_id) workgroup:vec3<u32>,@builtin(local
  let model=cull_objects[candidate.object].model;
  let level=cull_chosen(candidate,entry.y);
  let bounds=cull_grown(level.lo,level.hi,candidate.draw_set);
- if cull_occluded(cull_occlusion.current,model,bounds.lo,bounds.hi) {
+ if cull_occluded(cull_occlusion.current,model,bounds.lo,bounds.hi,bounds.reach) {
   return;
  }
  cull_visible(2u*cull_view.candidates,entry.x,level.mesh,true);
@@ -511,5 +524,5 @@ fn cull_section_bounds(at:u32,draw_set:u32)->CullBounds {
 // frame's depth pyramid at pose `model`.
 fn cull_late_visible(model:mat4x4<f32>,at:u32,draw_set:u32)->bool {
  let bounds=cull_section_bounds(at,draw_set);
- return cull_reaches(model,bounds.lo,bounds.hi) && !cull_occluded(cull_occlusion.current,model,bounds.lo,bounds.hi);
+ return cull_reaches(model,bounds.lo,bounds.hi,bounds.reach) && !cull_occluded(cull_occlusion.current,model,bounds.lo,bounds.hi,bounds.reach);
 }
