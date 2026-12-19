@@ -98,5 +98,5 @@ fn material_context(object:u32,world:vec3<f32>,geometry_normal:vec3<f32>,uv:vec2
  let view_depth=-(view.view*vec4(world,1.)).z;
  let dx=raster_position_dx(world);
  let dy=raster_position_dy(world);
- return SurfaceContext(world,geometry_normal,material_view(world),uv,color,custom,instance,model,transmission_model_scale(model),frame.elapsed_seconds,frame.animation_phase,front,pixel,view_depth,dx,dy,max(length(dx),length(dy)));
+ return SurfaceContext(world,geometry_normal,material_view(world),uv,color,custom,instance,model,transmission_model_scale(model),frame.elapsed_seconds,frame.animation_phase,front,pixel,view_depth,dx,dy,max(length(dx),length(dy)),frame.primary_sun.sun_dir,frame.primary_sun.sun_color);
 }

@@ -190,10 +190,17 @@ fn compose_with(roots: &[&'static Module], source: impl Fn(&Module) -> &'static 
     program
 }
 
+/// The view's first active directional light (`PrimarySun`), shared by `Frame`
+/// and `HdrEffectFrame`.
+pub(crate) static PRIMARY_SUN: Module = Module {
+    name: "primary_sun",
+    source: sgl_post_fx::embed_wgsl!("primary_sun.wgsl"),
+    deps: &[],
+};
 pub(crate) static UNIFORMS: Module = Module {
     name: "uniforms",
     source: sgl_post_fx::embed_wgsl!("uniforms.wgsl"),
-    deps: &[&FOG, &DYNAMIC_GI, &VIEW_DEPTH],
+    deps: &[&FOG, &DYNAMIC_GI, &VIEW_DEPTH, &PRIMARY_SUN],
 };
 pub(crate) static BIND_LIT: Module = Module {
     name: "bind_lit",

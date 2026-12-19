@@ -487,6 +487,7 @@ impl Scene {
             layout: validated.layout,
             reads_time: validated.reads_time,
             vertex_reads_time: validated.vertex_reads_time,
+            reads_sun: validated.reads_sun,
             may_coat: validated.may_coat,
             reads_volume_path: validated.reads_volume_path,
             inputs,

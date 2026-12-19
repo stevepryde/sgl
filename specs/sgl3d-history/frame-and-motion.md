@@ -1005,7 +1005,10 @@ deformation and skips exchanging position slots.
   block that was in no finished frame has none and counts as unchanged, as an instance's
   data does, its users' footprints (M-23) covering the edit that gave the material its
   shader), or the shader data of an instance of a model drawn with it differs from that
-  instance's in the last submitted frame (`Instances::shader_data_edited`), in that frame
+  instance's in the last submitted frame (`Instances::shader_data_edited`), or its
+  `material_surface` reads `sun_dir` or `sun_color` (`Shader::reads_sun`) and the view's
+  resolved primary sun (`Frame::primary_sun`) differs in any bit from the view's last
+  submitted frame's (`CameraHistory::set_primary_sun`), in that frame
   alone; a shading input changes (including vertex varyings) or a vertex input loses history (M-8a);
   or it names a render texture (`SurfaceMaterial::emission_render_texture`) whose
   picture may differ from the one its surfaces showed in the last finished frame
@@ -1022,7 +1025,9 @@ deformation and skips exchanging position slots.
   marked nothing there. Scope: the material's pixels. Recovery: the frame after the change
   (TAA resumes harmonic accumulation under T-7).
 -  **Raised by.** Water and scrolling normal layers; a game shader that reads `ctx.time` or
-  `ctx.phase` ; a game editing a shader's parameters or an instance's shader data; an
+  `ctx.phase` ; a game editing a shader's parameters or an instance's shader data; a primary
+  directional light change on a shader whose `material_surface` reads `ctx.sun_dir` or
+  `ctx.sun_color` ; an
   in-world screen whose producer view renders; a mirror or water plane whose material names
   a planar reflector (`SurfaceMaterial::planar_reflector`), in the views and frames that
   show its picture (`FrameViews::mirrors`, the architecture's Frame, "Planar reflections"):
@@ -1052,6 +1057,7 @@ deformation and skips exchanging position slots.
 -  **Guard.** `moving_opaque_surfaces_mark_fsrs_composition_mask` ,
   `a_material_set_moving_marks_fsrs_composition_mask` ,
   `a_shader_surface_marks_composition_only_in_frames_its_shading_changes` ,
+  `primary_sun_changes_mark_only_reading_materials` ,
   `an_overridden_instance_follows_its_materials_shader_edits_and_is_marked_by_them` ,
   `a_shader_reading_the_time_marks_composition_every_frame`
   (`stages/transparent/composition_tests.rs`);

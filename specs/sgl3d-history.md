@@ -87,7 +87,10 @@ contract a game follows:
   sprites only when they change (M-21). Set a shader's parameters and an
   instance's shader data only when they change: each change marks the
   material's surfaces for that frame (M-16); writing the values in effect
-  marks nothing.
+  marks nothing. Changes to the view's resolved primary directional light
+  similarly mark materials whose `material_surface` reads `sun_dir` or
+  `sun_color` (M-16) and redraw affected sun-reading masked shadow casters
+  (S-29, S-30, S-37).
 
 ## Defects
 

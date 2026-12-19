@@ -569,9 +569,12 @@ retires the view's projection. Removing a field evicts its input groups.
    its lighting and before its translucency (SDK 1.1.4
    `AnimatedTexture.hlsl`, `fsrapiconfig.json`). A material's shading
    changes in a frame when its normal layers move, its shader reads the
-   frame's time (`Shader::reads_time`), or its shader's parameter block or
+   frame's time (`Shader::reads_time`), its shader's parameter block or
    the shader data of an instance of a model drawn with it differs from the
-   last submitted frame's; never for having a shader alone. A masked
+   last submitted frame's, or its `material_surface` reads `sun_dir` or
+   `sun_color` (`Shader::reads_sun`) and the view's resolved primary sun
+   differs in any bit from the view's last submitted frame's; never for
+   having a shader alone. A masked
    material changed by such an edit is drawn over its whole footprint at or
    in front of the opaque depth, its cut-out texels included, since the
    edit may have cut out texels that showed in the last submitted frame.

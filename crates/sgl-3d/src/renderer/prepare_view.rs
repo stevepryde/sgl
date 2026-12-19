@@ -197,6 +197,7 @@ pub(super) fn begin_view(
         fog,
         reflections,
         outline,
+        history: camera_history,
         rendered,
         targets_generation,
         traced_shadows,
@@ -214,13 +215,6 @@ pub(super) fn begin_view(
     if primary {
         prepare.particles.encode(compiler, encoder, scene, timing);
     }
-    *rendered = Some(Pending {
-        attempt,
-        finished: finished.clone(),
-        history,
-        generation: *targets_generation,
-        reset_on_retry,
-    });
     // The camera's statistics: those completed so far, and none copied yet
     // this frame.
     statistics.poll(device);
@@ -244,6 +238,15 @@ pub(super) fn begin_view(
         views,
         &bindings.frame,
     );
+    let mut history = history;
+    camera_history.set_primary_sun(&mut history, values.frame.primary_sun);
+    *rendered = Some(Pending {
+        attempt,
+        finished: finished.clone(),
+        history,
+        generation: *targets_generation,
+        reset_on_retry,
+    });
     targets.begin_depth(device, post_fx.is_some());
     if let Some(fx) = post_fx.as_mut()
         && !effective
@@ -264,7 +267,12 @@ pub(super) fn begin_view(
     let mut effective = if effective.taa || effective.fsr {
         super::effective::temporal_masks(
             effective,
-            crate::stages::transparent::writers(effective.composite, scene, views),
+            crate::stages::transparent::writers(
+                effective.composite,
+                scene,
+                views,
+                history.primary_sun_changed,
+            ),
         )
     } else {
         effective
@@ -315,6 +323,7 @@ pub(super) fn begin_view(
     let shadow_frame = crate::stages::shadows::local::ShadowFrame {
         mask: values.frame.visibility_mask,
         time: input.elapsed_seconds,
+        primary_sun: values.frame.primary_sun,
         layers: effective.layers,
     };
     shadows.local.prepare(

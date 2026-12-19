@@ -2444,6 +2444,125 @@ fn casters_whose_shaders_ignore_the_time_keep_their_shadows_as_it_passes() {
     }
 }
 
+// Plausible defects: a masked caster whose `material_surface` reads
+// `sun_dir`/`sun_color` keeps stale local shadow coverage when the primary
+// directional light changes while clock, geometry, and local light are fixed;
+// or a non-sun-reading masked caster (or opaque displaced sun-reading caster)
+// loses local shadow cache reuse when the primary light changes.
+#[test]
+fn primary_sun_updates_masked_shadow_coverage() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    const SUN_MASK_SHADER: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color.a=select(0.,1.,ctx.sun_color.r>1.5);
+ return out;
+}
+"#;
+    let sun_input = |illuminance: f32| {
+        let mut frame = at_time(0.);
+        frame.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::NEG_Y,
+            color: [1., 1., 1.],
+            illuminance,
+            shadow: None,
+            ..Default::default()
+        });
+        frame
+    };
+    let behind = Vec3::new(0., 0., -1.);
+    let mask = crate::AlphaMode::Mask { cutoff: 0.5 };
+    for mobility in [Mobility::Static, Mobility::Moving] {
+        let (mut scene, light, _) =
+            shader_scene(&harness, Some(SUN_MASK_SHADER), 0., mask, mobility);
+        // Warm at illuminance 2.0 (opaque coverage -> shadowed).
+        harness.frame(&mut scene, &sun_input(2.0));
+        harness.expect(light, &[(behind, 0.)], &format!("{mobility:?} shadowed"));
+        // Unchanged primary sun -> full cache reuse.
+        let reused = harness.frame(&mut scene, &sun_input(2.0));
+        assert_eq!(reused.draws, 0, "{mobility:?} unchanged sun: {reused:?}");
+        // Cross threshold to illuminance 1.0 (cut out -> lit).
+        let crossed = harness.frame(&mut scene, &sun_input(1.0));
+        assert!(crossed.draws > 0, "{mobility:?} changed sun must redraw");
+        harness.expect(light, &[(behind, 1.)], &format!("{mobility:?} lit"));
+        // Cross back to illuminance 2.0 (opaque -> shadowed again).
+        let back = harness.frame(&mut scene, &sun_input(2.0));
+        assert!(back.draws > 0, "{mobility:?} reverted sun must redraw");
+        harness.expect(
+            light,
+            &[(behind, 0.)],
+            &format!("{mobility:?} shadowed again"),
+        );
+    }
+    // Non-reading masked caster and opaque displaced sun-reading caster both keep cache reuse.
+    for (label, shader, bound, alpha) in [
+        ("non-reading masked", TIMELESS_SHADER, 0., mask),
+        (
+            "opaque displaced reading sun",
+            SUN_MASK_SHADER,
+            1.,
+            crate::AlphaMode::Opaque,
+        ),
+    ] {
+        for mobility in [Mobility::Static, Mobility::Moving] {
+            let (mut scene, ..) = shader_scene(&harness, Some(shader), bound, alpha, mobility);
+            harness.frame(&mut scene, &sun_input(2.0));
+            harness.frame(&mut scene, &sun_input(2.0));
+            let stats = harness.frame(&mut scene, &sun_input(1.0));
+            assert_eq!(
+                stats.draws, 0,
+                "{label} {mobility:?} must reuse local shadow across primary sun changes: {stats:?}"
+            );
+        }
+    }
+    // Hidden sun-reading masked mesh on a mixed-material model must not
+    // invalidate static layers or moving caster keys when its visibility group
+    // is masked off.
+    for mobility in [Mobility::Static, Mobility::Moving] {
+        let (device, queue) = (&harness.device, &harness.queue);
+        let mut scene = Scene::new(device, queue);
+        let shader = scene
+            .add_shader(crate::ShaderSource {
+                wgsl: SUN_MASK_SHADER.into(),
+                label: "hidden sun mask".into(),
+            })
+            .unwrap();
+        let mut mixed = blocker();
+        let mut hidden_mesh = mixed.meshes[0].clone();
+        hidden_mesh.material = 1;
+        mixed.meshes.push(hidden_mesh);
+        let mut hidden_mat = mixed.materials[0].clone();
+        hidden_mat.alpha = mask;
+        hidden_mat.visibility_group = 1 << 1;
+        mixed.materials.push(hidden_mat);
+        let ids = scene.add_asset(device, queue, mixed).unwrap();
+        test_support::set_shader(&mut scene, queue, ids.materials[1], (shader, 0.));
+        scene
+            .add_instance(device, queue, at(ids.model, Vec3::ZERO), mobility)
+            .unwrap();
+        scene
+            .add_light(device, queue, point(Vec3::new(0., 0., 1.), 4.))
+            .unwrap();
+        let mut f1 = sun_input(2.0);
+        f1.visibility_mask = 1;
+        let mut f2 = sun_input(1.0);
+        f2.visibility_mask = 1;
+        harness.frame(&mut scene, &f1);
+        harness.frame(&mut scene, &f1);
+        let stats = harness.frame(&mut scene, &f2);
+        assert_eq!(
+            stats.draws, 0,
+            "hidden sun-reading mesh ({mobility:?}) must not invalidate local shadow cache: {stats:?}"
+        );
+    }
+}
+
 // A closed animated cone must take no slot and draw no NaN shadow view;
 // opening and closing it exercises placement and removal of an existing record.
 #[test]

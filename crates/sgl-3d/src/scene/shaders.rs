@@ -24,6 +24,10 @@ pub(crate) struct Shader {
     /// its materials cast may change from frame to frame.
     pub reads_time: bool,
     pub vertex_reads_time: bool,
+    /// Its `material_surface` reads `SurfaceContext::sun_dir` or
+    /// `SurfaceContext::sun_color`, so primary directional light changes
+    /// invalidate its temporal history and masked shadow coverage.
+    pub reads_sun: bool,
     /// The surface may raise coat strength above the material record's.
     pub may_coat: bool,
     /// The materials that name it.
@@ -91,6 +95,7 @@ impl Scene {
             reads_volume_path: validated.reads_volume_path,
             reads_time: validated.reads_time,
             vertex_reads_time: validated.vertex_reads_time,
+            reads_sun: validated.reads_sun,
             may_coat: validated.may_coat,
             users: 0,
         }))
@@ -190,16 +195,20 @@ pub(crate) enum ShadingChange {
     /// texture it names (`RenderTextures::changed`).
     Continuous,
     /// An edit since the last submitted frame changed what its shader
-    /// reads: its parameter block (`Scene::set_shader_parameters`) or the
+    /// reads: its parameter block (`Scene::set_shader_parameters`), the
     /// shader data of an instance of a model drawn with it
-    /// (`Scene::set_instance_shader_data`).
+    /// (`Scene::set_instance_shader_data`), or the view's resolved primary sun
+    /// where its surface function reads it (`Shader::reads_sun`).
     Edited,
 }
 
 /// The frame's shading changes (`Scene::shading_changes`): the materials
-/// whose instances' shader data was edited since the last submitted frame.
+/// whose instances' shader data was edited since the last submitted frame,
+/// and whether the view's resolved primary sun changed since the last
+/// submitted frame.
 pub(crate) struct ShadingChanges {
     edited: Vec<MaterialId>,
+    primary_sun_changed: bool,
 }
 
 impl ShadingChanges {
@@ -222,6 +231,7 @@ impl ShadingChanges {
         let shader = scene.shaders.get(shader.shader).expect("a live shader");
         if material.parameters_changed()
             || self.edited.contains(&id)
+            || (self.primary_sun_changed && shader.reads_sun)
             || shader.inputs.as_ref().is_some_and(|i| {
                 // The built-in projection reads displaced world position even
                 // if this shader's own surface function does not (M-8a).
@@ -247,7 +257,7 @@ impl Scene {
     /// still (`ShadingChanges::of`). An instance's edited shader data counts
     /// for every material its model draws with, and so for every instance
     /// drawn with those materials.
-    pub(crate) fn shading_changes(&self) -> ShadingChanges {
+    pub(crate) fn shading_changes(&self, primary_sun_changed: bool) -> ShadingChanges {
         let mut edited = Vec::new();
         for instance in self.instances.shader_data_edited() {
             let model = self.drawn_model(instance.state.model);
@@ -257,6 +267,9 @@ impl Scene {
                 }
             }
         }
-        ShadingChanges { edited }
+        ShadingChanges {
+            edited,
+            primary_sun_changed,
+        }
     }
 }

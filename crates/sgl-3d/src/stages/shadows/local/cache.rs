@@ -43,19 +43,22 @@ pub(super) struct FaceKey {
 }
 
 /// What the shaders that may change what casters cast read, as of a frame:
-/// the frame's time (`FrameInput::elapsed_seconds`) where one reads it, and
-/// the latest of their parameter revisions (`Material::parameters`).
+/// the frame's time (`FrameInput::elapsed_seconds`) where one reads it, the
+/// resolved primary sun bits where a masked one reads it, and the latest of
+/// their parameter revisions (`Material::parameters`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Shading {
     pub time: Option<f64>,
+    pub primary_sun: Option<[u32; 6]>,
     pub parameters: u64,
 }
 
 impl Shading {
-    /// What `caster` reads at `time`.
-    pub fn of(caster: CasterShading, time: f64) -> Self {
+    /// What `caster` reads at `time` and `primary_sun`.
+    pub fn of(caster: CasterShading, time: f64, primary_sun: [u32; 6]) -> Self {
         Self {
             time: caster.reads_time.then_some(time),
+            primary_sun: caster.reads_sun.then_some(primary_sun),
             parameters: caster.parameters,
         }
     }
@@ -64,6 +67,7 @@ impl Shading {
     pub fn and(self, other: Self) -> Self {
         Self {
             time: self.time.or(other.time),
+            primary_sun: self.primary_sun.or(other.primary_sun),
             parameters: self.parameters.max(other.parameters),
         }
     }

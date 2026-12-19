@@ -83,10 +83,11 @@ moved or deformed; it redraws the layer when a static edit's bounds reach
 it (its light's range, then its face's frustum), or the visibility mask
 or a material's caster values make it stale, or what the shaders of the
 static casters that reach it read changed, where a casting material's
-shader may change what it casts (`Material::shader_casts`): its
-parameters' revision, and the frame's time where the shader reads it
+shader may change what it casts (`Material::shader_casts`): its parameters' revision, the frame's time where the shader reads it
 (`time` or `phase`, found in its module at `Scene::add_shader`, as Godot
-b130438's `is_animated()` reads its code), or a masked shader's mapped
+b130438's `is_animated()` reads its code), the view's resolved primary sun
+bits (`Frame::primary_sun`) where an alpha-masked shader's `material_surface`
+reads `sun_dir` or `sun_color` (`Shader::reads_sun`), or a masked shader's mapped
 normal scrolls. Custom masked coverage depends on the complete material
 record and the diagnostic normal/bump map switches too; changes invalidate
 the cached faces. A moving instance's shader
@@ -134,9 +135,10 @@ every depth input matches the last finished frame: scene identity, render-origin
 generation, map size, exact IEEE-754 projection bits, visibility mask, material
 caster revision, diagnostic map switches, no intersecting pending static edit
 against the cascade's five conservative frustum planes (`view::culling`),
-matching static custom-shader state (with conservative redraw for
-render-texture-masked custom shaders) and no intersecting moving or deforming
-caster. A real redraw clears its layer's committed key immediately (single-buffered
+matching static custom-shader state (including `Frame::primary_sun` bits for
+alpha-masked casters whose `material_surface` reads `sun_dir` or `sun_color`,
+with conservative redraw for render-texture-masked custom shaders) and no
+intersecting moving or deforming caster. A real redraw clears its layer's committed key immediately (single-buffered
 overwrite safety) and commits only at `finish_frame`; real probe captures and
 texture replacements invalidate immediately, while planning passes leave
 committed state untouched. A move of the render origin

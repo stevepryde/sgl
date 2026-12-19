@@ -1177,8 +1177,15 @@ fn rust_mirrors_match_wgsl_layouts() {
                 ambient_floor_ground,
                 ambient_floor_far,
                 sky_discs,
+                primary_sun,
                 fog,
             ]
+        ),
+        mirror!(
+            "geometry",
+            "PrimarySun",
+            PrimarySunUniform,
+            [sun_dir, sun_color]
         ),
         mirror!(
             "geometry",

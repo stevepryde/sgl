@@ -87,6 +87,14 @@ pub(crate) struct HistoryFrame {
     /// where either frame's backdrop is a colour, which has no direction to
     /// turn.
     pub previous_backdrop_yaw: f32,
+    /// This frame's resolved primary sun bits, which `finish` commits;
+    /// `CameraHistory::set_primary_sun` sets it after `Prepare::run_view`.
+    pub primary_sun: [u32; 6],
+    /// Whether `primary_sun` differs in any bit from the last submitted
+    /// frame's: materials whose surface function reads `sun_dir` or
+    /// `sun_color` then mark the temporal composition mask as `Edited`.
+    /// False after a reset, which restarts every history.
+    pub primary_sun_changed: bool,
 }
 
 impl HistoryFrame {
@@ -221,6 +229,8 @@ pub(crate) struct CameraHistory {
     visibility_mask: u32,
     /// The last submitted frame's backdrop panorama yaw.
     backdrop_yaw: Option<f32>,
+    /// The last submitted frame's resolved primary sun bits.
+    primary_sun: Option<[u32; 6]>,
 }
 
 impl CameraHistory {
@@ -266,6 +276,8 @@ impl CameraHistory {
             visibility_changed: previous.is_some() && visibility_mask != self.visibility_mask,
             backdrop_yaw: None,
             previous_backdrop_yaw: 0.,
+            primary_sun: [0; 6],
+            primary_sun_changed: false,
         }
     }
 
@@ -278,6 +290,18 @@ impl CameraHistory {
             (true, Some(previous), Some(_)) => previous,
             _ => yaw.unwrap_or(0.),
         };
+    }
+
+    /// Gives `frame` its resolved primary sun and whether it differs in any
+    /// bit from the last submitted frame's (false after a reset).
+    pub fn set_primary_sun(
+        &self,
+        frame: &mut HistoryFrame,
+        primary_sun: crate::shading::uniforms::PrimarySunUniform,
+    ) {
+        let bits = primary_sun.bits();
+        frame.primary_sun = bits;
+        frame.primary_sun_changed = frame.valid && self.primary_sun != Some(bits);
     }
 
     /// The next frame index continuing from the last finished frame.
@@ -293,6 +317,7 @@ impl CameraHistory {
         self.elapsed_seconds = frame.elapsed_seconds;
         self.visibility_mask = frame.visibility_mask;
         self.backdrop_yaw = frame.backdrop_yaw;
+        self.primary_sun = Some(frame.primary_sun);
     }
 }
 
@@ -532,5 +557,65 @@ mod tests {
             }
             stage.settle(outcome == Finished);
         }
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn primary_sun_history_commits_only_on_finish_frame() {
+        use crate::shading::uniforms::PrimarySunUniform;
+        let camera = CameraFrame {
+            view: Mat4::IDENTITY,
+            projection: crate::perspective(1.1, 1.5, 0.1),
+            jitter: [0.; 2],
+        };
+        let sun = |r: f32| PrimarySunUniform {
+            sun_dir: [0., 1., 0.],
+            _pad0: 0.,
+            sun_color: [r, r, r],
+            _pad1: 0.,
+        };
+        let mut history = CameraHistory::default();
+        let step =
+            |history: &mut CameraHistory, reset: bool, s: PrimarySunUniform, finish: bool| {
+                let mut frame = history.begin(camera, reset, DVec3::ZERO, 0., 1);
+                history.set_primary_sun(&mut frame, s);
+                let changed = frame.primary_sun_changed;
+                if finish {
+                    history.finish(frame);
+                }
+                changed
+            };
+        assert!(
+            !step(&mut history, true, sun(1.), true),
+            "first frame resets"
+        );
+        assert!(!step(&mut history, false, sun(1.), true), "unchanged");
+        assert!(
+            step(&mut history, false, sun(2.), false),
+            "changed, abandoned"
+        );
+        assert!(
+            step(&mut history, false, sun(2.), false),
+            "abandoned frame did not consume the change"
+        );
+        assert!(
+            !step(&mut history, false, sun(1.), false),
+            "reverting before finish matches committed sun"
+        );
+        assert!(
+            step(&mut history, false, sun(2.), true),
+            "submitted frame still sees the change"
+        );
+        assert!(
+            !step(&mut history, false, sun(2.), true),
+            "committed sun no longer reports changed"
+        );
+        assert!(
+            !step(&mut history, true, sun(3.), true),
+            "cut resets history without marking changed"
+        );
+        assert!(
+            !step(&mut history, false, sun(3.), true),
+            "reset frame committed the new sun"
+        );
     }
 }

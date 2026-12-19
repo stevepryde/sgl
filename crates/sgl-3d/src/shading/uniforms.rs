@@ -101,6 +101,35 @@ pub(crate) struct DirectionalLightUniform {
     pub padding: f32,
 }
 
+/// The view's first active directional light (`PrimarySun` in primary_sun.wgsl),
+/// shared by `FrameUniform` and `HdrEffectFrameUniform`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct PrimarySunUniform {
+    /// Unit world-space direction toward the light; zero when none reaches the view.
+    pub sun_dir: [f32; 3],
+    pub _pad0: f32,
+    /// Linear RGB normal-incidence illuminance (`color * illuminance`); zero
+    /// when none reaches the view.
+    pub sun_color: [f32; 3],
+    pub _pad1: f32,
+}
+
+impl PrimarySunUniform {
+    /// Exact IEEE-754 bits of the six primary sun components for shadow-cache
+    /// and temporal-invalidation comparisons.
+    pub fn bits(self) -> [u32; 6] {
+        [
+            self.sun_dir[0].to_bits(),
+            self.sun_dir[1].to_bits(),
+            self.sun_dir[2].to_bits(),
+            self.sun_color[0].to_bits(),
+            self.sun_color[1].to_bits(),
+            self.sun_color[2].to_bits(),
+        ]
+    }
+}
+
 /// The most cascades a directional shadow has (`FRAME_SHADOW_CASCADES` in
 /// uniforms.wgsl).
 pub(crate) const MAX_SHADOW_CASCADES: usize = 4;
@@ -188,6 +217,9 @@ pub(crate) struct FrameUniform {
     /// radiance through the air (rgb) and its angular radius (a); black for
     /// a light that is off.
     pub sky_discs: [[f32; 4]; 2],
+    /// The view's first active directional light, supplied to `SurfaceContext`
+    /// and `EffectContext`.
+    pub primary_sun: PrimarySunUniform,
     /// With `FRAME_FOG`, the frame's one fog volume's slices, which draws
     /// sample it by (`shading::fog::FogLayout`).
     pub fog: crate::shading::fog::FogLayout,

@@ -60,6 +60,8 @@ pub use error::SceneError;
 pub(crate) struct CasterShading {
     /// One of them reads the frame's time.
     pub reads_time: bool,
+    /// One of them is alpha-masked and its surface function reads the primary sun.
+    pub reads_sun: bool,
     /// The latest of their materials' parameter revisions.
     pub parameters: u64,
 }
@@ -383,25 +385,38 @@ impl Scene {
         }
         let id = material.values.shader.expect("a shader casts").shader;
         let shader = self.shaders.get(id).expect("live shader");
+        let masked = matches!(material.values.alpha, crate::AlphaMode::Mask { .. });
         Some(CasterShading {
             reads_time: shader.reads_time || material.coverage_moves(),
+            reads_sun: masked && shader.reads_sun,
             parameters: material
                 .parameters
                 .max(shader.inputs.as_ref().map_or(0, |i| i.revision)),
         })
     }
 
-    /// How the shaders of `model`'s meshes' materials may change what it
-    /// casts in a local light's shadow (`Material::shader_casts`): None
-    /// where none may; else whether one reads the frame's time and the
-    /// latest of their parameter revisions (`Material::parameters`).
-    pub(crate) fn caster_shading(&self, model: &models::Model) -> Option<CasterShading> {
+    /// How the shaders of `instance`'s eligible local-shadow caster meshes in
+    /// `model` under `mask` may change what it casts (`Material::shader_casts`):
+    /// None where none may; else whether one reads the frame's time, whether a
+    /// masked one reads the primary sun, and the latest of their parameter
+    /// revisions (`Material::parameters`). Matches `Population::LocalShadow`'s
+    /// mesh eligibility (non-empty, not drawn blended, enabled by `mask`).
+    pub(crate) fn caster_shading(
+        &self,
+        instance: &instances::Instance,
+        model: &models::Model,
+        mask: Option<u32>,
+    ) -> Option<CasterShading> {
         model
             .meshes
             .iter()
-            .filter_map(|mesh| self.material_caster_shading(self.drawn_material(mesh.material)))
+            .filter(|mesh| mesh.count > 0)
+            .map(|mesh| self.drawn_material(mesh.material))
+            .filter(|material| !instance.draws_blended(&material.values) && material.enabled(mask))
+            .filter_map(|material| self.material_caster_shading(material))
             .reduce(|a, b| CasterShading {
                 reads_time: a.reads_time || b.reads_time,
+                reads_sun: a.reads_sun || b.reads_sun,
                 parameters: a.parameters.max(b.parameters),
             })
     }

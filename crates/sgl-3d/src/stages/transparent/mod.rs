@@ -694,7 +694,7 @@ impl Transparent {
         }
         pass.set_bind_group(0, ctx.bindings.camera_lit(), &[]);
         let scene = ctx.scene;
-        let changes = scene.shading_changes();
+        let changes = scene.shading_changes(ctx.history.primary_sun_changed);
         let mirrors = &ctx.views.mirrors;
         // Whether a material's edit marks its footprint: a masked one's, whose
         // coverage the edit may have changed.
@@ -827,9 +827,10 @@ pub(crate) fn writers(
     frame: CompositeDraws,
     scene: &crate::Scene,
     views: &FrameViews,
+    primary_sun_changed: bool,
 ) -> CompositeDraws {
     let composes = || {
-        let changes = scene.shading_changes();
+        let changes = scene.shading_changes(primary_sun_changed);
         views
             .camera
             .list

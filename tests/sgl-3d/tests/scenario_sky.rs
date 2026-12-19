@@ -1149,3 +1149,330 @@ fn sky_layer_temporal_moving_moon_leaves_no_bright_trail() {
         }
     }
 }
+
+// Plausible defects: `SurfaceContext`/`EffectContext` taking above-atmosphere
+// color under a procedural sky instead of atmospherically attenuated color,
+// dividing by pi or disc solid angle, or failing to zero both `sun_dir` and
+// `sun_color` when the disc sets fully below the horizon.
+#[test]
+fn primary_sun_follows_atmospheric_transmission() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [32, 32],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = sky_rig(&gpu, lens);
+    let eye = Vec3::new(0., 2., 0.);
+    rig.views[0].input.camera = looking(&lens, eye, Vec3::NEG_Z);
+    rig.views[0].input.environment = FrameEnvironment::Sky(Sky {
+        aerial_perspective: 0.,
+        ..Sky::default()
+    });
+    const SURFACE_WGSL: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=vec4(0.,0.,0.,1.);
+ out.emission=select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=16.);
+ return out;
+}
+"#;
+    const EFFECT_WGSL: &str = r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ return select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=16.);
+}
+"#;
+    let shader = rig
+        .scene
+        .add_shader(sgl_3d::ShaderSource {
+            wgsl: SURFACE_WGSL.into(),
+            label: "sky primary sun surface".into(),
+        })
+        .unwrap();
+    let effect_id = rig
+        .scene
+        .add_hdr_effect(sgl_3d::ShaderSource {
+            wgsl: EFFECT_WGSL.into(),
+            label: "sky primary sun effect".into(),
+        })
+        .unwrap();
+    let effect = rig.scene.hdr_effect(effect_id, &[0u8; 16]).unwrap();
+    rig.views[0].input.hdr_effect = Some(effect);
+
+    rig.add_shaded(
+        &Shape::card(sgl_3d::glam::Vec2::splat(20.), 0., 0.),
+        Pose::at(eye + Vec3::new(0., 0., -2.)),
+        0,
+        (shader, 0.),
+        &[0u8; 16],
+    );
+
+    let illuminance = 10.0f32;
+    let mut measured_rb = [[0.0f32; 2]; 2];
+    for (idx, (label, deg)) in [("zenith", 90.0f32), ("low", 5.0f32)]
+        .into_iter()
+        .enumerate()
+    {
+        let elev = deg.to_radians();
+        rig.views[0].input.directional_lights[0] = Some(sun(elev, illuminance));
+        rig.render(idx as u32);
+        let expected_t = slant_transmittance(f64::from(eye.y), f64::from(elev.sin()));
+        let expected_color = expected_t.map(|t| (t * f64::from(illuminance)) as f32);
+        let expected_dir = Vec3::new(0., elev.sin(), -elev.cos())
+            .normalize()
+            .to_array();
+        let expected_rb = (expected_t[0] / expected_t[2]) as f32;
+
+        for (target_idx, (target_label, image)) in [
+            ("surface", rig.read(DiagnosticTarget::Composite)),
+            ("HDR effect", rig.read(DiagnosticTarget::HdrEffect)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir_texel = image.at([16, 8]);
+            let col_texel = image.at([16, 24]);
+            for c in 0..3 {
+                let got_dir = dir_texel[c] * 2. - 1.;
+                assert!(
+                    (got_dir - expected_dir[c]).abs() <= 0.01,
+                    "{label} {target_label} dir[{c}]: {got_dir} vs {}",
+                    expected_dir[c]
+                );
+                let rel = (col_texel[c] - expected_color[c]).abs() / expected_color[c];
+                assert!(
+                    rel <= 0.015,
+                    "{label} {target_label} color[{c}]: {} vs {} (rel {rel})",
+                    col_texel[c],
+                    expected_color[c]
+                );
+            }
+            let got_rb = col_texel[0] / col_texel[2];
+            measured_rb[target_idx][idx] = got_rb;
+            assert!(
+                (got_rb - expected_rb).abs() / expected_rb <= 0.015,
+                "{label} {target_label} R/B ratio: {got_rb} vs {expected_rb}"
+            );
+        }
+    }
+    for (target_idx, target_label) in ["surface", "HDR effect"].into_iter().enumerate() {
+        assert!(
+            measured_rb[target_idx][1] > measured_rb[target_idx][0] * 1.5,
+            "{target_label}: low-elevation sun must be significantly redder than zenith: {:?}",
+            measured_rb[target_idx]
+        );
+    }
+
+    // Full horizon rejection: sun 2 degrees below horizon -> both zero.
+    rig.views[0].input.directional_lights[0] = Some(sun((-2.0f32).to_radians(), illuminance));
+    rig.render(2);
+    for (target_label, image) in [
+        ("surface", rig.read(DiagnosticTarget::Composite)),
+        ("HDR effect", rig.read(DiagnosticTarget::HdrEffect)),
+    ] {
+        let dir_texel = image.at([16, 8]);
+        let col_texel = image.at([16, 24]);
+        for c in 0..3 {
+            let got_dir = dir_texel[c] * 2. - 1.;
+            assert!(
+                got_dir.abs() <= 0.005,
+                "below-horizon {target_label} dir[{c}] = {got_dir}"
+            );
+            assert_eq!(
+                col_texel[c], 0.,
+                "below-horizon {target_label} color[{c}] = {}",
+                col_texel[c]
+            );
+        }
+    }
+}
+
+// Plausible defects: planar reflection or specular probe capture reusing the
+// main camera's altitude or unattenuated primary sun instead of resolving
+// `PrimarySun` at the reflected camera's eye and the probe capture's center.
+#[test]
+fn primary_sun_reaches_reflected_and_captured_surfaces() {
+    let Some(gpu) = gpu() else { return };
+    let lens = View {
+        size: [32, 32],
+        fov_y: 0.5,
+        near: 0.1,
+    };
+    let mut rig = sky_rig(&gpu, lens);
+    rig.views[0].settings.planar_reflections = sgl_3d::settings::PlanarReflections::Full;
+    rig.views[0].input.environment = FrameEnvironment::Sky(Sky {
+        aerial_perspective: 0.,
+        ..Sky::default()
+    });
+    let elev = 2.0f32.to_radians();
+    let illuminance = 10.0f32;
+    rig.views[0].input.directional_lights[0] = Some(sun(elev, illuminance));
+
+    const EMIT_SUN: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=vec4(0.,0.,0.,1.);
+ out.emission=ctx.sun_color;
+ return out;
+}
+"#;
+    let shader = rig
+        .scene
+        .add_shader(sgl_3d::ShaderSource {
+            wgsl: EMIT_SUN.into(),
+            label: "emit primary sun".into(),
+        })
+        .unwrap();
+
+    // Horizontal planar mirror at y = 2000 m, facing +Y.
+    let reflector = rig
+        .scene
+        .add_planar_reflector(sgl_3d::PlanarReflector {
+            origin: Vec3::new(0., 2000., 0.),
+            normal: Vec3::Y,
+            clip_margin: None,
+        })
+        .unwrap();
+    let mut mirror_asset = square(Vec3::new(0., 2000., 0.), Vec3::Y, 2000., (1., 0.));
+    mirror_asset.materials[0].double_sided = false;
+    let mirror_ids = rig
+        .scene
+        .add_asset(&gpu.device, &gpu.queue, mirror_asset)
+        .unwrap();
+    let mirror_mat = rig.scene.material(mirror_ids.materials[0]).unwrap();
+    rig.scene
+        .set_material(
+            &gpu.queue,
+            mirror_ids.materials[0],
+            sgl_3d::SurfaceMaterial {
+                planar_reflector: Some(reflector),
+                ..mirror_mat
+            },
+        )
+        .unwrap();
+    rig.scene
+        .add_instance(
+            &gpu.device,
+            &gpu.queue,
+            sgl_3d::InstanceState::new(mirror_ids.model),
+            sgl_3d::Mobility::Static,
+        )
+        .unwrap();
+
+    // Helper: static unlit shaded horizontal card facing -Y at height `y`.
+    let add_ceiling = |rig: &mut Rig, y: f32, size: f32| {
+        let mut card = square(Vec3::new(0., y, 0.), Vec3::NEG_Y, size, (0., 1.));
+        card.materials[0].unlit = true;
+        card.materials[0].double_sided = false;
+        let ids = rig.scene.add_asset(&gpu.device, &gpu.queue, card).unwrap();
+        let mat = rig.scene.material(ids.materials[0]).unwrap();
+        rig.scene
+            .set_material(
+                &gpu.queue,
+                ids.materials[0],
+                sgl_3d::SurfaceMaterial {
+                    shader: Some(sgl_3d::MaterialShader {
+                        shader,
+                        displacement_bound: 0.,
+                    }),
+                    ..mat
+                },
+            )
+            .unwrap();
+        rig.scene
+            .add_instance(
+                &gpu.device,
+                &gpu.queue,
+                sgl_3d::InstanceState::new(ids.model),
+                sgl_3d::Mobility::Static,
+            )
+            .unwrap();
+    };
+    // Card at y = 4000 m: visible directly looking up from y = 3500 m AND in the
+    // mirror at y = 2000 m (reflected eye at y = 500 m).
+    add_ceiling(&mut rig, 4000., 8000.);
+    // Card at y = 5005 m: directly above the probe capture at y = 5000 m.
+    add_ceiling(&mut rig, 5005., 400.);
+
+    // 1. Direct view at eye = 3500 m looking up at the card at 4000 m.
+    let camera_eye = Vec3::new(0., 3500., 0.);
+    rig.views[0].input.camera = looking(&lens, camera_eye, Vec3::Y);
+    rig.render(0);
+    let direct_color = rig.read(DiagnosticTarget::Composite).at([16, 16]);
+
+    // 2. Planar reflection: camera at 3500 m looking straight down at mirror at 2000 m
+    //    -> reflected camera eye is at 2 * 2000 - 3500 = 500 m!
+    rig.views[0].input.camera = looking(&lens, camera_eye, Vec3::NEG_Y);
+    rig.render(1);
+    let reflected_color = rig.read(DiagnosticTarget::Composite).at([16, 16]);
+
+    // 3. Specular probe capture at center = (0, 5000, 0) -> face 2 (+Y) sees card at 5005 m.
+    let probe_center = Vec3::new(0., 5000., 0.);
+    let face = 128;
+    let Rig {
+        renderer,
+        scene,
+        views,
+        gpu: scenario::rig::Gpu { device, queue },
+        ..
+    } = &mut rig;
+    let view = &mut views[0];
+    let probe = renderer
+        .capture_specular_probe(
+            device,
+            queue,
+            scene,
+            &mut view.view,
+            &view.input,
+            &view.settings,
+            probe_center,
+            face,
+        )
+        .expect("probe capture");
+    let sgl_3d::baked_specular_probe::SpecularProbeTexels::Rgba16Float(texels) = probe.texels
+    else {
+        panic!("expected Rgba16Float probe texels");
+    };
+    let at = ((2 * face * face + (face / 2) * face + (face / 2)) * 4) as usize;
+    let probe_color: [f32; 4] = std::array::from_fn(|c| half(texels[at + c]));
+
+    let expected_at = |altitude: f64| {
+        slant_transmittance(altitude, f64::from(elev.sin()))
+            .map(|t| (t * f64::from(illuminance)) as f32)
+    };
+    let expected_reflected = expected_at(500.);
+    let expected_direct = expected_at(3500.);
+    let expected_probe = expected_at(5000.);
+
+    for (label, got, expected) in [
+        ("reflected (500 m)", reflected_color, expected_reflected),
+        ("direct (3500 m)", direct_color, expected_direct),
+        ("probe capture (5000 m)", probe_color, expected_probe),
+    ] {
+        for c in 0..3 {
+            let rel = (got[c] - expected[c]).abs() / expected[c];
+            assert!(
+                rel <= 0.02,
+                "{label} channel {c}: got {}, expected {} (rel {rel})",
+                got[c],
+                expected[c]
+            );
+        }
+    }
+    assert!(
+        reflected_color[2] < direct_color[2] * 0.7 && direct_color[2] < probe_color[2] * 0.95,
+        "distinct heights must yield distinct blue transmittance: reflected={}, direct={}, probe={}",
+        reflected_color[2],
+        direct_color[2],
+        probe_color[2]
+    );
+}

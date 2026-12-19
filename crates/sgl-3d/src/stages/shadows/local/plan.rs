@@ -44,12 +44,14 @@ type Moving = (MovingCaster, [Vec3; 2], [Vec3; 2]);
 type Shaded = ([Vec3; 2], Shading);
 
 /// What a frame or capture shows its local-light shadows with: its
-/// visibility mask and its time (`FrameInput::elapsed_seconds`), which
-/// shaders may read.
+/// visibility mask, its time (`FrameInput::elapsed_seconds`), its resolved
+/// primary directional light, and diagnostic map switches, which shaders may
+/// read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShadowFrame {
     pub mask: u32,
     pub time: f64,
+    pub primary_sun: crate::shading::uniforms::PrimarySunUniform,
     pub layers: LayerConstants,
 }
 
@@ -207,7 +209,8 @@ impl Plan {
         self.stats.shadowed = placements.len();
         self.stats.unshadowed = self.scratch.candidates.len() - placements.len();
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
-        shaded_statics(scene, frame.time, &mut shaded);
+        let sun_bits = frame.primary_sun.bits();
+        shaded_statics(scene, frame.mask, frame.time, sun_bits, &mut shaded);
         let shades = scene.materials.shader_casts();
         // The moving casters and their world bounds. With only instances
         // that draw among them, a face whose list is as it was holds what it
@@ -245,9 +248,14 @@ impl Plan {
                             .as_ref()
                             .map_or(0, |deformation| deformation.revision),
                         shaded: shades
-                            .then(|| scene.caster_shading(model))
+                            .then(|| scene.caster_shading(instance, model, Some(frame.mask)))
                             .flatten()
-                            .map(|caster| (Shading::of(caster, frame.time), instance.shader_data)),
+                            .map(|caster| {
+                                (
+                                    Shading::of(caster, frame.time, sun_bits),
+                                    instance.shader_data,
+                                )
+                            }),
                         material_override: instance.cast_override(model),
                     };
                     // As its shaders may move it, so a caster they move into
@@ -299,7 +307,13 @@ impl Plan {
         self.allocate();
         let placements = std::mem::take(&mut self.placements);
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
-        shaded_statics(scene, frame.time, &mut shaded);
+        shaded_statics(
+            scene,
+            frame.mask,
+            frame.time,
+            frame.primary_sun.bits(),
+            &mut shaded,
+        );
         let stats = self.stats;
         for &(id, shadow, placement) in &placements {
             self.place(
@@ -602,10 +616,16 @@ impl Plan {
 
 /// The world bounds, grown by their shaders' displacement, of `scene`'s
 /// static casters whose materials' shaders may change what they cast
-/// (`Scene::caster_shading`), with what those shaders read at `time`: the
-/// faces they reach redraw their static layers when that changes. None
-/// without such a material. Into `shaded`, emptied first.
-fn shaded_statics(scene: &Scene, time: f64, shaded: &mut Vec<Shaded>) {
+/// (`Scene::caster_shading`), with what those shaders read at `time` and
+/// `primary_sun`: the faces they reach redraw their static layers when that
+/// changes. None without such a material. Into `shaded`, emptied first.
+fn shaded_statics(
+    scene: &Scene,
+    mask: u32,
+    time: f64,
+    primary_sun: [u32; 6],
+    shaded: &mut Vec<Shaded>,
+) {
     shaded.clear();
     if !scene.materials.shader_casts() {
         return;
@@ -620,12 +640,14 @@ fn shaded_statics(scene: &Scene, time: f64, shaded: &mut Vec<Shaded>) {
             })
             .filter_map(|(_, instance)| {
                 let model = scene.drawn_model(instance.state.model);
-                scene.caster_shading(model).map(|caster| {
-                    (
-                        posed_bounds(scene.shaded_bounds(model), instance.state.pose),
-                        Shading::of(caster, time),
-                    )
-                })
+                scene
+                    .caster_shading(instance, model, Some(mask))
+                    .map(|caster| {
+                        (
+                            posed_bounds(scene.shaded_bounds(model), instance.state.pose),
+                            Shading::of(caster, time, primary_sun),
+                        )
+                    })
             }),
     );
 }
@@ -779,6 +801,7 @@ mod moving_tests {
         let frame = ShadowFrame {
             mask: 1,
             time: 0.,
+            primary_sun: Default::default(),
             layers: LayerConstants::ALL,
         };
         plan.rank_lights(scene, (Mat4::IDENTITY, Mat4::IDENTITY), true);

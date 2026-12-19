@@ -132,7 +132,7 @@ fn a_screen_counts_as_changing_while_its_picture_changes() {
         return;
     };
     let (mut scene, material) = scene_with_material(&device, &queue);
-    let change = |scene: &Scene| scene.shading_changes().of(scene, material);
+    let change = |scene: &Scene| scene.shading_changes(false).of(scene, material);
     assert!(!scene.materials.counts.holds_moving_surfaces());
     assert_eq!(change(&scene), ShadingChange::None);
     let texture = scene

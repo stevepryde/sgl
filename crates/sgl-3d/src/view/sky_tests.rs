@@ -97,3 +97,199 @@ fn a_setting_light_never_brightens() {
     }
     assert_eq!(previous.map(|(color, _)| color), Some([0.; 3]));
 }
+
+// Plausible defects: primary sun selection picking the brighter or
+// shadow-casting slot instead of the first active slot in order, skipping an
+// active black light, returning unnormalized direction, or leaving non-zero
+// fields when no active directional light reaches the view.
+#[wasm_bindgen_test(unsupported = test)]
+fn primary_sun_follows_active_slot_order() {
+    let eye = Vec3::ZERO;
+    let resolve = |lights: [Option<DirectionalLight>; 2]| {
+        let mut frame_input = FrameInput::new(Camera {
+            view: Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye,
+        });
+        frame_input.directional_lights = lights;
+        super::frame_uniform(
+            &frame_input,
+            eye,
+            &FrameShadow::default(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .primary_sun
+    };
+    let light = |dir: Vec3, color: [f32; 3], illuminance: f32, shadow: bool| DirectionalLight {
+        direction: dir,
+        color,
+        illuminance,
+        shadow: shadow.then(DirectionalShadow::default),
+        ..DirectionalLight::default()
+    };
+    let assert_sun = |label: &str,
+                      got: crate::shading::uniforms::PrimarySunUniform,
+                      dir: [f32; 3],
+                      color: [f32; 3]| {
+        for c in 0..3 {
+            assert!(
+                (got.sun_dir[c] - dir[c]).abs() < 1e-6,
+                "{label}: sun_dir[{c}] = {}, expected {}",
+                got.sun_dir[c],
+                dir[c]
+            );
+            assert!(
+                (got.sun_color[c] - color[c]).abs() < 1e-6,
+                "{label}: sun_color[{c}] = {}, expected {}",
+                got.sun_color[c],
+                color[c]
+            );
+        }
+    };
+
+    // Absent.
+    assert_sun("absent", resolve([None, None]), [0.; 3], [0.; 3]);
+    // Zero-length direction.
+    assert_sun(
+        "zero-length",
+        resolve([Some(light(Vec3::ZERO, [1.; 3], 4., false)), None]),
+        [0.; 3],
+        [0.; 3],
+    );
+    // Zero illuminance.
+    assert_sun(
+        "zero-illuminance",
+        resolve([
+            Some(light(Vec3::new(3., -4., 0.), [1.; 3], 0., false)),
+            None,
+        ]),
+        [0.; 3],
+        [0.; 3],
+    );
+    // Second-only active.
+    assert_sun(
+        "second-only",
+        resolve([
+            None,
+            Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 4., false)),
+        ]),
+        [-0.6, 0.8, 0.],
+        [1., 2., 3.],
+    );
+    // Two active: first wins.
+    assert_sun(
+        "two-active",
+        resolve([
+            Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 4., false)),
+            Some(light(Vec3::new(0., -3., 4.), [1., 1., 1.], 2., false)),
+        ]),
+        [-0.6, 0.8, 0.],
+        [1., 2., 3.],
+    );
+    // Brighter second: first still wins.
+    assert_sun(
+        "brighter-second",
+        resolve([
+            Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 1., false)),
+            Some(light(Vec3::new(0., -3., 4.), [1., 1., 1.], 100., false)),
+        ]),
+        [-0.6, 0.8, 0.],
+        [0.25, 0.5, 0.75],
+    );
+    // Shadow-casting second: unshadowed first still wins.
+    assert_sun(
+        "shadow-casting-second",
+        resolve([
+            Some(light(Vec3::new(3., -4., 0.), [0.5, 0.25, 0.75], 2., false)),
+            Some(light(Vec3::new(0., -3., 4.), [1., 1., 1.], 10., true)),
+        ]),
+        [-0.6, 0.8, 0.],
+        [1., 0.5, 1.5],
+    );
+    // Active black light: preserves direction and returns black (does not fall through to slot 1).
+    assert_sun(
+        "active-black",
+        resolve([
+            Some(light(Vec3::new(3., -4., 0.), [0.; 3], 4., false)),
+            Some(light(Vec3::new(0., -3., 4.), [1., 1., 1.], 10., false)),
+        ]),
+        [-0.6, 0.8, 0.],
+        [0.; 3],
+    );
+
+    // Under a procedural sky, a slot-0 sun fully below the horizon falls
+    // through to an active above-horizon slot-1 sun, and a sun straddling the
+    // horizon scales its resolved colour by the visible disc fraction.
+    let resolve_sky = |sky_eye: Vec3, lights: [Option<DirectionalLight>; 2]| {
+        let mut input = FrameInput::new(Camera {
+            view: Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye: sky_eye,
+        });
+        input.environment = FrameEnvironment::Sky(Sky::default());
+        input.directional_lights = lights;
+        super::frame_uniform(
+            &input,
+            sky_eye,
+            &FrameShadow::default(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .primary_sun
+    };
+    let below = DirectionalLight {
+        direction: Vec3::new(0., 0.1, -1.).normalize(), // shines upward -> light is below horizon
+        color: [1., 1., 1.],
+        illuminance: 10.,
+        ..DirectionalLight::default()
+    };
+    let above = DirectionalLight {
+        direction: Vec3::NEG_Y, // zenith
+        color: [0.5, 0.75, 1.],
+        illuminance: 4.,
+        ..DirectionalLight::default()
+    };
+    let sky_eye = Vec3::new(0., 2., 0.);
+    let fallthrough = resolve_sky(sky_eye, [Some(below), Some(above)]);
+    assert!(
+        (Vec3::from(fallthrough.sun_dir) - Vec3::Y).length() < 1e-6,
+        "below-horizon slot 0 must fall through to slot 1: {:?}",
+        fallthrough.sun_dir
+    );
+    let slot1_alone = resolve_sky(sky_eye, [None, Some(above)]);
+    assert_sun(
+        "below-horizon-fallthrough",
+        fallthrough,
+        slot1_alone.sun_dir,
+        slot1_alone.sun_color,
+    );
+
+    // Partial disc visibility: a wide sun centred on the geometric horizon
+    // (eye at y = 0 -> horizon dip is 0, half the disc above) has strictly
+    // positive colour below a full-disc sun just above the horizon.
+    let mut horizon = DirectionalLight {
+        direction: Vec3::NEG_Z,
+        color: [1., 1., 1.],
+        illuminance: 10.,
+        angular_diameter: 2.0f32.to_radians(),
+        ..DirectionalLight::default()
+    };
+    let half_disc = resolve_sky(Vec3::ZERO, [Some(horizon), None]);
+    horizon.direction = Vec3::new(
+        0.,
+        -(1.5f32.to_radians().sin()),
+        -(1.5f32.to_radians().cos()),
+    );
+    let full_disc = resolve_sky(Vec3::ZERO, [Some(horizon), None]);
+    for c in 0..3 {
+        assert!(
+            half_disc.sun_color[c] > 0. && half_disc.sun_color[c] < full_disc.sun_color[c],
+            "channel {c}: partial disc {} vs full disc {}",
+            half_disc.sun_color[c],
+            full_disc.sun_color[c]
+        );
+    }
+}

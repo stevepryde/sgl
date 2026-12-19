@@ -11,6 +11,7 @@ pub(in crate::scene) struct Program {
     pub layout: ShaderParamsLayout,
     pub reads_time: bool,
     pub vertex_reads_time: bool,
+    pub reads_sun: bool,
     pub may_coat: bool,
     pub reads_volume_path: bool,
     pub inputs: Option<Box<Inputs>>,

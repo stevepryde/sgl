@@ -194,8 +194,9 @@ binds none, and FSR3 reads AMD's zero default for both, which is the same input 
 #### U-11 Surfaces marked T&C 1 while their shading changes
 
 - **Rule.** Opaque and masked materials whose normal layers move or whose shader reads the time are marked T&C 1
-  over all their visible pixels every frame, and a shader material whose parameters or instances' data were edited
-  in the frame after the edit, a material that names a render texture in the frames its picture may have
+  over all their visible pixels every frame, a shader material whose parameters or instances' data were edited
+  or whose `material_surface` reads `sun_dir`/`sun_color` when the view's resolved primary sun changed
+  in the frame after the change, a material that names a render texture in the frames its picture may have
   changed, and a material that names a planar reflector in the frames the view shows its picture (M-16). FSR3 sets
   its reactive channel to 1: box scale 1 instead of 3, locks drained and none created (U-45). Accumulation weight
   is unchanged.
@@ -208,6 +209,7 @@ binds none, and FSR3 reads AMD's zero default for both, which is the same input 
   M-16's. Code: `crates/sgl-3d/src/scene/shaders.rs` (`Scene::shading_changes`).
 - **Guard.** `moving_opaque_surfaces_mark_fsrs_composition_mask`, `a_material_set_moving_marks_fsrs_composition_mask`,
   `a_shader_surface_marks_composition_only_in_frames_its_shading_changes`,
+  `primary_sun_changes_mark_only_reading_materials`,
   `a_shader_reading_the_time_marks_composition_every_frame`
   in `crates/sgl-3d/src/stages/transparent/composition_tests.rs`.
 - **Status.** Rule.

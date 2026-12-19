@@ -26,6 +26,7 @@ pub(crate) static HDR_EFFECT_PASS: Module = Module {
     source: sgl_post_fx::embed_wgsl!("hdr_effect_pass.wgsl"),
     deps: &[
         &HDR_EFFECT_CONTRACT,
+        &super::PRIMARY_SUN,
         &super::FULLSCREEN_VS,
         &super::SCENE_COLOR,
         &super::FINITE,
@@ -71,26 +72,36 @@ pub(crate) struct HdrEffectFrameUniform {
     pub size: [f32; 2],
     pub phase: f32,
     pub _padding: f32,
+    pub primary_sun: super::uniforms::PrimarySunUniform,
 }
 
 /// The layouts this module mirrors.
 #[cfg(test)]
 pub(crate) fn mirrors() -> Vec<super::layout_tests::Mirror> {
     use super::layout_tests::mirror;
-    vec![mirror!(
-        "hdr_effect",
-        "HdrEffectFrame",
-        HdrEffectFrameUniform,
-        [
-            projection,
-            view_from_clip,
-            world_from_view,
-            eye,
-            time,
-            size,
-            phase
-        ]
-    )]
+    vec![
+        mirror!(
+            "hdr_effect",
+            "PrimarySun",
+            super::uniforms::PrimarySunUniform,
+            [sun_dir, sun_color]
+        ),
+        mirror!(
+            "hdr_effect",
+            "HdrEffectFrame",
+            HdrEffectFrameUniform,
+            [
+                projection,
+                view_from_clip,
+                world_from_view,
+                eye,
+                time,
+                size,
+                phase,
+                primary_sun
+            ]
+        ),
+    ]
 }
 
 /// Group 0 shared by the pass and the game program's binding budget.

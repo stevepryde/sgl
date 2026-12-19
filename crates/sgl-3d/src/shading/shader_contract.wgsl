@@ -98,8 +98,12 @@ struct MaterialSurface {
 // perspective projection, the camera's backward axis under an orthographic
 // one), its `uv` and `color`, material_vertex's `custom`, the instance's
 // data, pose and the pose's axis scales `model_scale`, the frame's `time`
-// and `phase`, whether it is the material's authored `front`, its `pixel` in
-// the pass's target in texels, and its linear `view_depth` in metres.
+// and `phase`, whether it is the material's authored
+// `front`, its `pixel` in the pass's target in texels, its linear
+// `view_depth` in metres, its mip-biased world derivatives, and the view's
+// first active directional light (`sun_dir`, unit world-space direction
+// toward the light, and `sun_color`, linear RGB normal-incidence
+// illuminance, both zero when no active directional light reaches the view).
 struct SurfaceContext {
  position:vec3<f32>,
  geometry_normal:vec3<f32>,
@@ -119,6 +123,9 @@ struct SurfaceContext {
  position_dx:vec3<f32>,
  position_dy:vec3<f32>,
  world_pixel_size:f32,
+ // The view's first active directional light; both zero when none is active.
+ sun_dir:vec3<f32>,
+ sun_color:vec3<f32>,
 }
 // What scene_volume_path returns: the `length` in metres along the
 // fragment's view ray inside the volume its material bounds, at most

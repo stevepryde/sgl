@@ -40,6 +40,9 @@ pub(crate) struct ValidatedShader {
     /// (`reads_time`), so what it does may change from frame to frame.
     pub reads_time: bool,
     pub vertex_reads_time: bool,
+    /// `material_surface` reads `SurfaceContext::sun_dir` or
+    /// `SurfaceContext::sun_color`, itself or through a helper it calls.
+    pub reads_sun: bool,
 }
 
 /// The four fragment-only depth functions followed by the pure filter.
@@ -150,6 +153,7 @@ pub(crate) fn validate(
         reads_time: usage != Usage::Effect && reads_time(&module, &info, None),
         vertex_reads_time: usage != Usage::Effect
             && reads_time(&module, &info, Some("material_vertex")),
+        reads_sun: usage != Usage::Effect && reads_sun(&module, &info),
     })
 }
 
@@ -255,7 +259,17 @@ fn reads_time(module: &naga::Module, info: &naga::valid::ModuleInfo, root: Optio
     })
 }
 
-/// Resolve member accesses through local copies, pointers and helper calls.
+/// Whether `material_surface`, itself or through a function it calls, reads
+/// `sun_dir` or `sun_color` of a `SurfaceContext`, by value or through a
+/// pointer.
+fn reads_sun(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
+    reads_context(module, info, Some("material_surface"), |context, member| {
+        context == "SurfaceContext" && matches!(member, "sun_dir" | "sun_color")
+    })
+}
+
+/// Resolve member reads through local copies, pointers and helper calls,
+/// ignoring write-only pointer accesses such as `var copy = ctx; copy.sun_color = ...;`.
 /// With a root, ignore reads in functions the entry point cannot reach.
 pub(super) fn reads_context(
     module: &naga::Module,
@@ -281,22 +295,227 @@ pub(super) fn reads_context(
     };
     module.functions.iter().any(|(handle, function)| {
         let info = &info[handle];
-        function.expressions.iter().any(|(_, expression)| {
-            let naga::Expression::AccessIndex { base, index } = *expression else {
-                return false;
-            };
-            match &info[base].ty {
-                naga::proc::TypeResolution::Handle(ty) => matches_member(*ty, index),
-                naga::proc::TypeResolution::Value(naga::TypeInner::Pointer { base, .. }) => {
-                    matches_member(*base, index)
-                }
-                naga::proc::TypeResolution::Value(_) => false,
-            }
-        }) && root.is_none_or(|root| {
-            let name = function.name.as_deref().unwrap_or_default();
-            name == root || reaches(module, root, &[name]).is_some()
-        })
+        function
+            .expressions
+            .iter()
+            .any(|(expr_handle, expression)| {
+                let naga::Expression::AccessIndex { base, index } = *expression else {
+                    return false;
+                };
+                let (matched, is_pointer) = match &info[base].ty {
+                    naga::proc::TypeResolution::Handle(ty) => (
+                        matches_member(*ty, index),
+                        matches!(module.types[*ty].inner, naga::TypeInner::Pointer { .. }),
+                    ),
+                    naga::proc::TypeResolution::Value(naga::TypeInner::Pointer {
+                        base, ..
+                    }) => (matches_member(*base, index), true),
+                    naga::proc::TypeResolution::Value(_) => (false, false),
+                };
+                matched
+                    && (!is_pointer
+                        || pointer_access_is_read(module, function, expr_handle, &mut Vec::new()))
+            })
+            && root.is_none_or(|root| {
+                let name = function.name.as_deref().unwrap_or_default();
+                name == root || reaches(module, root, &[name]).is_some()
+            })
     })
+}
+
+/// Whether a pointer `AccessIndex` (or pointer `FunctionArgument`) handle is
+/// ever read (loaded, used in an atomic/uniform load, or passed to a callee
+/// that reads that parameter) rather than only written through
+/// `Statement::Store`.
+fn pointer_access_is_read(
+    module: &naga::Module,
+    function: &naga::Function,
+    root: naga::Handle<naga::Expression>,
+    visited: &mut Vec<(naga::Handle<naga::Function>, u32)>,
+) -> bool {
+    let mut derived = vec![root];
+    for (handle, expr) in function.expressions.iter() {
+        match *expr {
+            naga::Expression::Access { base, index } => {
+                if derived.contains(&index) {
+                    return true;
+                }
+                if derived.contains(&base) {
+                    derived.push(handle);
+                }
+            }
+            naga::Expression::AccessIndex { base, .. } => {
+                if derived.contains(&base) {
+                    derived.push(handle);
+                }
+            }
+            _ if expression_uses_any(expr, &derived) => return true,
+            _ => {}
+        }
+    }
+    block_reads_any(module, &function.body, &derived, visited)
+}
+
+fn function_arg_is_read(
+    module: &naga::Module,
+    callee: naga::Handle<naga::Function>,
+    arg_index: u32,
+    visited: &mut Vec<(naga::Handle<naga::Function>, u32)>,
+) -> bool {
+    if visited.contains(&(callee, arg_index)) {
+        return true;
+    }
+    visited.push((callee, arg_index));
+    let func = &module.functions[callee];
+    let read = func.expressions.iter().any(|(handle, expr)| {
+        matches!(*expr, naga::Expression::FunctionArgument(index) if index == arg_index)
+            && pointer_access_is_read(module, func, handle, visited)
+    });
+    visited.pop();
+    read
+}
+
+fn expression_uses_any(
+    expr: &naga::Expression,
+    handles: &[naga::Handle<naga::Expression>],
+) -> bool {
+    let has = |h: naga::Handle<naga::Expression>| handles.contains(&h);
+    match expr {
+        naga::Expression::Load { pointer } => has(*pointer),
+        naga::Expression::ArrayLength(h)
+        | naga::Expression::Unary { expr: h, .. }
+        | naga::Expression::Splat { value: h, .. }
+        | naga::Expression::Swizzle { vector: h, .. }
+        | naga::Expression::As { expr: h, .. }
+        | naga::Expression::Relational { argument: h, .. }
+        | naga::Expression::Derivative { expr: h, .. }
+        | naga::Expression::RayQueryGetIntersection { query: h, .. } => has(*h),
+        naga::Expression::Compose { components, .. } => components.iter().any(|&c| has(c)),
+        naga::Expression::Binary { left, right, .. } => has(*left) || has(*right),
+        naga::Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => has(*condition) || has(*accept) || has(*reject),
+        naga::Expression::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => has(*arg) || arg1.is_some_and(has) || arg2.is_some_and(has) || arg3.is_some_and(has),
+        naga::Expression::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            offset,
+            depth_ref,
+            ..
+        } => {
+            has(*image)
+                || has(*sampler)
+                || has(*coordinate)
+                || array_index.is_some_and(has)
+                || offset.is_some_and(has)
+                || depth_ref.is_some_and(has)
+        }
+        naga::Expression::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            sample,
+            level,
+        } => {
+            has(*image)
+                || has(*coordinate)
+                || array_index.is_some_and(has)
+                || sample.is_some_and(has)
+                || level.is_some_and(has)
+        }
+        naga::Expression::ImageQuery { image, .. } => has(*image),
+        _ => false,
+    }
+}
+
+fn block_reads_any(
+    module: &naga::Module,
+    block: &naga::Block,
+    handles: &[naga::Handle<naga::Expression>],
+    visited: &mut Vec<(naga::Handle<naga::Function>, u32)>,
+) -> bool {
+    let has = |h: naga::Handle<naga::Expression>| handles.contains(&h);
+    block.iter().any(|stmt| match stmt {
+        naga::Statement::Emit(_)
+        | naga::Statement::Break
+        | naga::Statement::Continue
+        | naga::Statement::Kill
+        | naga::Statement::ControlBarrier(_)
+        | naga::Statement::MemoryBarrier(_) => false,
+        naga::Statement::Block(inner) => block_reads_any(module, inner, handles, visited),
+        naga::Statement::If {
+            condition,
+            accept,
+            reject,
+        } => {
+            has(*condition)
+                || block_reads_any(module, accept, handles, visited)
+                || block_reads_any(module, reject, handles, visited)
+        }
+        naga::Statement::Switch { selector, cases } => {
+            has(*selector)
+                || cases
+                    .iter()
+                    .any(|c| block_reads_any(module, &c.body, handles, visited))
+        }
+        naga::Statement::Loop {
+            body,
+            continuing,
+            break_if,
+        } => {
+            break_if.is_some_and(has)
+                || block_reads_any(module, body, handles, visited)
+                || block_reads_any(module, continuing, handles, visited)
+        }
+        naga::Statement::Return { value } => value.is_some_and(has),
+        naga::Statement::Store { value, .. } => has(*value),
+        naga::Statement::Call {
+            function: callee,
+            arguments,
+            ..
+        } => arguments.iter().enumerate().any(|(idx, &arg)| {
+            has(arg) && function_arg_is_read(module, *callee, idx as u32, visited)
+        }),
+        naga::Statement::Atomic { pointer, value, .. } => has(*pointer) || has(*value),
+        naga::Statement::WorkGroupUniformLoad { pointer, .. } => has(*pointer),
+        naga::Statement::ImageStore {
+            image,
+            coordinate,
+            array_index,
+            value,
+        } => has(*image) || has(*coordinate) || array_index.is_some_and(has) || has(*value),
+        naga::Statement::ImageAtomic {
+            image,
+            coordinate,
+            array_index,
+            value,
+            ..
+        } => has(*image) || has(*coordinate) || array_index.is_some_and(has) || has(*value),
+        naga::Statement::RayQuery { query, .. } => has(*query),
+        naga::Statement::RayPipelineFunction(_) => false,
+        naga::Statement::SubgroupBallot { predicate, .. } => predicate.is_some_and(has),
+        naga::Statement::SubgroupCollectiveOperation { argument, .. } => has(*argument),
+        naga::Statement::SubgroupGather { argument, .. } => has(*argument),
+        naga::Statement::CooperativeStore { target, .. } => has(*target),
+    })
+}
+
+/// Isolated Naga check of `reads_sun` against the material contract alone, for
+/// fast classification tests without composing every geometry program variant.
+#[cfg(test)]
+pub(super) fn material_reads_sun(source: &str) -> Result<bool, ShaderError> {
+    let Parsed { module, info, .. } = parse_checked(&MATERIAL, source, "")?;
+    Ok(reads_sun(&module, &info))
 }
 
 /// A validation error with what it holds, outermost first.

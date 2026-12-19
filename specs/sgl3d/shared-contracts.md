@@ -35,7 +35,13 @@ panorama: this frame's after a reset, where either frame's backdrop is a colour,
 probe capture. With `FRAME_BACKDROP_SKY` , `Frame` holds the procedural sky's backdrop
 values (the camera's distance from the planet's centre and each directional light's disc,
 its radiance and angular radius), and its directional lights are as they reach the camera
-through the sky's air (`view::directional_light`).
+through the sky's air (`view::directional_light`). `Frame` also holds `primary_sun`
+(`PrimarySun`, `shading::uniforms::PrimarySunUniform` and `shading/primary_sun.wgsl`),
+resolved once by `view::frame_uniform` from the already-packed `directional_lights` array:
+the first active directional light in slot order (`illuminance > 0`), carrying unit
+world-space `sun_dir` toward the light and linear RGB `sun_color` (`color * illuminance`,
+already attenuated by atmospheric transmittance and visible disc fraction under a procedural
+sky), or zeros for both when no active directional light reaches the view (`D-246`).
 
 ## Bind groups
 
@@ -1434,8 +1440,9 @@ evaluation is the last submitted frame's), `MaterialSurface` (base colour with c
 its alpha, emission, metallic, perceptual roughness, the mapped world normal, occlusion,
 specular, clearcoat and its roughness, transmission, thickness, attenuation, IOR and
 dispersion) and `SurfaceContext` (position, geometry normal, view (`pbr_view`), UV, colour,
-`custom` , the instance's data, the pose and its axis scales, time, phase, front, pixel and
-view depth). Before calling the surface function, raster provides
+`custom` , the instance's data, the pose and its axis scales, time, phase, front, pixel,
+view depth, world position derivatives, and the view's primary directional light `sun_dir`
+and `sun_color` from `Frame::primary_sun` (`D-246`)). Before calling the surface function, raster provides
 `position_dx` and `position_dy` (world position derivatives under the view
 mip bias) and `world_pixel_size` (the larger of their lengths), safe to read
 in divergent branches. `sgl_filter_roughness(roughness, normal_variance)`
@@ -1464,7 +1471,10 @@ draws', with scene depth) and the caster program, for `view::pipelines` and `add
 validation alike. Validation includes the caustics declarations with the
 contact mask, reserving the names of both providers. `add_shader` (`shading::shader::validate`) records whether
 `material_surface` reaches `scene_volume_path` , itself or through a function it calls (the
-shader reads its volume path, which draws its materials' meshes into the volume layers), and
+shader reads its volume path, which draws its materials' meshes into the volume layers),
+whether any function reads `time` or `phase`, and whether `material_surface` (itself or
+through a helper) reads `SurfaceContext::sun_dir` or `SurfaceContext::sun_color`
+(`Shader::reads_sun`, for temporal composition and masked shadow-cache invalidation), and
 refuses a module with the typed `ShaderError` and adds nothing: a directive; a name SGL3D's
 programs on either binding tier declare, or a WGSL predeclared type, enumerant or built-in
 function, which a module-scope declaration would replace in SGL3D's calls (naga resolves the
@@ -1570,7 +1580,8 @@ Define `struct SkyLayerParams` (uniform layout, at most 96 bytes) and
 The shader contract's isolated validation, reserved names and counted-loop
 budget apply. No globals, textures, derivatives or discard. Validate both
 complete programs at registration. The context supplies unit world
-`ray_dir`, `sun_dir` toward directional slot zero (+Y when off), and
+`ray_dir`, `sun_dir` toward directional slot zero (+Y when off; above-atmosphere,
+independent of `SurfaceContext`/`EffectContext`'s active-light `primary_sun` in `D-246`), and
 `time` and `phase` as for materials. Both programs share the view's optional
 group 1 (clock and sun, parameter block) and one shading provider. Replace
 non-finite channels with zero and clamp linear RGB to 0..65504.
@@ -1582,7 +1593,9 @@ non-finite channels with zero and clamp linear RGB to 0..65504.
 and the frame's `size` in scene-size pixels, its `view_depth` and its `distance` along the
 view ray in metres to the surface, the Surface contract's depth, `SCENE_DEPTH_FAR` at the
 sky, the ray's unit direction `ray` and the `eye` in the render frame, the frame's
-`exposure` multiplier, `time` and `phase` , as the shader contract's), and the functions it
+`exposure` multiplier, `time` and `phase` , as the shader contract's, and the view's primary
+directional light `sun_dir` and `sun_color`, copied from the view's prepared
+`Frame::primary_sun` into `HdrEffectFrame::primary_sun` (`D-246`)), and the functions it
 may call, `effect_color` , `effect_view_depth` and `effect_distance` at a `uv` , which SGL3D
 maps to the antialiased frame (bilinear over texels within `SCENE_COLOR_MAX` , clamped to
 its edge) and to the render-size depth texel under it (unfiltered), so an effect needs no

@@ -482,21 +482,26 @@ These rules redraw a cached face exactly; they cost time, not history.
 - **Rule.** A face redraws its static layer when its `FaceKey` differs at all from the one it holds:
   light, `LightView` (position, range, shape), face, visibility mask, the materials' caster revision,
   what the shaders of static casters reaching the face read (the frame's `elapsed_seconds` exactly,
-  where a shader reads time, and parameter revisions) and the material-map constants.
-- **Raised by.** Caster material edits, visibility-mask changes, and the clock.
+  where a shader reads time, the view's resolved primary sun bits where an alpha-masked shader's
+  `material_surface` reads `sun_dir` or `sun_color`, and parameter revisions) and the material-map
+  constants.
+- **Raised by.** Caster material edits, visibility-mask changes, the clock, and primary directional
+  light changes for sun-reading masked casters.
 - **Stays triggered while.** Every frame for a face reached by a static caster whose shader reads
   time (cost only).
 - **Source.** SGL3D's own, after Unreal's and HDRP's cached shadow maps (documentation only) and
   Godot's `is_animated()`. Code: `src/stages/shadows/local/plan.rs` (`Plan::place`).
 - **Guard.** `shader_driven_casters_redraw_when_their_shaders_inputs_change`,
-  `casters_whose_shaders_ignore_the_time_keep_their_shadows_as_it_passes` (`src/stages/shadows/local/tests.rs`).
+  `casters_whose_shaders_ignore_the_time_keep_their_shadows_as_it_passes`,
+  `primary_sun_updates_masked_shadow_coverage` (`src/stages/shadows/local/tests.rs`).
 - **Status.** Rule.
 
 #### S-30 Moving casters changed
 
 - **Rule.** A face copies its static layer and redraws its moving casters when its list of moving
   casters differs: one entered or left, its pose (exact matrix equality), geometry, deformation
-  revision, or its shaders' inputs and shader data changed, or what its casters take of its
+  revision, or its shaders' inputs (including resolved primary sun bits for sun-reading masked
+  casters) and shader data changed, or what its casters take of its
   material override (`Instance::cast_override`): whether it fades it, which takes its opaque
   meshes out of every shadow, and the override itself where its model has a masked mesh, whose
   cut-out takes its alpha.
@@ -507,7 +512,8 @@ These rules redraw a cached face exactly; they cost time, not history.
 - **Guard.** `point_light_shadows_follow_current_opaque_blockers`,
   `a_frame_in_which_nothing_moved_in_range_draws_no_shadows`,
   `an_instance_its_override_fades_casts_no_shadow_from_its_next_frame` (`src/stages/shadows/local/tests.rs`),
-  `a_face_is_drawn_once_to_erase_a_shadow_and_never_for_a_mover_that_casts_none` (`src/stages/shadows/local/plan.rs`).
+  `a_face_is_drawn_once_to_erase_a_shadow_and_never_for_a_mover_that_casts_none` (`src/stages/shadows/local/plan.rs`),
+  `primary_sun_updates_masked_shadow_coverage` (`src/stages/shadows/local/tests.rs`).
 - **Status.** Rule.
 
 #### S-31 A moved light draws everything and keeps no static layer
@@ -619,8 +625,10 @@ These rules redraw a cached face exactly; they cost time, not history.
   identity, render-origin generation (`Scene::origin_revision`), cascade map size, exact
   IEEE-754 bits of `clip_from_world` (finite), visibility mask, material caster revision,
   diagnostic map switches, no pending static edit intersecting the cascade's five conservative
-  frustum planes (no near plane), identical static custom-shader state (with conservative
-  redraw for custom masked shaders backed by `emission_render_texture`), no intersecting live
+  frustum planes (no near plane), identical static custom-shader state (including resolved primary
+  sun bits for alpha-masked casters whose `material_surface` reads `sun_dir` or `sun_color`, and
+  conservative redraw for custom masked shaders backed by `emission_render_texture`), no
+  intersecting live
   moving or deforming directional caster, and continuous static-edit examination (`prev + 1 >=
   now`). A real redraw clears its physical layer's committed key immediately and publishes its
   new key only on `finish_frame` (F-4); a real probe capture (`encode_capture`) or allocation
@@ -638,7 +646,8 @@ These rules redraw a cached face exactly; they cost time, not history.
   `src/stages/shadows/directional/cache.rs` (`Cache::plan`, `Cache::finish`),
   `src/stages/shadows/directional.rs` (`Directional::prepare`, `Directional::encode_capture`).
 - **Guard.** `directional_cascade_cache_reuses_and_invalidates_exactly`,
-  `directional_cascade_cache_honors_commit_and_planning_safety`
+  `directional_cascade_cache_honors_commit_and_planning_safety`,
+  `primary_sun_updates_masked_shadow_coverage`
   (`src/stages/shadows/directional/cache_tests.rs`).
 - **Status.** Rule.
 

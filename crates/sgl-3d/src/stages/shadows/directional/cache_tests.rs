@@ -405,3 +405,215 @@ fn directional_cascade_cache_honors_commit_and_planning_safety() {
     render_frame(gpu, &mut renderer, &mut scene, &input, &high, &output, true);
     assert_eq!(renderer.view.views.cascade_work, [CascadeWork::Reuse; 4]);
 }
+
+/// Holding clock, geometry, and the shadow-casting light fixed while changing
+/// an unshadowed primary light across a masked shader's coverage threshold
+/// redraws cascades for a sun-reading masked caster and updates its shadow,
+/// while preserving full cascade cache reuse for a non-reading masked caster.
+#[test]
+fn primary_sun_updates_masked_shadow_coverage() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let cfg = settings();
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &cfg);
+    let output = crate::view::targets::target(&device, "output", SIZE, gbuffer::COLOR);
+
+    let make_input = |primary_illuminance: f32| {
+        let mut input = FrameInput::new(Camera {
+            view: glam::camera::rh::view::look_at_mat4(Vec3::new(0., 6., 8.), Vec3::ZERO, Vec3::Y),
+            projection: crate::perspective(1.0, 1.0, 0.1),
+            eye: Vec3::new(0., 6., 8.),
+        });
+        // Slot 0: unshadowed primary light (selected for SurfaceContext::sun_color).
+        input.directional_lights[0] = Some(DirectionalLight {
+            direction: Vec3::new(0., -1., 0.),
+            color: [1., 1., 1.],
+            illuminance: primary_illuminance,
+            shadow: None,
+            ..DirectionalLight::default()
+        });
+        // Slot 1: fixed shadow-casting directional light whose cascades never move.
+        input.directional_lights[1] = Some(DirectionalLight {
+            direction: Vec3::new(0., -1., 0.),
+            color: [1., 1., 1.],
+            illuminance: 20.,
+            shadow: Some(DirectionalShadow {
+                distance: 40.,
+                cascades: 2,
+            }),
+            ..DirectionalLight::default()
+        });
+        input
+    };
+
+    const SUN_MASK_SHADER: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color.a=select(0.,1.,ctx.sun_color.r>1.5);
+ return out;
+}
+"#;
+    const STILL_MASK_SHADER: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ return s;
+}
+"#;
+
+    let build_scene = |wgsl: &str| {
+        let mut scene = Scene::new(&device, &queue);
+        // Floor receiving the shadow.
+        add_box(
+            gpu,
+            &mut scene,
+            Mat4::from_translation(Vec3::new(0., -0.5, 0.))
+                * Mat4::from_scale(Vec3::new(40., 1., 40.)),
+            Mobility::Static,
+        );
+        // Large horizontal masked blocker directly overhead at y = 2, outside camera center view.
+        let mut blocker = test_support::cube();
+        blocker.materials[0].alpha = AlphaMode::Mask { cutoff: 0.5 };
+        let added = scene.add_asset(&device, &queue, blocker).unwrap();
+        let shader = scene
+            .add_shader(crate::ShaderSource {
+                wgsl: wgsl.into(),
+                label: "sun mask".into(),
+            })
+            .unwrap();
+        test_support::set_shader(&mut scene, &queue, added.materials[0], (shader, 0.));
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::new(0., 2.5, 0.))
+                        * Mat4::from_scale(Vec3::new(4., 0.1, 4.)),
+                    visible: false,
+                    capture_visible: true,
+                    ..InstanceState::new(added.model)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        scene
+    };
+
+    let center_luma = || {
+        let bytes = test_support::read(&device, &queue, output.texture(), 8);
+        let base = ((32 * SIZE[0] + 32) * 8) as usize;
+        test_support::half(&bytes[base..base + 2])
+            + test_support::half(&bytes[base + 2..base + 4])
+            + test_support::half(&bytes[base + 4..base + 6])
+    };
+
+    // Sun-reading masked caster: changing slot 0 across threshold redraws cascades and flips shadow.
+    let mut reading_scene = build_scene(SUN_MASK_SHADER);
+    let opaque_sun = make_input(2.0);
+    let cutout_sun = make_input(1.0);
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut reading_scene,
+        &opaque_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[..2],
+        [CascadeWork::Draw; 2]
+    );
+    let shadowed_luma = center_luma();
+    // Unchanged primary sun -> reuses both cascades.
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut reading_scene,
+        &opaque_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[..2],
+        [CascadeWork::Reuse; 2]
+    );
+    // Cross threshold -> cascade 1 (which the blocker at ~9 m reaches) redraws
+    // while cascade 0 (0.1..4 m, untouched) stays reused, and the floor shadow lifts.
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut reading_scene,
+        &cutout_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[0],
+        CascadeWork::Reuse,
+        "cascade 0 untouched by the sun-reading blocker should stay reused"
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[1],
+        CascadeWork::Draw,
+        "changing primary sun must redraw cascade 1 for sun-reading masked caster"
+    );
+    let lit_luma = center_luma();
+    assert!(
+        lit_luma > shadowed_luma * 2.0,
+        "cut-out caster should lift floor shadow: lit {lit_luma} vs shadowed {shadowed_luma}"
+    );
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut reading_scene,
+        &cutout_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[..2],
+        [CascadeWork::Reuse; 2]
+    );
+
+    // Non-reading masked caster: changing slot 0 keeps full cascade cache reuse.
+    let mut still_scene = build_scene(STILL_MASK_SHADER);
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut still_scene,
+        &opaque_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[..2],
+        [CascadeWork::Draw; 2]
+    );
+    render_frame(
+        gpu,
+        &mut renderer,
+        &mut still_scene,
+        &cutout_sun,
+        &cfg,
+        &output,
+        true,
+    );
+    assert_eq!(
+        renderer.view.views.cascade_work[..2],
+        [CascadeWork::Reuse; 2],
+        "non-sun-reading masked caster must keep cascade cache reuse across primary sun changes"
+    );
+}

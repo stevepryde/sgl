@@ -132,7 +132,7 @@ impl Prepare {
         cascade_size: u32,
         dynamic_gi: &Cascades<ProbePlacement>,
         views: &mut CaptureViews,
-    ) {
+    ) -> crate::shading::uniforms::PrimarySunUniform {
         let shadow = FrameShadow::capture(input, center, cascade_size, scene.origin());
         let frame = frame_uniform(input, center, &shadow, None, scene.light_grid(), dynamic_gi);
         let write = |buffer: &wgpu::Buffer, bytes: &[u8]| {
@@ -197,5 +197,6 @@ impl Prepare {
             &scene.decals,
             |_| true,
         );
+        frame.primary_sun
     }
 }

@@ -47,7 +47,10 @@
 // effect changes); the frame's `time` (FrameInput::elapsed_seconds in f32,
 // which loses precision over a long session) and `phase`, where that time
 // falls in the hour over which material animation repeats exactly, 0..1,
-// as the shader contract's.
+// as the shader contract's; and the view's first active directional light
+// (`sun_dir`, unit world-space direction toward the light, and `sun_color`,
+// linear RGB normal-incidence illuminance, both zero when no active
+// directional light reaches the view).
 struct EffectContext {
  uv:vec2<f32>,
  pixel:vec2<f32>,
@@ -59,4 +62,6 @@ struct EffectContext {
  eye:vec3<f32>,
  time:f32,
  phase:f32,
+ sun_dir:vec3<f32>,
+ sun_color:vec3<f32>,
 }

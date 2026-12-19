@@ -1497,3 +1497,23 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   synthesis, randomness and layering. Chromium can interpolate into the next
   hit at fractional rates even with a scheduled end. Isolate partial regions
   in bounded, reusable Web Audio buffers. Native voices share the original PCM.
+
+- **D-246 — Primary directional light on `SurfaceContext` and `EffectContext` (2026-12-19, #1155).**
+  Expose `sun_dir: vec3<f32>` and `sun_color: vec3<f32>` on `SurfaceContext` and
+  `EffectContext` from one shared 32-byte `PrimarySunUniform` / `PrimarySun`
+  composed into both `Frame` and `HdrEffectFrame`, resolved once per view in
+  `view::frame_uniform` over the already-packed `directional_lights` array.
+  Select the first active directional light in `FrameInput::directional_lights`
+  order (`illuminance > 0`, independent of brightness or shadow casting):
+  `sun_dir` is the unit world-space vector toward the light, and `sun_color` is
+  linear RGB normal-incidence illuminance (`color * illuminance`, already
+  attenuated by atmospheric transmittance and visible disc fraction under
+  `FrameEnvironment::Sky`; an active black light keeps its direction and returns
+  black). When no active directional light reaches the view, both are zero.
+  `SkyLayerContext::sun_dir` stays unchanged (above-atmosphere slot-0 direction
+  with `+Y` fallback) because sky layers author celestial features independent
+  of horizon attenuation. Materials whose `material_surface` reads `sun_dir` or
+  `sun_color` (`Shader::reads_sun`) treat any bit change in the view's resolved
+  primary sun since the last finished frame as `ShadingChange::Edited` (M-16,
+  U-11), and alpha-masked sun-reading casters key directional cascades (S-37)
+  and local shadows (S-29, S-30) on those six bits.

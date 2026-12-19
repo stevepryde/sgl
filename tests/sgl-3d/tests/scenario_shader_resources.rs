@@ -838,3 +838,145 @@ fn vertex_only_edit_rejects_taa_history() {
 fn vertex_only_edit_rejects_fsr3_history() {
     vertex_colour_and_cutout(Antialiasing::Fsr3)
 }
+
+// End-to-end GPU check of primary directional light slot selection across all
+// 8 cases in both `SurfaceContext` and `EffectContext`: absent, zero-length,
+// zero-illuminance, second-only, two active, brighter second, shadow-casting
+// second, and active black light (preserves direction, returns black).
+#[test]
+fn primary_sun_follows_active_slot_order() {
+    let Some(gpu) = gpu() else { return };
+    let lens = scenario::geometry::View {
+        size: [32, 32],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    const SURFACE: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=vec4(0.,0.,0.,1.);
+ out.emission=select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=16.);
+ return out;
+}
+"#;
+    const EFFECT: &str = r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,p:EffectParams)->vec3<f32> {
+ return select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=16.);
+}
+"#;
+    let shader = rig.scene.add_shader(source(SURFACE)).unwrap();
+    let effect_id = rig.scene.add_hdr_effect(source(EFFECT)).unwrap();
+    let effect = rig.scene.hdr_effect(effect_id, &[0u8; 16]).unwrap();
+    rig.add_shaded(
+        &Shape::card(Vec2::splat(20.), 0., 0.),
+        Pose::at(-Vec3::Z * 2.),
+        0,
+        (shader, 0.),
+        &[0u8; 16],
+    );
+    rig.views[0].input.hdr_effect = Some(effect);
+
+    let light =
+        |dir: Vec3, color: [f32; 3], illuminance: f32, shadow: bool| sgl_3d::DirectionalLight {
+            direction: dir,
+            color,
+            illuminance,
+            shadow: shadow.then(sgl_3d::DirectionalShadow::default),
+            ..Default::default()
+        };
+    let cases = [
+        ("absent", [None, None], [0.; 3], [0.; 3]),
+        (
+            "zero-length",
+            [Some(light(Vec3::ZERO, [1.; 3], 4., false)), None],
+            [0.; 3],
+            [0.; 3],
+        ),
+        (
+            "zero-illuminance",
+            [
+                Some(light(Vec3::new(3., -4., 0.), [1.; 3], 0., false)),
+                None,
+            ],
+            [0.; 3],
+            [0.; 3],
+        ),
+        (
+            "second-only",
+            [
+                None,
+                Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 4., false)),
+            ],
+            [-0.6, 0.8, 0.],
+            [1., 2., 3.],
+        ),
+        (
+            "two-active",
+            [
+                Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 4., false)),
+                Some(light(Vec3::new(0., -3., 4.), [1.; 3], 2., false)),
+            ],
+            [-0.6, 0.8, 0.],
+            [1., 2., 3.],
+        ),
+        (
+            "brighter-second",
+            [
+                Some(light(Vec3::new(3., -4., 0.), [0.25, 0.5, 0.75], 1., false)),
+                Some(light(Vec3::new(0., -3., 4.), [1.; 3], 100., false)),
+            ],
+            [-0.6, 0.8, 0.],
+            [0.25, 0.5, 0.75],
+        ),
+        (
+            "shadow-casting-second",
+            [
+                Some(light(Vec3::new(3., -4., 0.), [0.5, 0.25, 0.75], 2., false)),
+                Some(light(Vec3::new(0., -3., 4.), [1.; 3], 10., true)),
+            ],
+            [-0.6, 0.8, 0.],
+            [1., 0.5, 1.5],
+        ),
+        (
+            "active-black",
+            [
+                Some(light(Vec3::new(3., -4., 0.), [0.; 3], 4., false)),
+                Some(light(Vec3::new(0., -3., 4.), [1.; 3], 10., false)),
+            ],
+            [-0.6, 0.8, 0.],
+            [0.; 3],
+        ),
+    ];
+
+    for (frame, (label, lights, expected_dir, expected_color)) in cases.into_iter().enumerate() {
+        rig.views[0].input.directional_lights = lights;
+        rig.render(frame as u32);
+        for (kind, image) in [
+            ("surface", rig.read(Target::Composite)),
+            ("HDR effect", rig.read(Target::HdrEffect)),
+        ] {
+            let dir_texel = image.at([16, 8]);
+            let col_texel = image.at([16, 24]);
+            for c in 0..3 {
+                let got_dir = dir_texel[c] * 2. - 1.;
+                assert!(
+                    (got_dir - expected_dir[c]).abs() <= 0.01,
+                    "{label} {kind} dir[{c}] = {got_dir}, expected {}",
+                    expected_dir[c]
+                );
+                assert!(
+                    (col_texel[c] - expected_color[c]).abs() <= 0.01 * expected_color[c].max(1.),
+                    "{label} {kind} color[{c}] = {}, expected {}",
+                    col_texel[c],
+                    expected_color[c]
+                );
+            }
+        }
+    }
+}

@@ -54,7 +54,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->M
  out.thickness=min(select(scene_depth_behind(ctx),path.length,measured)/scale,8.);
  out.base_color=vec4(s.base_color.rgb*vec3(params.tint,1.),s.base_color.a*select(0.5,1.,scene_depth_available()));
  out.roughness=clamp(s.roughness+abs(dpdx(ctx.position.x)),0.,1.);
- out.emission=s.emission*ctx.custom.w+vec3(0.,min(scene_depth(ctx.pixel),1.)*0.,ctx.time*0.);
+ out.emission=s.emission*ctx.custom.w+vec3(0.,min(scene_depth(ctx.pixel),1.)*0.,ctx.time*0.)+ctx.sun_dir*0.+ctx.sun_color*0.;
  return out;
 }
 "#;
@@ -601,6 +601,70 @@ fn reading_the_time_is_recorded() {
         assert_eq!(validated.reads_time, reads, "{source}");
         assert_eq!(validated.vertex_reads_time, vertex_reads, "{source}");
     }
+}
+
+// Plausible defects: a shader reading `SurfaceContext::sun_dir` or
+// `sun_color` directly, through a local copy, a pointer, or a helper called by
+// `material_surface` missed by `reads_sun`; or a shader that reads only other
+// members, its own struct with the same field names, or an unreachable helper
+// falsely marked as reading the primary sun.
+#[wasm_bindgen_test(unsupported = test)]
+fn primary_sun_reads_are_recorded_from_material_surface() {
+    let module = |helpers: &str, surface: &str| {
+        format!(
+            "{PARAMS}{helpers}\nfn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {{ return v; }}\nfn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {{\n var out=s;\n {surface}\n return out;\n}}"
+        )
+    };
+    let helper_dir =
+        "fn sun_dot(ctx:SurfaceContext)->f32 { return dot(ctx.geometry_normal,ctx.sun_dir); }";
+    let helper_ptr =
+        "fn sun_tint(ctx:ptr<function,SurfaceContext>)->vec3<f32> { return (*ctx).sun_color; }";
+    let helper_vec_read = "fn read_vec(v:ptr<function,vec3<f32>>)->vec3<f32> { return *v; }";
+    let helper_write_only =
+        "fn clear_sun(ctx:ptr<function,SurfaceContext>) { (*ctx).sun_color=vec3(0.); }";
+    let helper_vec_write = "fn clear_vec(v:ptr<function,vec3<f32>>) { *v=vec3(0.); }";
+    let own_struct = "struct OwnSun { sun_dir:vec3<f32>, sun_color:vec3<f32>, }";
+    for (helpers, surface, expected) in [
+        ("", "out.emission=ctx.sun_dir;", true),
+        ("", "out.emission=ctx.sun_color;", true),
+        ("", "var held=ctx; out.emission=held.sun_dir;", true),
+        ("", "var held=ctx; held.sun_color+=vec3(1.);", true),
+        (helper_dir, "out.emission=vec3(sun_dot(ctx));", true),
+        (
+            helper_ptr,
+            "var held=ctx; out.emission=sun_tint(&held);",
+            true,
+        ),
+        (
+            helper_vec_read,
+            "var held=ctx; out.emission=read_vec(&held.sun_color);",
+            true,
+        ),
+        ("", "var copy=ctx; copy.sun_color=vec3(0.);", false),
+        ("", "var copy=ctx; copy.sun_color.x=0.;", false),
+        (helper_write_only, "var copy=ctx; clear_sun(&copy);", false),
+        (
+            helper_vec_write,
+            "var copy=ctx; clear_vec(&copy.sun_color);",
+            false,
+        ),
+        (helper_dir, "out.emission=vec3(ctx.uv,0.);", false),
+        (
+            own_struct,
+            "let own=OwnSun(vec3(0.,1.,0.),vec3(1.)); out.emission=own.sun_dir+own.sun_color;",
+            false,
+        ),
+        ("", "out.emission=ctx.view+vec3(ctx.time);", false),
+    ] {
+        let source = module(helpers, surface);
+        let reads_sun =
+            super::validate::material_reads_sun(&source).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(reads_sun, expected, "{source}");
+    }
+    // Exercise full-program validation once end-to-end to verify registration
+    // propagates `reads_sun`.
+    let full = module("", "out.emission=ctx.sun_color;");
+    assert!(validated(&full).unwrap().reads_sun);
 }
 
 #[test]

@@ -132,6 +132,8 @@ struct Frame {
  ambient_floor_ground:vec3<f32>,
  ambient_floor_far:f32,
  sky_discs:array<vec4<f32>,FRAME_DIRECTIONAL_LIGHTS>,
+ // The view's first active directional light (primary_sun.wgsl).
+ primary_sun:PrimarySun,
  // With FRAME_FOG, the frame's one fog volume's slices (fog.wgsl), last.
  @align(16) fog:FogLayout,
 }

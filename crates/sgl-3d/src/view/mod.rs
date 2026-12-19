@@ -52,7 +52,8 @@ use crate::scene::dynamic_gi::ProbePlacement;
 use crate::shading::uniforms::{
     DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_AMBIENT_FLOOR, FRAME_BACKDROP_COLOR,
     FRAME_BACKDROP_SKY, FRAME_DYNAMIC_GI, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER,
-    FRAME_SOFT_SHADOW_FILTER, FrameUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
+    FRAME_SOFT_SHADOW_FILTER, FrameUniform, PrimarySunUniform, ShadowCascadeUniform,
+    VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -340,6 +341,28 @@ pub(crate) fn shadow_softness(input: &FrameInput) -> f32 {
     }
 }
 
+/// The view's first active directional light from the already-packed
+/// `directional_lights` array resolved by `directional_light`: unit world-space
+/// direction toward the light and linear RGB normal-incidence illuminance
+/// (`color * illuminance`), or zeros when no active directional light reaches
+/// the view.
+fn primary_sun(directional_lights: &[DirectionalLightUniform; 2]) -> PrimarySunUniform {
+    let Some(light) = directional_lights
+        .iter()
+        .find(|light| light.illuminance > 0.)
+    else {
+        return PrimarySunUniform::zeroed();
+    };
+    PrimarySunUniform {
+        sun_dir: Vec3::from(light.direction_to_light)
+            .normalize_or_zero()
+            .to_array(),
+        _pad0: 0.,
+        sun_color: (Vec3::from(light.color) * light.illuminance).to_array(),
+        _pad1: 0.,
+    }
+}
+
 /// The frame data of `input` seen from `eye` with the directional
 /// `shadow`. The `fog` argument describes the layout of
 /// the frame's fog volume while it has one (its fog or its sky's aerial
@@ -381,6 +404,7 @@ pub(crate) fn frame_uniform(
             }
         })
     });
+    let primary_sun = primary_sun(&directional_lights);
     let shadow_cascades: [ShadowCascadeUniform; MAX_SHADOW_CASCADES] =
         std::array::from_fn(|index| {
             cascades
@@ -473,6 +497,7 @@ pub(crate) fn frame_uniform(
         ambient_floor_ground: floor.ground,
         ambient_floor_far: floor.far,
         sky_discs,
+        primary_sun,
         fog: fog.unwrap_or_else(|| crate::shading::fog::FogLayout::new(None, false)),
     }
 }

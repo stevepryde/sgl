@@ -43,6 +43,7 @@ Attach custom WGSL vertex and surface functions via `Scene::add_shader(ShaderSou
 
 - Define `struct ShaderParams` (up to `shader::SHADER_PARAMS_MAX_BYTES`), `fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex`, and `fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface`.
 - Read `ctx.position_dx`, `ctx.position_dy`, and `ctx.world_pixel_size` (safe inside branches) for displaced world footprints; add unresolved normal variance with `sgl_filter_roughness(s.roughness, variance)`.
+- Read `ctx.sun_dir` (unit world vector toward the light) and `ctx.sun_color` (linear RGB normal-incidence illuminance, after atmospheric transmission under `FrameEnvironment::Sky`) for the view's first active directional light (both zero when none reaches the view).
 - Update shader params via `Scene::set_shader_parameters`, per-instance `vec4f` via `Scene::set_instance_shader_data`, and per-vertex `vec4f` via `PreparedModel::with_shader_data`.
 - On `BindingTier::Extended`, blended surface shaders may call `scene_depth_behind(ctx)` and (with `Settings::volume_paths`) `scene_volume_path(ctx)` for finite-volume Beer-Lambert absorption.
 - Examples: [`water.rs`](../../examples/sgl-3d/examples/water.rs), [`shaders.rs`](../../examples/sgl-3d/examples/shaders.rs), [`volumes.rs`](../../examples/sgl-3d/examples/volumes.rs).
@@ -116,7 +117,7 @@ Add procedural clouds, moons, or stars to `FrameEnvironment::Sky(Sky)` via `Scen
 Run a full-screen WGSL pass on resolved linear HDR (after TAA/FSR3, before DoF/motion blur/bloom/tone map) via `Scene::add_hdr_effect(ShaderSource)` and `FrameInput::hdr_effect = Some(scene.hdr_effect(id, &bytes)?)` over [`src/shading/hdr_effect_contract.wgsl`](src/shading/hdr_effect_contract.wgsl):
 
 - Define `struct EffectParams` (up to `shader::HDR_EFFECT_PARAMS_MAX_BYTES` = 256; check with `hdr_effect_parameters_layout`) and `fn hdr_effect(color: vec3f, ctx: EffectContext, params: EffectParams) -> vec3f`.
-- `color` and return are pre-exposure linear RGB (clamped `0..=65504`); sample neighbours via `effect_color(uv)`, `effect_view_depth(uv)`, `effect_distance(uv)`. Example: [`hdr_effect.rs`](../../examples/sgl-3d/examples/hdr_effect.rs).
+- `color` and return are pre-exposure linear RGB (clamped `0..=65504`); sample neighbours via `effect_color(uv)`, `effect_view_depth(uv)`, `effect_distance(uv)`, and read `ctx.sun_dir` and `ctx.sun_color` for the view's first active directional light (both zero when none reaches the view). Example: [`hdr_effect.rs`](../../examples/sgl-3d/examples/hdr_effect.rs).
 
 ## Outlines
 

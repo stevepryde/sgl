@@ -17,6 +17,8 @@ struct HdrEffectFrame {
  size:vec2<f32>,
  // shading::material::animation_phase of the frame's time.
  phase:f32,
+ // The view's first active directional light (primary_sun.wgsl).
+ primary_sun:PrimarySun,
 }
 @group(0) @binding(0) var<uniform> effect_frame:HdrEffectFrame;
 @group(0) @binding(1) var<uniform> effect_params:EffectParams;
@@ -93,6 +95,8 @@ fn effect_bound(value:f32)->f32 {
  ctx.eye=effect_frame.eye;
  ctx.time=effect_frame.time;
  ctx.phase=effect_frame.phase;
+ ctx.sun_dir=effect_frame.primary_sun.sun_dir;
+ ctx.sun_color=effect_frame.primary_sun.sun_color;
  let color=hdr_effect(texel.rgb,ctx,effect_params);
  return vec4(effect_bound(color.r),effect_bound(color.g),effect_bound(color.b),texel.a);
 }

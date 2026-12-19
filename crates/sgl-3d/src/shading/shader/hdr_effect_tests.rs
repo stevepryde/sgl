@@ -38,7 +38,7 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
  let edge=fwidth(ctx.view_depth);
  let far=select(1.,0.,effect_view_depth(ctx.uv)>=SCENE_DEPTH_FAR);
  let along=effect_distance(ctx.uv)*far+ctx.distance*0.;
- let lit=fixture_blur(ctx.uv,ctx.size)*ctx.exposure+ctx.ray*0.+ctx.eye*0.;
+ let lit=fixture_blur(ctx.uv,ctx.size)*ctx.exposure+ctx.ray*0.+ctx.eye*0.+ctx.sun_dir*0.+ctx.sun_color*0.;
  return mix(color,lit*params.tint,exp(-params.density*along))+vec3(edge*0.,ctx.pixel.x*0.,ctx.time*0.);
 }
 "#;

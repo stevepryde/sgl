@@ -26,13 +26,17 @@ use glam::{Mat4, Vec4};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ShadingKey {
     time_bits: Option<u64>,
+    sun_bits: Option<[u32; 6]>,
     parameters: u64,
 }
 
 impl ShadingKey {
-    fn merge(&mut self, time_bits: Option<u64>, parameters: u64) {
+    fn merge(&mut self, time_bits: Option<u64>, sun_bits: Option<[u32; 6]>, parameters: u64) {
         if self.time_bits.is_none() {
             self.time_bits = time_bits;
+        }
+        if self.sun_bits.is_none() {
+            self.sun_bits = sun_bits;
         }
         self.parameters = self.parameters.max(parameters);
     }
@@ -209,6 +213,7 @@ impl Cache {
         let mut has_rt_masked = [false; MAX_SHADOW_CASCADES];
         if scene.materials.shader_casts() {
             let time_bits = frame.time.to_bits();
+            let sun_bits = frame.primary_sun.bits();
             for (_, instance) in scene.instances.slots.iter() {
                 if instance.mobility != Mobility::Static || !instance.state.capture_visible {
                     continue;
@@ -216,6 +221,7 @@ impl Cache {
                 let model = scene.drawn_model(instance.state.model);
                 let mut any_shaded = false;
                 let mut reads_time = false;
+                let mut reads_sun = false;
                 let mut parameters = 0u64;
                 let mut rt_masked = false;
                 for mesh in &model.meshes {
@@ -235,6 +241,7 @@ impl Cache {
                         rt_masked = true;
                     }
                     reads_time |= caster.reads_time;
+                    reads_sun |= caster.reads_sun;
                     parameters = parameters.max(caster.parameters);
                 }
                 if !any_shaded {
@@ -246,7 +253,11 @@ impl Cache {
                         if rt_masked {
                             has_rt_masked[layer] = true;
                         } else {
-                            layer_shading[layer].merge(reads_time.then_some(time_bits), parameters);
+                            layer_shading[layer].merge(
+                                reads_time.then_some(time_bits),
+                                reads_sun.then_some(sun_bits),
+                                parameters,
+                            );
                         }
                     }
                 }

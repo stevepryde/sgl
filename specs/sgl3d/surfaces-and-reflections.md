@@ -831,8 +831,9 @@ In either case hits use the authored shading frame and the plain
 record, as no reference engine's rays evaluate a material's functions,
 and a masked shader whose coverage differs from its base map's is cut out
 of rays by the map; probe captures hold the capture's instant; and a
-static instance's local-light shadow layers refresh when its shader inputs
-change, while cascades draw every frame.
+static instance's local-light shadow layers and directional cascade layers
+refresh when its shader inputs (including `Frame::primary_sun` for
+sun-reading masked casters) change.
 
 A material may supply [ray emission](scene-content.md#ray-emission).
 World reflection and dynamic GI hits use the same submitted radiance,

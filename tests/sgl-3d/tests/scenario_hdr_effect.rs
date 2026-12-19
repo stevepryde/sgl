@@ -626,3 +626,196 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
         "{near} near, {far} far, {sky} sky pixels"
     );
 }
+
+const SUN_SURFACE_SHADER: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ out.base_color=vec4(0.,0.,0.,s.base_color.a);
+ out.emission=select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=32.);
+ return out;
+}
+"#;
+
+const SUN_EFFECT_SHADER: &str = r#"
+struct EffectParams { unused:vec4<f32>, }
+fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> {
+ return select(ctx.sun_dir*0.5+vec3(0.5),ctx.sun_color,ctx.pixel.y>=32.);
+}
+"#;
+
+fn assert_sun_sample(
+    label: &str,
+    encoded_dir: [f32; 4],
+    color: [f32; 4],
+    expected_dir: [f32; 3],
+    expected_color: [f32; 3],
+) {
+    for c in 0..3 {
+        let dir = encoded_dir[c] * 2. - 1.;
+        assert!(
+            (dir - expected_dir[c]).abs() <= 0.01,
+            "{label}: sun_dir[{c}] = {dir}, expected {}",
+            expected_dir[c]
+        );
+        assert!(
+            (color[c] - expected_color[c]).abs() <= 0.01 * expected_color[c].max(1.),
+            "{label}: sun_color[{c}] = {}, expected {}",
+            color[c],
+            expected_color[c]
+        );
+    }
+}
+
+// Plausible defects: `SurfaceContext` or `EffectContext` receiving an
+// unnormalized or wrong-sign direction, raw color without illuminance,
+// exposure/BRDF scaling, or missing blended-pass assignment.
+#[test]
+fn primary_sun_reaches_materials_and_effects() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let lens = View {
+        size: [64, 64],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    let shader = rig
+        .scene
+        .add_shader(ShaderSource {
+            wgsl: SUN_SURFACE_SHADER.into(),
+            label: "primary sun surface".into(),
+        })
+        .unwrap();
+    let effect_id = rig
+        .scene
+        .add_hdr_effect(ShaderSource {
+            wgsl: SUN_EFFECT_SHADER.into(),
+            label: "primary sun effect".into(),
+        })
+        .unwrap();
+    let effect = rig.scene.hdr_effect(effect_id, &[0u8; 16]).unwrap();
+
+    let (opaque_left, left_pose) = plane(2., -1.);
+    rig.add_shaded(&opaque_left, left_pose, 0, (shader, 0.), &[0u8; 16]);
+    let (right_shape, right_pose) = plane(2., 1.);
+    let blended_right = right_shape.blended(1.0);
+    rig.add_shaded(&blended_right, right_pose, 0, (shader, 0.), &[0u8; 16]);
+
+    rig.views[0].input.directional_lights[0] = Some(sgl_3d::DirectionalLight {
+        direction: Vec3::new(3., -4., 0.),
+        color: [0.25, 0.5, 0.75],
+        illuminance: 4.,
+        ..Default::default()
+    });
+    rig.views[0].input.hdr_effect = Some(effect);
+
+    rig.render(0);
+    let surface = rig.read(DiagnosticTarget::Composite);
+    let hdr = rig.read(DiagnosticTarget::HdrEffect);
+
+    let expected_dir = [-0.6, 0.8, 0.];
+    let expected_color = [1., 2., 3.];
+    assert_sun_sample(
+        "opaque material",
+        surface.at([16, 16]),
+        surface.at([16, 48]),
+        expected_dir,
+        expected_color,
+    );
+    assert_sun_sample(
+        "blended material",
+        surface.at([48, 16]),
+        surface.at([48, 48]),
+        expected_dir,
+        expected_color,
+    );
+    assert_sun_sample(
+        "HDR effect",
+        hdr.at([16, 16]),
+        hdr.at([16, 48]),
+        expected_dir,
+        expected_color,
+    );
+}
+
+// Plausible defect: primary sun leaked across views in one `Renderer::render`
+// submission via shared renderer or stage state.
+#[test]
+fn primary_sun_is_view_local() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let lens = View {
+        size: [64, 64],
+        fov_y: 1.0,
+        near: 0.1,
+    };
+    let mut rig = Rig::new(&gpu, lens, Antialiasing::Off, 0.);
+    let view1 = rig.add_view(lens, Antialiasing::Off);
+    let shader = rig
+        .scene
+        .add_shader(ShaderSource {
+            wgsl: SUN_SURFACE_SHADER.into(),
+            label: "primary sun view-local surface".into(),
+        })
+        .unwrap();
+    let effect_id = rig
+        .scene
+        .add_hdr_effect(ShaderSource {
+            wgsl: SUN_EFFECT_SHADER.into(),
+            label: "primary sun view-local effect".into(),
+        })
+        .unwrap();
+    let effect = rig.scene.hdr_effect(effect_id, &[0u8; 16]).unwrap();
+
+    let (left, left_pose) = plane(2., -1.);
+    let (right, right_pose) = plane(2., 1.);
+    rig.add_shaded(&left, left_pose, 0, (shader, 0.), &[0u8; 16]);
+    rig.add_shaded(&right, right_pose, 0, (shader, 0.), &[0u8; 16]);
+
+    rig.views[0].input.directional_lights[0] = Some(sgl_3d::DirectionalLight {
+        direction: Vec3::new(3., -4., 0.),
+        color: [0.5, 1.0, 0.25],
+        illuminance: 2.,
+        ..Default::default()
+    });
+    rig.views[0].input.hdr_effect = Some(effect);
+
+    rig.views[view1].input.directional_lights[0] = Some(sgl_3d::DirectionalLight {
+        direction: Vec3::new(0., -3., 4.),
+        color: [0.25, 0.5, 1.0],
+        illuminance: 4.,
+        ..Default::default()
+    });
+    rig.views[view1].input.hdr_effect = Some(effect);
+
+    // One submission rendering both views.
+    rig.render(0);
+
+    for (view, label, expected_dir, expected_color) in [
+        (0, "view 0", [-0.6, 0.8, 0.], [1., 2., 0.5]),
+        (view1, "view 1", [0., 0.6, -0.8], [1., 2., 4.]),
+    ] {
+        let surface = rig.read_view(view, DiagnosticTarget::Composite);
+        let hdr = rig.read_view(view, DiagnosticTarget::HdrEffect);
+        assert_sun_sample(
+            &format!("{label} surface"),
+            surface.at([16, 16]),
+            surface.at([16, 48]),
+            expected_dir,
+            expected_color,
+        );
+        assert_sun_sample(
+            &format!("{label} HDR effect"),
+            hdr.at([16, 16]),
+            hdr.at([16, 48]),
+            expected_dir,
+            expected_color,
+        );
+    }
+}

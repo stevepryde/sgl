@@ -271,7 +271,7 @@ impl Renderer {
             .dynamic_gi
             .lights(scene)
             .filter(|_| self.dynamic_gi_in_effect(settings, scene).rays().is_some());
-        self.shared.prepare.capture(
+        let primary_sun = self.shared.prepare.capture(
             device,
             queue,
             scene,
@@ -292,6 +292,7 @@ impl Renderer {
         let frame = crate::stages::shadows::local::ShadowFrame {
             mask: input.visibility_mask,
             time: input.elapsed_seconds,
+            primary_sun,
             layers: LayerConstants::new(&settings.diagnostics_in_effect().disable),
         };
         enum Shadows<'a> {

@@ -262,7 +262,7 @@ impl TestRenderer {
             scene,
             effective.shadow_filter == crate::view::effective::ShadowFilter::Soft,
         );
-        let history = view.begin_history(scene, &input, false);
+        let mut history = view.begin_history(scene, &input, false);
         let traced = crate::stages::prepare::Prepare::traces(scene, &effective);
         scene.begin_frame(device, queue);
         shared
@@ -296,6 +296,8 @@ impl TestRenderer {
             &mut view.views,
             &view.bindings.frame,
         );
+        view.history
+            .set_primary_sun(&mut history, values.frame.primary_sun);
         let cascade_count = (values.frame.shadow_cascade_count as usize)
             .min(crate::view::cascades::MAX_SHADOW_CASCADES);
         crate::stages::prepare::set_cascades(
@@ -333,6 +335,7 @@ impl TestRenderer {
             crate::stages::shadows::local::ShadowFrame {
                 mask: values.frame.visibility_mask,
                 time: input.elapsed_seconds,
+                primary_sun: values.frame.primary_sun,
                 layers: effective.layers,
             },
             narrowed.shadow_maps.local,

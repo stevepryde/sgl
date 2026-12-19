@@ -260,6 +260,7 @@ impl Pass {
             size: [size.width as f32, size.height as f32],
             phase: crate::shading::material::animation_phase(ctx.input.elapsed_seconds),
             _padding: 0.,
+            primary_sun: ctx.values.frame.primary_sun,
         };
         crate::counters::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&uniform));
         if self.written != Some(effect) {

@@ -711,6 +711,190 @@ fn a_shader_surface_marks_composition_only_in_frames_its_shading_changes() {
     assert_masks(&frame(&mut renderer, &mut scene), &states(0., 0.));
 }
 
+// Plausible defects (M-16, U-11): a material whose `material_surface` reads
+// `sun_dir`/`sun_color` stays unmarked when the view's resolved primary sun
+// changes; a non-reading shader is falsely marked; a masked sun-reading
+// material's cut-out half is left unmarked; an abandoned frame (no
+// `finish_frame`) or a `compile` planning pass corrupts the committed sun
+// history.
+#[test]
+fn primary_sun_changes_mark_only_reading_materials() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let Some((mut renderer, settings)) =
+        temporal_renderer(&device, &queue, settings::Antialiasing::Taa)
+    else {
+        return;
+    };
+    const SUN_CUT_SHADER: &str = r#"
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,params:ShaderParams)->MaterialVertex {
+ return v;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,params:ShaderParams)->MaterialSurface {
+ var out=s;
+ let cut=select(0.,0.5,ctx.sun_color.r>1.5);
+ out.base_color.a=select(s.base_color.a,0.,ctx.uv.x<cut);
+ return out;
+}
+"#;
+    let mut scene = Scene::new(&device, &queue);
+    test_support::add_static(&device, &queue, &mut scene, square(-6., 8.));
+    let gpu = (&device, &queue);
+    let reading = add_shader(&mut scene, SUN_CUT_SHADER);
+    let still = add_shader(&mut scene, CUTTING_SHADER);
+    let top = 0.6;
+    let bottom = -0.6;
+    // Left top: sun-reading opaque square (pixel 8, 20).
+    shaded(
+        gpu,
+        &mut scene,
+        (square(-3., 0.4), Vec3::new(-1.2, top, 0.)),
+        reading,
+        [0.; 4],
+    );
+    // Right top: non-reading opaque square (pixel 55, 20).
+    shaded(
+        gpu,
+        &mut scene,
+        (square(-3., 0.4), Vec3::new(1.2, top, 0.)),
+        still,
+        [0.; 4],
+    );
+    // Center bottom: sun-reading masked square (left cut-out half pixel 27, 44; right kept half 37, 44).
+    let mut cut = square(-3., 0.4);
+    cut.materials[0].alpha = AlphaMode::Mask { cutoff: 0.5 };
+    shaded(
+        gpu,
+        &mut scene,
+        (cut, Vec3::new(0., bottom, 0.)),
+        reading,
+        [0.; 4],
+    );
+
+    let output = crate::view::targets::target(&device, "sun masks frame", SIZE, gbuffer::COLOR);
+    let sun_input = |illuminance: f32, cut_flag: bool| {
+        let mut input = FrameInput::new(Camera {
+            view: Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye: Vec3::ZERO,
+        });
+        input.camera_cut = cut_flag;
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::NEG_Y,
+            color: [1., 1., 1.],
+            illuminance,
+            shadow: None,
+            ..Default::default()
+        });
+        input
+    };
+    let read_masks = |renderer: &TestRenderer| -> [Vec<f32>; 2] {
+        let Some(masks) = renderer.targets().temporal_masks() else {
+            let texels = (SIZE[0] * SIZE[1]) as usize;
+            return [vec![0.; texels], vec![0.; texels]];
+        };
+        let to_f32 = |view: &wgpu::TextureView| {
+            test_support::read(&device, &queue, view.texture(), 1)
+                .into_iter()
+                .map(|byte| f32::from(byte) / 255.)
+                .collect()
+        };
+        [to_f32(&masks[0]), to_f32(&masks[1])]
+    };
+    let step = |renderer: &mut TestRenderer,
+                scene: &mut Scene,
+                illuminance: f32,
+                cut_flag: bool,
+                finish: bool| {
+        let input = sun_input(illuminance, cut_flag);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        if finish {
+            queue.submit([encoder.finish()]);
+            renderer.finish_frame(scene);
+        } else {
+            // Submit to observe what the abandoned frame actually wrote, without calling finish_frame.
+            queue.submit([encoder.finish()]);
+        }
+        read_masks(renderer)
+    };
+    let states = |reading_mark: f32| {
+        [
+            ((8, 20), [0., reading_mark], "sun-reading opaque square"),
+            ((55, 20), [0., 0.], "non-reading opaque square"),
+            ((20, 20), [0., 0.], "plain floor"),
+            (
+                (27, 44),
+                [0., reading_mark],
+                "sun-reading masked left (cut-out) half",
+            ),
+            (
+                (37, 44),
+                [0., reading_mark],
+                "sun-reading masked right (kept) half",
+            ),
+        ]
+    };
+
+    // Frame 0 (first frame resets history) + Frame 1 (unchanged sun): nothing marked.
+    assert_masks(
+        &step(&mut renderer, &mut scene, 1.0, true, true),
+        &states(0.),
+    );
+    assert_masks(
+        &step(&mut renderer, &mut scene, 1.0, false, true),
+        &states(0.),
+    );
+
+    // Frame 2: primary sun crosses threshold, ABANDONED (no finish_frame).
+    // Marks reading opaque and full reading masked footprint, leaves non-reading clear.
+    assert_masks(
+        &step(&mut renderer, &mut scene, 2.0, false, false),
+        &states(1.),
+    );
+
+    // Frame 3: same changed primary sun, now FINISHED. Must still mark because Frame 2 did not finish.
+    assert_masks(
+        &step(&mut renderer, &mut scene, 2.0, false, true),
+        &states(1.),
+    );
+
+    // Planning pass with a different sun must not disturb committed sun history.
+    let planned_input = sun_input(5.0, false);
+    let compilation = renderer.renderer.compile(
+        &device,
+        &queue,
+        &mut scene,
+        &mut [crate::ViewFrame {
+            view: &mut renderer.view,
+            input: &planned_input,
+            settings: &settings,
+            output: crate::ViewOutput::Texture(&output),
+            timing: None,
+        }],
+    );
+    for job in compilation.jobs {
+        job.run();
+    }
+
+    // Frame 4: unchanged primary sun (2.0) after Frame 3 finished -> nothing marked.
+    assert_masks(
+        &step(&mut renderer, &mut scene, 2.0, false, true),
+        &states(0.),
+    );
+}
+
 // Plausible defects (sgl#945; M-16): an instance with a material override
 // drawn with a material of its own, whose parameter block
 // `set_shader_parameters` never writes, so it keeps drawing the parameters

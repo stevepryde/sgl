@@ -19,6 +19,7 @@ docs and specs the entry links.
 - `sgl-audio` on Web Audio now plays clips shorter than one pitched output step instead of dropping them. No game-code changes are needed.
 - `sgl-audio` adds `ClipRegion` to select part of a clip for playback or looping. Add `region: None` to complete `Oneshot` and `EmitterState` literals to keep whole-clip playback.
 - `sgl-3d` glTF import now falls back to an absent vertex tangent (`[0.0; 4]`) for finite zero-length authored `TANGENT` entries on non-anisotropic materials instead of rejecting the asset. No game-code changes are needed.
+- `sgl-3d` WGSL `SurfaceContext` and `EffectContext` gain `sun_dir` and `sun_color` for the first active directional light (`PrimarySun` is now a reserved WGSL module name). Append both `vec3<f32>` arguments to positional context constructors; shaders that only read the supplied contexts need no changes.
 
 ## 0.21.0 — 2026-12-19
 
