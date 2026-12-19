@@ -1,194 +1,76 @@
-# Building games with SGL
+# Building games with SGL (Agent Reference)
 
-Start here when an AI coding agent is building a game with Steve's Game
-Library. Read the guide from the same release or revision as the dependencies. Load the
-package guide and relevant source as needed; the full specs and rendering
-reference do not need to be in every prompt.
+Entry point for AI coding agents building or updating a game with SGL. Read the docs matching your SGL version or Git revision, and load only the crate guides and examples you need.
 
-## Choose a starting point
+## Task router
 
-| Task | Read | Working example or API |
+| Task | Reference | Starting example / API |
 | --- | --- | --- |
-| Build a 3D game, native or browser | [SGL3D agent guide](../crates/sgl-3d/docs/README.md), [integration conventions](3d-development.md) | [Offscreen frame](../examples/sgl-3d/examples/offscreen.rs), [WebGPU frame](../examples/sgl-3d/examples/browser_smoke.rs), [loading screen](../examples/sgl-3d/examples/loading.rs) |
-| Give a 3D surface its own vertex and surface functions (water, wind, glass) | [Programmable surfaces](../crates/sgl-3d/README.md#programmable-surfaces) | [Water](../examples/sgl-3d/examples/water.rs), [wind and glass](../examples/sgl-3d/examples/shaders.rs), [glass volumes](../examples/sgl-3d/examples/volumes.rs) |
-| Apply a game's own look to the lit 3D scene before the tone map (underwater, a tint by distance) | [HDR effects](../crates/sgl-3d/README.md#hdr-effects) | [Underwater](../examples/sgl-3d/examples/hdr_effect.rs) |
-| Highlight the block, entity or interactable a player targets in a 3D scene | [Outlines](../crates/sgl-3d/README.md#outlines) | [Targeted block](../examples/sgl-3d/examples/outline.rs) |
-| Check that normal maps (third-party textures, a generator's output) are green up, as SGL3D reads them, not green down (DirectX) | [Normal-map convention](../crates/sgl-3d/docs/README.md#steering) | [Convention check](../examples/sgl-3d/examples/normal_convention.rs) (`--example normal_convention -- --help`) |
-| Build a 2D game | [sgl-2d](../crates/sgl-2d/README.md) | [Minimal window and sprite](../examples/direct-game/src/main.rs) |
-| Add a HUD, menu, or editing tool | [sgl-2d UI](../crates/sgl-2d/README.md#ui-and-huds), [tool composition](../specs/client.md#tool-composition) | [Tool UI](../examples/sgl-2d/examples/tool_ui.rs) |
-| Add fixed-step simulation, deterministic helpers, or session input replay | [sgl-core](../crates/sgl-core/README.md) | [Public modules](../crates/sgl-core/src/lib.rs), [`replay`](../crates/sgl-core/src/replay.rs) |
-| Move boxes, balls and capsules through a 2D or 3D world of boxes, ramps, convex shapes, tiles or voxels, with lifts, doors, crowds and triggers; cast sight lines, chase cameras and ground under wheels against 3D triangles and height fields; choose a game's physics | [sgl-physics](../crates/sgl-physics/README.md), [Physics](#physics) | [Platformer](../examples/sgl-physics/examples/platformer.rs), [networked mover](../examples/sgl-physics/examples/net_mover.rs), [public API](../crates/sgl-physics/src/lib.rs) |
-| Add multiplayer transport | [sgl-net](../crates/sgl-net/README.md) | [Transport API](../crates/sgl-net/src/lib.rs) |
-| Predict the local player and interpolate everyone else over the network | [sgl-core](../crates/sgl-core/README.md) | [`prediction`](../crates/sgl-core/src/prediction.rs) |
-| Add controller support | [sgl-input](../crates/sgl-input/README.md) | [Controller example](../examples/sgl-input/examples/controllers.rs) |
-| Play 3D spatialized or 2D audio, generated samples and clip regions | [sgl-audio](../crates/sgl-audio/README.md) | [Procedural footsteps](../examples/sgl-audio/examples/procedural.rs), [public API](../crates/sgl-audio/src/lib.rs) |
-| Record deterministic fixed-rate offline video or read back 3D output frames | [sgl-capture](../crates/sgl-capture/README.md), [sgl-3d readback](../crates/sgl-3d/src/readback.rs) | [Offline video capture](../examples/sgl-3d/examples/video_capture.rs) |
-| Work directly with GPU post-effects | [sgl-post-fx](../crates/sgl-post-fx/README.md) | [SGL3D integration](../crates/sgl-3d/src/view/post_fx.rs) |
+| Build a 3D game (native or WebGPU) | [SGL3D agent guide](../crates/sgl-3d/docs/README.md), [3D conventions](3d-development.md) | [offscreen.rs](../examples/sgl-3d/examples/offscreen.rs), [browser_smoke.rs](../examples/sgl-3d/examples/browser_smoke.rs), [loading.rs](../examples/sgl-3d/examples/loading.rs) |
+| Custom 3D shaders (water, wind, glass), GPU inputs, ocean, wakes, caustics, underwater | [sgl-3d README](../crates/sgl-3d/README.md#programmable-surfaces), [SGL3D guide](../crates/sgl-3d/docs/README.md#a-mirror-or-a-water-plane) | [water.rs](../examples/sgl-3d/examples/water.rs), [shaders.rs](../examples/sgl-3d/examples/shaders.rs), [volumes.rs](../examples/sgl-3d/examples/volumes.rs) |
+| Custom sky layers, HDR post effects, object outlines, GPU particles | [sgl-3d README](../crates/sgl-3d/README.md#sky-layers), [features.md](../crates/sgl-3d/docs/features.md#gpu-particles) | [hdr_effect.rs](../examples/sgl-3d/examples/hdr_effect.rs), [outline.rs](../examples/sgl-3d/examples/outline.rs), [sprites.rs](../examples/sgl-3d/examples/sprites.rs) |
+| Check normal-map green-up convention | [Steering](../crates/sgl-3d/docs/README.md#steering) | [normal_convention.rs](../examples/sgl-3d/examples/normal_convention.rs) |
+| Build a 2D game or HUD / menu / tool UI over 3D | [sgl-2d](../crates/sgl-2d/README.md), [UI & HUDs](../crates/sgl-2d/README.md#ui-and-huds) | [direct-game](../examples/direct-game/src/main.rs), [tool_ui.rs](../examples/sgl-2d/examples/tool_ui.rs) |
+| Fixed-step clock, deterministic RNG/hashing, prediction, replay | [sgl-core](../crates/sgl-core/README.md) | [`src/lib.rs`](../crates/sgl-core/src/lib.rs), [`src/prediction.rs`](../crates/sgl-core/src/prediction.rs), [`src/replay.rs`](../crates/sgl-core/src/replay.rs) |
+| 2D/3D kinematic movement, worlds, surfaces, triggers, planar vehicle bumps | [sgl-physics](../crates/sgl-physics/README.md), [Physics](#physics) | [platformer.rs](../examples/sgl-physics/examples/platformer.rs), [net_mover.rs](../examples/sgl-physics/examples/net_mover.rs) |
+| Multiplayer transports (UDP, WebSocket, memory, simulated) | [sgl-net](../crates/sgl-net/README.md) | [`src/lib.rs`](../crates/sgl-net/src/lib.rs) |
+| Controller input & rumble | [sgl-input](../crates/sgl-input/README.md) | [controllers.rs](../examples/sgl-input/examples/controllers.rs) |
+| 3D spatial / binaural audio, reverb, generated PCM, clip regions | [sgl-audio](../crates/sgl-audio/README.md) | [procedural.rs](../examples/sgl-audio/examples/procedural.rs) |
+| Offline HDR stills, fixed-rate MP4 capture, texture readback | [sgl-capture](../crates/sgl-capture/README.md), [Offline capture](../crates/sgl-3d/docs/README.md#offline-stills-and-video) | [video_capture.rs](../examples/sgl-3d/examples/video_capture.rs) |
+| Browser WebGPU wgpu backend (`wasm32`) | [sgl-webgpu](../crates/sgl-webgpu/README.md) | [browser_smoke.rs](../examples/sgl-3d/examples/browser_smoke.rs) |
+| Standalone GPU post-FX (SSR, native TAA) | [sgl-post-fx](../crates/sgl-post-fx/README.md) | [`crates/sgl-3d/src/view/post_fx.rs`](../crates/sgl-3d/src/view/post_fx.rs) |
 
 ## Add SGL to a game
 
-Use only the crates your game needs, all at the same version:
+Depend only on the crates your game needs, all pinned to the **same version** (or same Git `rev`), and commit `Cargo.lock`:
 
 ```toml
 [dependencies]
-sgl-core = "0.18.0"
-sgl-2d = "0.18.0"
+sgl-core = "0.21.0"
+sgl-2d = "0.21.0"
+
+# Browser (wasm32 + WebGPU) games also add:
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sgl-webgpu = "0.21.0"
 ```
 
-When changing SGL alongside a game, use a sibling checkout:
+Path (`{ path = "../sgl/crates/sgl-core" }`) and Git (`{ git = "https://github.com/stevepryde/sgl.git", rev = "<sha>" }`) dependencies work the same way. There is no umbrella crate or install step; Bun and Playwright are SGL repo tools, not game dependencies.
 
-```toml
-[dependencies]
-sgl-core = { path = "../sgl/crates/sgl-core" }
-sgl-2d = { path = "../sgl/crates/sgl-2d" }
-```
+- **Browser `wgpu::Instance`:** call `sgl_webgpu::instance(&desc)` on `wasm32` where native calls `wgpu::Instance::default()`.
+- **Shared math:** `sgl_core::math`, `sgl_2d`, `sgl_physics`, and `sgl_3d::glam` all re-export the same workspace `glam` types—pass vectors and matrices directly across crates.
+- **Headless servers:** use `sgl-core`, `sgl-physics`, `sgl-net`, and `sgl-audio` (`--no-default-features` or `AudioEngine::headless()`) with zero GPU or windowing dependencies.
 
-Or use Git dependencies:
+## Ownership contract
 
-```toml
-[dependencies]
-sgl-core = { git = "https://github.com/stevepryde/sgl.git" }
-sgl-2d = { git = "https://github.com/stevepryde/sgl.git" }
-```
-
-Cargo records the resolved revision in the game's `Cargo.lock`; commit that
-lockfile. To select a particular revision, add the same `rev` to every SGL
-Git dependency. There is no umbrella crate or installation step for SGL.
-Bun and Playwright are repository development tools, not game dependencies.
-
-A browser game creates its wgpu instance with `sgl_webgpu::instance` (the
-[sgl-webgpu](../crates/sgl-webgpu/README.md) crate, a `wasm32` dependency) where
-a native build calls `wgpu::Instance::default()`.
-
-Use `sgl_3d::glam` for 3D math and `sgl_core::math` for shared 2D math.
-Both re-export the same workspace glam types, so matching vectors and matrices
-can be passed directly between packages. See [3D conventions](3d-development.md)
-before sharing a GPU device or composing 2D UI over a 3D frame.
+- **Game owns:** executable, window/canvas, event loop, input bindings, clocks, gameplay simulation (Rust), authored data schemas (RON), camera logic, UI layout, protocol, and saves.
+- **SGL owns:** GPU/audio/transport resource retention, command encoding, loaders, widgets, and deterministic kernels.
+- **Never:** build an engine/ECS wrapper around SGL, advance simulation from the renderer, or duplicate built-in glTF/audio/transport layers. Browser 3D requires WebGPU (WebGL2 is unsupported).
 
 ## Physics
 
-SGL's physics is kinematic: bodies move because the game says so, and
-[`sgl-physics`](../crates/sgl-physics/README.md) finds what they hit and
-where they end up, in 2D and 3D. It has no rigid bodies, forces or joints.
-Choose by what the game is.
+`sgl-physics` is **kinematic** (no rigid bodies, forces, or joints): the game supplies velocity/motion inside its fixed step and SGL resolves collisions, slides, ledges, sensors, and queries in 2D and 3D.
 
-- **Kinematic / arcade physics (recommended for most games):** platformers,
-  shooters, driving games, and especially multiplayer games benefit from
-  designed movement rules that stay tunable, cheap, deterministic, and easy to
-  predict and roll back over the network. Collide against the game's world
-  model (boxes, ramps, balls, capsules, convex shapes, tile/voxel grids, planar
-  vehicle bodies, 3D `TriangleSet`s, or `HeightField`s), not its render meshes.
-  See [`sgl-physics`](../crates/sgl-physics/README.md) for the full function
-  table (`move_and_slide`, `move_and_collide`, `slide`, `snap_to_ground`,
-  `find_ledge`, `planar::advance`, `ground_under`, `ray_spans`, sensors, and
-  queries). Keep gameplay queries in simulation so headless servers run without
-  a GPU; SGL3D's ray queries serve rendering only.
-- Use a rigid-body engine only when simulated physics is the game: stacking,
-  destruction, physics puzzles or sandboxes. Add [Rapier](https://rapier.rs)
-  (`rapier3d` or `rapier2d`) for its rigid bodies. Its vectors and
-  rotations, like parry's, are
-  glam types, so they pass to and from `sgl_3d::glam` and `sgl_core::math`
-  directly. In 3D, use metres and gravity along -Y to match SGL3D. Enable its
-  `enhanced-determinism` feature when targets or a server and its clients
-  must simulate identically.
+- **Use `sgl-physics` (recommended default)** for characters, shooters, platformers, vehicles, and multiplayer: tunable, deterministic across native/WASM, and rollback-friendly. Collide against boxes, ramps, balls, capsules, convex shapes, tile/voxel `CellWorld`s, `TriangleSet`s (built from `CpuMesh` positions/indices), or `HeightField`s—never render meshes on the GPU.
+- **Use [Rapier](https://rapier.rs)** (`rapier2d` / `rapier3d`) only when simulated rigid-body physics is central (stacking, destruction, physics puzzles). Its `glam` types interoperate directly; match SGL3D's metres and `-Y` gravity, set `IntegrationParameters::dt = clock.fixed_dt()`, and enable `enhanced-determinism` if cross-target determinism is required.
 
-Step physics inside the game's fixed-step loop (set Rapier's
-`IntegrationParameters::dt` to `FixedClock::fixed_dt()`) and copy the resulting
-poses to instances or sprites when presenting.
+### Networked prediction pattern
 
-### Over the network
-
-A networked game runs one step function on the server and in the client's
-prediction: the server steps each player from an `InputQueue` under a
-`FixedClock` with `CatchUp`; the client predicts with the same function
-through `sgl_core::prediction::Predictor` and, on each snapshot, takes the
-server's `MoverState` and replays the inputs not yet acknowledged.
-`MoverState` is plain data, so the snapshot is the state itself, encoded
-with postcard on `sgl-net`'s latest-state class, and its
-`MAX_POSTCARD_BYTES` against `MAX_LATEST_STATE_BYTES` says how many players
-one payload holds (24 in 3D). Inputs go with their tick on an unreliable
-lane, resending those not yet acknowledged. Compare the `digest_of` the
-state predicted for a tick with the server's for that tick to find a
-desync. The
-[networked mover](../examples/sgl-physics/examples/net_mover.rs) is that
-model end to end, server, client and messages, over `sgl-net`'s simulated
-network; copy its [shared half](../examples/sgl-physics/net_sim.rs).
+1. Share one pure step function between server and client.
+2. Server runs `FixedClock::with_catch_up` + `sgl_core::prediction::InputQueue` per client; client predicts with `Predictor` and reconciles from authoritative `MoverState` snapshots (replaying unacknowledged ticks).
+3. Send `MoverState` (postcard-encoded; `MAX_POSTCARD_BYTES` fits 24 3D players per `sgl-net` `MAX_LATEST_STATE_BYTES`) on `Delivery::LatestState`, and tick-stamped inputs on `Delivery::Unreliable(lane)`.
+4. Detect desyncs by comparing `sgl_core::hash::digest_of(&state)`. Copy [examples/sgl-physics/net_sim.rs](../examples/sgl-physics/net_sim.rs) and [net_mover.rs](../examples/sgl-physics/examples/net_mover.rs).
 
 ## Distributing a game
 
-Build a browser game with the `web` profile and serve it as
-[SGL3D's guide](../crates/sgl-3d/docs/README.md#distributing-a-game) says;
-the settings apply to any SGL browser game, though only SGL3D's module was
-measured.
-
-Follow [shipping licence notices](licensing.md). Generate the combined notices
-for the game's locked dependencies and build selection, include licences for
-its assets, and ship the files with the native build or browser site. Carry
-that guide's game-agent rules into the game's own `AGENTS.md` and packaging
-workflow so future updates preserve them.
+- **Browser builds:** use `[profile.web]`, `wasm-bindgen --target web` (no `wasm-opt`), ship the full output directory including `snippets/`, and serve `.wasm` with Brotli/gzip ([SGL3D distribution guide](../crates/sgl-3d/docs/README.md#distributing-a-game)).
+- **Licence notices:** follow [docs/licensing.md](licensing.md) to generate and ship combined Cargo + SGL + asset notices with every native or browser build, and carry its [game-agent rules](licensing.md#instructions-for-game-agents) into the game's `AGENTS.md`.
 
 ## Updating a game
 
-SGL expects AI agents to keep games current. A new release may change APIs,
-behavior, or data formats; compatibility with old game code is not guaranteed
-across breaking releases.
+During `0.x`, patch bumps are non-breaking; minor bumps may require game code, data, or settings updates.
 
-Give every SGL crate the game depends on the same version requirement and commit
-the game's `Cargo.lock`:
-
-```toml
-[dependencies]
-sgl-core = "0.18.0"
-sgl-2d = "0.18.0"
-```
-
-SGL follows semver as Cargo applies it. During `0.x`, `"0.18.0"` accepts later
-`0.18.x` releases but never `0.19`. A patch release adds or fixes without
-requiring a change to game code, data or settings; a release that does
-require one advances the minor version. `Cargo.lock` keeps the resolved graph
-until you update. Earlier releases did not all hold to this: `0.4.1` changed
-APIs in a patch.
-For Git dependencies, use the same full commit `rev` for all SGL crates.
-
-1. Identify the game's current version or Git revision and the target release.
-2. Read every intervening entry in [CHANGELOG.md](../CHANGELOG.md), including
-   `Unreleased` only when targeting an unreleased Git revision.
-3. Update the SGL requirements (or Git `rev`) together, apply the listed code and data
-   migrations, and consult the target version's package guides and examples.
-   Regenerate baked specular probes only when a documented input or format change
-   requires it.
-4. Build and test the game on its supported targets, then exercise the affected
-   gameplay, rendering, input, networking, or persistence workflow. Compilation
-   alone does not catch changed defaults or behavior.
-5. Refresh [distribution notices](licensing.md) for changed dependencies, ports
-   or assets and include them in the game's packaged output.
-
-## Keep ownership explicit
-
-- The game owns its window or canvas, event loop, input bindings, clocks,
-  simulation, camera behavior, UI layout, content, protocol, and persistence.
-- Game logic is Rust. Use RON for authored gameplay data; keep schemas in the
-  game. Asset formats follow the relevant loader's documented support.
-- SGL consumes caller-supplied data and retains the resources its API owns.
-  Use the existing loaders, renderer, widgets, and transports before adding
-  equivalents in the game.
-- Headless servers can use `sgl-core`, `sgl-physics`, `sgl-net`, and
-  `sgl-audio` (`--no-default-features` or headless mode) without graphics or
-  windowing. Browser 3D requires WebGPU; WebGL2 is unsupported. Controller
-  support and blocking probe capture and readback have their own platform limits.
-
-## Work from a concrete example
-
-1. Choose the smallest relevant example and get its existing workflow running.
-2. Read the package's current API and limits before designing around a feature.
-   [SGL3D features](../crates/sgl-3d/docs/features.md) and
-   [settings](../crates/sgl-3d/docs/settings.md) distinguish available choices.
-3. Implement game policy in the game. If a reusable SGL boundary is missing,
-   describe the requirement against the [owning spec](../specs/README.md).
-4. Validate the game on its intended targets. A native build does not exercise
-   browser I/O, WebGPU, or physical controller behavior.
-
-When changing SGL itself, follow [AGENTS.md](../AGENTS.md) and
-[Contributing](../CONTRIBUTING.md). Specs define required behavior; package
-guides explain usage; source defines exact signatures. Resolve disagreements
-explicitly rather than silently changing the contract to match an accident.
+1. Note current vs target SGL version (or Git `rev`).
+2. Read every intervening entry in [CHANGELOG.md](../CHANGELOG.md) (include `Unreleased` only for unreleased Git revisions).
+3. Bump all SGL crate versions (or `rev`) together, apply listed migrations, and check updated crate docs/examples. Regenerate baked specular probes only when a documented input/format change requires it.
+4. Build and test on all target platforms (native and/or browser WebGPU); compilation alone does not catch default or visual changes.
+5. Refresh shipped [distribution notices](licensing.md) if dependencies, ports, or assets changed.

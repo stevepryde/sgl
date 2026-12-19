@@ -1,196 +1,90 @@
 # Contributing to SGL
 
-AI coding agents write and maintain all of SGL and are its consumers; the
-owner steers. A useful change
-makes a concrete game task easier while preserving explicit ownership,
-small public boundaries, and examples an agent can adapt.
+AI coding agents author, review, and maintain SGL under the owner's direction. Every change should serve a plausible game need while preserving explicit game ownership, small public APIs, and runnable examples.
 
-Read [AGENTS.md](AGENTS.md), then the relevant [spec](specs/README.md) and
-package guide. For game integration rather than library changes, start with
-[Building games with SGL](docs/README.md).
+Read [AGENTS.md](AGENTS.md), the owning [spec](specs/README.md), and the package README before editing. Building a game instead? Start at [docs/README.md](docs/README.md).
 
 ## Setup
 
-Run commands from the repository root. Install Rust through rustup, Bun,
-and Node.js. [rust-toolchain.toml](rust-toolchain.toml) selects Rust, Clippy,
-rustfmt, and the `wasm32-unknown-unknown` target.
+Run commands from the repo root. Install Rust via `rustup` ([rust-toolchain.toml](rust-toolchain.toml) selects Rust, Clippy, rustfmt, and `wasm32-unknown-unknown`), plus Bun and Node.js:
 
 ```sh
 bun install --frozen-lockfile
 bunx playwright install chromium
+cargo install wasm-bindgen-cli --version VERSION --locked  # exact version from Cargo.lock
 ```
 
-Install the matching CLI with
-`cargo install wasm-bindgen-cli --version VERSION --locked`, replacing
-`VERSION` with the `wasm-bindgen` version locked in [Cargo.lock](Cargo.lock):
-the CLI must match it exactly. It provides both
-`wasm-bindgen` and `wasm-bindgen-test-runner`. Node.js runs the pure WASM tests. Playwright's
-Chromium and a WebGPU-capable GPU run the browser lane. Native examples and
-GPU tests need a supported graphics driver; Linux also needs the development
-libraries used by winit and Gilrs, including the applicable window-system
-libraries and libudev.
+Node.js runs pure WASM tests; Playwright Chromium + a WebGPU-capable GPU run the browser lane. Linux native builds also need `winit` window-system development libraries and `libudev` (for Gilrs).
 
 ## Make a change
 
-- Start with the existing implementation and a concrete consumer need:
-  say when a game would use the change and what it adds over what SGL
-  already gives ([D-76](specs/decisions.md)). A feature no game would
-  plausibly use is not built.
-  Preserve the game/library boundary in [architecture](specs/architecture.md).
-  Plan a feature, setting, public type, port or refactor with the
-  [architect skill](.agents/skills/sgl-architect/SKILL.md) on GPT-6.3 Astra
-  (with Gemini 4 Neon or Claude Fable as a second opinion) before building it,
-  and put its architecture fit in the issue.
-- Breaking changes are an expected part of SGL's evolution. Prefer a clear
-  API over compatibility shims, and give consumer agents actionable migration
-  instructions in [CHANGELOG.md](CHANGELOG.md). Every consumer-visible change
-  belongs under `Unreleased`, including behavior changes that still compile.
-- Change the owning spec when behavior changes. Update package docs, agent
-  guidance, and affected examples in the same change. Keep current guidance
-  separate from the historical [decision log](specs/decisions.md).
-- For SGL3D, follow its [architecture](specs/sgl3d-architecture.md) and
-  [rendering development rules](specs/sgl3d.md#rendering-development).
-  Keep licences and provenance with ported code. A change to a rendering
-  feature lands with that feature's
-  [scenario suite](specs/testing.md#sgl3d-scenario-harness) or extends it,
-  and a suite says which situations it does not cover. A fix for a rendering
-  defect adds the scenario that fails without it, at the lowest boundary that
-  shows it: the frame when only the frame shows it.
-- Library crates take the root `[workspace.lints]`. `sgl-input` and
-  `sgl-webgpu` mirror its clippy table because they need `unsafe_code` denied
-  rather than forbidden; `sgl-webgpu`'s port of wgpu's backend allows the
-  pedantic group to keep upstream's code as written. `sgl-3d` and `sgl-post-fx` are exempt from clippy's pedantic
-  group, as their manifests record; unsafe-code levels follow
-  [stack](specs/stack.md).
-- Add tests only for plausible defects with independent observable results.
-  Follow [testing](specs/testing.md); source-text assertions and duplicated
-  implementation logic do not establish correctness.
+- **Scope & planning:** confirm a real game need ([D-76](specs/decisions.md)) and respect the game/library boundary ([specs/architecture.md](specs/architecture.md)). Plan new features, settings, public types, ports, or refactors with [`.agents/skills/sgl-architect/SKILL.md`](.agents/skills/sgl-architect/SKILL.md) (GPT-6.3 Astra, with Gemini 4 Neon or Claude Fable as second opinion) and record the architecture fit in the issue.
+- **Breaking changes:** prefer clean APIs over compatibility shims. Add a terse migration bullet under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for every consumer-visible change (including behaviour or default changes that still compile).
+- **Same-change updates:** update the owning spec, package docs, `crates/sgl-3d/docs/` (for SGL3D changes), and affected examples together. Keep current docs separate from the historical [decision log](specs/decisions.md).
+- **SGL3D rules:** follow [specs/sgl3d-architecture.md](specs/sgl3d-architecture.md) and [rendering development rules](specs/sgl3d.md#rendering-development). Keep licences and provenance with ported code, and add or extend the relevant [scenario suite](specs/testing.md#sgl3d-scenario-harness) for features and defect fixes.
+- **Lints & tests:** crates inherit root `[workspace.lints]` (except documented exemptions in `sgl-input`, `sgl-webgpu`, `sgl-3d`, and `sgl-post-fx`; see [specs/stack.md](specs/stack.md)). Follow [specs/testing.md](specs/testing.md): test independent observable behaviour, not source text or duplicated logic.
 
 ## Validate
 
-Checks are tiered by cost ([D-54](specs/decisions.md)): several agents share
-one machine, and a change that ends in the whole suite holds everyone up.
+Checks are tiered by cost ([D-54](specs/decisions.md)); never run two heavy test runs concurrently on a shared machine.
 
-**For a change**, run what can fail because of it, by name, one run at a time:
+**Per change** — run only what your change can break, sequentially:
 
 ```sh
 cargo fmt --check
-cargo clippy -p <crate you touched> --all-targets -- -D warnings
-cargo test -p sgl-3d --lib -- <module path>      # e.g. stages::shadows::traced
-cargo test -p sgl-3d-tests --test <suite> -- <scenario name>
+cargo clippy -p <crate> --all-targets -- -D warnings
+cargo test -p <crate> --lib -- <module>
+cargo test -p <crate>-tests --test <suite> -- <case>
 ```
 
-Add `cargo check -p <crate> --target wasm32-unknown-unknown` for code the
-browser runs, and the browser lane alone for a change about the browser:
+For browser-facing changes, also run:
 
 ```sh
+cargo check -p <crate> --target wasm32-unknown-unknown
 bun scripts/tasks.ts check-browser
 ```
 
-Say in the report exactly what was run. Repeat a run only if a later edit
-could have invalidated it.
-
-**The full check** runs once, before a release or over a batch of landed
-changes, by whoever cuts the release or lands the batch, never per change:
+**Full check** — run once per release or landed batch (never per change):
 
 ```sh
 bun scripts/tasks.ts check
 ```
 
-It is licence notices, formatting, Clippy, every native test including the
-long ones, release-mode networking and SGL3D shader tests, repository tooling tests, WASM
-builds and tests, and the browser lane. A failure it finds is filed and
-fixed like any defect.
+This runs licence checks, formatting, Clippy, all native and `long_…` tests, release-mode net/shader tests, tooling tests, WASM builds/tests, and the browser lane.
 
-Write tests to be cheap alone: each runs by name in seconds, ten at most.
-A test that cannot be made cheap without losing its oracle is named
-`long_…` and marked `#[ignore = "long: <why>, about <time>"]`; the full
-check runs those. Long tests are capped at two minutes each alone and ten
-minutes together: the full check stops the long lane at ten minutes and
-fails. Split or shorten a test that needs more; do not raise the caps.
-
-GPU tests are required on macOS. On other GPU-equipped hosts, set
-`SGL_REQUIRE_GPU=1` when running checks. Report a missing tool, unavailable GPU,
-or failing check precisely; do not describe skipped work as passing.
-Mutation testing is a separate periodic audit, described in
-[testing](specs/testing.md), not an extra submission gate.
-
-For short, deterministic before/after performance measurements across 3D, 2D,
-simulation, and optional browser WebGPU (outside `check`, run sequentially per
-[D-54](specs/decisions.md)):
+- **Test budgets:** ordinary tests must run alone in `<10s`. Unavoidably slow tests use `long_…` + `#[ignore = "long: <why>, about <time>"]` (capped at 2 min each, 10 min total).
+- **GPU tests:** required on macOS; set `SGL_REQUIRE_GPU=1` on other GPU hosts. Never report skipped checks as passing.
+- **Benchmarks** (sequential, outside `check`; write reports only to ignored paths like `target/`, never `docs/`):
 
 ```sh
 bun scripts/tasks.ts bench --output target/bench-before.json
 bun scripts/tasks.ts bench --output target/bench-after.json --compare target/bench-before.json
 ```
 
-Use `--suite 3d|2d|sim|browser`, `--case <substring>`, `--browser`, or
-`--compare <before.json> <after.json>` to narrow runs or diff saved reports.
-Write JSON reports only to ignored paths such as `target/`, never `docs/`.
-
-For API documentation, run `cargo doc --workspace --no-deps`. Runnable entry
-points are linked from the [consumer guide](docs/README.md).
+Use `--suite 3d|2d|sim|browser`, `--case <substring>`, `--browser`, or `--compare <before.json> <after.json>`. Run `cargo doc --workspace --no-deps` for API docs.
 
 ## Deliver a change
 
-Agents plan, implement, review and land every change ([D-50](specs/decisions.md),
-[D-53](specs/decisions.md)). There is no pull request by default: open one
-only where it adds something, such as work that needs a visible home while
-unfinished, or a change the owner has asked to see before it lands.
+Agents plan, implement, review, and land directly on `main` ([D-50](specs/decisions.md), [D-53](specs/decisions.md)). Open a PR only when it adds value (e.g., owner review requested or unfinished work needing visibility).
 
-1. **Plan** (Astra, with Neon or Fable as a second opinion). The issue holds the plan and stays the record of why.
-2. **Implement** (Neon). Work on a branch from the tip of `origin/main`. Run the
-   focused checks ([Validate](#validate)) on the final commit, push the
-   branch, and report what changed, the evidence, what was run, anything not
-   done, and the commit.
-3. **Review, in proportion.** A change that adds or alters a stage, a shared
-   contract, a layer boundary or a public type (AR-9), and any other whose
-   consequence or uncertainty warrants it, gets an independent GPT-6.3 Astra review
-   of the pushed branch against the contracts (AR-10). A localized change
-   that follows established patterns gets the landing agent's own reading of
-   the diff. Findings are resolved on the branch.
-4. **Land.** Rebase onto `origin/main`, repeat any checks that could have
-   been invalidated, then put the change on `main` as one linear commit by
-   fast-forward push. Its message is the record: what was wrong or wanted,
-   what changed and why, the evidence, how it was reviewed, known limits, and
-   `Closes #n`. Delete the branch. Never force-push `main`.
-
-Keep result reports out of `docs/`; that directory holds maintained consumer
-guidance.
+1. **Plan:** Astra with Neon or Fable second opinion; record in the issue.
+2. **Implement:** branch from `origin/main`, run focused checks on the final commit, push, and report changes, checks run, and commit SHA.
+3. **Review:** changes touching a stage, shared contract, layer boundary, or public type (`AR-9`) get an independent GPT-6.3 Astra review (`AR-10`); localized changes get the landing agent's diff review.
+4. **Land:** rebase onto `origin/main`, re-run invalidated checks, fast-forward push one linear commit (`Closes #n` + summary, evidence, review, limits), and delete the branch. Never force-push `main`.
 
 ## Cut a release
 
-When the owner asks for a release, the agent does all of it, registry
-publication included ([D-68](specs/decisions.md)). The version follows
-[D-52](specs/decisions.md): breaking advances the minor version during `0.x`,
-anything else the patch.
+Versioning follows [D-52](specs/decisions.md) (during `0.x`: breaking advances minor, non-breaking advances patch) and [D-68](specs/decisions.md):
 
-1. **Check.** The full check ([Validate](#validate)) has passed over what the
-   release holds. Commits landed since that cannot have invalidated it need
-   only their own focused checks.
-2. **Prepare**, on a branch from the tip of `origin/main`. In
-   [CHANGELOG.md](CHANGELOG.md), move the `Unreleased` entries into a
-   `## X.Y.Z — YYYY-MM-DD` section under an empty `Unreleased`, merging
-   entries that changed the same symbol, with an opening paragraph that says
-   whether game code, data or settings must change. Set
-   `workspace.package.version` and the ten internal requirements in the root
-   `Cargo.toml`, then run `cargo update --workspace`: the lockfile changes
-   only the workspace's own versions.
-3. **Package.** `cargo publish --workspace --dry-run` passes on that tree.
-4. **Land** it as one commit, `Release SGL X.Y.Z`, by fast-forward push. Its
-   message says why the release is breaking or not and what was run.
-5. **Tag** that commit `vX.Y.Z`, annotated `SGL X.Y.Z`, and push the tag.
-6. **Publish** from that commit in a clean checkout:
-   `cargo publish --workspace`. Cargo orders the ten crates and skips the
-   unpublished companions. It uses the publishing machine's own Cargo login;
-   never put a token in the repository.
+1. **Check:** ensure `bun scripts/tasks.ts check` passed on the release contents (plus focused checks for any later commits that cannot invalidate it).
+2. **Prepare** on a branch from `origin/main`: move `Unreleased` entries in [CHANGELOG.md](CHANGELOG.md) into `## X.Y.Z — YYYY-MM-DD` (with an opening note on whether game code/data/settings must change), bump `workspace.package.version` and the 10 internal deps in root `Cargo.toml`, and run `cargo update --workspace`.
+3. **Package:** verify `cargo publish --workspace --dry-run`.
+4. **Land:** fast-forward push one commit (`Release SGL X.Y.Z`).
+5. **Tag:** create and push annotated tag `vX.Y.Z` (`SGL X.Y.Z`).
+6. **Publish:** from a clean checkout of that tag, run `cargo publish --workspace` (using the machine's Cargo login; never commit tokens).
 
-A published version cannot be replaced. A defect found afterwards is fixed in
-a new version, with its correction under `Unreleased`; released changelog
-sections stay as written.
+Never replace a published version or edit released changelog sections.
 
-First-party changes use [MIT OR Apache-2.0](LICENSE). Copied or ported
-third-party material keeps its original licence, headers, and entry in
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) via `licenses/upstreams.json`
-and `bun scripts/refresh-licenses.ts`; dependency or port updates also refresh
-`DISTRIBUTION_NOTICES.txt` per [the licensing workflow](docs/licensing.md).
+## Licensing
+
+First-party code uses [MIT OR Apache-2.0](LICENSE). Ported third-party code keeps its original licence, headers, and entry in [licenses/upstreams.json](licenses/upstreams.json); refresh notices with `bun scripts/refresh-licenses.ts` and `bun scripts/distribution-notices.ts DISTRIBUTION_NOTICES.txt --workspace --all-features` per [docs/licensing.md](docs/licensing.md).

@@ -1,83 +1,31 @@
-# Developing 3D games with SGL
+# 3D integration conventions (Agent Reference)
 
-Use Rust/wgpu through `sgl-3d` for new 3D clients, native or in the browser
-(WASM + WebGPU); both are first-class targets. The
-[SGL3D contract](../specs/sgl3d.md) owns the requirements; its
-[package README](../crates/sgl-3d/README.md) describes resource and frame use.
-SGL3D is part of SGL, with the game owning composition. It needs no editor,
-ECS, scene authoring application, or gameplay language.
+Core integration rules for native and browser (`wasm32` + WebGPU) 3D games using `sgl-3d`. For full APIs and frame workflows, see [SGL3D for game agents](../crates/sgl-3d/docs/README.md), [sgl-3d README](../crates/sgl-3d/README.md), and the [SGL3D spec](../specs/sgl3d.md).
 
-## Composition
+## Device & surface setup
 
-The game owns its executable, window or canvas and events, input, simulation
-and networking clocks, camera behavior, UI, content, and save schema. It loads or builds CPU
-assets and supplies the renderer with final presentation transforms, lighting,
-environment maps, and settings. SGL3D retains GPU resources and encodes rendering
-into the game's command encoder. It neither creates a window nor handles input;
-use game-owned winit or another compatible window integration, or in the
-browser a canvas surface on the page's WebGPU device, from an instance
-`sgl_webgpu::instance` creates. Request the device with
-`graphics_device::limits` and `graphics_device::features` on either; an
-`sgl-2d` HUD shares that device
-([UI and HUDs](../crates/sgl-2d/README.md#ui-and-huds)). A
-native game that opts in to hardware ray tracing also requests
-`graphics_device::ray_tracing_features` with wgpu's experimental token and
-turns `Settings::hardware_ray_tracing` on, and `Settings::ray_traced_shadows`
-for ray-traced shadows.
-In the browser, fetch asset bytes and await
-`asset::load_slice_in_browser(&bytes, options)`, which has the browser
-decode the images off the page's thread, pass the measured frame time in
-`FrameInput::frame_time_ms`, and await readbacks, which WebGPU cannot block
-on: `Renderer::capture_specular_probe_async` captures a specular probe with
-a `View`'s shadow maps, as
-`capture_specular_probe` does natively.
+- **Instance:** use `wgpu::Instance::default()` natively and `sgl_webgpu::instance(&desc)` in the browser (`sgl-webgpu`).
+- **Device:** request `sgl_3d::graphics_device::device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled())` (covers required limits, FSR features, and texture compression). Add `Features::TIMESTAMP_QUERY` if supported for `GpuTiming`. For opt-in native hardware ray tracing, pass `unsafe { wgpu::ExperimentalFeatures::enabled() }` and enable `Settings::hardware_ray_tracing` (and `Settings::ray_traced_shadows`).
+- **Sharing a device with `sgl-2d`:** create one device via `sgl_2d::Context::try_new_with` (or `Gpu::headless_with`) requesting SGL3D's features and limits ([UI and HUDs](../crates/sgl-2d/README.md#ui-and-huds)). Use the `wgpu` version range from SGL's [workspace Cargo.toml](../Cargo.toml).
+- **Display surfaces & sRGB:** use `View::new_surface` for direct window/canvas presentation and `View::new` for offscreen/float composition textures (linear sRGB on both platforms). Configure 8-bit SDR surfaces as non-sRGB (`Bgra8Unorm` or `Rgba8Unorm`) so SGL3D applies exact sRGB encoding and dithering itself (avoid `*Srgb` views, which band dark shadows on Apple GPUs).
 
-Keep metres, +Y up, and a right-handed camera looking along local -Z. Adapt
-source conventions once at the game boundary. Use `sgl_3d::glam` for renderer
-matrices. The 2D and 3D crates share the workspace glam types; matching
-vectors and matrices can cross the UI/3D boundary directly. Use the wgpu
-dependency specified by the [workspace manifest](../Cargo.toml) when sharing
-the game-owned device and queue. All dependency versions live in that manifest;
-package manifests select features. Linear light values and HDR buffers must remain
-linear until final presentation conversion. `View::new` writes float
-composition textures in display-referred linear sRGB on either platform;
-`View::new_surface` takes the actual surface configuration and capabilities for direct
-window/canvas presentation. Configure an SDR surface in its non-sRGB 8-bit
-format (`Bgra8Unorm` or `Rgba8Unorm`), natively as a browser canvas is, so
-SGL3D writes the exact sRGB encoding and dither itself. Choose `Settings::tone_mapping` independently
-of the quality preset: Khronos PBR Neutral is the default, with ACES Filmic
-and AgX also available.
+## Units, coordinates & colour
 
-Load geometry and textures once per scene through `asset::load` or
-`asset::load_slice`. Select named rigid parts with `LoadOptions::nodes`;
-keep naming conventions in the game predicate. Skinned and morphed assets
-bring their rig and clips as plain data (`Asset::rig`); the game samples and
-blends them with `animation::Pose` at its own times and weights, and poses
-each deforming instance every frame with `Scene::set_instance_deformation`.
-Do not maintain a second glTF decoder for embedded models or portraits. Portraits can compose the same
-imported assets with a `Scene`, a `Renderer` and a `View` under a game-owned studio camera.
-Matching Blender images also requires matching lighting and color management.
+- **Space:** metres, `+Y` up, right-handed camera looking along local `-Z`, reversed-Z depth (`1.0` near, `0.0` far; use `sgl_3d::perspective`). Adapt external asset/physics conventions once at the game boundary.
+- **Math:** use `sgl_3d::glam` (identical to `sgl_core::math` and `sgl_physics`).
+- **Colour & tone mapping:** keep light and HDR buffers linear until presentation. `Settings::tone_mapping` defaults to `KhronosPbrNeutral` (also `AcesFilmic`, `Agx`) and is independent of quality presets.
 
-Each rendered frame, follow [SGL3D's frame workflow](../crates/sgl-3d/docs/README.md#a-frame):
-update retained instances, call `View::resize` per view, call `Renderer::render`
-once with all `ViewFrame`s (primary view first), submit, and call
-`Renderer::finish_frame`. Set `FrameInput::camera_cut` on cuts; never advance
-simulation from the renderer. For gameplay queries (chase-camera ball `cast`,
-sight-line `ray`, vehicle `ground_under`, or character `move_and_slide`), build
-an `sgl-physics` `TriangleSet` from `CpuMesh` positions and indices or a
-`HeightField` ([Physics](README.md#physics)).
+## Assets, animation & gameplay queries
 
-Persist `settings::Settings` inside the game's own settings record. Keep an
-explicit value separate from `Preset` and resolve it without rewriting the saved
-choice. Switching presets or rendering on an adapter with fewer capabilities
-must preserve explicit quality, reflection, and precision choices. Present the
-effective capability honestly and leave the highest implemented fidelity
-selectable. Check the package's current limits before promising platform or
-asset support.
+- **Loading:** load once per scene via `asset::load`, `asset::load_slice`, or (browser) `asset::load_slice_in_browser` (off-thread image decoding). Filter rigid sub-parts with `LoadOptions::nodes`. Do not maintain a second glTF decoder for portraits or embedded models—render portraits with a `Scene`/`Renderer`/`View` and a studio camera.
+- **Deformation:** sample and blend `Asset::rig` clips with `animation::Pose` on the game's clock, then submit per-frame joint matrices and morph weights via `Scene::set_instance_deformation`.
+- **Gameplay physics:** keep collision, sight-lines, ground checks, and chase-camera casts on the CPU with `sgl-physics` (`TriangleSet` from `CpuMesh` or `HeightField`; see [Physics](README.md#physics)). SGL3D ray data serves rendering only.
 
-For rendering changes, follow the
-[SGL3D rendering development rules and roadmap](../specs/sgl3d.md#rendering-development):
-build foundations first, port proven permissively licensed code, delete what it
-supersedes, and measure per-pass GPU time. Changes to SGL3D itself keep to the
-[SGL3D architecture](../specs/sgl3d-architecture.md). Use captures from representative
-scenes or the consuming game to iterate; the owner judges the look.
+## Frame loop & settings
+
+- **Per-frame order:** update retained instances/lights/decals → `View::resize` per view → one `Renderer::render` with all `ViewFrame`s (primary view first) → optional `sgl-2d` HUD pass → `queue.submit` → `Renderer::finish_frame(&mut scene)`.
+- **Browser specifics:** pass measured frame duration in `FrameInput::frame_time_ms` and `await` all async readbacks (`read_output_texture_async`, `capture_specular_probe_async`, `diagnostics::read_async`).
+- **Temporal & simulation hygiene:** set `FrameInput::camera_cut = true` on camera cuts; pass final interpolated presentation poses; never step simulation from the renderer.
+- **Settings persistence:** store `settings::Settings` in the game's config. Keep `Preset` vs explicit field overrides separate so preset switches and weaker adapters never overwrite saved user choices; query `*_in_effect` methods to display effective capabilities honestly.
+
+*Working on SGL3D itself? Follow [specs/sgl3d-architecture.md](../specs/sgl3d-architecture.md) and [rendering development rules](../specs/sgl3d.md#rendering-development).*
