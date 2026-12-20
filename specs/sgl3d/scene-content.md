@@ -653,6 +653,10 @@ One `CharacterAnimator::tick` owns an entire character update. Restore
 the base pose, sample one source and apply the two-sample transition.
 Let the game resolve the proposed displacement once. Apply body layers,
 rolling support at each supported foot and world-space hand targets.
+Each hand is optional. Ignore a rejected two-bone solve without changing
+the pose or interrupting the other hand, presentation or action playback.
+Nonpositive or nonfinite weights have no effect. Finite weights above one
+give a full grip. Failed grounding still fails the tick.
 Run presentation (including secondary motion) before observing the solved
 pose. Only the completed pose is exposed to rendering. Hooks run inside
 the tick and cannot call individual matching, grounding or observation

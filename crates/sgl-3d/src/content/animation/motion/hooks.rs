@@ -2,7 +2,8 @@
 use super::{MotionRoot, MotionStep, Pose, Rig, TwoBoneIk, Vec3};
 
 /// A world-space hand constraint for the current tick, e.g. a rung or a
-/// ledge. Put the pole on the desired elbow side. Use a weight from zero to one.
+/// ledge. Put the pole on the desired elbow side. Nonpositive or nonfinite
+/// weights disable the grip. Finite weights above one give a full grip.
 #[derive(Clone, Copy, Debug)]
 pub struct HandTarget {
     pub arm: TwoBoneIk,
@@ -32,6 +33,8 @@ pub trait CharacterHooks {
     }
 
     /// Hand targets after movement resolution, before secondary motion.
+    /// An invalid or unsolvable target leaves the current pose unchanged.
+    /// The other hand and the rest of the tick still run.
     fn hands(&mut self, _step: &MotionStep) -> [Option<HandTarget>; 2] {
         [None; 2]
     }

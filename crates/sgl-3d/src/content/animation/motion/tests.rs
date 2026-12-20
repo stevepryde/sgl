@@ -410,11 +410,102 @@ fn crouch_limits_eligible_takes_without_a_height_snap() {
     }
 }
 
+fn add_arm(rig: &mut Rig, shoulder: Vec3) -> TwoBoneIk {
+    let root = rig.nodes.len();
+    for (parent, translation) in [
+        (0, shoulder),
+        (root, Vec3::Z * 0.3),
+        (root + 1, Vec3::Z * 0.3),
+    ] {
+        rig.nodes.push(Node {
+            name: None,
+            parent: Some(parent),
+            rest: Transform {
+                translation,
+                ..Transform::IDENTITY
+            },
+        });
+    }
+    TwoBoneIk::new(root, root + 1, root + 2)
+}
+
+// A missed grip before or after a good one must leave the layer in place
+// and the other wrist on its hold through consecutive ticks of a climb.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_failed_grip_preserves_the_other_hand_and_action() {
+    struct Climb {
+        targets: [HandTarget; 2],
+        left: TwoBoneIk,
+        presented: usize,
+    }
+    impl CharacterHooks for Climb {
+        fn layers(&mut self, _: &Rig, pose: &mut Pose, _: &MotionStep) {
+            pose.nodes[self.left.root].rotation = Quat::from_rotation_y(PI / 2.);
+        }
+        fn hands(&mut self, _: &MotionStep) -> [Option<HandTarget>; 2] {
+            self.targets.map(Some)
+        }
+        fn secondary(&mut self, _: &Rig, _: &mut Pose, _: MotionRoot, _: &MotionStep) {
+            self.presented += 1;
+        }
+    }
+    let mut rig = rig();
+    let left = add_arm(&mut rig, Vec3::new(-0.2, 0.3, 0.));
+    let right = add_arm(&mut rig, Vec3::new(0.2, 0.3, 0.));
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let grip = HandTarget {
+        arm: right,
+        position: Vec3::new(0.2, 1.3, 0.3),
+        pole: Vec3::X,
+        weight: 1.5,
+    };
+    const TICKS: usize = 6;
+    let mut missed = [HandTarget { arm: left, ..grip }; TICKS];
+    missed[0].position = Vec3::new(-0.2, 1., 0.); // coincident with the shoulder
+    missed[1].pole = Vec3::NAN;
+    missed[2].weight = -1.;
+    missed[3].weight = f32::NAN;
+    missed[4].arm.tip = rig.nodes.len();
+    missed[5].weight = f32::INFINITY;
+    actor
+        .play(&action(&[airborne(Vec3::Y * 0.7); TICKS]))
+        .unwrap();
+    let mut work = IkWorkspace::default();
+    for (i, miss) in missed.into_iter().enumerate() {
+        let mut climb = Climb {
+            targets: [miss, grip],
+            left,
+            presented: 0,
+        };
+        if i % 2 == 1 {
+            climb.targets.reverse();
+        }
+        let step = actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut climb)
+            .unwrap();
+        assert!(matches!(step.source, MotionSource::Action { frame, .. } if frame == i));
+        assert_eq!(climb.presented, 1);
+        let mut wrist = |id| {
+            actor
+                .pose()
+                .node_global(&rig, id, &mut work)
+                .unwrap()
+                .w_axis
+                .truncate()
+        };
+        // The layer turns the straight 60 cm arm from +Z to +X.
+        assert!(wrist(left.tip).abs_diff_eq(Vec3::new(0.4, 1., 0.), 1e-5));
+        assert!(wrist(right.tip).abs_diff_eq(grip.position, 1e-5));
+    }
+}
+
 // A constrained wrist has to stay on a world target when the wall clips a
 // moving, quarter-turned root. Using the proposal or unrotated pole misses.
 #[wasm_bindgen_test(unsupported = test)]
 fn climbing_uses_resolved_root_for_travel_and_grip() {
     struct Wall {
+        arm: TwoBoneIk,
         grip: Vec3,
     }
     impl CharacterHooks for Wall {
@@ -426,7 +517,7 @@ fn climbing_uses_resolved_root_for_travel_and_grip() {
         fn hands(&mut self, _: &MotionStep) -> [Option<HandTarget>; 2] {
             [
                 Some(HandTarget {
-                    arm: TwoBoneIk::new(7, 8, 9),
+                    arm: self.arm,
                     position: self.grip,
                     pole: self.grip + Vec3::Z - Vec3::Y,
                     weight: 1.,
@@ -436,16 +527,7 @@ fn climbing_uses_resolved_root_for_travel_and_grip() {
         }
     }
     let mut rig = rig();
-    for (parent, translation) in [(0, Vec3::Y * 0.3), (7, Vec3::Z * 0.3), (8, Vec3::Z * 0.3)] {
-        rig.nodes.push(Node {
-            name: None,
-            parent: Some(parent),
-            rest: Transform {
-                translation,
-                ..Transform::IDENTITY
-            },
-        });
-    }
+    let arm = add_arm(&mut rig, Vec3::Y * 0.3);
     let db = database(1, 0, |_, _, _| {});
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     let mut climb = [airborne(Vec3::Y * 0.9); 3];
@@ -453,6 +535,7 @@ fn climbing_uses_resolved_root_for_travel_and_grip() {
     climb[2].root.pos = Vec3::new(0., 0.2, 0.17);
     m.play(&action(&climb)).unwrap();
     let mut wall = Wall {
+        arm,
         grip: Vec3::new(3.4, 1.45, 0.),
     };
     let mut root = MotionRoot {
@@ -463,14 +546,14 @@ fn climbing_uses_resolved_root_for_travel_and_grip() {
         root = m.tick(&rig, root, stationary(), &mut wall).unwrap().root;
         let hand = m
             .pose()
-            .node_global(&rig, 9, &mut IkWorkspace::default())
+            .node_global(&rig, arm.tip, &mut IkWorkspace::default())
             .unwrap()
             .w_axis
             .truncate();
         assert!((root.pos + root.rotation() * hand).distance(wall.grip) < 0.0001);
         let elbow = m
             .pose()
-            .node_global(&rig, 8, &mut IkWorkspace::default())
+            .node_global(&rig, arm.mid, &mut IkWorkspace::default())
             .unwrap()
             .w_axis
             .truncate();

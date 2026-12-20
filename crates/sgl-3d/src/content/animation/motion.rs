@@ -344,16 +344,15 @@ impl CharacterAnimator {
                 continue;
             }
             let inv = root.rotation().inverse();
-            if !self.pose.solve_two_bone_ik(
+            // Grips are optional. A rejected solve leaves both joints untouched.
+            self.pose.solve_two_bone_ik(
                 rig,
                 hand.arm,
                 inv * (hand.position - root.pos),
                 inv * (hand.pole - root.pos),
                 hand.weight,
                 &mut self.workspace,
-            ) {
-                return Err(MotionError::InvalidInput);
-            }
+            );
         }
         hooks.secondary(rig, &mut self.pose, previous, step);
         self.check_layout(rig)?;

@@ -70,7 +70,10 @@ methods on `CharacterHooks`. One tick calls them in this order.
 3. `floor_height` supplies world Y per ankle. Return `None` for a missing
    surface. The solver rolls each supported foot from heel to toe.
 4. `hands` supplies up to two world-space wrist targets and elbow poles.
-   Fade the weights into and out of the reachable part of a grip.
+   Fade each grip from zero to one. The actor skips an invalid or
+   unsolvable target without losing the other grip or resetting motion.
+   Nonpositive and nonfinite weights disable a grip. Finite weights
+   above one give full strength.
 5. `secondary` runs gaze, facial morphs and springs after limb placement.
    Keep solved limbs and their ancestors intact.
 
