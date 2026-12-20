@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use sgl_3d::animation::{BoneMask, IkWorkspace, LookAtBone, Pose, TwoBoneIk, Wrap};
+use sgl_3d::animation::{BoneMask, IkWorkspace, Inertializer, LookAtBone, Pose, TwoBoneIk, Wrap};
 use sgl_3d::deformation::{
     Channel, ChannelValues, Clip, Interpolation, Joint, JointMatrices, MorphWeight, Node, Rig,
     Transform,
@@ -247,6 +247,29 @@ fn a_steady_animation_frame_allocates_nothing() {
         }
     });
     assert_eq!(made, 0, "allocations in 29 steady frames");
+}
+
+// Rebuilding history, queuing masks or copying poses on each switch would
+// allocate even after the sampler and spring buffers reached their size.
+#[wasm_bindgen_test(unsupported = test)]
+fn full_and_masked_inertialization_allocate_nothing() {
+    let rig = rig();
+    let mut pose = Pose::rest(&rig);
+    let mut inertia = Inertializer::new(&rig);
+    let mask = BoneMask::subtree(&rig, NODES - 7, 1.);
+    let made = allocations(|| {
+        inertia.apply(&mut pose, 0.);
+        for frame in 1..60 {
+            pose.sample(&rig, &rig.clips[frame % 2], frame as f32 / 60., Wrap::Loop);
+            if frame % 5 == 1 {
+                inertia.transition(0.2);
+                inertia.transition_masked(&mask, 0.08);
+            }
+            inertia.apply(&mut pose, 1. / 60.);
+            std::hint::black_box(&pose);
+        }
+    });
+    assert_eq!(made, 0, "allocations while recording or switching poses");
 }
 
 // Plausible defect: the allocation count missing allocations, so the test

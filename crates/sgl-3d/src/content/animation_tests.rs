@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use glam::{Quat, Vec3};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::{BoneMask, IkWorkspace, LookAtBone, Pose, TwoBoneIk, Wrap};
+use super::{BoneMask, IkWorkspace, Inertializer, LookAtBone, Pose, TwoBoneIk, Wrap};
 use crate::deformation::{
     Channel, ChannelValues, Clip, Interpolation, MorphWeight, Node, Rig, Transform,
 };
@@ -1045,4 +1045,387 @@ fn weighted_look_at_keeps_right_level_and_turns_positive_at_the_rear() {
         assert!(pose.solve_look_at(&rig, &[bone], Vec3::new(x, 0., -1.), 1., &mut ws));
         assert_vec3(pose.nodes[0].rotation * Vec3::Z, Vec3::X);
     }
+}
+
+// A moving pose reaches rest at the cut. Its first derivative should survive
+// even when the new rotation error is perpendicular to the incoming spin.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_preserves_pose_and_velocity_across_a_cut() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::new(&rig);
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[0].translation = -Vec3::X * 0.25;
+    pose.nodes[0].scale.y = 0.5;
+    pose.nodes[0].rotation = Quat::from_rotation_x(-0.5);
+    pose.morph_weights[0] = -0.25;
+    inertia.apply(&mut pose, 0.);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 0.25);
+
+    let mut target = Pose::rest(&rig);
+    target.nodes[0].translation = Vec3::splat(3.);
+    target.nodes[0].scale = Vec3::splat(2.);
+    target.nodes[0].rotation = Quat::from_rotation_y(FRAC_PI_2);
+    target.morph_weights[0] = 0.8;
+    inertia.transition(1.);
+    pose.clone_from(&target);
+    inertia.apply(&mut pose, 0.);
+    assert_vec3(pose.nodes[0].translation, Vec3::ZERO);
+    assert_vec3(pose.nodes[0].scale, Vec3::ONE);
+    assert_rotation(pose.nodes[0].rotation, Quat::IDENTITY);
+    assert!(pose.morph_weights[0].abs() < TOLERANCE);
+
+    let dt = 0.0001;
+    inertia.apply(&mut target, dt);
+    let out = target.nodes[0];
+    assert!((out.translation / dt).abs_diff_eq(Vec3::X, 0.002));
+    assert!(((out.scale - Vec3::ONE) / dt).abs_diff_eq(2. * Vec3::Y, 0.002));
+    assert!((out.rotation.to_scaled_axis() / dt).abs_diff_eq(2. * Vec3::X, 0.002));
+    assert!((target.morph_weights[0] / dt - 1.).abs() < 0.002);
+}
+
+// Independent landmarks of the critically damped unit step: at one quarter
+// of the nominated time the exponential is 1/2, at one half it is 1/4.
+// A second cut must start from the moving output, not the original clip.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_decays_in_elapsed_time_and_restarts_from_the_output() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    inertia.transition(1.);
+    let mut target = pose.clone();
+    target.nodes[0].translation = Vec3::Y;
+    target.nodes[0].scale = Vec3::splat(2.);
+    target.nodes[0].rotation = Quat::from_rotation_z(1.);
+    target.morph_weights[0] = 1.;
+    for fraction in [0.15342641, 0.4034264] {
+        pose.clone_from(&target);
+        inertia.apply(&mut pose, 0.25);
+        assert_vec3(pose.nodes[0].translation, Vec3::Y * fraction);
+        assert_vec3(pose.nodes[0].scale, Vec3::splat(1. + fraction));
+        assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_z(fraction));
+        assert!((pose.morph_weights[0] - fraction).abs() < TOLERANCE);
+    }
+    inertia.transition(0.5);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    assert_vec3(pose.nodes[0].translation, Vec3::Y * 0.4034264);
+    // The last two samples differ by 0.25 over 0.25 seconds. Replacing an
+    // active spring must carry that speed once, without adding it twice.
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 0.0001);
+    assert!((pose.nodes[0].translation.y - 0.4035264).abs() < 1e-6);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 5.);
+    assert_eq!(pose, Pose::rest(&rig));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_uses_the_short_arc_across_pi_and_ignores_quaternion_sign() {
+    let rig = rig(1, &[]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    let start = Quat::from_rotation_z(PI - 0.02);
+    pose.nodes[0].rotation = start * 3.;
+    inertia.apply(&mut pose, 0.);
+    assert_eq!(pose.nodes[0].rotation, start * 3.);
+    pose.nodes[0].rotation = -start;
+    inertia.apply(&mut pose, 0.02);
+    inertia.transition(1.);
+    for sign in [1., -1., 1., -1.] {
+        let previous = pose.nodes[0].rotation;
+        pose.nodes[0].rotation = Quat::from_rotation_z(-PI + 0.02) * sign;
+        inertia.apply(&mut pose, 0.25);
+        assert!(previous.dot(pose.nodes[0].rotation) > 0.);
+        let direction = pose.nodes[0].rotation * Vec3::X;
+        assert!(direction.x < -0.9997);
+    }
+    assert!((pose.nodes[0].rotation * Vec3::X).y < 0.);
+}
+
+// At a half turn either arc is legal, but changing the representation
+// must not pick the other arc. Near zero, acos(w) alone loses the angle.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_resolves_half_turn_ties_and_small_angles() {
+    let rig = rig(1, &[]);
+    let turn = |target| {
+        let mut inertia = Inertializer::new(&rig);
+        let mut pose = Pose::rest(&rig);
+        inertia.apply(&mut pose, 0.);
+        inertia.transition(1.);
+        pose.nodes[0].rotation = target;
+        inertia.apply(&mut pose, 0.25);
+        pose.nodes[0].rotation
+    };
+    let half_turn = Quat::from_xyzw(0., 1., 0., 0.);
+    let intermediate = turn(half_turn);
+    assert_rotation(intermediate, turn(-half_turn));
+    assert!(((intermediate * Vec3::Z).z - 0.886).abs() < 0.001);
+    let small = turn(Quat::from_rotation_x(0.0001));
+    assert!(((small * Vec3::Y).z - 0.00001534264).abs() < 1e-8);
+}
+
+// A later arm overrides only covered nodes. Morph coverage is independent
+// of the node they belong to. The third node follows the raw pose exactly.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_combines_masks_with_independent_decay_times() {
+    let rig = rig(3, &[(2, 0.)]);
+    let mut inertia = Inertializer::new(&rig);
+    let mut pose = Pose::rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    let mut slow = BoneMask::none(&rig);
+    slow.set_node(0, 1.).set_node(1, 1.).set_morph_weight(0.5);
+    let mut fast = BoneMask::none(&rig);
+    fast.set_node(1, 1.);
+    inertia.transition_masked(&slow, 1.);
+    inertia.transition_masked(&fast, 0.5);
+    for node in &mut pose.nodes {
+        node.translation = Vec3::X;
+    }
+    pose.morph_weights[0] = 1.;
+    inertia.apply(&mut pose, 0.25);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 0.15342641);
+    assert_vec3(pose.nodes[1].translation, Vec3::X * 0.4034264);
+    assert_vec3(pose.nodes[2].translation, Vec3::X);
+    assert!((pose.morph_weights[0] - 0.5767132).abs() < TOLERANCE);
+
+    inertia.transition_masked(&fast, 0.1);
+    pose.nodes[0].translation = Vec3::X;
+    pose.nodes[2].translation = Vec3::Z;
+    pose.morph_weights[0] = 1.;
+    inertia.apply(&mut pose, 0.25);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 0.4034264);
+    assert_vec3(pose.nodes[2].translation, Vec3::Z);
+    assert!((pose.morph_weights[0] - 0.7017132).abs() < TOLERANCE);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_reset_and_resize_discard_history_and_pending_cuts() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    for change in 0..3 {
+        inertia.apply(&mut pose, 0.1);
+        inertia.transition(1.);
+        pose.nodes[0].translation += Vec3::X;
+        pose.morph_weights[0] += 1.;
+        inertia.apply(&mut pose, 0.1);
+        inertia.transition(0.5);
+        match change {
+            0 => inertia.reset(),
+            1 => pose.nodes.push(Transform::IDENTITY),
+            _ => pose.morph_weights.push(0.),
+        }
+        pose.nodes[0] = Transform::IDENTITY;
+        pose.morph_weights[0] = 0.;
+        let expected = pose.clone();
+        inertia.apply(&mut pose, 0.1);
+        assert_eq!(pose, expected);
+        inertia.transition(1.);
+        inertia.apply(&mut pose, 0.1);
+        assert_eq!(pose, expected);
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_bad_times_pause_and_extreme_times_stay_finite() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::new(&rig);
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[0].rotation = Quat::from_xyzw(0., 0., 0., 0.);
+    inertia.apply(&mut pose, f32::NAN);
+    inertia.transition(1.);
+    pose.nodes[0].rotation = Quat::from_rotation_z(1.);
+    inertia.apply(&mut pose, 0.);
+    assert_rotation(pose.nodes[0].rotation, Quat::IDENTITY);
+    pose.set_rest(&rig);
+    inertia.transition(1.);
+    for bad in [0., -1., f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        inertia.transition(bad);
+        pose.nodes[0].translation = Vec3::X;
+        pose.morph_weights[0] = 1.;
+        inertia.apply(&mut pose, bad);
+        assert_eq!(pose, Pose::rest(&rig));
+    }
+    pose.nodes[0].translation = Vec3::X;
+    pose.morph_weights[0] = 1.;
+    inertia.apply(&mut pose, 0.25);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 0.15342641);
+    assert!((pose.morph_weights[0] - 0.15342641).abs() < TOLERANCE);
+
+    let tiny = f32::from_bits(1);
+    inertia.transition(tiny);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, tiny);
+    assert!(pose.nodes[0].translation.is_finite() && pose.morph_weights[0].is_finite());
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, f32::MAX);
+    assert_eq!(pose, Pose::rest(&rig));
+}
+
+// A bad last channel must not consume the cut or advance earlier channels.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_rejects_nonfinite_samples_and_recovers() {
+    let rig = rig(2, &[(1, 0.)]);
+    for channel in 0..4 {
+        let mut inertia = Inertializer::new(&rig);
+        let mut pose = Pose::rest(&rig);
+        inertia.apply(&mut pose, 0.);
+        inertia.transition(1.);
+        pose.nodes[0].translation = Vec3::X;
+        match channel {
+            0 => pose.nodes[1].translation.y = f32::NAN,
+            1 => pose.nodes[1].scale.x = f32::INFINITY,
+            2 => pose.nodes[1].rotation.w = f32::NEG_INFINITY,
+            _ => pose.morph_weights[0] = f32::NAN,
+        }
+        inertia.apply(&mut pose, 0.25);
+        assert_eq!(pose.nodes[0].translation, Vec3::X);
+
+        pose.set_rest(&rig);
+        pose.nodes[0].translation = Vec3::X;
+        inertia.apply(&mut pose, 0.25);
+        assert_vec3(pose.nodes[0].translation, Vec3::X * 0.15342641);
+        inertia.transition(1.);
+        pose.nodes[1].translation = Vec3::Y;
+        pose.nodes[1].scale = Vec3::splat(2.);
+        pose.nodes[1].rotation = Quat::from_rotation_z(1.);
+        pose.morph_weights[0] = 1.;
+        inertia.apply(&mut pose, 0.25);
+        assert_vec3(pose.nodes[1].translation, Vec3::Y * 0.15342641);
+        assert_vec3(pose.nodes[1].scale, Vec3::splat(1.1534264));
+        assert_rotation(pose.nodes[1].rotation, Quat::from_rotation_z(0.15342641));
+        assert!((pose.morph_weights[0] - 0.15342641).abs() < TOLERANCE);
+    }
+}
+
+// Starting at zero error with unit speed, a quarter second of travel
+// is halved by decay. A microsecond floor loses 99.9% of this motion.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_measures_velocity_over_one_nanosecond() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[0].translation.x = -1e-9;
+    pose.nodes[0].scale.y = 1e-9;
+    pose.nodes[0].rotation = Quat::from_rotation_z(-1e-9);
+    pose.morph_weights[0] = -1e-9;
+    inertia.apply(&mut pose, 0.);
+    pose.set_rest(&rig);
+    pose.nodes[0].scale.y = 0.;
+    inertia.apply(&mut pose, 1e-9);
+    inertia.transition(1.);
+    inertia.apply(&mut pose, 0.25);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 0.125);
+    assert_vec3(pose.nodes[0].scale, Vec3::new(1., -0.125, 1.));
+    assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_z(0.125));
+    assert!((pose.morph_weights[0] - 0.125).abs() < TOLERANCE);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_bounds_output_when_velocity_exceeds_f32() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[0].translation.x = -f32::MAX;
+    pose.morph_weights[0] = f32::MAX;
+    inertia.apply(&mut pose, 0.);
+    pose.nodes[0].translation.x = f32::MAX;
+    pose.morph_weights[0] = -f32::MAX;
+    inertia.apply(&mut pose, f32::from_bits(1));
+    inertia.transition(1.);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 0.25);
+    assert_eq!(pose.nodes[0].translation.x, f32::MAX);
+    assert_eq!(pose.morph_weights[0], -f32::MAX);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, f32::MAX);
+    assert_eq!(pose, Pose::rest(&rig));
+}
+
+// At a zero crossing even sub-micro-unit speeds can carry a slow spring
+// well beyond the settling tolerance before its velocity decays.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_retains_slow_motion_for_long_half_lives() {
+    let rig = rig(1, &[(0, 0.)]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[0].translation.x = -5e-7;
+    pose.morph_weights[0] = 5e-7;
+    inertia.apply(&mut pose, 0.);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 1.);
+    inertia.transition(400.);
+    inertia.apply(&mut pose, 0.);
+    inertia.apply(&mut pose, 100.);
+    assert!((pose.nodes[0].translation.x - 2.5e-5).abs() < 1e-9);
+    assert!((pose.morph_weights[0] + 2.5e-5).abs() < 1e-9);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_leaves_rotations_without_offsets_verbatim() {
+    let rig = rig(2, &[]);
+    let mut inertia = Inertializer::default();
+    let mut pose = Pose::rest(&rig);
+    let mut mask = BoneMask::none(&rig);
+    mask.set_node(0, 1.);
+    inertia.apply(&mut pose, 0.);
+    inertia.transition_masked(&mask, 1.);
+    pose.nodes[0].translation = Vec3::X;
+    pose.nodes[0].rotation = Quat::IDENTITY * 2.;
+    let spin = Quat::from_rotation_y(1.);
+    pose.nodes[1].rotation = -spin * 3.;
+    inertia.apply(&mut pose, 0.25);
+    assert_eq!(pose.nodes[0].rotation, Quat::IDENTITY * 2.);
+    assert_eq!(pose.nodes[1].rotation, -spin * 3.);
+    inertia.transition(1.);
+    pose.set_rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    assert_rotation(pose.nodes[1].rotation, spin);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_masks_only_nodes_present_in_both_rigs() {
+    let short = BoneMask::all(&rig(1, &[]));
+    let long = BoneMask::all(&rig(3, &[]));
+    let rig = rig(2, &[]);
+    let mut inertia = Inertializer::new(&rig);
+    let mut pose = Pose::rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    inertia.transition_masked(&long, 0.5);
+    inertia.transition_masked(&short, 1.);
+    pose.nodes[0].translation = Vec3::X;
+    pose.nodes[1].translation = Vec3::Y;
+    inertia.apply(&mut pose, 0.25);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 0.15342641);
+    assert_vec3(pose.nodes[1].translation, Vec3::Y * 0.4034264);
+}
+
+// Interrupt an X turn with a half-covered Y cut. Observe the new pose's
+// parent-space spin directly: half the outgoing X speed, with no Z drift.
+#[wasm_bindgen_test(unsupported = test)]
+fn inertialization_interrupts_a_turn_with_a_noncommuting_masked_cut() {
+    let rig = rig(1, &[]);
+    let mut inertia = Inertializer::new(&rig);
+    let mut pose = Pose::rest(&rig);
+    inertia.apply(&mut pose, 0.);
+    inertia.transition(1.);
+    pose.nodes[0].rotation = Quat::from_rotation_x(1.);
+    inertia.apply(&mut pose, 0.25);
+    let outgoing = pose.nodes[0].rotation;
+    assert_rotation(outgoing, Quat::from_rotation_x(0.15342641));
+    let mut mask = BoneMask::none(&rig);
+    mask.set_node(0, 0.5);
+    inertia.transition_masked(&mask, 1.);
+    let target = Quat::from_rotation_y(FRAC_PI_2) * outgoing;
+    pose.nodes[0].rotation = target;
+    inertia.apply(&mut pose, 0.);
+    let cut = pose.nodes[0].rotation;
+    assert_rotation(cut, Quat::from_rotation_y(FRAC_PI_4) * outgoing);
+    pose.nodes[0].rotation = target;
+    let dt = 0.0001;
+    inertia.apply(&mut pose, dt);
+    let spin = (pose.nodes[0].rotation * cut.conjugate()).to_scaled_axis() / dt;
+    assert!(spin.abs_diff_eq(Vec3::X * 0.30685282, 0.002), "{spin}");
 }

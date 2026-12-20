@@ -1,8 +1,8 @@
 //! Sampling and blending a rig's animation clips into poses, on the CPU: a
 //! game calls it with its own times and weights, and feeds the pose to
-//! `Rig::joint_matrices` and `Scene::set_instance_deformation`. It holds no
-//! clock, weight or state between calls; transitions, state machines, masks
-//! and layer order are the game's.
+//! `Rig::joint_matrices` and `Scene::set_instance_deformation`. Games own
+//! clocks, transition decisions and layer order. An optional [`Inertializer`]
+//! keeps output history across pose changes.
 //!
 //! Sampling follows the glTF 2.0 specification's animation sampler
 //! interpolation (Appendix C), whose shortest-path spherical interpolation
@@ -15,7 +15,9 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use super::deformation::{Channel, ChannelValues, Clip, Interpolation, Rig, Transform};
 
 mod ik;
+mod inertialize;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
+pub use inertialize::Inertializer;
 
 /// Per-node layer weights and one independent weight for all morphs.
 /// `all` includes morphs. `none` and `subtree` preserve the receiving pose's

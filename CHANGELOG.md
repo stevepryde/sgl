@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds `animation::Inertializer` for full or masked pose transitions. No game-code changes are needed.
+
 ## 0.22.0 — 2026-12-20
 
 Move every SGL crate to `0.22.0` together and commit the updated `Cargo.lock`.

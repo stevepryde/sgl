@@ -562,7 +562,26 @@ leave the pose untouched for non-finite weights. None of it holds time, weights 
 and none of it allocates once a pose's buffers have their size. Clocks,
 transitions, state machines and layer order are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
-(zero for subtree masks). Before secondary motion, games can use a reusable
+(zero for subtree masks).
+
+A game may keep an `Inertializer` per actor and call `apply` on each fresh
+local pose before IK. On a game-signalled transition, critically damped
+offsets carry the last output and its estimated velocity into the new pose,
+assuming no incoming velocity. Translation, scale and morphs use additive
+offsets, rotation the shortest scaled axis in parent space. The decay rate
+is `4 ln(2) / half_life` per second. A masked transition scales the initial
+offset and velocity by coverage. The last positive coverage wins per node
+and for morphs, leaving other transitions running. Invalid half-lives are
+ignored. A nonfinite transform or morph weight leaves the entire pose,
+history and pending transitions unchanged. Rotations are normalised in
+history and written back only when a rotation offset is applied.
+Nonpositive or nonfinite time steps advance neither springs nor velocity
+estimates. Every positive finite step uses its actual duration.
+First use, reset or changed node or morph counts seed
+history from the current pose with zero velocity and no transition.
+This caller-owned history is independent of submitted scene motion.
+
+Before secondary motion, games can use a reusable
 `IkWorkspace` to query asset-space node transforms, solve a two-bone limb
 toward a point and pole with a reach limit, or distribute a look target
 over a parent-first chain with local yaw and pitch limits in radians.
