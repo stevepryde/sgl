@@ -349,7 +349,7 @@ fn spring_bones_step_with_allocates_nothing() {
             Quat::from_rotation_y(t * 1.2),
             Vec3::new((t * 2.).sin(), 0., t * 1.5),
         );
-        if frame % 2 == 0 {
+        if frame.is_multiple_of(2) {
             springs.step_with_bones(&rig, &mut pose, world, 1. / 45., |s| {
                 Vec3::X * s.fraction - s.velocity_world * 0.01
             });

@@ -133,7 +133,9 @@ fn material(base: [f32; 4], metallic: f32, roughness: f32) -> Material {
         dispersion: 0.,
         double_sided: true,
         unlit: false,
+        toon: None,
         emits_into_gi: true,
+        outline: None,
         alpha: sgl_3d::AlphaMode::Opaque,
     }
 }

@@ -2041,6 +2041,7 @@ fn secondary_low_preset_live_refresh_preserves_primary_anisotropy_without_rebuil
         );
         f.queue.submit([encoder.finish()]);
         f.renderer.renderer.finish_frame(&mut f.scene);
+        f.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     };
     // Warm both the primary frame and the secondary view's live probe refresh.
     run_primary(&mut f);
