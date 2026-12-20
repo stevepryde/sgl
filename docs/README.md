@@ -27,12 +27,12 @@ Depend only on the crates your game needs, all pinned to the **same version** (o
 
 ```toml
 [dependencies]
-sgl-core = "0.21.0"
-sgl-2d = "0.21.0"
+sgl-core = "0.22.0"
+sgl-2d = "0.22.0"
 
 # Browser (wasm32 + WebGPU) games also add:
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sgl-webgpu = "0.21.0"
+sgl-webgpu = "0.22.0"
 ```
 
 Path (`{ path = "../sgl/crates/sgl-core" }`) and Git (`{ git = "https://github.com/stevepryde/sgl.git", rev = "<sha>" }`) dependencies work the same way. There is no umbrella crate or install step; Bun and Playwright are SGL repo tools, not game dependencies.

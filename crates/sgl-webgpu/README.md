@@ -8,7 +8,7 @@ Add on `wasm32` at the same version as your other SGL crates:
 
 ```toml
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sgl-webgpu = "0.21.0"
+sgl-webgpu = "0.22.0"
 ```
 
 Create your `wgpu::Instance` here where native calls `wgpu::Instance::default()`:

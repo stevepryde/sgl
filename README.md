@@ -50,7 +50,7 @@ cargo run -p sgl-direct-game
 
 ## Crates
 
-All ten library crates are published on crates.io under one shared version (`0.21.0`). Depend only on the crates your game uses, all on the same release or Git revision.
+All ten library crates are published on crates.io under one shared version (`0.22.0`). Depend only on the crates your game uses, all on the same release or Git revision.
 
 | Crate | Purpose |
 | --- | --- |

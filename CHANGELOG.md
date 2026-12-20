@@ -15,24 +15,31 @@ docs and specs the entry links.
 
 ## Unreleased
 
+## 0.22.0 — 2026-12-20
+
+Move every SGL crate to `0.22.0` together and commit the updated `Cargo.lock`.
+This release requires game-code updates in `sgl-3d` and `sgl-audio`: in
+`sgl-3d`, `Scene::update_effects` now takes `&[GlowBatch]` (moving `uv` onto
+`Glow`), `SpringBonesError::NotChild` is renamed to `NotDescendant`, shader
+inputs may no longer alias a view's composite or temporal composition mask,
+built-in HDR effect sampled textures rise from 3 to 7, `PrimarySun` is a
+reserved WGSL module name (`SurfaceContext` and `EffectContext` gain `sun_dir`
+and `sun_color`), and exhaustive literals/matches must be updated for
+`SurfaceMaterial`, `asset::Material`, `Rig`, `Chain`, `Sheet`, `ParticlePool`,
+`SpriteBatch`/`Sprite`, `SpriteFacing`, `ColliderShape`, `ChainField`,
+`SpringBonesError`, and `SceneError`. In `sgl-audio`, add `region: None` to
+exhaustive `Oneshot` and `EmitterState` literals. Other crates need no
+game-code, data or settings changes.
+
 - `sgl-3d` `Pose::add` now ignores infinite weights as well as NaN. No game-code changes are needed.
 - `sgl-3d` adds masked pose layers, limb IK, look-at and per-bone spring forces. No game-code changes are needed.
 - `sgl-3d` adds sheet stiffness, diagonal links and plane collisions including `VRMC_springBone_extended_collider` 1.0 planes. Add `..Sheet::default()` to sheet literals, use `PartialEq` for sheets and handle `ColliderShape::Plane` and `SpringBonesError::SheetStiffness` in exhaustive matches.
-
 - `sgl-3d` adds `Scene::add_scatter` and `remove_scatter` for immutable GPU-instanced rigid models with per-placement shader data, distance fade and optional raster shadows. Add `InvalidScatter` and `UnknownScatter` to exhaustive `SceneError` matches.
-
-- `sgl-3d` material outlines → optional scene-linear ink on opaque and masked meshes.
-  Add `outline: None` to exhaustive `asset::Material` and `SurfaceMaterial` literals and
-  handle the new outline errors.
-
+- `sgl-3d` material outlines → optional scene-linear ink on opaque and masked meshes. Add `outline: None` to exhaustive `asset::Material` and `SurfaceMaterial` literals and handle the new outline errors.
 - `sgl-3d` `asset::Material` and `SurfaceMaterial` gain optional lit `toon` shading. Add `toon: None` to exhaustive literals to retain PBR.
-
 - `sgl-3d` now rejects shader inputs that alias a view's composite or temporal composition mask. Copy diagnostic textures before using them as inputs.
-
 - `sgl-3d` `Scene::update_effects` takes additive or blended `GlowBatch`es with optional WGSL shading. Wrap existing vertices in `&[GlowBatch::new(&vertices)]`, move tapered `uv` to `Glow`, and set other vertices' `uv` to `[0.; 2]`.
-
 - `sgl-3d` extends `ParticlePool` with spin, lifetime colour, and atlas animation, and sprites with soft intersections and velocity facing. Use constructor defaults for new fields in complete literals and handle `SpriteFacing::Velocity` in exhaustive matches.
-
 - `sgl-audio` adds `AudioEngine::load_pcm` for generated mono or interleaved stereo samples. No game-code changes are needed.
 - `sgl-audio` on Web Audio now plays clips shorter than one pitched output step instead of dropping them. No game-code changes are needed.
 - `sgl-audio` adds `ClipRegion` to select part of a clip for playback or looping. Add `region: None` to complete `Oneshot` and `EmitterState` literals to keep whole-clip playback.
