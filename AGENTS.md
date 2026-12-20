@@ -26,16 +26,12 @@ support (`D-51`); add no promises or process for outside users.
 
 ## Model routing
 
-- **GPT-6.3 Astra** (`gpt-6.3-astra`) handles architecture planning (`Mode 1`),
-  design decisions (`specs/decisions.md`), spec amendments (`AR-9`), and
-  independent architecture reviews (`AR-10`, `Mode 2`).
-- **Gemini 4 Neon (`gemini-4-neon`)** or **Claude Fable 5.2 (`claude-fable-5-2`)**
-  provides the second opinion on architecture plans, and **Gemini 4 Neon**
-  handles implementation, bug fixes, tests, doc updates, and bounded refactors
-  from a settled plan or issue.
+- Follow the user's routing instructions and the central `MODEL_ROUTING.md`
+  policy in the Codex home directory. These take precedence over model
+  assignments in project guides and skills.
 - Use the `sgl-architect` skill for change plans and architecture passes.
-  Send planning and review requests to Astra, and get a second opinion from
-  Neon or Fable.
+  Get a second opinion on architecture plans and an independent review
+  for changes covered by AR-10.
 
 ## Read by task
 
@@ -124,7 +120,7 @@ support (`D-51`); add no promises or process for outside users.
   `Compiled` pipeline job slots (`AR-13`), typed boundaries, nothing
   game-specific. State architectural fit before coding; if a change alters a
   stage, shared contract, layer boundary, or public type (`AR-9`), amend the
-  spec first and resolve an independent GPT-6.3 Astra review (`AR-10`).
+  spec first and resolve an independent architecture review (`AR-10`).
 - **Settings (`S3D-6`):** games choose *what* and *how much* (on/off and level,
   with defaults), never *how* (algorithms and internal thresholds stay in
   SGL3D). Correctness fixes and shading conventions are never settings.
