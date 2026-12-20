@@ -38,6 +38,10 @@ poses the hand. Run its jump and gesture tests with
 `cargo test --locked --release -p sgl-3d-tests --test character_motion`
 compares every selection, cut, root, contact, ankle, local transform and
 morph against an independent capture of the original implementation.
+Selections and cuts must match exactly on every platform. Apple Silicon
+release builds also match every float bit for bit. Other builds allow
+less than 0.0001 per component, except for Linux x86_64 spring rotations
+on the hair (under 0.05°) and the scaled-down lantern (under 0.25°).
 A second test extracts only the original bodies, travel and foot scores.
 It rebuilds the features for all 77,718 samples in SGL, compares them to
 the original Python compiler and replays those bytes in release builds.

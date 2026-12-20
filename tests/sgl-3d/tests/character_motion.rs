@@ -26,6 +26,25 @@ fn compare_recording(data: &[u8]) -> Result<()> {
     let mut root = path[0];
     let mut work = IkWorkspace::default();
     let mut transitions = 0;
+    // On Linux x86_64 the simulated hair turns differ by up to 0.021°.
+    // At 0.05° even a 10 cm link moves less than 0.1 mm. Kaze hides the
+    // staff at 1/10,000 scale: its lantern links are 10–17 µm long, so
+    // rounding their world endpoints can change the turn by 0.172°.
+    // A quarter degree there moves the tip less than 0.1 µm per link.
+    let mut spring_angles = vec![None; rig.nodes.len()];
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        for spring in &rig.springs.springs {
+            let degrees = match spring.name.as_deref() {
+                Some("Hair") => 0.05,
+                Some("lantern") => 0.25,
+                _ => continue,
+            };
+            // The terminal joint supplies an endpoint and never turns.
+            for pair in spring.joints.windows(2) {
+                spring_angles[pair[0].node] = Some(degrees);
+            }
+        }
+    }
     let expected = include_bytes!("../fixtures/character/option_e.bin");
     let mut words = expected
         .chunks_exact(4)
@@ -45,41 +64,72 @@ fn compare_recording(data: &[u8]) -> Result<()> {
 
         // Native trig and quaternion arithmetic can round differently. Keep
         // selection exact and report even sub-tolerance float differences.
-        let mut compare = |name: &str, values: &[f32]| {
+        let mut compare = |name: &str, values: &[f32], spring_angle: Option<f32>| {
+            let mut chord_squared = 0.;
             for &value in values {
                 let reference = f32::from_bits(words.next().expect("missing recorded channel"));
                 if value.to_bits() != reference.to_bits() {
                     differences += 1;
-                    peak = peak.max((value - reference).abs());
-                    assert!(
-                        (value - reference).abs() < 0.0001,
-                        "{name} at tick {i}: expected {reference}, got {value}"
-                    );
+                    let delta = value - reference;
+                    peak = peak.max(delta.abs());
+                    if spring_angle.is_some() {
+                        chord_squared += delta * delta;
+                    } else {
+                        assert!(
+                            delta.abs() < 0.0001,
+                            "{name} at tick {i}: expected {reference}, got {value}"
+                        );
+                    }
                 }
             }
+            if let Some(limit) = spring_angle {
+                // For unit quaternions the chord is 2 sin(angle / 4).
+                let angle = 4. * (0.5 * chord_squared.sqrt()).asin().to_degrees();
+                assert!(
+                    angle < limit,
+                    "{name} at tick {i}: {angle}° exceeds {limit}°"
+                );
+            }
         };
-        compare("world position", &root.pos.to_array());
-        compare("heading", &[root.yaw]);
-        compare("support", &step.contacts.unwrap());
-        compare("upcoming support", &step.anticipated);
+        compare("world position", &root.pos.to_array(), None);
+        compare("heading", &[root.yaw], None);
+        compare("support", &step.contacts.unwrap(), None);
+        compare("upcoming support", &step.anticipated, None);
         compare(
             "world hips",
             &(root.pos + root.rotation() * step.hip).to_array(),
+            None,
         );
         for leg in kaze.limbs {
             let (_, q, p) = pose
                 .node_global(&rig, leg.tip, &mut work)
                 .unwrap()
                 .to_scale_rotation_translation();
-            compare("world ankle", &(root.pos + root.rotation() * p).to_array());
-            compare("world foot rotation", &(root.rotation() * q).to_array());
+            compare(
+                "world ankle",
+                &(root.pos + root.rotation() * p).to_array(),
+                None,
+            );
+            compare(
+                "world foot rotation",
+                &(root.rotation() * q).to_array(),
+                None,
+            );
         }
-        for node in &pose.nodes {
-            compare("translation", &node.translation.to_array());
-            compare("rotation", &node.rotation.to_array());
-            compare("scale", &node.scale.to_array());
+        for (id, node) in pose.nodes.iter().enumerate() {
+            compare("translation", &node.translation.to_array(), None);
+            let name = rig.nodes[id].name.as_deref().unwrap_or("rotation");
+            if spring_angles[id].is_some() {
+                assert!(
+                    node.rotation.is_normalized(),
+                    "{name} at tick {i}: non-unit rotation {:?}",
+                    node.rotation
+                );
+            }
+            compare(name, &node.rotation.to_array(), spring_angles[id]);
+            compare("scale", &node.scale.to_array(), None);
         }
-        compare("morph", &pose.morph_weights);
+        compare("morph", &pose.morph_weights, None);
     }
     assert_eq!(words.next(), None, "replay stopped early");
     let report = format!(
