@@ -8,7 +8,6 @@ use super::Module;
 mod calls;
 mod contracts;
 mod derivatives;
-mod loops;
 pub(crate) mod resources;
 mod tokens;
 mod validate;

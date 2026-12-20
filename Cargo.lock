@@ -2661,6 +2661,7 @@ dependencies = [
  "sgl-3d",
  "sgl-post-fx",
  "sgl-webgpu",
+ "sgl-wgsl",
  "sp-fidelity",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -2889,6 +2890,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgl-velox"
+version = "0.22.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "sgl-webgpu",
+ "sgl-wgsl",
+ "wgpu",
+]
+
+[[package]]
+name = "sgl-velox-examples"
+version = "0.22.0"
+dependencies = [
+ "bytemuck",
+ "futures-channel",
+ "png",
+ "pollster",
+ "serde_json",
+ "sgl-velox",
+ "sgl-webgpu",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wgpu",
+]
+
+[[package]]
+name = "sgl-velox-tests"
+version = "0.22.0"
+dependencies = [
+ "futures-channel",
+ "pollster",
+ "sgl-2d",
+ "sgl-velox",
+ "wgpu",
+]
+
+[[package]]
 name = "sgl-webgpu"
 version = "0.22.0"
 dependencies = [
@@ -2915,6 +2955,13 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "sgl-wgsl"
+version = "0.22.0"
+dependencies = [
+ "naga",
 ]
 
 [[package]]

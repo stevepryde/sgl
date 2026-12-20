@@ -238,7 +238,9 @@ sgl-input
 sgl-net
 sgl-physics
 sgl-post-fx
+sgl-velox
 sgl-webgpu
+sgl-wgsl
 sha1@0.10.7 — authors: RustCrypto Developers
 shlex@2.0.1 — authors: comex <comexk@gmail.com>, Fenhl <fenhl@fenhl.net>, Adrian Taylor <adetaylor@chromium.org>, Alex Touchet <alextouchet@outlook.com>, Daniel Parks <dp+git@oxidized.org>, Garrett Berg <googberg@gmail.com>
 simd_cesu8@1.2.0 — authors: Sean C. Roach <me@seancroach.dev>
@@ -768,7 +770,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Applies to: as-raw-xcb-connection@1.0.1, codespan-reporting@0.13.1, cpal@0.17.3, encoding_rs@0.8.44, multiversion_no_op@1.0.0, raw-window-metal@1.1.0, sgl-2d, sgl-3d, sgl-audio, sgl-capture, sgl-core, sgl-input, sgl-net, sgl-physics, sgl-webgpu, static_assertions@1.1.0, x11rb-protocol@0.13.2, x11rb@0.13.2, zeroize@1.9.0, zune-core@0.5.3, zune-jpeg@0.5.15
+--- Applies to: as-raw-xcb-connection@1.0.1, codespan-reporting@0.13.1, cpal@0.17.3, encoding_rs@0.8.44, multiversion_no_op@1.0.0, raw-window-metal@1.1.0, sgl-2d, sgl-3d, sgl-audio, sgl-capture, sgl-core, sgl-input, sgl-net, sgl-physics, sgl-velox, sgl-webgpu, sgl-wgsl, static_assertions@1.1.0, x11rb-protocol@0.13.2, x11rb@0.13.2, zeroize@1.9.0, zune-core@0.5.3, zune-jpeg@0.5.15
 
 Apache License
                            Version 2.0, January 2004
@@ -12175,6 +12177,45 @@ crates/sgl-post-fx/vendor/DiligentCore/License.txt
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
+
+--- Applies to: sgl-velox
+
+THIRD-PARTY NOTICES FOR STEVE'S GAME LIBRARY
+
+This file covers third-party code and assets copied, ported or bundled in this
+repository. Source headers and adjacent provenance records retain file-level
+attribution. Dependencies fetched separately by Cargo are not included here;
+their licences still apply when redistributing them, including in compiled games.
+Game distributors must include the notices required by the code and assets they
+ship. This file does not relicense game-owned code or assets.
+
+Regenerate with: bun scripts/license-notices.ts generate
+
+--- Velox and sgl-tech Thalassa (Stephen Pryde)
+Sources:
+crates/sgl-velox/LICENSE-upstream
+
+MIT License
+
+Copyright (c) 2026 Stephen Pryde
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 --- Applies to: sgl-webgpu
 

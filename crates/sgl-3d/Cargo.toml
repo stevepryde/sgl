@@ -50,6 +50,7 @@ blake3.workspace = true
 bevy_mikktspace = { workspace = true, optional = true }
 bytemuck.workspace = true
 sgl-post-fx.workspace = true
+sgl-wgsl.workspace = true
 glam.workspace = true
 gltf = { workspace = true, features = ["KHR_lights_punctual", "KHR_materials_emissive_strength", "KHR_materials_unlit", "extensions", "extras"] }
 image = { workspace = true, features = ["jpeg"] }

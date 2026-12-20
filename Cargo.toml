@@ -9,6 +9,8 @@ members = [
     "crates/sgl-audio",
     "crates/sgl-input",
     "crates/sgl-3d",
+    "crates/sgl-velox",
+    "crates/sgl-wgsl",
     "crates/sgl-post-fx",
     "crates/sgl-webgpu",
     "examples/direct-game",
@@ -17,6 +19,7 @@ members = [
     "tests/sgl-net",
     "tests/sgl-2d",
     "tests/sgl-3d",
+    "tests/sgl-velox",
     "tests/sgl-post-fx",
     "examples/sgl-net",
     "examples/sgl-audio",
@@ -24,6 +27,7 @@ members = [
     "examples/sgl-physics",
     "examples/sgl-input",
     "examples/sgl-3d",
+    "examples/sgl-velox",
     "examples/sgl-webgpu",
 ]
 default-members = [
@@ -35,6 +39,8 @@ default-members = [
     "crates/sgl-audio",
     "crates/sgl-input",
     "crates/sgl-3d",
+    "crates/sgl-velox",
+    "crates/sgl-wgsl",
     "crates/sgl-post-fx",
     "crates/sgl-webgpu",
     "examples/direct-game",
@@ -43,6 +49,7 @@ default-members = [
     "tests/sgl-net",
     "tests/sgl-2d",
     "tests/sgl-3d",
+    "tests/sgl-velox",
     "tests/sgl-post-fx",
     "examples/sgl-net",
     "examples/sgl-audio",
@@ -50,6 +57,7 @@ default-members = [
     "examples/sgl-physics",
     "examples/sgl-input",
     "examples/sgl-3d",
+    "examples/sgl-velox",
     "examples/sgl-webgpu",
 ]
 
@@ -66,6 +74,8 @@ sgl-2d = { version = "0.22.0", path = "crates/sgl-2d" }
 sgl-audio = { version = "0.22.0", path = "crates/sgl-audio" }
 sgl-input = { version = "0.22.0", path = "crates/sgl-input" }
 sgl-3d = { version = "0.22.0", path = "crates/sgl-3d" }
+sgl-velox = { version = "0.22.0", path = "crates/sgl-velox" }
+sgl-wgsl = { version = "0.22.0", path = "crates/sgl-wgsl" }
 sgl-post-fx = { version = "0.22.0", path = "crates/sgl-post-fx" }
 sgl-core = { version = "0.22.0", path = "crates/sgl-core" }
 sgl-capture = { version = "0.22.0", path = "crates/sgl-capture" }
@@ -94,6 +104,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 js-sys = "0.3.104"
 log = "0.4.29"
 console_error_panic_hook = "0.1.7"
+png = "0.18"
 pollster = "0.4.0"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 rodio = { version = "0.22", default-features = false }

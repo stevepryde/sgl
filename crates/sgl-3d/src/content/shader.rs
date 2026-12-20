@@ -17,7 +17,7 @@ pub const HDR_EFFECT_PARAMS_MAX_BYTES: u32 = 256;
 /// nested loops' counts multiply, one loop after another's add, and a call
 /// within a loop counts its callee's (AR-12). Six Gerstner components take
 /// six.
-pub const SHADER_LOOP_BUDGET: u64 = 256;
+pub use sgl_wgsl::SHADER_LOOP_BUDGET;
 
 /// A game's WGSL module, declaring only `const`, `struct`, `alias` and
 /// `fn`: a material shader (`material_vertex`, `material_surface` and

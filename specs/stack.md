@@ -4,7 +4,8 @@
   standard release arithmetic in `release`, `web`, and `bench` profiles.
   Existing core/net/2D workspace crates forbid
   unsafe code. SGL3D denies unsafe by default, retaining narrowly reviewed
-  experimental GPU/shader opt-ins; `sgl-post-fx` forbids it.
+  experimental GPU/shader opt-ins. `sgl-post-fx`, `sgl-velox` and `sgl-wgsl`
+  forbid it.
   `sgl-input` denies unsafe except in its macOS FFI module. `sgl-webgpu`
   denies unsafe except where wgpu's backend interface requires it (unsafe
   trait methods, the canvas behind a raw window handle, mapped buffer
@@ -21,7 +22,7 @@
   transports: `web-sys` WebSocket.
 - BLAKE3 where hashing or transport cookies need it.
 - serde and serde_json in `sgl-2d` for the Aseprite JSON sheet loader.
-- 3D presentation: Rust/wgpu through `sgl-3d`, native or on the browser's
+- 3D presentation: Rust/wgpu through `sgl-3d` or `sgl-velox`, native or on the browser's
   WebGPU, with game-owned window or canvas and input handling. Use SGL3D's
   `glam` re-export for its math types. SGL3D, 2D and core share the workspace
   glam dependency; matching math types cross their boundaries directly.
@@ -30,10 +31,10 @@
   `include` list publishes its sources, data, guides and licences; examples,
   tests, fixtures and unused vendored references stay in the repository.
   Bun runs repository tooling and the Playwright browser tests of the
-  transport, SGL3D and `sgl-webgpu`.
+  transport, audio, SGL3D, Velox and `sgl-webgpu`.
 
 Games commonly use glam, `image` (PNG), fontdue, RON, and postcard. Those
 belong in SGL when extracted code needs them, not before.
 
-The [SGL3D contract](sgl3d.md) defines the 3D path, native and browser. The
+The [SGL3D](sgl3d.md) and [Velox](velox.md) contracts define each 3D path. The
 existing 2D renderer and browser WebSocket transport remain available.

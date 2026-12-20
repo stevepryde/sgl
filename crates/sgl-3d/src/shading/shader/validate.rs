@@ -6,7 +6,7 @@
 //! declarations unknown to it; that it declares only constants, structs,
 //! aliases and functions, among them its parameter block and functions as
 //! the contract gives them, without `discard`, with counted loops within
-//! the budget (`loops`), derivatives only in uniform control flow
+//! the budget (`sgl_wgsl`), derivatives only in uniform control flow
 //! (`derivatives`) and parameters within the contract's limit; and that
 //! every program the device's tier composes it into (`programs`) parses
 //! and validates with the naga wgpu creates its modules with. One validator
@@ -20,9 +20,9 @@ use super::super::compose;
 use super::super::programs::GAME_MODULE_HEADER;
 use super::calls::reaches;
 use super::contracts::{Contract, HDR_EFFECT, MATERIAL, Type};
+use super::derivatives;
 use super::resources::{self, Input, Kind, Usage};
 use super::tokens::{declared_names, leading_directive, tokens};
-use super::{derivatives, loops};
 use crate::content::shader::{ForbiddenItem, ShaderError, ShaderParamField, ShaderParamsLayout};
 use std::collections::HashSet;
 
@@ -215,7 +215,16 @@ fn parse_checked(
             return Err(ShaderError::Discard { function: name });
         }
     }
-    loops::check(&module, game)?;
+    sgl_wgsl::check_loops(&module, |name, _| game(name)).map_err(|error| match error {
+        sgl_wgsl::LoopError::Unbounded { function } => ShaderError::UnboundedLoop { function },
+        sgl_wgsl::LoopError::OverBudget {
+            function,
+            iterations,
+        } => ShaderError::LoopBudget {
+            function,
+            iterations,
+        },
+    })?;
     derivatives::check(&module, game)?;
     Ok(Parsed {
         module,

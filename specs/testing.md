@@ -35,7 +35,8 @@ check, run once before a release or over a batch of landed changes
    The browser WebSocket client (`websocket/browser.rs`),
    Web Audio sample output (`browser_audio`), SGL3D on WebGPU (the
    `browser_smoke` example, which also requests `sgl-2d`'s canvas device and
-   draws its HUD over an SGL3D view on one device) and the `sgl-webgpu`
+   draws its HUD over an SGL3D view on one device), Velox on WebGPU
+   (`velox_browser`, including placement changes and output encoding), and the `sgl-webgpu`
    backend checks SGL3D does not reach (`browser_backend`) run in headless
    Chromium under Playwright via
    the browser lane (never through WebDriver or chromedriver;

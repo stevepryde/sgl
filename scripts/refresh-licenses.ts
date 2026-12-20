@@ -1,7 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-type Upstream = { path: string; url: string; prefix?: string };
+type Upstream =
+  | { path: string; url: string; prefix?: string; manual?: false }
+  | { path: string; source: string; manual: true };
 type Supplement = { source: string; text: string; start?: string; end?: string; manual?: boolean };
 const root = resolve(import.meta.dir, "..");
 const upstreams: Upstream[] = JSON.parse(await readFile(resolve(root, "licenses/upstreams.json"), "utf8"));
@@ -23,7 +25,9 @@ function download(url: string): Promise<string> {
 
 // Finish every download before writing: a failed upstream request must not leave
 // a mixture of refreshed licences and stale generated notices.
-const files = await Promise.all(upstreams.map(async (upstream) => ({
+// Some original sources have no public raw-file URL. Their pinned notice
+// stays in the tree and participates in normal notice generation.
+const files = await Promise.all(upstreams.filter((item) => !item.manual).map(async (upstream) => ({
   path: resolve(root, upstream.path),
   text: (upstream.prefix ?? "") + await download(upstream.url),
 })));

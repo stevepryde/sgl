@@ -1615,3 +1615,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   database compression. Games own intent, collision resolution, rig-specific
   presentation and playback clocks. Clip layers and IK operate on the same
   pose. No renderer change.
+
+- **D-255 — Velox as a separate 3D crate (2026-12-20).** For a game such as
+  a coastal exploration game, use the forward renderer proven in the Velox
+  Thalassa tour to shade instanced scenery and animated water at native
+  resolution without a bake or temporal history. Its light model, material
+  programs and costs differ from SGL3D. Selecting a Cargo dependency keeps
+  each renderer's settings explicit and avoids silently dropping unsupported
+  features. Share wgpu and the game-owned frame boundary. Leave SGL3D,
+  the game loop and unrelated crates independent. Both renderers use
+  `sgl-wgsl` for the same counted-loop rule on game shaders. Each owns
+  its shader interface, error reporting and GPU passes.

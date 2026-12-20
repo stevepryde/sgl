@@ -6,6 +6,7 @@ const OUTPUTS = [
   ["crates/sgl-audio/THIRD_PARTY_NOTICES.txt", "crates/sgl-audio/"],
   ["crates/sgl-physics/THIRD_PARTY_NOTICES.txt", "crates/sgl-physics/"],
   ["crates/sgl-post-fx/THIRD_PARTY_NOTICES.txt", "crates/sgl-post-fx/"],
+  ["crates/sgl-velox/THIRD_PARTY_NOTICES.txt", "crates/sgl-velox/"],
   ["crates/sgl-webgpu/THIRD_PARTY_NOTICES.txt", "crates/sgl-webgpu/"],
 ] as const;
 

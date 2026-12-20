@@ -21,7 +21,7 @@ The fastest way to use SGL is to point your AI coding agent at it and describe t
 
 1. Give your agent this repository (or its GitHub URL) and tell it to start at [docs/README.md](docs/README.md):
 
-   > Build a 3D/2D Rust game using Steve's Game Library (`https://github.com/stevepryde/sgl`). Read `docs/README.md` first (and `crates/sgl-3d/docs/README.md` for 3D) so you only load the crates, APIs, and examples we need.
+   > Build a 3D/2D Rust game using Steve's Game Library (`https://github.com/stevepryde/sgl`). Read `docs/README.md` first. For 3D choose SGL3D or Velox and use that renderer's guide and examples.
 
 2. Let your agent add the matching SGL crates from crates.io (or a local/Git checkout), copy the closest working example, and build from there.
 
@@ -34,7 +34,7 @@ cargo run -p sgl-direct-game
 ```
 
 **Documentation map:**
-- **Making a game (for AI agents):** [Building games with SGL](docs/README.md) · [SGL3D agent guide](crates/sgl-3d/docs/README.md) · [SGL3D features](crates/sgl-3d/docs/features.md) · [SGL3D settings](crates/sgl-3d/docs/settings.md)
+- **Making a game (for AI agents):** [Building games with SGL](docs/README.md) · [Velox guide and tour](crates/sgl-velox/README.md) · [SGL3D agent guide](crates/sgl-3d/docs/README.md) · [SGL3D features](crates/sgl-3d/docs/features.md) · [SGL3D settings](crates/sgl-3d/docs/settings.md)
 - **Working on SGL itself:** [AGENTS.md](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Specs](specs/README.md)
 
 ## Features
@@ -50,7 +50,8 @@ cargo run -p sgl-direct-game
 
 ## Crates
 
-All ten library crates are published on crates.io under one shared version (`0.22.0`). Depend only on the crates your game uses, all on the same release or Git revision.
+Use the same release or Git revision for all SGL dependencies. The current
+crates.io release is `0.22.0`. Velox and the shared shader checker are available from Git until their first release.
 
 | Crate | Purpose |
 | --- | --- |
@@ -58,6 +59,8 @@ All ten library crates are published on crates.io under one shared version (`0.2
 | [sgl-physics](crates/sgl-physics/README.md) | Deterministic 2D and 3D kinematic physics, worlds, surfaces, sensors, and planar vehicle bumps |
 | [sgl-2d](crates/sgl-2d/README.md) | 2D sprite and canvas rendering, text, lighting, Aseprite sheets, and immediate-mode UI/HUDs |
 | [sgl-3d](crates/sgl-3d/README.md) | Caller-driven 3D PBR renderer, lighting, shadows, GI, reflections, water, shaders, and post-FX |
+| [sgl-velox](crates/sgl-velox/README.md) | Independent forward 3D renderer with instancing, live irradiance, planar reflections and water |
+| [sgl-wgsl](crates/sgl-wgsl/README.md) | CPU-side loop validation for game shaders in both renderers |
 | [sgl-post-fx](crates/sgl-post-fx/README.md) | Standalone wgpu SSR and native TAA passes used by SGL3D (derived from DiligentFX) |
 | [sgl-audio](crates/sgl-audio/README.md) | Deterministic 3D spatialization, binaural HRTF, reverb, buses, and safe native/Web Audio playback |
 | [sgl-input](crates/sgl-input/README.md) | Cross-platform gamepad discovery, events, state, and rumble |

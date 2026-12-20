@@ -1,0 +1,16 @@
+[package]
+name = "sgl-velox-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+futures-channel.workspace = true
+pollster.workspace = true
+sgl-2d.workspace = true
+sgl-velox.workspace = true
+wgpu.workspace = true

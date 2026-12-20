@@ -77,7 +77,7 @@ Agents plan, implement, review, and land directly on `main` ([D-50](specs/decisi
 Versioning follows [D-52](specs/decisions.md) (during `0.x`: breaking advances minor, non-breaking advances patch) and [D-68](specs/decisions.md):
 
 1. **Check:** ensure `bun scripts/tasks.ts check` passed on the release contents (plus focused checks for any later commits that cannot invalidate it).
-2. **Prepare** on a branch from `origin/main`: move `Unreleased` entries in [CHANGELOG.md](CHANGELOG.md) into `## X.Y.Z — YYYY-MM-DD` (with an opening note on whether game code/data/settings must change), bump `workspace.package.version` and the 10 internal deps in root `Cargo.toml`, and run `cargo update --workspace`.
+2. **Prepare** on a branch from `origin/main`: move `Unreleased` entries in [CHANGELOG.md](CHANGELOG.md) into `## X.Y.Z — YYYY-MM-DD` (with an opening note on whether game code/data/settings must change), bump `workspace.package.version` and every internal dependency in root `Cargo.toml`, and run `cargo update --workspace`.
 3. **Package:** verify `cargo publish --workspace --dry-run`.
 4. **Land:** fast-forward push one commit (`Release SGL X.Y.Z`).
 5. **Tag:** create and push annotated tag `vX.Y.Z` (`SGL X.Y.Z`).

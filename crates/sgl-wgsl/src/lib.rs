@@ -24,29 +24,61 @@
 //! are counted as a nest of loops runs them: a loop's count times its body's
 //! (at least one), one statement after another's added, a branch's larger
 //! arm, a switch's cases added and a call's callee's (WGSL has no recursion).
-use crate::content::shader::{SHADER_LOOP_BUDGET, ShaderError};
 use naga::{BinaryOperator, Block, Expression, Function, Handle, Literal, Module, Statement};
 use std::collections::HashMap;
 
-/// Checks every function of `module` whose name `game` holds for.
-pub(super) fn check(module: &Module, game: impl Fn(&str) -> bool) -> Result<(), ShaderError> {
+/// Maximum iterations per game shader function call, including nested work.
+/// This admits fixed procedural kernels while keeping a full-screen shader
+/// independent of data-controlled traversal lengths.
+pub const SHADER_LOOP_BUDGET: u64 = 256;
+
+/// A game function either lacks a provable count or exceeds the call budget.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoopError {
+    Unbounded { function: String },
+    OverBudget { function: String, iterations: u64 },
+}
+
+impl std::fmt::Display for LoopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unbounded { function } => write!(f, "{function} needs a statically counted loop"),
+            Self::OverBudget {
+                function,
+                iterations,
+            } => write!(
+                f,
+                "{function} makes {iterations} loop iterations, more than {SHADER_LOOP_BUDGET}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LoopError {}
+
+/// Check functions selected by name and source span in a validated Naga
+/// module. Include work reached through calls, even to unselected functions.
+pub fn check_loops(
+    module: &Module,
+    game: impl Fn(&str, naga::Span) -> bool,
+) -> Result<(), LoopError> {
     let mut counter = Counter {
         module,
         counted: HashMap::new(),
     };
     for (handle, function) in module.functions.iter() {
-        let name = function.name.clone().unwrap_or_default();
-        if !game(&name) {
+        let name = function.name.as_deref().unwrap_or_default();
+        if !game(name, module.functions.get_span(handle)) {
             continue;
         }
         let iterations = counter
             .function(handle)
-            .ok_or_else(|| ShaderError::UnboundedLoop {
-                function: name.clone(),
+            .ok_or_else(|| LoopError::Unbounded {
+                function: name.to_owned(),
             })?;
         if iterations > SHADER_LOOP_BUDGET {
-            return Err(ShaderError::LoopBudget {
-                function: name,
+            return Err(LoopError::OverBudget {
+                function: name.to_owned(),
                 iterations,
             });
         }
@@ -184,6 +216,34 @@ fn comparison(
     Some((variable, mirrored, constant(module, function, left)?))
 }
 
+/// The first statement after the loop's initial emits must test the counter
+/// on each iteration and exit immediately when the condition is false.
+fn precondition(
+    module: &Module,
+    function: &Function,
+    body: &Block,
+) -> Option<(Handle<naga::LocalVariable>, BinaryOperator, i64)> {
+    let at = body
+        .iter()
+        .position(|statement| !matches!(statement, Statement::Emit(_)))?;
+    let Statement::If {
+        condition,
+        accept,
+        reject,
+    } = &body[at]
+    else {
+        return None;
+    };
+    if !accept.is_empty()
+        || reject.len() != 1
+        || !matches!(reject[0], Statement::Break)
+        || !evaluated_in(function, &body[..at], *condition)
+    {
+        return None;
+    }
+    comparison(module, function, *condition)
+}
+
 /// The iterations the loop at `at` in `block` makes, where it is counted;
 /// `nested` where an enclosing loop may run it again.
 fn counted(
@@ -198,33 +258,10 @@ fn counted(
     // The test: the body's first statement but emits, `if test {} else
     // { break; }`, which runs while it holds; or `break if`, after each
     // iteration, which stops once it holds.
-    let (variable, op, limit, before) = match break_if {
-        Some(test) => {
-            let (variable, op, limit) = comparison(module, function, test)?;
-            (variable, op, limit, false)
-        }
-        None => {
-            let at = body
-                .iter()
-                .position(|statement| !matches!(statement, Statement::Emit(_)))?;
-            let Statement::If {
-                condition,
-                accept,
-                reject,
-            } = &body[at]
-            else {
-                return None;
-            };
-            if !accept.is_empty() || reject.len() != 1 || !matches!(reject[0], Statement::Break) {
-                return None;
-            }
-            let (variable, op, limit) = comparison(module, function, *condition)?;
-            // Evaluated by the emits before it, each iteration.
-            if !evaluated_in(function, &body[..at], *condition) {
-                return None;
-            }
-            (variable, op, limit, true)
-        }
+    let before = break_if.is_none();
+    let (variable, op, limit) = match break_if {
+        Some(test) => comparison(module, function, test)?,
+        None => precondition(module, function, body)?,
     };
     let (low, high) = match module.types[function.local_variables[variable].ty].inner {
         naga::TypeInner::Scalar(naga::Scalar {
@@ -315,14 +352,15 @@ fn counted(
     }
     // Iterations: the count the counter takes from the start in steps while
     // the test passes; after it, at least one.
-    let (span, step) = (limit - start, step as u64);
+    let (span, step) = (limit - start, u64::try_from(step).ok()?);
     let ahead = u64::try_from(span).unwrap_or(0);
     let iterations = match (before, op) {
         (true, BinaryOperator::Less) => ahead.div_ceil(step),
-        (true, BinaryOperator::LessEqual) if span >= 0 => ahead / step + 1,
+        (true, BinaryOperator::LessEqual) | (false, BinaryOperator::Greater) if span >= 0 => {
+            ahead / step + 1
+        }
         (true, BinaryOperator::LessEqual) => 0,
         (false, BinaryOperator::GreaterEqual) => ahead.div_ceil(step).max(1),
-        (false, BinaryOperator::Greater) if span >= 0 => ahead / step + 1,
         (false, BinaryOperator::Greater) => 1,
         _ => return None,
     };

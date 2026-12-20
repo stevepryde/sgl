@@ -6,7 +6,8 @@ Entry point for AI coding agents building or updating a game with SGL. Read the 
 
 | Task | Reference | Starting example / API |
 | --- | --- | --- |
-| Build a 3D game (native or WebGPU) | [SGL3D agent guide](../crates/sgl-3d/docs/README.md), [3D conventions](3d-development.md) | [offscreen.rs](../examples/sgl-3d/examples/offscreen.rs), [browser_smoke.rs](../examples/sgl-3d/examples/browser_smoke.rs), [loading.rs](../examples/sgl-3d/examples/loading.rs) |
+| Build a 3D game with SGL3D | [SGL3D agent guide](../crates/sgl-3d/docs/README.md), [3D conventions](3d-development.md) | [offscreen.rs](../examples/sgl-3d/examples/offscreen.rs), [browser_smoke.rs](../examples/sgl-3d/examples/browser_smoke.rs), [loading.rs](../examples/sgl-3d/examples/loading.rs) |
+| Build a 3D game with Velox | [Velox guide](../crates/sgl-velox/README.md) | [Offscreen](../examples/sgl-velox/examples/velox_offscreen.rs), [WebGPU](../examples/sgl-velox/examples/velox_browser.rs), [Thalassa](../examples/sgl-velox/README.md) |
 | Lit toon materials | [Two-band lighting](../crates/sgl-3d/README.md#lit-toon-materials) | [outline.rs](../examples/sgl-3d/examples/outline.rs), `ToonShading` |
 | Custom 3D shaders (water, wind, glass), GPU inputs, ocean, wakes, caustics, underwater | [sgl-3d README](../crates/sgl-3d/README.md#programmable-surfaces), [SGL3D guide](../crates/sgl-3d/docs/README.md#a-mirror-or-a-water-plane) | [water.rs](../examples/sgl-3d/examples/water.rs), [shaders.rs](../examples/sgl-3d/examples/shaders.rs), [volumes.rs](../examples/sgl-3d/examples/volumes.rs) |
 | Custom sky layers, HDR post effects, object outlines, GPU particles | [sgl-3d README](../crates/sgl-3d/README.md#sky-layers), [features.md](../crates/sgl-3d/docs/features.md#gpu-particles) | [hdr_effect.rs](../examples/sgl-3d/examples/hdr_effect.rs), [outline.rs](../examples/sgl-3d/examples/outline.rs), [sprites.rs](../examples/sgl-3d/examples/sprites.rs) |

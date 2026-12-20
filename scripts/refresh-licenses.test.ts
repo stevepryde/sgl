@@ -20,7 +20,7 @@ async function fixture(run: (root: string, base: string) => Promise<void>) {
   try {
     for (const path of [
       "scripts", "licenses", "vendor",
-      "crates/sgl-3d", "crates/sgl-audio", "crates/sgl-physics", "crates/sgl-post-fx", "crates/sgl-webgpu",
+      "crates/sgl-3d", "crates/sgl-audio", "crates/sgl-physics", "crates/sgl-post-fx", "crates/sgl-velox", "crates/sgl-webgpu",
     ]) {
       await mkdir(resolve(root, path), { recursive: true });
     }
@@ -60,10 +60,12 @@ test("refresh leaves licences intact when a later upstream download fails", asyn
 test("refresh preserves provenance, excerpts attribution and avoids rewriting unchanged vendor bytes", async () => {
   await fixture(async (root, base) => {
     await writeFile(resolve(root, "vendor/LICENSE"), "old licence\n");
+    await writeFile(resolve(root, "vendor/LOCAL"), "Original offline attribution\n");
     await writeFile(resolve(root, "vendor/UNCHANGED"), "Original author notice\r\nPermission terms\r\n");
     await writeFile(resolve(root, "licenses/upstreams.json"), JSON.stringify([
       { component: "Fixture", path: "vendor/LICENSE", url: base + "license", prefix: "Ported from fixture.\n\n" },
       { component: "Fixture", path: "vendor/UNCHANGED", url: base + "license" },
+      { component: "Offline", path: "vendor/LOCAL", manual: true, source: "vendor/PROVENANCE.md" },
     ]));
     await writeFile(resolve(root, "licenses/supplemental-notices.json"), JSON.stringify([
       { source: base + "excerpt", text: "old", start: "START\n", end: "END" },
@@ -74,6 +76,8 @@ test("refresh preserves provenance, excerpts attribution and avoids rewriting un
       .toBe("Ported from fixture.\n\nOriginal author notice\nPermission terms\n");
     expect(await readFile(resolve(root, "vendor/UNCHANGED"), "utf8"))
       .toBe("Original author notice\r\nPermission terms\r\n");
+    expect(await readFile(resolve(root, "THIRD_PARTY_NOTICES.txt"), "utf8"))
+      .toContain("Original offline attribution");
     const [supplement] = JSON.parse(await readFile(resolve(root, "licenses/supplemental-notices.json"), "utf8"));
     expect(supplement.text).toBe("START\nRetained attribution\n");
   });

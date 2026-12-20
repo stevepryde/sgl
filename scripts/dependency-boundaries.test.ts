@@ -23,6 +23,8 @@ const SGL = [
   "sgl-audio",
   "sgl-input",
   "sgl-3d",
+  "sgl-velox",
+  "sgl-wgsl",
   "sgl-post-fx",
 ];
 const NET_IO = ["tungstenite", "getrandom", "mio", "socket2", "web-sys"];
@@ -75,6 +77,9 @@ const forbidden: Record<string, string[]> = {
     "fontdue",
   ],
   "sgl-direct-game": ["sgl-net"],
+  "sgl-3d": ["sgl-velox"],
+  "sgl-wgsl": [...GPU, "sgl-3d", "sgl-velox"],
+  "sgl-velox": ["sgl-3d", "sgl-2d", "sgl-input", "sgl-net", "sgl-audio", "sgl-physics", "winit"],
   "sgl-webgpu": SGL,
   "sgl-post-fx": ["sgl-webgpu"],
 };
@@ -107,7 +112,7 @@ test("sgl-net on wasm32 links no native socket or entropy crates", () => {
   expect(["tungstenite", "getrandom"].filter((n) => reached.has(n))).toEqual([]);
 });
 
-// SGL3D, its ports and the 2D client share one wgpu device API and one set of
+// SGL3D, Velox and the 2D client share one wgpu device API and one set of
 // browser bindings; a second version of either would not interoperate.
 test("the workspace resolves one version of wgpu and wasm-bindgen", () => {
   const dupes = duplicateVersions(host);

@@ -293,11 +293,12 @@ Load only the subsystem file your change touches:
     and the step each reading the counter in the loop's own test and
     update statements, never a value computed elsewhere, and a `break if`
     loop inside another loop restarting its counter just before it), and
-    one
-    call of each function makes at most `SHADER_LOOP_BUDGET` (256)
+    one call of each function makes at most `SHADER_LOOP_BUDGET` (256)
     iterations in all, nested loops' counts multiplied, one loop after
     another's added and a call's callee's counted: the invocation's budget,
-    not a cap per nest.
+    not a cap per nest. [`sgl-wgsl`](../crates/sgl-wgsl/README.md) owns
+    this counting rule for both renderers. SGL3D owns its public shader
+    errors and selects the game functions in each contract.
 13. **AR-13 — Programs compile in jobs.** A stage creates a shader module or
     a pipeline only through a `Compiled` slot (`view::compile`, the Program
     compilation contract): never with the device directly where it encodes,

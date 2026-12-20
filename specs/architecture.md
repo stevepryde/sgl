@@ -2,8 +2,8 @@
 
 SGL is a game library a game imports. The game owns the executable,
 the loop, the world, and the rules. SGL consolidates reusable implementations
-from working games. 3D clients, native and in the browser, use Rust/wgpu
-through SGL3D, extracted from Hyperdrive. Existing 2D games retain their
+from working games. Native and browser 3D clients choose a Rust/wgpu renderer
+by Cargo dependency ([D-255](decisions.md)). Existing 2D games retain their
 caller-driven wgpu path.
 
 ## Design audience and origins
@@ -50,6 +50,12 @@ library; their rules, content, and process layouts stay with the games.
    - `sgl-3d` (SGL3D) — retained 3D assets, PBR, lighting, shadows,
      reflections, post-processing, and rendering measurements, on native and
      browser (WebGPU) devices
+   - [`sgl-velox`](velox.md) — an independent forward renderer for instanced
+     scenes, with live indirect light, planar reflections, water and local
+     exposure at native resolution
+   - [`sgl-wgsl`](../crates/sgl-wgsl/README.md) — the counted-loop check
+     for game-authored WGSL in both renderers. It operates on Naga modules
+     without a GPU, backend or renderer dependency.
    - `sgl-post-fx` — SGL's wgpu post-processing effects (screen-space
      reflections, temporal anti-aliasing, and shared post-effect context)
      derived from DiligentFX and evolving under [RD-2](sgl3d.md#rendering-development);
@@ -91,26 +97,25 @@ library; their rules, content, and process layouts stay with the games.
 4. Native client, browser client, and headless server are all valid consumers.
    A server must be able to depend on `sgl-net`, `sgl-core`, `sgl-physics`, and
    `sgl-audio` (`--no-default-features` / headless) without wgpu or winit.
-   `sgl-3d` must not require `winit`, input handling, `sgl-net`, or a game crate.
-   Its wgpu backend may depend on platform graphics libraries. SGL3D and the
-   ports it runs build for `wasm32-unknown-unknown` and run in the browser on
+   Neither 3D renderer requires the other, `winit`, input handling, `sgl-net`,
+   or a game crate. Their wgpu backends may depend on platform graphics
+   libraries. Both build for `wasm32-unknown-unknown` and run in the browser on
    `sgl-webgpu` ([D-20](decisions.md), [D-75](decisions.md)).
 5. Extract from working game code. Prefer one good implementation over four
    variants. Helpers take the game's tick rate, canvas size, wire identity,
    and types as parameters rather than baking one game's constants.
 6. Render hot paths do not allocate in steady state ([D-144](decisions.md)).
    Once warmed up at a resolution, feature set and high-water mark, per-frame
-   rendering across `sgl-3d`, `sgl-post-fx`, `sgl-2d` (including `TextRenderer`
+   rendering across `sgl-3d`, `sgl-velox`, `sgl-post-fx`, `sgl-2d` (including `TextRenderer`
    and `Ui`) and `sgl-webgpu` performs zero SGL-side CPU heap allocations and
    zero GPU resource or bind-group creations. Reuse struct-owned scratch
    buffers (`.clear()`), stack arrays and cached bind groups; grow only at
    high-water marks or cold transitions, and release replaced GPU views on
    resize or feature disable.
 
-For 3D contracts, see [SGL3D](sgl3d.md); for its internal structure,
-[SGL3D architecture](sgl3d-architecture.md). For consumer practice, see
-[3D development](../docs/3d-development.md). SGL3D is the one 3D renderer, on
-native and in the browser.
+For 3D contracts, see [SGL3D](sgl3d.md), [SGL3D architecture](sgl3d-architecture.md)
+and [Velox](velox.md). Each owns its settings, scene representation and frame
+API. The game owns any build features that select a renderer.
 
 ## Shared patterns
 

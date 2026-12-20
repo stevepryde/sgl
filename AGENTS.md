@@ -40,7 +40,7 @@ support (`D-51`); add no promises or process for outside users.
 | Plan a feature/setting/API/stage/crate/port/refactor, or run an architecture pass | [`sgl-architect` skill](.agents/skills/sgl-architect/SKILL.md), [audit log](specs/audits.md) |
 | Change SGL | [Contributing](CONTRIBUTING.md), [architecture](specs/architecture.md), owning contract in [spec index](specs/README.md) |
 | Touch temporal history, reprojection, or motion vectors | [Temporal history register](specs/sgl3d-history.md) (update affected entry in the same change) |
-| Build or update a consuming game | [Consumer guide](docs/README.md), [SGL3D agent guide](crates/sgl-3d/docs/README.md), [CHANGELOG.md](CHANGELOG.md) |
+| Build or update a consuming game | [Consumer guide](docs/README.md), [SGL3D](crates/sgl-3d/docs/README.md) or [Velox](crates/sgl-velox/README.md) for 3D, [CHANGELOG.md](CHANGELOG.md) |
 
 ## Workflow, checks, and workspace rules
 
@@ -65,7 +65,7 @@ support (`D-51`); add no promises or process for outside users.
   `main` as one linear commit per issue after proportional review
   ([Contributing](CONTRIBUTING.md#deliver-a-change)); open a PR only when it
   adds value.
-- **Workspace manifests:** all ten library crates share
+- **Workspace manifests:** all library crates share
   `workspace.package.version` and inherit dependencies from root
   `[workspace.dependencies]` (`workspace = true`). Keep `wgpu`, `naga`,
   `wasm-bindgen*`, `js-sys`, and `web-sys` as caret ranges; keep diagnostics
@@ -102,7 +102,10 @@ support (`D-51`); add no promises or process for outside users.
   `bun scripts/distribution-notices.ts DISTRIBUTION_NOTICES.txt --workspace --all-features`.
   Consuming games follow [game-agent rules](docs/licensing.md#instructions-for-game-agents).
 
-## Rendering and GPU rules (`sgl-3d`, `sgl-post-fx`, `sgl-2d`, `sgl-webgpu`)
+## Rendering and GPU rules (`sgl-3d`, `sgl-velox`, `sgl-post-fx`, `sgl-2d`, `sgl-webgpu`)
+
+- **Velox:** follow [its contract](specs/velox.md). Keep the two 3D renderers
+  independently selectable by Cargo dependency, with separate settings.
 
 - **Zero steady-state frame allocations (`AR-14`, `D-144`):** once warmed up at a
   resolution, feature set, and high-water mark, render hot paths perform zero
