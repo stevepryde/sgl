@@ -150,9 +150,13 @@ settings SGL3D has today.
 
    A file's `VRMC_springBone` 1.0 secondary-motion metadata loads as plain CPU
    descriptors in `Rig::springs` (`SpringSystem`: springs with per-joint
-   parameters, collider groups, sphere/capsule colliders, and optional centre
-   nodes), retaining `Rig::nodes` in glTF node order even when springs or
-   colliders are the asset's only rig use; node indices address `Rig::nodes`
+   parameters, collider groups, sphere/capsule colliders and optional centre
+   nodes). A collider's `extensions.VRMC_springBone_extended_collider` 1.0
+   `shape.plane` overrides its base shape whether optional or required. Its
+   local offset defaults to zero and its normal to +Z. Reject non-unit normals.
+   Unsupported inside shapes use the base shape and report the ignored
+   extension when optional, and fail when required. Retain `Rig::nodes`
+   in glTF node order even when springs or colliders are the asset's only rig use; node indices address `Rig::nodes`
    directly independent of skin joint order, consecutive joints require strict
    descendants (allowing skipped intermediate nodes and rejecting overlapping
    paths or illegal centres), unused collider/group definitions and relevant

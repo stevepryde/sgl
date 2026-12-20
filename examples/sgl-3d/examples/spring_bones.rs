@@ -456,6 +456,7 @@ fn spring_bones(rig: &Rig) -> SpringBones {
     let cape = Sheet {
         chains: (1..configured.springs.springs.len()).collect(),
         closed: false,
+        ..Sheet::default()
     };
     SpringBones::from_rig(&configured, &[cape]).expect("the imported springs fit the rig")
 }

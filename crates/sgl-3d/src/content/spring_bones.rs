@@ -4,7 +4,8 @@
 //! [`SpringBones::from_rig`] or names manual chains ([`Chain`]) and colliders
 //! ([`Collider`]) via [`SpringBones::new`], optionally tying side-by-side
 //! chains into a [`Sheet`]. Each frame, after sampling its animation into a
-//! [`Pose`], it calls [`SpringBones::step`] or [`SpringBones::step_with`] with
+//! [`Pose`], it calls [`SpringBones::step`], [`SpringBones::step_with`] or
+//! [`SpringBones::step_with_bones`] with
 //! that pose, the instance's world matrix, world-space force(s) and its `dt`.
 //! The step turns each chain's simulated nodes in the pose and changes nothing
 //! else; the pose then goes to `Rig::joint_matrices` and
@@ -32,11 +33,12 @@
 //! instance, moves as its world size. A capsule shorter than Godot's tolerance
 //! collides as any other (`ColliderShape::collide`), and a bone that lands on
 //! its animated direction takes no turn (`from_to_rotation`). Not ported:
-//! rotation-axis locks, curves, and plane or inside colliders.
+//! rotation-axis locks, curves and inside colliders. Plane contacts use
+//! the signed distance to the allowed half-space.
 //!
 //! Two departures (D-100) and extensions (D-248). Godot and VRM integrate once
 //! per rendered frame, so drag and stiffness act per frame and the same hair
-//! is looser at 144 Hz than at 60. `step` / `step_with` run fixed steps of
+//! is looser at 144 Hz than at 60. All three methods run fixed steps of
 //! `STEP_SECONDS`, carrying the remainder to the next call and placing each
 //! step's world matrix between the last call's and this one's at the step's
 //! time, run at most `MAX_STEPS_PER_CALL` a call (dropping the surplus time,
@@ -71,7 +73,7 @@
 //! intersection of its two endpoint chains' effective collider sets (D-248),
 //! and every chain in a sheet is put back root to tip through its bones'
 //! lengths, cone limits and tail collider pass, so bones never stretch and
-//! tails never enter the body. Two departures (D-100). There are no shear
+//! tails never enter the body. By default (D-100) there are no shear
 //! links across the grid's cells, which Jolt and SPCRJointDynamics add: bones
 //! do not stretch, so a cell with both diagonals fixed is a rigid plate, and a
 //! closed sheet of them cannot move. Bones and links alone are the two thread
@@ -79,7 +81,9 @@
 //! diagonals (a Chebyshev net; Mack and Taylor 1956, "The fitting of woven
 //! cloth to surfaces"), so the sheet shears and folds as cloth does, and each
 //! chain's stiffness back to its animated direction is what resists shear.
-//! And each link's segment is pushed out of its shared colliders, as
+//! Optionally add both diagonals and reduce the per-iteration distance
+//! correction with [`Sheet::stiffness`] for softer cloth.
+//! Each link's segment is pushed out of its shared colliders, as
 //! SPCRJointDynamics collides its links (revision
 //! 7ebe63eb48e7737f3c443511ad2dc2caf1bf96b9, MIT), so a collider wider
 //! than the gap between two chains does not wedge them apart and go
@@ -107,6 +111,26 @@ pub use config::{
 use collider::uniform_scale;
 use constraints::{collide_links, keep_out, onto_bone, place, pull};
 
+/// A simulated bone just before a fixed tick. For centred springs both
+/// Verlet samples are expressed through this tick's centre transform.
+#[derive(Clone, Copy, Debug)]
+pub struct SpringBoneSample {
+    /// Authored chain index.
+    pub chain: usize,
+    /// Zero-based index among simulated bones only.
+    pub bone: usize,
+    /// Root to tip, 0 to 1 (1 for a single simulated bone).
+    pub fraction: f32,
+    pub tail_world: Vec3,
+    /// World units per second.
+    pub velocity_world: Vec3,
+}
+
+enum Forces<'a> {
+    Chain(&'a mut dyn FnMut(usize, Vec3) -> Vec3),
+    Bone(&'a mut dyn FnMut(SpringBoneSample) -> Vec3),
+}
+
 /// The fixed simulation step, in seconds (D-100): drag and stiffness act
 /// per step, so a chain moves alike at every frame rate.
 const STEP_SECONDS: f32 = 1. / 60.;
@@ -120,15 +144,13 @@ const MAX_STEPS_PER_CALL: u32 = 8;
 /// (`SoftBodyCreationSettings::mNumIterations`), so a sheet's cost per step
 /// is fixed by its content.
 const SHEET_ITERATIONS: usize = 5;
-/// Godot's `CMP_EPSILON`, the tolerance of its `is_zero_approx` and
-/// `is_equal_approx`, which the ported code tests against.
+/// Godot's `CMP_EPSILON`, the tolerance of its `is_zero_approx`.
 const CMP_EPSILON: f32 = 0.00001;
 
 /// Chains of a rig's nodes swinging under their colliders, and their state
 /// between frames: one per instance. Each frame, sample the instance's
-/// pose, call [`Self::step`] or [`Self::step_with`] with it, then pose the
-/// instance from it. Allocates nothing in `step` or `step_with` once
-/// constructed.
+/// pose, call [`Self::step`], [`Self::step_with`] or [`Self::step_with_bones`],
+/// then pose the instance from it. All three reuse the solver's buffers.
 #[derive(Clone, Debug)]
 pub struct SpringBones {
     /// Every chain's bones, in depth-sorted chain order, each chain root first.
@@ -146,6 +168,7 @@ pub struct SpringBones {
     /// Per-chain sampled world-space force for the current fixed tick,
     /// indexed by slot in `self.chains`.
     chain_forces: Vec<Vec3>,
+    bone_forces: Vec<Vec3>,
     /// Every sheet's links between bone tails.
     links: Vec<Link>,
     colliders: Vec<Collider>,
@@ -177,6 +200,9 @@ pub struct SpringBones {
 struct CompiledChain {
     /// Index in the caller's `chains` slice or `Rig::springs.springs`.
     original_index: usize,
+    first_bone: usize,
+    bone_count: usize,
+    simulated_count: usize,
     /// The chain's first joint node (only used when the chain has simulated bones).
     root_node: usize,
     /// Optional centre node in whose animated space Verlet tail history lives.
@@ -306,12 +332,12 @@ enum Head {
     Composed,
 }
 
-/// A sheet's link between two bones' tails at the same depth, which keeps
-/// them its length apart.
+/// A sheet edge or diagonal between two bone tails.
 #[derive(Clone, Copy, Debug)]
 struct Link {
     /// The two bones, indices into `SpringBones::bones`.
     bones: [usize; 2],
+    stiffness: f32,
     /// Intersection of the two endpoint chains' effective colliders, as a
     /// range into `SpringBones::collider_indices`.
     colliders_start: usize,
@@ -456,9 +482,26 @@ impl SpringBones {
         rig: &Rig,
         pose: &mut Pose,
         world: Mat4,
-        force: impl FnMut(usize, Vec3) -> Vec3,
+        mut force: impl FnMut(usize, Vec3) -> Vec3,
         dt: f32,
     ) {
+        self.step_forces(rig, pose, world, Forces::Chain(&mut force), dt);
+    }
+
+    /// As [`Self::step_with`], sampling world forces in authored chain order,
+    /// root to tip, once per simulated bone before each fixed tick.
+    pub fn step_with_bones(
+        &mut self,
+        rig: &Rig,
+        pose: &mut Pose,
+        world: Mat4,
+        dt: f32,
+        mut force: impl FnMut(SpringBoneSample) -> Vec3,
+    ) {
+        self.step_forces(rig, pose, world, Forces::Bone(&mut force), dt);
+    }
+
+    fn step_forces(&mut self, rig: &Rig, pose: &mut Pose, world: Mat4, force: Forces<'_>, dt: f32) {
         if rig.nodes.len() != self.node_count || pose.nodes.len() != self.node_count {
             return;
         }
@@ -474,7 +517,7 @@ impl SpringBones {
         rig: &Rig,
         pose: &mut Pose,
         world: Mat4,
-        mut force: impl FnMut(usize, Vec3) -> Vec3,
+        mut force: Forces<'_>,
         dt: f32,
     ) -> Option<()> {
         if singular(world) {
@@ -570,19 +613,22 @@ impl SpringBones {
                 if singular(step_world_matrix) {
                     return None;
                 }
-                for &slot in &self.active_chains {
-                    let chain = &self.chains[slot];
-                    let root_world = step_world_matrix.transform_point3(chain.animated_root_asset);
-                    if !root_world.is_finite() {
-                        return None;
+                if let Forces::Chain(force) = &mut force {
+                    for &slot in &self.active_chains {
+                        let chain = &self.chains[slot];
+                        let root_world =
+                            step_world_matrix.transform_point3(chain.animated_root_asset);
+                        if !root_world.is_finite() {
+                            return None;
+                        }
+                        let sampled = force(chain.original_index, root_world);
+                        if !sampled.is_finite() {
+                            return None;
+                        }
+                        self.chain_forces[slot] = sampled;
                     }
-                    let sampled = force(chain.original_index, root_world);
-                    if !sampled.is_finite() {
-                        return None;
-                    }
-                    self.chain_forces[slot] = sampled;
                 }
-                self.simulate(rig, &step_world)?;
+                self.simulate(rig, &step_world, &mut force)?;
             }
             self.elapsed = if capped {
                 0.
@@ -594,7 +640,7 @@ impl SpringBones {
         self.write(rig, pose, &placement)
     }
 
-    /// Starts the next `step` or `step_with` at rest in the pose it is given,
+    /// Starts the next call at rest in the pose it is given,
     /// as for a spawn, a teleport or a camera cut: no motion (world-space or
     /// centre-space) carries over.
     pub fn reset(&mut self) {
@@ -652,11 +698,13 @@ impl SpringBones {
     /// followed by every chain in a sheet or below one put back root to tip.
     /// Centered chains map their Verlet samples from centre space to world
     /// space at tick entry and back to centre space at tick exit.
-    fn simulate(&mut self, rig: &Rig, world: &Placement) -> Option<()> {
+    fn simulate(&mut self, rig: &Rig, world: &Placement, forces: &mut Forces<'_>) -> Option<()> {
         let Self {
             bones,
             chains,
             chain_forces,
+            bone_forces,
+            active_chains,
             collider_indices,
             links,
             collider_nodes,
@@ -689,12 +737,40 @@ impl SpringBones {
                 bone.previous_tail = chain.center_world.transform_point3(bone.previous_tail);
             }
         }
+        if let Forces::Bone(force) = forces {
+            for &slot in active_chains.iter() {
+                let chain = &chains[slot];
+                let range = chain.first_bone..chain.first_bone + chain.bone_count;
+                for (index, i) in range.filter(|&i| bones[i].simulated).enumerate() {
+                    let bone = &bones[i];
+                    let velocity = (bone.tail - bone.previous_tail) / STEP_SECONDS;
+                    if !bone.tail.is_finite() || !velocity.is_finite() {
+                        return None;
+                    }
+                    let fraction = if chain.simulated_count == 1 {
+                        1.
+                    } else {
+                        index as f32 / (chain.simulated_count - 1) as f32
+                    };
+                    bone_forces[i] = force(SpringBoneSample {
+                        chain: chain.original_index,
+                        bone: index,
+                        fraction,
+                        tail_world: bone.tail,
+                        velocity_world: velocity,
+                    });
+                    if !bone_forces[i].is_finite() {
+                        return None;
+                    }
+                }
+            }
+        }
         place(placed_colliders, colliders, collider_nodes, world_matrix)?;
         for bone in bones.iter() {
             locals[bone.node] = bone.animated_matrix;
         }
         globals.fill(None);
-        for bone in bones.iter_mut() {
+        for (index, bone) in bones.iter_mut().enumerate() {
             bone.reach = None;
             if !bone.simulated {
                 continue;
@@ -702,7 +778,10 @@ impl SpringBones {
             let frame = frame(rig, bone.node, locals, globals, walk)?;
             let reach = Reach::of(bone, world_matrix, frame)?;
             let chain = &chains[bone.chain];
-            let force = chain_forces[bone.chain];
+            let force = match forces {
+                Forces::Chain(_) => chain_forces[bone.chain],
+                Forces::Bone(_) => bone_forces[index],
+            };
             let combined = force + bone.gravity;
             if !combined.is_finite() {
                 return None;
@@ -893,11 +972,7 @@ impl SpringBones {
                 let to = direction(world.inverse_direction(kept - reach.origin))?;
                 // A centre-space tail has no old asset-space turn to reuse
                 // for a half-turn. Take the arc in this frame instead.
-                if to == Vec3::ZERO {
-                    Quat::IDENTITY
-                } else {
-                    Quat::from_rotation_arc(from, to)
-                }
+                from_to_rotation(from, to, Quat::IDENTITY)
             } else {
                 let turn = bone.previous_turn.slerp(bone.turn, alpha);
                 let axis = direction(world_matrix.transform_vector3(turn * from))?;
@@ -1061,45 +1136,37 @@ fn solved(bone: &Bone, turn: Quat, frame: Frame) -> Transform {
     }
 }
 
-/// Godot's `get_from_to_rotation`: the rotation from the unit vector `from`
-/// to the unit vector `to`, or `previous` when they are opposite, which
-/// keeps a flip from glitching, or either is zero. Modified: where they
-/// point the same way, no rotation, where Godot keeps `previous`, which
-/// left a step that landed the tail on its animated direction turned as
-/// the step before.
+/// Godot's `get_from_to_rotation`, modified to honour the solved direction
+/// even when the bone has returned to rest or turned completely around.
 fn from_to_rotation(from: Vec3, to: Vec3, previous: Quat) -> Quat {
-    if is_equal_approx(from.dot(to), -1.) {
+    if from == Vec3::ZERO || to == Vec3::ZERO {
         return previous;
     }
-    let axis = from.cross(to);
-    if is_zero_approx(axis) {
-        // A zero vector's dot product is zero, so it keeps `previous`.
-        return if from.dot(to) > 0. {
-            Quat::IDENTITY
-        } else {
+    let dot = from.dot(to);
+    // Near a half-turn cancellation in the cross product can tilt the axis.
+    let axis = if dot < -1. + CMP_EPSILON {
+        from.as_dvec3().cross(to.as_dvec3()).as_vec3()
+    } else {
+        from.cross(to)
+    };
+    if dot >= 0. && is_zero_approx(axis) {
+        return Quat::IDENTITY;
+    }
+    let Some(unit) = axis.try_normalize() else {
+        // At exactly 180 degrees any perpendicular axis works. Preserve an
+        // existing solution, otherwise choose a deterministic half-turn.
+        return if previous * from == to {
             previous
+        } else {
+            Quat::from_vec4(from.any_orthonormal_vector().extend(0.))
         };
-    }
-    // Godot's `Vector3::angle_to`.
-    let mut angle = axis.length().atan2(from.dot(to));
-    if angle.abs() < CMP_EPSILON {
-        angle = 0.;
-    }
-    Quat::from_axis_angle(axis.normalize(), angle)
+    };
+    Quat::from_axis_angle(unit, axis.length().atan2(dot))
 }
 
 /// Godot's `Vector3::is_zero_approx`.
 fn is_zero_approx(vector: Vec3) -> bool {
     vector.abs().max_element() < CMP_EPSILON
-}
-
-/// Godot's `Math::is_equal_approx` for `f32`.
-fn is_equal_approx(a: f32, b: f32) -> bool {
-    if a == b {
-        return true;
-    }
-    let tolerance = (CMP_EPSILON * a.abs()).max(CMP_EPSILON);
-    (a - b).abs() < tolerance
 }
 
 #[cfg(test)]

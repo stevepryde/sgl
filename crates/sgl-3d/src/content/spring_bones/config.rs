@@ -155,9 +155,9 @@ impl Chain {
 /// cloak or coat (open), or a skirt (closed). Each chain's bone tails are
 /// linked to the next chain's at the same depth, at their distance in the
 /// pose `step` is given, as far down as the shorter of the two chains goes;
-/// the links keep that distance and collide with the colliders shared by the
+/// the links pull toward that distance and collide with the colliders shared by the
 /// two linked chains. A chain belongs to at most one sheet.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sheet {
     /// Indices into the chains given to `SpringBones::new` or the springs in
     /// `Rig::springs.springs` for `SpringBones::from_rig`, in the order they
@@ -166,6 +166,22 @@ pub struct Sheet {
     /// Whether the last chain is linked to the first, round a body: a
     /// skirt. Needs three chains or more to add a link.
     pub closed: bool,
+    /// Fraction of link length error corrected each iteration (0..=1).
+    /// Collision constraints still apply at zero stiffness.
+    pub stiffness: f32,
+    /// Add both diagonals of each cell to resist shearing.
+    pub shear: bool,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            chains: Vec::new(),
+            closed: false,
+            stiffness: 1.,
+            shear: false,
+        }
+    }
 }
 
 /// A chain or spring joint setting that [`SpringBones`](super::SpringBones) refused.
@@ -207,6 +223,8 @@ pub enum SpringBonesError {
     ColliderGroup { chain: usize, group: usize },
     /// Collider group `group` names collider `collider`, which does not exist.
     GroupCollider { group: usize, collider: usize },
+    /// Sheet stiffness is non-finite or outside 0..=1.
+    SheetStiffness { sheet: usize },
     /// Sheet `sheet` names chain `chain`, which was not given.
     SheetChain { sheet: usize, chain: usize },
     /// Sheets `first` and `second` both name chain `chain`, or one sheet
@@ -219,7 +237,7 @@ pub enum SpringBonesError {
     /// Collider `collider` names `node`, which the rig lacks.
     ColliderNode { collider: usize, node: usize },
     /// Collider `collider`'s shape has a point that is not finite, or a
-    /// radius that is not finite or is negative.
+    /// radius that is not finite or is negative, or an invalid plane normal.
     ColliderShape { collider: usize },
 }
 
@@ -270,6 +288,9 @@ impl std::fmt::Display for SpringBonesError {
                 f,
                 "collider group {group} names collider {collider}, which does not exist"
             ),
+            Self::SheetStiffness { sheet } => {
+                write!(f, "sheet {sheet} stiffness must be within 0..=1")
+            }
             Self::SheetChain { sheet, chain } => {
                 write!(f, "sheet {sheet} names chain {chain}, which was not given")
             }
@@ -289,7 +310,7 @@ impl std::fmt::Display for SpringBonesError {
             }
             Self::ColliderShape { collider } => write!(
                 f,
-                "collider {collider}'s points must be finite and its radius finite and nonnegative"
+                "collider {collider}'s points must be finite with finite nonnegative radius or finite nonzero plane normal"
             ),
         }
     }

@@ -11,10 +11,11 @@ use super::super::asset::Result;
 use super::super::spring_bones::{
     Collider, ColliderGroup, ColliderShape, Spring, SpringJoint, SpringSystem, topology,
 };
-use super::Budget;
+use super::{Budget, Ignored};
 
 /// The extension's name, as `extensionsUsed` / `extensionsRequired` list it.
 pub(super) const EXTENSION: &str = "VRMC_springBone";
+pub(super) const EXTENDED_COLLIDER: &str = "VRMC_springBone_extended_collider";
 const SUPPORTED_SPEC_VERSION: &str = "1.0";
 
 /// How the document declares and carries `VRMC_springBone`.
@@ -23,7 +24,7 @@ pub(super) enum ExtensionState {
     /// Neither declared nor present.
     Absent,
     /// Declared with valid `specVersion == "1.0"` (optional or required).
-    V1,
+    V1 { extended_required: bool },
     /// Declared as optional (not required) with an unsupported `specVersion`;
     /// skip the entire extension and list it once in `Asset::ignored`.
     UnsupportedOptional,
@@ -44,6 +45,22 @@ pub(super) fn classify(root: &gltf::json::Root) -> Result<ExtensionState> {
         .as_ref()
         .and_then(|extensions| extensions.others.get(EXTENSION));
 
+    let extended_used = root
+        .extensions_used
+        .iter()
+        .any(|name| name == EXTENDED_COLLIDER);
+    let extended_required = root
+        .extensions_required
+        .iter()
+        .any(|name| name == EXTENDED_COLLIDER);
+    if extended_required && !extended_used {
+        return Err(
+            format!("{EXTENDED_COLLIDER} is required but absent from extensionsUsed").into(),
+        );
+    }
+    if extended_used && !in_used {
+        return Err(format!("{EXTENDED_COLLIDER} requires {EXTENSION} in extensionsUsed").into());
+    }
     if in_required && !in_used {
         return Err(format!(
             "{EXTENSION} is listed in extensionsRequired without being listed in extensionsUsed"
@@ -75,9 +92,22 @@ pub(super) fn classify(root: &gltf::json::Root) -> Result<ExtensionState> {
         .as_str()
         .ok_or_else(|| format!("{EXTENSION}: field specVersion must be a string"))?;
     if version == SUPPORTED_SPEC_VERSION {
-        return Ok(ExtensionState::V1);
+        let has_extended = object
+            .get("colliders")
+            .and_then(Value::as_array)
+            .is_some_and(|colliders| {
+                colliders
+                    .iter()
+                    .any(|item| extended_collider(item).is_some())
+            });
+        if has_extended != extended_used {
+            return Err(format!(
+                "{EXTENDED_COLLIDER}: collider payload and extensionsUsed declaration must both be present"
+            ).into());
+        }
+        return Ok(ExtensionState::V1 { extended_required });
     }
-    if in_required {
+    if in_required || extended_required {
         return Err(format!(
             "the file requires glTF extension {EXTENSION} with unsupported specVersion \"{version}\" (only \"{SUPPORTED_SPEC_VERSION}\" is supported)"
         )
@@ -92,6 +122,8 @@ pub(super) fn read(
     document: &gltf::Document,
     parents: &[Option<usize>],
     budget: &mut Budget,
+    extended_required: bool,
+    ignored: &mut Vec<Ignored>,
 ) -> Result<SpringSystem> {
     let payload = document
         .extension_value(EXTENSION)
@@ -101,11 +133,23 @@ pub(super) fn read(
         .ok_or_else(|| format!("{EXTENSION} payload must be a JSON object"))?;
     let node_count = parents.len();
 
+    let mut ignored_extended = false;
     let colliders = read_array(
         budget,
         optional_nonempty_array(object, "colliders", EXTENSION)?.unwrap_or_default(),
-        |_, index, item| read_collider(item, index, node_count),
+        |_, index, item| {
+            read_collider(
+                item,
+                index,
+                node_count,
+                extended_required,
+                &mut ignored_extended,
+            )
+        },
     )?;
+    if ignored_extended {
+        ignored.push(Ignored::Extension(EXTENDED_COLLIDER.to_owned()));
+    }
     let collider_groups = read_array(
         budget,
         optional_nonempty_array(object, "colliderGroups", EXTENSION)?.unwrap_or_default(),
@@ -142,24 +186,92 @@ pub(super) fn read(
     })
 }
 
-fn read_collider(value: &Value, index: usize, node_count: usize) -> Result<Collider> {
+fn extended_collider(value: &Value) -> Option<&Value> {
+    value.get("extensions")?.get(EXTENDED_COLLIDER)
+}
+
+fn read_collider(
+    value: &Value,
+    index: usize,
+    node_count: usize,
+    extended_required: bool,
+    ignored_extended: &mut bool,
+) -> Result<Collider> {
     let ctx = format!("{EXTENSION}.colliders[{index}]");
     let object = value
         .as_object()
         .ok_or_else(|| format!("{ctx} must be a JSON object"))?;
     let node = required_index(object, "node", node_count, &ctx)?;
-    let shape_value = object
+    // VRM requires a valid base shape even when the extension overrides it.
+    let base = object
         .get("shape")
         .ok_or_else(|| format!("{ctx}: missing required field shape"))?;
+    let mut shape = read_shape(base, &ctx, false)?;
+    if let Some(extension) = extended_collider(value) {
+        let ctx = format!("{ctx}.extensions.{EXTENDED_COLLIDER}");
+        let version = extension
+            .get("specVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{ctx}.specVersion must be a string"))?;
+        if version != SUPPORTED_SPEC_VERSION {
+            if extended_required {
+                return Err(format!("{ctx}: unsupported specVersion {version}").into());
+            }
+            *ignored_extended = true;
+        } else if let Some(overrides) = extension.get("shape") {
+            let extended = read_shape(overrides, &ctx, true)?;
+            let inside = overrides
+                .get("sphere")
+                .or_else(|| overrides.get("capsule"))
+                .and_then(|shape| shape.get("inside"))
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| format!("{ctx}.shape: inside must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(false);
+            if !inside {
+                shape = extended;
+            } else if extended_required {
+                return Err(format!("{ctx}: inside colliders are unsupported").into());
+            } else {
+                *ignored_extended = true;
+            }
+        }
+    }
+    Ok(Collider { node, shape })
+}
+
+fn read_shape(shape_value: &Value, ctx: &str, extended: bool) -> Result<ColliderShape> {
     let shape_object = shape_value
         .as_object()
         .ok_or_else(|| format!("{ctx}.shape must be a JSON object"))?;
     let has_sphere = shape_object.contains_key("sphere");
     let has_capsule = shape_object.contains_key("capsule");
-    if has_sphere == has_capsule {
-        return Err(format!("{ctx}.shape must contain exactly one of sphere or capsule").into());
+    let has_plane = shape_object.contains_key("plane");
+    if (has_plane && !extended)
+        || [has_sphere, has_capsule, has_plane]
+            .into_iter()
+            .filter(|&present| present)
+            .count()
+            != 1
+    {
+        return Err(
+            format!("{ctx}.shape must contain exactly one supported collider shape").into(),
+        );
     }
-    let shape = if has_sphere {
+    let shape = if has_plane {
+        let ctx = format!("{ctx}.shape.plane");
+        let plane = shape_object["plane"]
+            .as_object()
+            .ok_or_else(|| format!("{ctx} must be a JSON object"))?;
+        let offset = optional_vec3(plane, "offset", Vec3::ZERO, &ctx)?;
+        let normal = optional_vec3(plane, "normal", Vec3::Z, &ctx)?;
+        if !normal.is_normalized() {
+            return Err(format!("{ctx}.normal must be a unit vector").into());
+        }
+        ColliderShape::Plane { offset, normal }
+    } else if has_sphere {
         let sphere_ctx = format!("{ctx}.shape.sphere");
         let sphere = shape_object["sphere"]
             .as_object()
@@ -184,7 +296,7 @@ fn read_collider(value: &Value, index: usize, node_count: usize) -> Result<Colli
             radius,
         }
     };
-    Ok(Collider { node, shape })
+    Ok(shape)
 }
 
 fn read_collider_group(

@@ -14,6 +14,95 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 
 use super::deformation::{Channel, ChannelValues, Clip, Interpolation, Rig, Transform};
 
+mod ik;
+pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
+
+/// Per-node layer weights and one independent weight for all morphs.
+/// `all` includes morphs. `none` and `subtree` preserve the receiving pose's
+/// morphs. Node edits never change morph coverage. Weights clamp to 0..=1
+/// with NaN treated as zero. Missing nodes have zero coverage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneMask {
+    weights: Vec<f32>,
+    morph_weight: f32,
+}
+
+impl BoneMask {
+    pub fn all(rig: &Rig) -> Self {
+        Self {
+            weights: vec![1.; rig.nodes.len()],
+            morph_weight: 1.,
+        }
+    }
+
+    pub fn none(rig: &Rig) -> Self {
+        Self {
+            weights: vec![0.; rig.nodes.len()],
+            morph_weight: 0.,
+        }
+    }
+
+    pub fn subtree(rig: &Rig, root: usize, weight: f32) -> Self {
+        let mut mask = Self::none(rig);
+        mask.set_subtree(rig, root, weight);
+        mask
+    }
+
+    pub fn set_node(&mut self, node: usize, weight: f32) -> &mut Self {
+        if let Some(entry) = self.weights.get_mut(node) {
+            *entry = layer_weight(weight);
+        }
+        self
+    }
+
+    /// Includes the root and every descendant, in any rig node order.
+    pub fn set_subtree(&mut self, rig: &Rig, root: usize, weight: f32) -> &mut Self {
+        if root < rig.nodes.len() && root < self.weights.len() {
+            for (node, entry) in self.weights.iter_mut().enumerate() {
+                if within(rig, node, root) {
+                    *entry = layer_weight(weight);
+                }
+            }
+        }
+        self
+    }
+
+    pub fn set_morph_weight(&mut self, weight: f32) -> &mut Self {
+        self.morph_weight = layer_weight(weight);
+        self
+    }
+
+    /// Complements both the node weights and morph weight.
+    pub fn invert(&mut self) -> &mut Self {
+        for weight in &mut self.weights {
+            *weight = 1. - *weight;
+        }
+        self.morph_weight = 1. - self.morph_weight;
+        self
+    }
+
+    pub fn weight(&self, node: usize) -> f32 {
+        self.weights.get(node).copied().unwrap_or(0.)
+    }
+}
+
+fn layer_weight(weight: f32) -> f32 {
+    if weight > 0. { weight.min(1.) } else { 0. }
+}
+
+fn within(rig: &Rig, mut node: usize, root: usize) -> bool {
+    for _ in 0..rig.nodes.len() {
+        if node == root {
+            return true;
+        }
+        let Some(parent) = rig.nodes.get(node).and_then(|n| n.parent) else {
+            break;
+        };
+        node = parent;
+    }
+    false
+}
+
 /// How a time past a clip's duration maps into it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Wrap {
@@ -77,12 +166,27 @@ impl Pose {
     /// `i`th in by `w_i / (w_1 + … + w_i)`. Both
     /// poses are of one rig; entries one lacks are left as they are.
     pub fn blend(&mut self, other: &Pose, weight: f32) {
-        // A NaN weight keeps this pose.
-        let weight = if weight > 0. { weight.min(1.) } else { 0. };
-        for (node, other) in self.nodes.iter_mut().zip(&other.nodes) {
+        self.blend_layer(other, None, layer_weight(weight));
+    }
+
+    /// As [`Self::blend`], multiplying the clamped layer weight by the mask.
+    pub fn blend_masked(&mut self, other: &Pose, mask: &BoneMask, weight: f32) {
+        self.blend_layer(other, Some(mask), layer_weight(weight));
+    }
+
+    fn blend_layer(&mut self, other: &Pose, mask: Option<&BoneMask>, weight: f32) {
+        for (i, (node, other)) in self.nodes.iter_mut().zip(&other.nodes).enumerate() {
+            let weight = mask.map_or(weight, |m| weight * m.weight(i));
+            if mask.is_some() && weight == 0. {
+                continue;
+            }
             node.translation = node.translation.lerp(other.translation, weight);
             node.rotation = slerp(node.rotation, other.rotation, weight);
             node.scale = node.scale.lerp(other.scale, weight);
+        }
+        let weight = mask.map_or(weight, |m| weight * m.morph_weight);
+        if mask.is_some() && weight == 0. {
+            return;
         }
         for (morph, other) in self.morph_weights.iter_mut().zip(&other.morph_weights) {
             *morph += (other - *morph) * weight;
@@ -98,16 +202,37 @@ impl Pose {
     /// clip does not animate when both are sampled from the same rig, the
     /// pose is unchanged. The reference is usually the additive clip
     /// sampled at its first time. All three poses are of one rig; a zero
-    /// rotation in any of them is no rotation. A NaN weight adds nothing.
+    /// rotation in any of them is no rotation. A non-finite weight adds nothing.
     pub fn add(&mut self, additive: &Pose, reference: &Pose, weight: f32) {
-        if weight.is_nan() {
+        self.add_layer(additive, reference, None, weight);
+    }
+
+    /// As [`Self::add`], scaling the signed, unclamped delta weight by the mask.
+    pub fn add_masked(&mut self, additive: &Pose, reference: &Pose, mask: &BoneMask, weight: f32) {
+        self.add_layer(additive, reference, Some(mask), weight);
+    }
+
+    fn add_layer(
+        &mut self,
+        additive: &Pose,
+        reference: &Pose,
+        mask: Option<&BoneMask>,
+        weight: f32,
+    ) {
+        if !weight.is_finite() {
             return;
         }
-        for (node, (additive, reference)) in self
+        for (i, (node, (additive, reference))) in self
             .nodes
             .iter_mut()
             .zip(additive.nodes.iter().zip(&reference.nodes))
+            .enumerate()
         {
+            let factor = mask.map_or(1., |m| m.weight(i));
+            if factor == 0. {
+                continue;
+            }
+            let weight = weight * factor;
             node.translation += (additive.translation - reference.translation) * weight;
             // Each normalised, so a non-unit rotation (a game-built pose)
             // still gives the delta's true angle, and a zero one is no
@@ -116,6 +241,11 @@ impl Pose {
             node.rotation = unit(unit(node.rotation) * slerp(Quat::IDENTITY, delta, weight));
             node.scale += (additive.scale - reference.scale) * weight;
         }
+        let factor = mask.map_or(1., |m| m.morph_weight);
+        if factor == 0. {
+            return;
+        }
+        let weight = weight * factor;
         for (morph, (additive, reference)) in self
             .morph_weights
             .iter_mut()

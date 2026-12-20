@@ -557,9 +557,18 @@ the clip's duration. A channel the rig cannot take is skipped. `Pose::blend`
 mixes toward another pose: translation, scale and morph weights linearly,
 rotations by the same shortest-path interpolation. `Pose::add` adds an
 additive pose's difference from a reference pose, as three.js r187's
-additive mode does. None of it holds time, weights or state between calls,
+additive mode does. Both additive methods accept signed finite weights and
+leave the pose untouched for non-finite weights. None of it holds time, weights or state between calls,
 and none of it allocates once a pose's buffers have their size. Clocks,
-transitions, state machines, masks and layer order are the game's.
+transitions, state machines and layer order are the game's. `BoneMask`
+scales blend and additive weights per node with an independent morph weight
+(zero for subtree masks). Before secondary motion, games can use a reusable
+`IkWorkspace` to query asset-space node transforms, solve a two-bone limb
+toward a point and pole with a reach limit, or distribute a look target
+over a parent-first chain with local yaw and pitch limits in radians.
+Limb IK rejects singular or non-uniform scales along the tip's path to the
+rig root without changing the pose. Look-at weights the limited yaw and pitch
+separately before composition and chooses positive yaw directly behind.
 `Pose::local_matrices` feeds `Rig::joint_matrices`, which composes into a
 `JointMatrices` the game keeps (its output and its scratch for node
 transforms and ancestor walks), and refuses with a `RigError`, composing
@@ -575,13 +584,14 @@ CPU code in content (`spring_bones`), beside the rig and pose it reads. A
 game either compiles authored `VRMC_springBone` 1.0 descriptors from
 `Rig::springs` (`SpringBones::from_rig`, accepting optional `Sheet`s over
 authored spring indices; empty input produces an inert solver) or names manual
-uniform chains (`Chain`, with optional `max_angle`) and sphere/capsule
+uniform chains (`Chain`, with optional `max_angle`) and sphere/capsule/plane
 colliders (`SpringBones::new`), both compiling into one solver representation.
 Each frame the game calls `SpringBones::step` (uniform force) or
 `SpringBones::step_with` (sampling `force(chain_index, animated_world_root_position)`
 once per active chain per fixed tick in authored index order before
-depth-ordered solving) with its sampled pose, the instance's world matrix and
-`dt`; the step turns each chain's simulated nodes in that pose and changes
+depth-ordered solving) or `step_with_bones` (sampling each simulated tail's
+world position, Verlet velocity and fraction along the chain per tick) with
+its sampled pose, the instance's world matrix and `dt`; the step turns each chain's simulated nodes in that pose and changes
 nothing else, allocating nothing once constructed. It ports Godot 8f2e46b's
 `SpringBoneSimulator3D` (VRM's spring bone): a Verlet tail per simulated bone,
 drawn back to its animated direction (composing skipped intermediate nodes
@@ -615,8 +625,12 @@ skirt): each fixed step runs a fixed number of rounds restoring link lengths,
 colliding each link segment against the intersection of its two endpoint
 chains' effective collider sets (D-248), and restoring each sheet chain root
 to tip through length, cone (recomputing parent-transformed animated axes) and
-tail colliders (D-100). Bones and links form a Chebyshev net without diagonal
-shear links, with no self-collision.
+tail colliders (D-100). By default the links form a Chebyshev net. Sheets may add
+both diagonals per cell to resist shear and scale each distance correction
+by stiffness (0 to 1, default 1). There is no self-collision. Plane normals
+point into the allowed half-space and transform by inverse transpose.
+Manual planes accept any finite nonzero normal. A tail projected opposite
+its animated direction turns the bone by a half-turn, including between ticks.
 
 An instance also carries shader data, four `f32` its materials' shaders
 read (`Scene::set_instance_shader_data`, zero when it is added): a wind

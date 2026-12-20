@@ -30,7 +30,7 @@ pub(super) fn pull(bones: &mut [Bone], links: &[Link]) -> Option<()> {
         if !length.is_normal() {
             continue;
         }
-        let correction = delta * ((length - link.rest) / (2. * length));
+        let correction = delta * ((length - link.rest) / (2. * length) * link.stiffness);
         bones[a].tail += correction;
         bones[b].tail -= correction;
     }

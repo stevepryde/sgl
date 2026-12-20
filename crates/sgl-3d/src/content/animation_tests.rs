@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use glam::{Quat, Vec3};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::{Pose, Wrap};
+use super::{BoneMask, IkWorkspace, LookAtBone, Pose, TwoBoneIk, Wrap};
 use crate::deformation::{
     Channel, ChannelValues, Clip, Interpolation, MorphWeight, Node, Rig, Transform,
 };
@@ -718,4 +718,331 @@ fn a_zero_rotation_blends_and_adds_as_no_rotation() {
     assert_rotation(added(zero, sixty, Quat::IDENTITY), sixty);
     assert_rotation(added(quarter, zero, Quat::IDENTITY), quarter);
     assert_rotation(added(quarter, sixty, zero), quarter * sixty);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn negative_additive_weight_subtracts_node_and_morph_deltas() {
+    let rest = Pose::rest(&rig(1, &[(0, 0.5)]));
+    let mut layer = rest.clone();
+    layer.nodes[0].translation = Vec3::X * 2.;
+    layer.nodes[0].rotation = Quat::from_rotation_y(FRAC_PI_2);
+    layer.nodes[0].scale = Vec3::splat(2.);
+    layer.morph_weights[0] = 1.;
+
+    let mut pose = rest.clone();
+    pose.add(&layer, &rest, -0.5);
+    assert_vec3(pose.nodes[0].translation, -Vec3::X);
+    assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_y(-FRAC_PI_4));
+    assert_vec3(pose.nodes[0].scale, Vec3::splat(0.5));
+    assert_eq!(pose.morph_weights, [0.25]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn subtree_layers_keep_siblings_and_morphs_independent() {
+    let mut rig = rig(4, &[(2, 0.25)]);
+    rig.nodes[0].parent = Some(2);
+    rig.nodes[2].parent = Some(3);
+    rig.nodes[1].parent = Some(3);
+    let rest = Pose::rest(&rig);
+    let mut layer = rest.clone();
+    layer.nodes.fill(Transform {
+        translation: Vec3::X * 4.,
+        rotation: -Quat::from_rotation_y(FRAC_PI_2),
+        scale: Vec3::splat(3.),
+    });
+    layer.morph_weights[0] = 1.;
+    let mut mask = BoneMask::subtree(&rig, 2, 0.5);
+    mask.set_node(2, 2.)
+        .set_subtree(&rig, 99, 1.)
+        .set_node(1, f32::NAN);
+    let mut pose = rest.clone();
+    pose.blend_masked(&layer, &mask, 1.);
+    assert_vec3(pose.nodes[0].translation, Vec3::X * 2.);
+    assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_y(FRAC_PI_4));
+    assert_vec3(pose.nodes[2].scale, Vec3::splat(3.));
+    assert_eq!(pose.nodes[1], rest.nodes[1]);
+    assert_eq!(pose.nodes[3], rest.nodes[3]);
+    assert_eq!(pose.morph_weights, rest.morph_weights);
+    let mut reference = rest.clone();
+    reference.nodes[0].rotation = Quat::from_rotation_y(FRAC_PI_4);
+    pose.add_masked(&layer, &reference, &mask, -2.);
+    assert_rotation(pose.nodes[0].rotation, Quat::IDENTITY);
+    assert_vec3(pose.nodes[0].translation, -Vec3::X * 2.);
+    assert_eq!(pose.morph_weights, rest.morph_weights);
+    mask.invert().set_morph_weight(0.5);
+    pose.add_masked(&layer, &rest, &mask, 1.);
+    assert_eq!(pose.morph_weights, [0.625]);
+    assert_vec3(pose.nodes[1].translation, Vec3::X * 4.);
+    assert_vec3(pose.nodes[2].translation, -Vec3::X * 4.);
+    let kept = pose.clone();
+    pose.blend_masked(&layer, &BoneMask::all(&rig), f32::NAN);
+    pose.add_masked(&layer, &rest, &mask, f32::NAN);
+    assert_eq!(pose, kept);
+}
+
+fn limb() -> Rig {
+    let mut rig = rig(3, &[]);
+    for i in 1..=2 {
+        rig.nodes[i].parent = Some(i - 1);
+        rig.nodes[i].rest.translation = Vec3::X;
+    }
+    rig
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn limb_hits_target_on_pole_side_and_blends_local_angles() {
+    let rig = limb();
+    let mut ws = IkWorkspace::default();
+    let chain = TwoBoneIk::new(0, 1, 2);
+    let target = Vec3::X + Vec3::Y;
+    for (pole, expected) in [(Vec3::Y, Vec3::Y), (Vec3::X, Vec3::X)] {
+        let mut pose = Pose::rest(&rig);
+        assert!(pose.solve_two_bone_ik(&rig, chain, target, pole, 1., &mut ws));
+        assert_vec3(
+            pose.node_global(&rig, 1, &mut ws)
+                .unwrap()
+                .w_axis
+                .truncate(),
+            expected,
+        );
+        assert_vec3(
+            pose.node_global(&rig, 2, &mut ws)
+                .unwrap()
+                .w_axis
+                .truncate(),
+            target,
+        );
+        // A collinear pole retains the previous side.
+        assert!(pose.solve_two_bone_ik(&rig, chain, target, target * 2., 1., &mut ws));
+        assert_vec3(pose.nodes[0].rotation * Vec3::X, expected);
+    }
+    let mut pose = Pose::rest(&rig);
+    assert!(pose.solve_two_bone_ik(&rig, chain, target, Vec3::Y, 0.5, &mut ws));
+    assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_z(FRAC_PI_4));
+    assert_rotation(pose.nodes[1].rotation, Quat::from_rotation_z(-FRAC_PI_4));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn limb_reaches_an_opposite_target_at_full_extension() {
+    let mut rig = limb();
+    for node in &mut rig.nodes[1..] {
+        node.rest.translation = Vec3::new(1., 3., 7.);
+    }
+    let mut chain = TwoBoneIk::new(0, 1, 2);
+    chain.max_reach = 1.;
+    let target = Vec3::new(-2., -6., -14.);
+    let mut pose = Pose::rest(&rig);
+    let mut ws = IkWorkspace::default();
+    assert!(pose.solve_two_bone_ik(&rig, chain, target, Vec3::Y, 1., &mut ws));
+    let tip = pose.node_global(&rig, 2, &mut ws).unwrap();
+    assert_vec3(tip.w_axis.truncate(), target);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn limb_limits_extension_through_rotated_parent_and_skipped_joint() {
+    let mut rig = limb();
+    rig.nodes.push(node(
+        None,
+        Transform {
+            rotation: Quat::from_rotation_z(FRAC_PI_2),
+            translation: Vec3::X,
+            ..Transform::IDENTITY
+        },
+    ));
+    rig.nodes[0].parent = Some(3);
+    rig.nodes.push(node(
+        Some(0),
+        Transform {
+            rotation: Quat::from_rotation_x(FRAC_PI_4),
+            ..Transform::IDENTITY
+        },
+    ));
+    rig.nodes[1].parent = Some(4);
+    let mut ws = IkWorkspace::default();
+    let mut pose = Pose::rest(&rig);
+    assert!(pose.solve_two_bone_ik(
+        &rig,
+        TwoBoneIk::new(0, 1, 2),
+        Vec3::X + Vec3::Z * 10.,
+        Vec3::X + Vec3::Y,
+        1.,
+        &mut ws
+    ));
+    assert_vec3(
+        pose.node_global(&rig, 2, &mut ws)
+            .unwrap()
+            .w_axis
+            .truncate(),
+        Vec3::X + Vec3::Z * 1.992,
+    );
+    assert!(pose.node_global(&rig, 1, &mut ws).unwrap().w_axis.y > 0.08);
+    assert_eq!(pose.nodes[4], rig.nodes[4].rest);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn invalid_limb_is_atomic() {
+    let rig = limb();
+    let mut ws = IkWorkspace::default();
+    let good = TwoBoneIk::new(0, 1, 2);
+    let mut pose = Pose::rest(&rig);
+    for (chain, target, pole, weight) in [
+        (good, Vec3::NAN, Vec3::X, 1.),
+        (good, Vec3::Y, Vec3::NAN, 1.),
+        (good, Vec3::Y, Vec3::X, f32::NAN),
+        (good, Vec3::Y, Vec3::X, 0.),
+        (good, Vec3::ZERO, Vec3::X, 1.),
+        (TwoBoneIk::new(0, 2, 1), Vec3::Y, Vec3::X, 1.),
+        (TwoBoneIk::new(0, 1, 3), Vec3::Y, Vec3::X, 1.),
+        (
+            TwoBoneIk {
+                max_reach: f32::NAN,
+                ..good
+            },
+            Vec3::Y,
+            Vec3::X,
+            1.,
+        ),
+    ] {
+        assert!(!pose.solve_two_bone_ik(&rig, chain, target, pole, weight, &mut ws));
+        assert_eq!(pose, Pose::rest(&rig));
+    }
+    pose.nodes[2].translation = Vec3::ZERO;
+    let before = pose.clone();
+    assert!(!pose.solve_two_bone_ik(&rig, good, Vec3::Y, Vec3::X, 1., &mut ws));
+    assert_eq!(pose, before);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn look_at_distributes_remaining_aim_and_limits_yaw_and_pitch() {
+    let mut rig = limb();
+    rig.nodes[1].rest.translation = Vec3::Y;
+    let mut ws = IkWorkspace::default();
+    let mut pose = Pose::rest(&rig);
+    let neck = LookAtBone {
+        node: 0,
+        weight: 1.,
+        forward_local: Vec3::Z,
+        up_local: Vec3::Y,
+        max_yaw: FRAC_PI_4,
+        max_pitch: FRAC_PI_4,
+    };
+    let head = LookAtBone {
+        node: 1,
+        max_yaw: PI,
+        ..neck
+    };
+    let target = Vec3::X * 2. + Vec3::Y;
+    // Lock neck pitch so the head sits at target height.
+    assert!(pose.solve_look_at(
+        &rig,
+        &[
+            LookAtBone {
+                max_pitch: 0.,
+                ..neck
+            },
+            head
+        ],
+        target,
+        1.,
+        &mut ws
+    ));
+    assert_rotation(pose.nodes[0].rotation, Quat::from_rotation_y(FRAC_PI_4));
+    assert_rotation(pose.nodes[1].rotation, Quat::from_rotation_y(FRAC_PI_4));
+    assert_vec3(
+        pose.node_global(&rig, 1, &mut ws)
+            .unwrap()
+            .transform_vector3(Vec3::Z),
+        Vec3::X,
+    );
+    let mut pose = Pose::rest(&rig);
+    assert!(pose.solve_look_at(
+        &rig,
+        &[LookAtBone {
+            weight: 0.5,
+            ..neck
+        }],
+        Vec3::Y,
+        0.5,
+        &mut ws
+    ));
+    assert_rotation(
+        pose.nodes[0].rotation,
+        Quat::from_rotation_x(-FRAC_PI_4 * 0.25),
+    );
+    let kept = pose.clone();
+    assert!(!pose.solve_look_at(&rig, &[neck], Vec3::NAN, 1., &mut ws));
+    assert_eq!(pose, kept);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn non_finite_additive_weights_leave_nodes_and_morphs_untouched() {
+    let rig = rig(2, &[(0, 0.25)]);
+    let rest = Pose::rest(&rig);
+    let mut layer = rest.clone();
+    layer.nodes[1].translation = Vec3::X;
+    layer.nodes[1].rotation = Quat::from_rotation_y(FRAC_PI_4);
+    let mask = BoneMask::all(&rig);
+    for weight in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let mut pose = rest.clone();
+        pose.add_masked(&layer, &rest, &mask, weight);
+        assert_eq!(pose, rest);
+        pose.add(&layer, &rest, weight);
+        assert_eq!(pose, rest);
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn limb_rejects_distorted_and_singular_scales_without_partial_turns() {
+    let mut rig = limb();
+    rig.nodes.push(node(None, Transform::IDENTITY));
+    rig.nodes[0].parent = Some(3);
+    rig.nodes.push(node(Some(0), Transform::IDENTITY));
+    rig.nodes[1].parent = Some(4);
+    let mut ws = IkWorkspace::default();
+    let target = Vec3::X + Vec3::Y;
+    let chain = TwoBoneIk::new(0, 1, 2);
+    for node in [3, 0, 4, 1, 2] {
+        for scale in [Vec3::new(1., 2., 1.), Vec3::new(1., 1., 0.)] {
+            let mut pose = Pose::rest(&rig);
+            pose.nodes[node].scale = scale;
+            let before = pose.clone();
+            assert!(!pose.solve_two_bone_ik(&rig, chain, target, Vec3::Y, 1., &mut ws));
+            assert_eq!(pose, before);
+        }
+    }
+    let mut pose = Pose::rest(&rig);
+    pose.nodes[3].scale = Vec3::splat(2.);
+    assert!(pose.solve_two_bone_ik(&rig, chain, target, Vec3::Y, 1., &mut ws));
+    assert_vec3(
+        pose.node_global(&rig, 2, &mut ws)
+            .unwrap()
+            .w_axis
+            .truncate(),
+        target,
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn weighted_look_at_keeps_right_level_and_turns_positive_at_the_rear() {
+    let rig = rig(1, &[]);
+    let bone = LookAtBone {
+        node: 0,
+        weight: 1.,
+        forward_local: Vec3::Z,
+        up_local: Vec3::Y,
+        max_yaw: FRAC_PI_2,
+        max_pitch: FRAC_PI_4,
+    };
+    let mut ws = IkWorkspace::default();
+    let mut pose = Pose::rest(&rig);
+    assert!(pose.solve_look_at(&rig, &[bone], Vec3::X + Vec3::Y * 2., 0.5, &mut ws));
+    let rotation = pose.nodes[0].rotation;
+    // Half the limited aim is 45 degrees right and 22.5 degrees up, with no bank.
+    assert_vec3(rotation * Vec3::X, (Vec3::X - Vec3::Z).normalize());
+    assert!(((rotation * Vec3::Z).y - (FRAC_PI_4 / 2.).sin()).abs() < TOLERANCE);
+    for x in [-f32::EPSILON, 0., f32::EPSILON] {
+        let mut pose = Pose::rest(&rig);
+        assert!(pose.solve_look_at(&rig, &[bone], Vec3::new(x, 0., -1.), 1., &mut ws));
+        assert_vec3(pose.nodes[0].rotation * Vec3::Z, Vec3::X);
+    }
 }

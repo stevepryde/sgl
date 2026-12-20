@@ -1374,6 +1374,7 @@ fn a_sheet_keeps_its_spacing_where_a_collider_parts_separate_chains() {
     let sheet = Sheet {
         chains: vec![0, 1],
         closed: false,
+        ..Sheet::default()
     };
     for rate in [30, 60, 90, 144] {
         let linked = dropped_stray(
@@ -1414,6 +1415,7 @@ fn a_closed_sheet_links_its_last_chain_to_its_first() {
         let sheet = Sheet {
             chains: (0..6).collect(),
             closed,
+            ..Sheet::default()
         };
         let mut springs = SpringBones::new(&rig, &chains, &[sheet], &[torso]).unwrap();
         let rest = drawn_tails(&rig, &Pose::rest(&rig), swing(0.), &chains);
@@ -1468,6 +1470,7 @@ fn chains_of_unequal_length_link_down_to_the_shorter() {
     let (most, beside) = run(&[Sheet {
         chains: vec![1, 0],
         closed: false,
+        ..Sheet::default()
     }]);
     assert!(
         most < 0.1,
@@ -1499,6 +1502,7 @@ fn at_rest_a_sheet_keeps_the_pose_given() {
         &[Sheet {
             chains: (0..4).collect(),
             closed: true,
+            ..Sheet::default()
         }],
         &[],
     )
@@ -1565,6 +1569,7 @@ fn bones_keep_their_lengths_in_a_sheet() {
         &[Sheet {
             chains: (0..6).collect(),
             closed: true,
+            ..Sheet::default()
         }],
         &[leg(0.07)],
     )
@@ -1630,6 +1635,7 @@ fn a_sheet_stays_out_of_colliders() {
     let sheet = Sheet {
         chains: (0..6).collect(),
         closed: true,
+        ..Sheet::default()
     };
     let (bottom, top) = (Vec3::Y * 0.5, Vec3::Y * 1.1);
     let torso = Collider {
@@ -1710,6 +1716,7 @@ fn each_sheet_refusal_names_its_cause() {
     let sheet = |chains: &[usize]| Sheet {
         chains: chains.to_vec(),
         closed: false,
+        ..Sheet::default()
     };
     let refused = |sheets: &[Sheet]| SpringBones::new(&rig, &chains, sheets, &[]).err();
     assert_eq!(
@@ -1760,6 +1767,7 @@ fn a_closed_sheet_shears_as_its_chains_swing() {
         &[Sheet {
             chains: (0..6).collect(),
             closed: true,
+            ..Sheet::default()
         }],
         &[],
     )
@@ -1815,6 +1823,7 @@ fn sheet_at_rate(rate: u32) -> [Vec<Vec<Vec3>>; 2] {
         &[Sheet {
             chains: vec![0, 1],
             closed: false,
+            ..Sheet::default()
         }],
         &[],
     )
@@ -1899,6 +1908,7 @@ fn pressed(scale: f32) -> Vec<Vec3> {
         &[Sheet {
             chains: vec![0, 1],
             closed: false,
+            ..Sheet::default()
         }],
         &[sphere],
     )
@@ -1971,6 +1981,7 @@ fn wedged(shape: ColliderShape, rate: u32, scale: f32) -> f32 {
         &[Sheet {
             chains: (0..8).collect(),
             closed: true,
+            ..Sheet::default()
         }],
         &[Collider { node: LEG, shape }],
     )
@@ -2054,14 +2065,8 @@ fn a_capsule_wider_than_the_gap_cannot_part_two_chains() {
     }
 }
 
-// Plausible defects: an aligned bone kept turned as the step before, or a
-// fix for that which also drops the opposite and zero-vector cases.
-// Oracle: what a rotation from one direction to another must be. With a
-// far `previous` (a quarter turn about X): directions that agree exactly
-// or within 1e-6 rad take no rotation (the turn maps `from` onto `to`
-// within 2e-6); opposite directions, and a zero vector on either side
-// (`normalize_or_zero` of a degenerate bone), keep `previous`; and a
-// general pair is mapped onto each other.
+// A previous quarter-turn must not override either an aligned or an
+// opposite target. Only zero-length inputs lack a direction to solve.
 #[wasm_bindgen_test(unsupported = test)]
 fn from_to_rotation_turns_aligned_bones_by_nothing() {
     let previous = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -2074,8 +2079,13 @@ fn from_to_rotation_turns_aligned_bones_by_nothing() {
             "{from} to {to} turned by {turn}"
         );
     }
+    for to in [
+        -from,
+        (-from + from.any_orthonormal_vector() * 0.001).normalize(),
+    ] {
+        assert!((super::from_to_rotation(from, to, previous) * from).distance(to) < 2e-6);
+    }
     for (from, to) in [
-        (from, -from),
         (Vec3::ZERO, from),
         (from, Vec3::ZERO),
         (Vec3::ZERO, Vec3::ZERO),
@@ -2249,6 +2259,7 @@ fn per_spring_collider_groups_coincident_capsule_and_sheet_intersection() {
     let sheet = Sheet {
         chains: vec![0, 1],
         closed: false,
+        ..Sheet::default()
     };
     // Case A: disjoint collider sets -> link does not collide with sphere.
     let rig_disjoint = make_pair_rig(Vec::new());
@@ -2641,6 +2652,7 @@ fn cone_max_angle_fixed_interpolated_parent_sheet_edges_and_collider_precedence(
         &[Sheet {
             chains: vec![0, 1],
             closed: false,
+            ..Sheet::default()
         }],
         &[],
     )
@@ -3118,6 +3130,7 @@ fn mixed_center_sheet_shares_world_space_lag_across_the_link() {
         &[Sheet {
             chains: vec![0, 1],
             closed: false,
+            ..Sheet::default()
         }],
     )
     .unwrap();
@@ -3285,6 +3298,7 @@ fn large_capsule_collides_without_f32_dot_overflow() {
     let sheet = Sheet {
         chains: vec![0, 1],
         closed: false,
+        ..Sheet::default()
     };
     let mut sheet_solver =
         SpringBones::new(&sheet_rig, &[c0, c1], &[sheet], &[vertical_capsule]).unwrap();
@@ -3403,4 +3417,273 @@ fn unused_collider_with_zero_scale_does_not_reset_active_springs() {
         "unused zero-scale collider must not reset active spring: {:?}",
         pose.nodes[1].rotation
     );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn per_bone_force_samples_pre_tick_velocity_and_skips_inert_bones() {
+    let rig = rig(&[Vec3::ZERO, Vec3::X, Vec3::X, Vec3::X]);
+    let mut chain = chain(&rig);
+    chain.stiffness = 0.;
+    let mut solver = SpringBones::new(&rig, &[chain], &[], &[]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    let mut samples = Vec::new();
+    solver.step_with_bones(&rig, &mut pose, Mat4::IDENTITY, 2. * FRAME, |s| {
+        samples.push(s);
+        if s.bone == 0 {
+            Vec3::Y * 60.
+        } else {
+            Vec3::ZERO
+        }
+    });
+    assert_eq!(samples.len(), 6);
+    for (i, s) in samples[..3].iter().enumerate() {
+        assert_eq!((s.bone, s.fraction), (i, [0., 0.5, 1.][i]));
+        assert_eq!(s.tail_world, Vec3::Y + Vec3::X * (i + 1) as f32);
+        assert_eq!(s.velocity_world, Vec3::ZERO);
+    }
+    // A unit sideways displacement turns the first unit segment 45 degrees.
+    let tail = Vec3::Y + (Vec3::X + Vec3::Y).normalize();
+    assert!(samples[3].tail_world.abs_diff_eq(tail, 1e-5));
+    assert!(
+        samples[3]
+            .velocity_world
+            .abs_diff_eq((tail - Vec3::new(1., 1., 0.)) * 60., 1e-4)
+    );
+    // Interpolation at the second tick displays the first solved pose.
+    let drawn = positions(&rig, &pose, Mat4::IDENTITY);
+    for (i, sample) in samples[3..].iter().enumerate() {
+        assert!(drawn[i + 3].abs_diff_eq(sample.tail_world, 1e-5));
+    }
+    assert!(
+        drawn[4].y < drawn[3].y,
+        "the unforced second segment should trail below the first"
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn single_tail_samples_use_authored_indices_and_failed_force_discards_tick() {
+    let (rig, mut chains) = hanging(&[Vec3::X, Vec3::Y], &[1, 1], -Vec3::Y);
+    chains.reverse();
+    let mut solver = SpringBones::new(&rig, &chains, &[], &[]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    let mut seen = Vec::new();
+    solver.step_with_bones(&rig, &mut pose, Mat4::IDENTITY, FRAME, |s| {
+        seen.push((s.chain, s.bone, s.fraction, s.tail_world));
+        if s.chain == 0 { Vec3::Z } else { Vec3::NAN }
+    });
+    assert_eq!(
+        seen,
+        [
+            (0, 0, 1., Vec3::Y * (1. + BONE)),
+            (1, 0, 1., Vec3::X * (1. + BONE))
+        ]
+    );
+    assert_eq!(pose, Pose::rest(&rig));
+    solver.step_with_bones(&rig, &mut pose, Mat4::IDENTITY, FRAME, |s| {
+        assert_eq!(s.velocity_world, Vec3::ZERO);
+        Vec3::ZERO
+    });
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn plane_contacts_respect_clearance_reach_and_deepest_link_endpoint() {
+    let plane = ColliderShape::Plane {
+        offset: Vec3::Y,
+        normal: Vec3::Y * 3.,
+    }
+    .placed(Mat4::IDENTITY);
+    assert_eq!(plane.collide(0.5, Vec3::X), Vec3::new(1., 1.5, 0.));
+    assert_eq!(plane.collide(0.5, Vec3::Y * 2.), Vec3::Y * 2.);
+    // A radius-five sphere cut three above its centre has radius four.
+    let on_circle = plane.onto_reach(2., Vec3::ZERO, 5., -Vec3::Y * 5., Vec3::Z);
+    assert_eq!(on_circle, Vec3::new(0., 3., 4.));
+    for (start, end, along) in [(Vec3::Y, -Vec3::Y, 1.), (-Vec3::Y, Vec3::Y, 0.)] {
+        assert_eq!(
+            plane.push_segment(0.5, start, end),
+            Ok(Some((along, Vec3::Y * 2.5)))
+        );
+    }
+    let oblique = ColliderShape::Plane {
+        offset: Vec3::X,
+        normal: Vec3::X + Vec3::Y,
+    }
+    .placed(Mat4::from_scale(Vec3::new(2., 1., 1.)));
+    // The transformed plane through (2,0,0) and (0,1,0) is x + 2y = 2.
+    assert!(
+        oblique
+            .collide(0., Vec3::ZERO)
+            .abs_diff_eq(Vec3::new(0.4, 0.8, 0.), 1e-6)
+    );
+    let rig = rig(&[Vec3::X]);
+    for normal in [Vec3::ZERO, Vec3::NAN, Vec3::INFINITY] {
+        let bad = Collider {
+            node: 0,
+            shape: ColliderShape::Plane {
+                offset: Vec3::ZERO,
+                normal,
+            },
+        };
+        assert_eq!(
+            SpringBones::new(&rig, &[chain(&rig)], &[], &[bad]).err(),
+            Some(SpringBonesError::ColliderShape { collider: 0 })
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn sheet_diagonals_restore_a_sheared_cell_and_stiffness_softens_distance_correction() {
+    let (rig, chains) = hanging(&[Vec3::Y, Vec3::Y + Vec3::X], &[2, 2], -Vec3::Y * BONE);
+    let solver = |stiffness, shear| {
+        SpringBones::new(
+            &rig,
+            &chains,
+            &[Sheet {
+                chains: vec![0, 1],
+                shear,
+                stiffness,
+                ..Sheet::default()
+            }],
+            &[],
+        )
+    };
+    for bad in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            solver(bad, true).err(),
+            Some(SpringBonesError::SheetStiffness { sheet: 0 })
+        );
+    }
+    for shear in [false, true] {
+        let mut solver = solver(1., shear).unwrap();
+        solver.step(
+            &rig,
+            &mut Pose::rest(&rig),
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+        // Translate the right edge down without changing either horizontal length
+        // by rotating the two width vectors together into the cloth.
+        let width = Vec3::new(0.8, -0.6, 0.);
+        for (bone, tail) in solver.bones.iter_mut().zip([
+            Vec3::ZERO,
+            -Vec3::Y * BONE,
+            width,
+            width - Vec3::Y * BONE,
+        ]) {
+            bone.tail = tail;
+        }
+        let diagonal =
+            |a: usize, b: usize, bones: &[super::Bone]| bones[a].tail.distance(bones[b].tail);
+        let long = diagonal(0, 3, &solver.bones);
+        let short = diagonal(1, 2, &solver.bones);
+        super::pull(&mut solver.bones, &solver.links).unwrap();
+        if shear {
+            assert!(diagonal(0, 3, &solver.bones) < long - 0.01);
+            assert!(diagonal(1, 2, &solver.bones) > short + 0.01);
+        } else {
+            assert!((diagonal(0, 3, &solver.bones) - long).abs() < 1e-6);
+            assert!((diagonal(1, 2, &solver.bones) - short).abs() < 1e-6);
+        }
+    }
+    for (stiffness, expected) in [(0., 3.), (0.25, 2.5), (1., 1.)] {
+        let mut solver = solver(stiffness, false).unwrap();
+        solver.step(
+            &rig,
+            &mut Pose::rest(&rig),
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            FRAME,
+        );
+        solver.bones[0].tail = Vec3::ZERO;
+        solver.bones[2].tail = Vec3::X * 3.;
+        super::pull(&mut solver.bones, &solver.links).unwrap();
+        assert!((solver.bones[0].tail.distance(solver.bones[2].tail) - expected).abs() < 1e-6);
+    }
+}
+
+fn centred_spring_above_plane(bone: Vec3, height: f32) -> Rig {
+    let mut rig = rig(&[bone]);
+    let mut spring = hanging_spring(1, Some(0));
+    spring.collider_groups.push(0);
+    spring.joints[0].radius = 0.1;
+    rig.springs.springs.push(spring);
+    rig.springs.collider_groups.push(ColliderGroup {
+        name: None,
+        colliders: vec![0],
+    });
+    rig.springs.colliders.push(Collider {
+        node: 0,
+        shape: ColliderShape::Plane {
+            offset: Vec3::Y * height,
+            normal: Vec3::Y,
+        },
+    });
+    rig
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn centred_spring_keeps_a_small_plane_correction_before_the_first_tick() {
+    // The horizontal tail at y=1 needs 0.0002 more clearance for its 0.1 radius.
+    let rig = centred_spring_above_plane(Vec3::X, 0.9002);
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    let mut pose = Pose::rest(&rig);
+    solver.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, 0.);
+    let tail = positions(&rig, &pose, Mat4::IDENTITY)[2];
+    assert!((tail.y - 1.0002).abs() < 1e-6, "{tail}");
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn centred_samples_follow_the_moving_plane_without_false_velocity() {
+    let rig = centred_spring_above_plane(Vec3::NEG_Y, 0.3);
+    let mut solver = SpringBones::from_rig(&rig, &[]).unwrap();
+    solver.step(
+        &rig,
+        &mut Pose::rest(&rig),
+        Mat4::IDENTITY,
+        Vec3::ZERO,
+        2. * FRAME,
+    );
+    let world = Mat4::from_translation(Vec3::new(2., 3., 0.));
+    let mut pose = Pose::rest(&rig);
+    let mut sample = None;
+    solver.step_with_bones(&rig, &mut pose, world, FRAME, |s| {
+        sample = Some(s);
+        Vec3::ZERO
+    });
+    let s = sample.unwrap();
+    // At rest on the moving plane, the unit bone's vertical drop is 0.6.
+    assert!((s.tail_world.y - 3.4).abs() < 1e-5);
+    assert!((s.tail_world.distance(Vec3::new(2., 4., 0.)) - 1.).abs() < 1e-5);
+    assert!(s.velocity_world.length() < 1e-4);
+    assert!(positions(&rig, &pose, world)[2].abs_diff_eq(s.tail_world, 1e-5));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn plane_reverses_a_downward_bone_in_the_drawn_and_settled_pose() {
+    let rig = rig(&[Vec3::NEG_Y]);
+    for normal in [Vec3::Y, Vec3::Y * 1e-25] {
+        let plane = Collider {
+            node: 0,
+            shape: ColliderShape::Plane {
+                offset: Vec3::Y * 1.2,
+                normal,
+            },
+        };
+        let mut springs = SpringBones::new(&rig, &[chain(&rig)], &[], &[plane]).unwrap();
+        // No tick yet. The write pass alone must lift the tail above y=1.2.
+        let mut pose = Pose::rest(&rig);
+        springs.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, 0.);
+        let tail = positions(&rig, &pose, Mat4::IDENTITY)[2];
+        assert!(tail.abs_diff_eq(Vec3::Y * 2., 1e-6), "{tail}");
+
+        // Run one tick in contact, then lift the head clear. At the next tick
+        // the previous turn is drawn with no collision to correct a bad solve.
+        let mut pose = Pose::rest(&rig);
+        springs.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+        let mut pose = Pose::rest(&rig);
+        pose.nodes[1].translation = Vec3::Y * 3.;
+        springs.step(&rig, &mut pose, Mat4::IDENTITY, Vec3::ZERO, FRAME);
+        let tail = positions(&rig, &pose, Mat4::IDENTITY)[2];
+        assert!(tail.abs_diff_eq(Vec3::Y * 4., 1e-6), "{tail}");
+    }
 }

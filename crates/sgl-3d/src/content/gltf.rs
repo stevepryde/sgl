@@ -228,7 +228,7 @@ fn check(options: LoadOptions<'_>) -> Result<()> {
 /// loader reads each itself, from the extension's values, for
 /// `KHR_mesh_quantization` the integer attributes it allows (`attributes`),
 /// and for the meshopt pair the compressed buffer views (`meshopt`).
-const SUPPORTED_EXTENSIONS: [&str; 20] = [
+const SUPPORTED_EXTENSIONS: [&str; 21] = [
     "KHR_lights_punctual",
     "KHR_materials_anisotropy",
     "KHR_materials_clearcoat",
@@ -248,7 +248,8 @@ const SUPPORTED_EXTENSIONS: [&str; 20] = [
     "EXT_materials_bump",
     "EXT_mesh_gpu_instancing",
     "EXT_meshopt_compression",
-    "VRMC_springBone",
+    springs::EXTENSION,
+    springs::EXTENDED_COLLIDER,
 ];
 
 /// Something in a glTF that SGL3D does not render and the file does not
@@ -336,8 +337,14 @@ fn decode(
     if unread.springs == springs::ExtensionState::UnsupportedOptional {
         ignored.push(Ignored::Extension(springs::EXTENSION.to_owned()));
     }
-    let spring_system = if unread.springs == springs::ExtensionState::V1 {
-        springs::read(&document, &parents, &mut decoded_budget)?
+    let spring_system = if let springs::ExtensionState::V1 { extended_required } = unread.springs {
+        springs::read(
+            &document,
+            &parents,
+            &mut decoded_budget,
+            extended_required,
+            &mut ignored,
+        )?
     } else {
         SpringSystem::default()
     };

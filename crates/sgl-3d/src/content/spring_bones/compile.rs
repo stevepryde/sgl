@@ -176,6 +176,9 @@ fn compile(
     // The sheet that names each chain: a chain belongs to one sheet.
     let mut sheet_of: Vec<Option<usize>> = vec![None; specs.len()];
     for (index, sheet) in sheets.iter().enumerate() {
+        if !(0. ..=1.).contains(&sheet.stiffness) {
+            return Err(SpringBonesError::SheetStiffness { sheet: index });
+        }
         for &chain in &sheet.chains {
             if chain >= specs.len() {
                 return Err(SpringBonesError::SheetChain {
@@ -252,7 +255,7 @@ fn compile(
         let total_bones = segment_count + usize::from(has_tip);
         bone_counts[index] = total_bones;
 
-        let mut any_simulated = false;
+        let mut simulated_count = 0;
         for (position, &joint) in spec.joints.iter().take(total_bones).enumerate() {
             let (path_start, path_len, axis, length, tip) = if let Some(range) = paths.get(position)
             {
@@ -280,7 +283,7 @@ fn compile(
             // Godot's `_init_joints`: a joint whose bone has no length at
             // rest gets no Verlet state.
             let simulated = axis.is_finite() && length.is_finite() && !is_zero_approx(axis);
-            any_simulated |= simulated;
+            simulated_count += usize::from(simulated);
             let animated = rig.nodes[joint.node].rest;
             let head = if spec.max_angle.is_some() {
                 Head::Composed
@@ -316,9 +319,12 @@ fn compile(
                 previous_turn: Quat::IDENTITY,
             });
         }
-        chain_is_active[index] = any_simulated;
+        chain_is_active[index] = simulated_count > 0;
         compiled_chains.push(CompiledChain {
             original_index: index,
+            first_bone: starts[index],
+            bone_count: total_bones,
+            simulated_count,
             root_node: spec.joints.first().map_or(0, |joint| joint.node),
             center: spec.center,
             colliders_start: spec.colliders.start,
@@ -373,14 +379,7 @@ fn compile(
             .chain(closing);
         for [a, b] in pairs {
             let depth = bone_counts[a].min(bone_counts[b]);
-            let mut pair_has_link = false;
-            for at in 0..depth {
-                if bones[starts[a] + at].simulated && bones[starts[b] + at].simulated {
-                    pair_has_link = true;
-                    break;
-                }
-            }
-            if !pair_has_link {
+            if depth == 0 {
                 continue;
             }
             let (colliders_start, colliders_len) = if all_colliders_shared {
@@ -404,17 +403,25 @@ fn compile(
                 collider_indices.extend(shared);
                 (start, len)
             };
-            for at in 0..depth {
-                let bones_ab = [starts[a] + at, starts[b] + at];
+            let mut link = |left: usize, right: usize| {
+                let bones_ab = [starts[a] + left, starts[b] + right];
                 if bones_ab.iter().all(|&bone| bones[bone].simulated) {
                     links.push(Link {
                         bones: bones_ab,
+                        stiffness: sheet.stiffness,
                         colliders_start,
                         colliders_len,
                         offset: Vec3::ZERO,
                         rest: 0.,
                         radius: 0.,
                     });
+                }
+            };
+            for at in 0..depth {
+                link(at, at);
+                if sheet.shear && at + 1 < depth {
+                    link(at, at + 1);
+                    link(at + 1, at);
                 }
             }
         }
@@ -465,6 +472,7 @@ fn compile(
         chains: compiled_chains,
         active_chains,
         chain_forces: vec![Vec3::ZERO; chain_len],
+        bone_forces: vec![Vec3::ZERO; bone_len],
         links,
         collider_nodes: vec![Mat4::IDENTITY; active_colliders.len()],
         placed_colliders: active_colliders

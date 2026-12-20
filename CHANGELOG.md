@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Pose::add` now ignores infinite weights as well as NaN. No game-code changes are needed.
+- `sgl-3d` adds masked pose layers, limb IK, look-at and per-bone spring forces. No game-code changes are needed.
+- `sgl-3d` adds sheet stiffness, diagonal links and plane collisions including `VRMC_springBone_extended_collider` 1.0 planes. Add `..Sheet::default()` to sheet literals, use `PartialEq` for sheets and handle `ColliderShape::Plane` and `SpringBonesError::SheetStiffness` in exhaustive matches.
+
 - `sgl-3d` adds `Scene::add_scatter` and `remove_scatter` for immutable GPU-instanced rigid models with per-placement shader data, distance fade and optional raster shadows. Add `InvalidScatter` and `UnknownScatter` to exhaustive `SceneError` matches.
 
 - `sgl-3d` material outlines → optional scene-linear ink on opaque and masked meshes.

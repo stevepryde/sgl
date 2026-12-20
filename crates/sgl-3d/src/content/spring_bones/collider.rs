@@ -1,4 +1,4 @@
-//! Sphere and capsule colliders for spring-bone chains and sheets.
+//! Sphere, capsule and plane colliders for spring-bone chains and sheets.
 //!
 //! Collision push and segment-distance math are ported from Godot Engine
 //! revision 8f2e46bca3c1cca8f3b759a0eaf67e44082b81a4
@@ -25,6 +25,11 @@ pub struct Collider {
 /// supported beyond that, so a sphere stays a sphere.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColliderShape {
+    /// The finite, nonzero normal points into the allowed half-space through `offset`.
+    Plane {
+        offset: Vec3,
+        normal: Vec3,
+    },
     Sphere {
         center: Vec3,
         radius: f32,
@@ -42,16 +47,29 @@ impl ColliderShape {
     /// The shape taken through `matrix`: its points, and its radius by the
     /// matrix's uniform scale.
     pub(super) fn placed(self, matrix: Mat4) -> Self {
-        let scale = uniform_scale(matrix);
         match self {
+            Self::Plane { offset, normal } => {
+                let linear = Mat3::from_mat4(matrix).as_dmat3();
+                let normal = if linear.determinant() == 0. {
+                    Vec3::ZERO
+                } else {
+                    (linear.inverse().transpose() * normal.as_dvec3())
+                        .normalize_or_zero()
+                        .as_vec3()
+                };
+                Self::Plane {
+                    offset: matrix.transform_point3(offset),
+                    normal,
+                }
+            }
             Self::Sphere { center, radius } => Self::Sphere {
                 center: matrix.transform_point3(center),
-                radius: radius * scale,
+                radius: radius * uniform_scale(matrix),
             },
             Self::Capsule { head, tail, radius } => Self::Capsule {
                 head: matrix.transform_point3(head),
                 tail: matrix.transform_point3(tail),
-                radius: radius * scale,
+                radius: radius * uniform_scale(matrix),
             },
         }
     }
@@ -67,6 +85,11 @@ impl ColliderShape {
     /// its tail and pushes from it.
     pub(super) fn collide(self, bone_radius: f32, point: Vec3) -> Vec3 {
         match self {
+            Self::Plane { offset, normal } => {
+                let n = normal.as_dvec3();
+                let depth = f64::from(bone_radius) - (point.as_dvec3() - offset.as_dvec3()).dot(n);
+                (point.as_dvec3() + n * depth.max(0.)).as_vec3()
+            }
             Self::Sphere { center, radius } => collide_sphere(center, radius, bone_radius, point),
             Self::Capsule { head, tail, radius } => {
                 let nearest =
@@ -95,7 +118,26 @@ impl ColliderShape {
         tail: Vec3,
         previous: Vec3,
     ) -> Vec3 {
-        let (center, radius) = self.sphere_at(tail);
+        let (center, radius) = match self {
+            Self::Plane { offset, normal } => {
+                let n = normal.as_dvec3();
+                let along = (offset.as_dvec3() - head.as_dvec3()).dot(n) + f64::from(bone_radius);
+                if tail != head && (tail.as_dvec3() - head.as_dvec3()).dot(n) >= along {
+                    return tail;
+                }
+                return reach_circle(head, length, tail, previous, normal, along);
+            }
+            Self::Sphere { center, radius } => (center, radius),
+            Self::Capsule {
+                head,
+                tail: end,
+                radius,
+            } => {
+                let nearest =
+                    nearest_point_on_segment(head.as_dvec3(), end.as_dvec3(), tail.as_dvec3());
+                (nearest.as_vec3(), radius)
+            }
+        };
         let reach = f64::from(radius) + f64::from(bone_radius);
         let tail_d = tail.as_dvec3();
         let center_d = center.as_dvec3();
@@ -122,44 +164,44 @@ impl ColliderShape {
         // and the circle has radius `across` in it.
         let length_d = f64::from(length);
         let along_d = (distance * distance + length_d * length_d - reach * reach) / (2. * distance);
-        if !along_d.is_finite() {
-            return Vec3::NAN;
-        }
-        if along_d.abs() > length_d {
-            return tail;
-        }
-        let along = along_d as f32;
-        let across = (length_d * length_d - along_d * along_d).max(0.).sqrt() as f32;
-        let perpendicular = |point: Vec3| {
-            let offset = point - head;
-            (offset - axis * offset.dot(axis)).normalize_or_zero()
-        };
-        // A bone pointing straight at the centre has no nearest point: take
-        // the previous tail's side, and failing that a fixed one.
-        let mut side = perpendicular(tail);
-        if side == Vec3::ZERO {
-            side = perpendicular(previous);
-        }
-        if side == Vec3::ZERO {
-            side = axis.any_orthonormal_vector();
-        }
-        head + axis * along + side * across
+        reach_circle(head, length, tail, previous, axis, along_d)
     }
+}
 
-    /// The sphere that stands for the shape at `point`: a sphere's own, or
-    /// for a capsule the sphere of its radius at its segment's point nearest
-    /// `point`.
-    fn sphere_at(self, point: Vec3) -> (Vec3, f32) {
-        match self {
-            Self::Sphere { center, radius } => (center, radius),
-            Self::Capsule { head, tail, radius } => {
-                let nearest =
-                    nearest_point_on_segment(head.as_dvec3(), tail.as_dvec3(), point.as_dvec3());
-                (nearest.as_vec3(), radius)
-            }
-        }
+fn reach_circle(
+    head: Vec3,
+    length: f32,
+    tail: Vec3,
+    previous: Vec3,
+    axis: Vec3,
+    along_d: f64,
+) -> Vec3 {
+    let length_d = f64::from(length);
+    if !along_d.is_finite() {
+        return Vec3::NAN;
     }
+    if along_d.abs() > length_d {
+        return tail;
+    }
+    let along = along_d as f32;
+    let across = (length_d * length_d - along_d * along_d).max(0.).sqrt() as f32;
+    let perpendicular = |point: Vec3| {
+        let offset = point - head;
+        axis.cross(offset).cross(axis).normalize_or_zero()
+    };
+    // A bone pointing straight at the centre has no nearest point: take
+    // the previous tail's side, and failing that a fixed one.
+    let mut side = perpendicular(tail);
+    if side == Vec3::ZERO {
+        side = perpendicular(previous);
+    }
+    if side == Vec3::ZERO {
+        side = axis.any_orthonormal_vector();
+    }
+    head + axis * along + side * across
+}
 
+impl ColliderShape {
     /// A sheet link's segment from `start` to `end`, `radius` thick, against
     /// the shape: where it enters, the fraction of the way along the
     /// segment of its point deepest in the shape, and the move that takes
@@ -178,6 +220,20 @@ impl ColliderShape {
         let end_d = end.as_dvec3();
         let radius_d = f64::from(radius);
         let (along_d, center_d, shape_radius) = match self {
+            Self::Plane { offset, normal } => {
+                let n = normal.as_dvec3();
+                let a = (start_d - offset.as_dvec3()).dot(n);
+                let b = (end_d - offset.as_dvec3()).dot(n);
+                let depth = radius_d - a.min(b);
+                if depth <= 0. {
+                    return Ok(None);
+                }
+                let push = (n * depth).as_vec3();
+                if !push.is_finite() {
+                    return Err(());
+                }
+                return Ok(Some((if a <= b { 0. } else { 1. }, push)));
+            }
             Self::Sphere { center, radius } => {
                 let c = center.as_dvec3();
                 let along = nearest_along_f64(start_d, end_d, c);
@@ -221,6 +277,9 @@ impl ColliderShape {
 
     pub(super) fn is_valid(self) -> bool {
         let (points, radius) = match self {
+            Self::Plane { offset, normal } => {
+                return offset.is_finite() && normal.is_finite() && normal != Vec3::ZERO;
+            }
             Self::Sphere { center, radius } => ([center, center], radius),
             Self::Capsule { head, tail, radius } => ([head, tail], radius),
         };

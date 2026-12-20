@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use sgl_3d::animation::{Pose, Wrap};
+use sgl_3d::animation::{BoneMask, IkWorkspace, LookAtBone, Pose, TwoBoneIk, Wrap};
 use sgl_3d::deformation::{
     Channel, ChannelValues, Clip, Interpolation, Joint, JointMatrices, MorphWeight, Node, Rig,
     Transform,
@@ -170,6 +170,8 @@ struct Animator {
     walk: Pose,
     run: Pose,
     reference: Pose,
+    mask: BoneMask,
+    workspace: IkWorkspace,
     locals: Vec<Mat4>,
     joints: JointMatrices,
 }
@@ -180,6 +182,8 @@ impl Animator {
             walk: Pose::rest(rig),
             run: Pose::rest(rig),
             reference: Pose::rest(rig),
+            mask: BoneMask::subtree(rig, NODES - 5, 0.7),
+            workspace: IkWorkspace::default(),
             locals: Vec::new(),
             joints: JointMatrices::new(),
         }
@@ -191,6 +195,36 @@ impl Animator {
         self.reference.sample(rig, &rig.clips[1], 0., Wrap::Clamp);
         self.walk.blend(&self.run, 0.4);
         self.walk.add(&self.run, &self.reference, 0.2);
+        self.walk.blend_masked(&self.run, &self.mask, 0.3);
+        self.walk
+            .add_masked(&self.run, &self.reference, &self.mask, 0.25);
+        let shoulder = NODES - 7;
+        let root = self
+            .walk
+            .node_global(rig, shoulder, &mut self.workspace)
+            .unwrap()
+            .w_axis
+            .truncate();
+        assert!(self.walk.solve_two_bone_ik(
+            rig,
+            TwoBoneIk::new(shoulder, shoulder - 1, shoulder - 2),
+            root + Vec3::Z * 0.3,
+            root + Vec3::X,
+            0.8,
+            &mut self.workspace
+        ));
+        let head = LookAtBone {
+            node: NODES - 6,
+            forward_local: Vec3::Z,
+            up_local: Vec3::Y,
+            max_yaw: 1.,
+            max_pitch: 0.5,
+            weight: 1.,
+        };
+        assert!(
+            self.walk
+                .solve_look_at(rig, &[head], Vec3::Z, 0.5, &mut self.workspace)
+        );
         self.walk.local_matrices(&mut self.locals);
         rig.joint_matrices(&self.locals, &mut self.joints)
             .expect("the pose is the rig's");
@@ -300,7 +334,9 @@ fn spring_bones_step_with_allocates_nothing() {
     };
     let sheet = Sheet {
         chains: vec![0, 1],
-        closed: false,
+        shear: true,
+        stiffness: 0.5,
+        ..Sheet::default()
     };
     let mut springs = SpringBones::from_rig(&rig, &[sheet]).expect("valid spring system");
     let mut pose = Pose::rest(&rig);
@@ -313,13 +349,19 @@ fn spring_bones_step_with_allocates_nothing() {
             Quat::from_rotation_y(t * 1.2),
             Vec3::new((t * 2.).sin(), 0., t * 1.5),
         );
-        springs.step_with(
-            &rig,
-            &mut pose,
-            world,
-            |chain, root| Vec3::new((root.x + chain as f32).sin() * 0.5, 0., 0.3),
-            1. / 45.,
-        );
+        if frame % 2 == 0 {
+            springs.step_with_bones(&rig, &mut pose, world, 1. / 45., |s| {
+                Vec3::X * s.fraction - s.velocity_world * 0.01
+            });
+        } else {
+            springs.step_with(
+                &rig,
+                &mut pose,
+                world,
+                |chain, root| Vec3::new((root.x + chain as f32).sin() * 0.5, 0., 0.3),
+                1. / 45.,
+            );
+        }
         pose.local_matrices(&mut locals);
         rig.joint_matrices(&locals, &mut joints).unwrap();
         pose.nodes[order(6)].rotation

@@ -970,3 +970,66 @@ fn retained_spring_metadata_consumes_the_decoded_budget() {
         load(&name, indices, 8192).unwrap();
     }
 }
+
+fn extended_collider_glb(shape: Value, required: bool) -> Vec<u8> {
+    spring_glb(json!([{"mesh":0}]), json!([0]), |doc| {
+        doc["extensionsUsed"] = json!(["VRMC_springBone", "VRMC_springBone_extended_collider"]);
+        if required {
+            doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+        }
+        doc["extensions"] = json!({"VRMC_springBone": {
+            "specVersion":"1.0",
+            "colliders":[{
+                "node":0,
+                "shape":{"sphere":{"radius":1000., "offset":[0.,0.,-1000.]}},
+                "extensions":{"VRMC_springBone_extended_collider":{
+                    "specVersion":"1.0", "shape":shape
+                }}
+            }]
+        }});
+    })
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn extended_planes_override_the_base_collider_and_require_unit_normals() {
+    for required in [false, true] {
+        for (plane, offset, normal) in [
+            (json!({}), Vec3::ZERO, Vec3::Z),
+            (
+                json!({"offset":[1.,0.,0.], "normal":[0.,1.,0.]}),
+                Vec3::X,
+                Vec3::Y,
+            ),
+        ] {
+            let glb = extended_collider_glb(json!({"plane":plane}), required);
+            let asset = load_slice(&glb).unwrap();
+            assert!(asset.ignored.is_empty(), "{:?}", asset.ignored);
+            assert_eq!(
+                asset.rig.springs.colliders[0].shape,
+                ColliderShape::Plane { offset, normal }
+            );
+        }
+        for normal in [[0.; 3], [0., 2., 0.]] {
+            let glb = extended_collider_glb(json!({"plane":{"normal":normal}}), required);
+            let error = load_slice(&glb).err().unwrap().to_string();
+            assert!(error.contains("plane.normal"), "{error}");
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn unsupported_inside_colliders_only_fall_back_when_optional() {
+    let shape = json!({"sphere":{"inside":true, "radius":1.}});
+    let asset = load_slice(&extended_collider_glb(shape.clone(), false)).unwrap();
+    assert_eq!(
+        asset.ignored,
+        [Ignored::Extension(
+            "VRMC_springBone_extended_collider".into()
+        )]
+    );
+    assert!(matches!(
+        asset.rig.springs.colliders[0].shape,
+        ColliderShape::Sphere { radius: 1000., .. }
+    ));
+    assert!(load_slice(&extended_collider_glb(shape, true)).is_err());
+}
