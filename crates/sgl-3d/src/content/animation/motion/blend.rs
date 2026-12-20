@@ -1,5 +1,16 @@
 //! Discrete two-sample fit from sgl-tech ab71397, motion_compare/motion.rs.
-use super::{Quat, Vec3, axis, database::Row};
+use super::{Quat, Vec3, axis};
+
+#[derive(Clone, Copy)]
+pub(super) struct Body<'a> {
+    pub hip: Vec3,
+    pub rotations: &'a [[f32; 4]],
+}
+impl Body<'_> {
+    fn rotation(self, i: usize) -> Quat {
+        Quat::from_array(self.rotations[i])
+    }
+}
 
 // Evaluate (a + b*t) exp(-rate*t) in ticks. Fit at 0 and 1, including
 // the incoming motion, so the first displayed difference survives a cut.
@@ -45,7 +56,7 @@ impl Blend {
         }
     }
 
-    pub fn advance(&mut self, row: Row<'_>, incoming_previous: Option<Row<'_>>, first: bool) {
+    pub fn advance(&mut self, row: Body<'_>, incoming_previous: Option<Body<'_>>, first: bool) {
         if first {
             self.hip = Channel::default();
             self.rotations.fill_with(Channel::default);
@@ -55,7 +66,7 @@ impl Blend {
         if let Some(prev) = incoming_previous {
             self.age = 0.;
             h.offset
-                .fit(h.out - prev.hip(), h.out + (h.out - h.older) - row.hip());
+                .fit(h.out - prev.hip, h.out + (h.out - h.older) - row.hip);
             for (j, q) in self.rotations.iter_mut().enumerate() {
                 let velocity = q.out * q.older.inverse();
                 q.offset.fit(
@@ -65,7 +76,7 @@ impl Blend {
             }
         }
         self.age += 1.;
-        let hip = row.hip() + h.offset.at(self.age);
+        let hip = row.hip + h.offset.at(self.age);
         h.older = if first { hip } else { h.out };
         h.out = hip;
         for (j, q) in self.rotations.iter_mut().enumerate() {

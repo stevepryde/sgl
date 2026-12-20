@@ -16,7 +16,7 @@ docs and specs the entry links.
 ## Unreleased
 
 - [`sgl-velox`](crates/sgl-velox/README.md) adds a separately selectable 3D renderer with its own scene and frame inputs. Both renderers check game shader loops using [`sgl-wgsl`](crates/sgl-wgsl/README.md). No game-code changes are needed.
-- `sgl-3d::animation` replaces unreleased SGLM inference and `Inertializer` with [motion matching](crates/sgl-3d/docs/motion.md). Prepare full-precision takes and run `MotionMatcher::step`, `ground` and `observe` at 60 Hz.
+- `sgl-3d::animation` replaces unreleased SGLM, `Inertializer` and separate matching, grounding and observation calls with [`CharacterAnimator`](crates/sgl-3d/docs/motion.md). Bake or load grounded takes, call `tick` at 60 Hz with `CharacterHooks`, play actions with `play` and render `pose()`.
 
 ## 0.22.0 — 2026-12-20
 

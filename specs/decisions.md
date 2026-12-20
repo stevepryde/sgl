@@ -1626,3 +1626,17 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   the game loop and unrelated crates independent. Both renderers use
   `sgl-wgsl` for the same counted-loop rule on game shaders. Each owns
   its shader interface, error reporting and GPU passes.
+
+- **D-256 — One character tick (2026-12-20).**
+  Preserve D-254 arithmetic and move its sequence into CharacterAnimator.
+  Replacing the three independently callable phases prevents observing
+  ungrounded feet or advancing twice without feedback. A locomotion row and
+  an authored action feed the same transition history, world resolution,
+  support and observation. Switching sources changes eligibility without
+  teleporting the actor. Intent, collisions, authored content, masked
+  layers and rig-specific secondary motion stay with the game. Keep the
+  original held-out recording, ordered database, character binding and
+  independent expected poses in the unpublished test package. Games
+  supply their own rigs, knee and shoe axes and compatible motion data.
+  Bake searchable rows from the same grounded takes that an actor can
+  play. Keep feature calculation in SGL and character authoring outside.

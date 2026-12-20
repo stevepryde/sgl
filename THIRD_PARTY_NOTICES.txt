@@ -2302,6 +2302,81 @@ May 18, 1994
 
 last revision: June 20, 1996
 
+--- sgl-tech motion_compare (Steve Pryde)
+Sources:
+crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt
+
+MIT License
+
+Copyright (c) 2026 Steve Pryde
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- Mazat character base (Maravilla Labs LLC)
+Sources:
+tests/sgl-3d/fixtures/character/LICENSE-mazat.txt
+
+MIT License
+
+Copyright (c) 2026 Maravilla Labs LLC
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- Character motion assets (100STYLE and Quaternius)
+Sources:
+tests/sgl-3d/fixtures/character/ATTRIBUTION.txt
+
+The 100STYLE Dataset – Ian Mason
+https://www.ianxmason.com/100style/
+https://zenodo.org/records/8127870
+Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+
+The game example and test data use the Neutral performances, trimmed,
+retargeted to Kaze and mirrored with computed support, trajectory and
+joint features. The crouch subset lowers the body and re-solves the legs.
+The reference route and comparison poses derive from those recordings.
+
+Universal Animation Library 1 and 2 Standard by Quaternius
+https://quaternius.com/
+CC0 1.0 Universal
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Animations are retargeted, resampled and edited for Kaze's stride,
+takeoff, landing, ledge height, transitions and foot contacts.
+
 --- Velox and sgl-tech Thalassa (Steve Pryde)
 Sources:
 crates/sgl-velox/LICENSE-upstream

@@ -244,6 +244,24 @@
     "prefix": "MIT Media Lab KEMAR HRTF measurements, https://sound.media.mit.edu/resources/KEMAR.html\nBill Gardner and Keith Martin, \"HRTF Measurements of a KEMAR Dummy-Head\nMicrophone\", MIT Media Lab Perceptual Computing Technical Report #280, 1994.\nsgl-audio's src/hrtf_kemar.bin derives from the archive's diffuse-field\nequalized set (diffuse.tar.Z), made minimum phase, shortened and rescaled by\nscripts/kemar-hrtf.ts. The archive's README, whose notice applies, follows.\n\n"
   },
   {
+    "component": "sgl-tech motion_compare (Steve Pryde)",
+    "path": "crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt",
+    "manual": true,
+    "source": "tests/sgl-3d/fixtures/character/README.md"
+  },
+  {
+    "component": "Mazat character base (Maravilla Labs LLC)",
+    "path": "tests/sgl-3d/fixtures/character/LICENSE-mazat.txt",
+    "manual": true,
+    "source": "tests/sgl-3d/fixtures/character/README.md"
+  },
+  {
+    "component": "Character motion assets (100STYLE and Quaternius)",
+    "path": "tests/sgl-3d/fixtures/character/ATTRIBUTION.txt",
+    "manual": true,
+    "source": "tests/sgl-3d/fixtures/character/README.md"
+  },
+  {
     "component": "Velox and sgl-tech Thalassa (Steve Pryde)",
     "path": "crates/sgl-velox/LICENSE-upstream",
     "manual": true,

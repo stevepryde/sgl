@@ -28,3 +28,12 @@ sgl-core.workspace = true
 sp-fidelity.workspace = true
 wasm-bindgen-test.workspace = true
 wgpu.workspace = true
+
+# Run the input tests normally. Launch the visual test explicitly with
+# cargo run --release -p sgl-3d-tests --example character.
+[[example]]
+name = "character"
+test = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }

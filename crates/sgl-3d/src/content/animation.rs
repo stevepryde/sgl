@@ -1,7 +1,6 @@
-//! Character animation on the CPU. A [`MotionMatcher`] drives a pose from a
-//! 60 Hz trajectory. A game can layer clips, resolve movement, ground the
-//! feet and apply secondary motion before feeding the displayed pose back
-//! to the matcher. Games own clocks, input, collision and composition.
+//! Character animation on the CPU. A [`CharacterAnimator`] evaluates a
+//! complete 60 Hz update including contact solving and feedback. The game
+//! supplies movement, layers and secondary motion through [`CharacterHooks`].
 //!
 //! Sampling follows the glTF 2.0 specification's animation sampler
 //! interpolation (Appendix C), whose shortest-path spherical interpolation
@@ -17,8 +16,8 @@ mod ik;
 mod motion;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
 pub use motion::{
-    MotionDatabase, MotionError, MotionFoot, MotionMatcher, MotionRoot, MotionStep,
-    MotionTrajectory,
+    CharacterAnimator, CharacterHooks, HandTarget, MotionDatabase, MotionError, MotionFoot,
+    MotionFrame, MotionRoot, MotionSource, MotionStep, MotionTake, MotionTrajectory,
 };
 
 /// Per-node layer weights and one independent weight for all morphs.

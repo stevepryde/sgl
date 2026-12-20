@@ -1,0 +1,158 @@
+use super::*;
+use crate::{asset, controls::Controls};
+use sgl_3d::{asset::load, glam::Mat4};
+use winit::keyboard::KeyCode;
+
+fn player() -> Result<Player> {
+    Player::new(load(&asset("kaze.glb"))?.rig, false)
+}
+
+fn joint(p: &mut Player, id: usize) -> Mat4 {
+    let model = p
+        .animator
+        .pose()
+        .node_global(&p.rig, id, &mut p.world.kaze.ik)
+        .unwrap();
+    Mat4::from_rotation_translation(p.root.rotation(), p.root.pos) * model
+}
+
+#[test]
+fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
+    let mut p = player()?;
+    let mut keys = Controls::default();
+    keys.key(KeyCode::KeyW, true);
+    keys.key(KeyCode::ShiftLeft, true);
+    let boots = p.world.kaze.feet();
+    // Opposite mid-stance phases on the same approach.
+    for (approach, loaded) in [(97, boots[1]), (122, boots[0])] {
+        p.restart();
+        for _ in 0..approach {
+            p.step(keys.sample(0.))?;
+        }
+        let sole = joint(&mut p, loaded.leg.tip);
+        let point = loaded
+            .sole
+            .into_iter()
+            .min_by(|a, b| {
+                sole.transform_point3(loaded.ankle_from_shoe * *a)
+                    .y
+                    .total_cmp(&sole.transform_point3(loaded.ankle_from_shoe * *b).y)
+            })
+            .unwrap();
+        let point = loaded.ankle_from_shoe * point;
+        let anchor = sole.transform_point3(point);
+        let mut clearance = 0f32;
+        // A quick tap between two frames must register exactly once.
+        keys.key(KeyCode::Space, true);
+        keys.key(KeyCode::Space, false);
+        for tick in 0..86 {
+            p.step(keys.sample(0.))?;
+            if tick < 12 {
+                // The same point of the planted boot must stay down as the
+                // knees bend. Swapping the leading leg drags it forwards.
+                let now = joint(&mut p, loaded.leg.tip).transform_point3(point);
+                assert!(
+                    now.y.abs() < 0.025 && (now - anchor).with_y(0.).length() < 0.02,
+                    "slipping at {approach}+{tick}: {anchor:?} -> {now:?}"
+                );
+            }
+            let low = boots
+                .into_iter()
+                .map(|boot| {
+                    let ankle = joint(&mut p, boot.leg.tip);
+                    boot.sole
+                        .map(|v| ankle.transform_point3(boot.ankle_from_shoe * v).y)
+                        .into_iter()
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .fold(f32::INFINITY, f32::min);
+            assert!(low >= -0.001, "foot through floor at {approach}+{tick}");
+            clearance = clearance.max(low);
+        }
+        assert!(clearance > 0.5, "feet never cleared the floor");
+        let start = p.root.pos;
+        for _ in 0..18 {
+            assert!(matches!(
+                p.step(keys.sample(0.))?.source,
+                MotionSource::Locomotion(_)
+            ));
+        }
+        assert!(
+            p.root.pos.y.abs() < 0.001 && p.root.pos.z - start.z > 0.30,
+            "did not recover running speed on the ground"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wave_lifts_the_wrist_without_changing_footwork() -> Result<()> {
+    let mut p = player()?;
+    let mut baseline = Vec::new();
+    let mut keys = Controls::default();
+    keys.key(KeyCode::AltLeft, true);
+    keys.key(KeyCode::KeyA, true);
+    let b = p.world.kaze.bones;
+    let mut high = f32::NEG_INFINITY;
+    for gesture in [false, true] {
+        p.restart();
+        for tick in 0..120 {
+            if gesture && tick == 8 {
+                keys.key(KeyCode::KeyV, true);
+                keys.key(KeyCode::KeyV, false);
+            }
+            let step = p.step(keys.sample(0.))?;
+            let feet = [b[16], b[20]].map(|i| joint(&mut p, i));
+            if gesture {
+                assert_eq!(
+                    (step.source, step.root, feet),
+                    baseline[tick],
+                    "changed gait at {tick}"
+                );
+                high = high.max(joint(&mut p, b[13]).w_axis.y - joint(&mut p, b[5]).w_axis.y);
+            } else {
+                baseline.push((step.source, step.root, feet));
+            }
+        }
+    }
+    assert!(
+        high > 0. && p.root.pos.x > 0.5,
+        "highest wrist relative to base of head {high}, root {:?}",
+        p.root
+    );
+    Ok(())
+}
+
+// New movement during a standing landing should interrupt recovery even
+// when it arrives several frames after the earliest possible resumption.
+#[test]
+fn move_after_footfall_interrupts_standing_recovery() -> Result<()> {
+    let mut p = player()?;
+    let mut airborne = false;
+    p.step(Input {
+        action: Some(Action::Jump),
+        ..Default::default()
+    })?;
+    for _ in 0..100 {
+        let step = p.step(Input::default())?;
+        if step.root.pos.y > 0.3 {
+            airborne = true;
+        }
+        if airborne && step.root.pos.y.abs() < 0.001 && step.contacts.is_some() {
+            break;
+        }
+    }
+    for _ in 0..12 {
+        assert!(matches!(
+            p.step(Input::default())?.source,
+            MotionSource::Action { .. }
+        ));
+    }
+    let walk = Input {
+        direction: Vec3::Z,
+        ..Default::default()
+    };
+    p.step(walk)?;
+    assert!(matches!(p.step(walk)?.source, MotionSource::Locomotion(_)));
+    Ok(())
+}

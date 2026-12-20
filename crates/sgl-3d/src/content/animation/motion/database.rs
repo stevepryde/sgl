@@ -1,10 +1,14 @@
 //! The uncompressed Option E records from sgl-tech ab71397, build_mm_db.py.
 //! No centering or quantization. Both can change which sample wins a search.
-use super::{MotionError, MotionRoot, Quat, Vec3};
+use super::{
+    MotionError, MotionRoot, MotionSource, MotionTrajectory, PERIOD, Quat, Sample, Vec3,
+    blend::Body,
+};
 use std::sync::Arc;
+mod bake;
 
 pub(super) const FEATURES: usize = 30;
-pub(super) const HORIZON: usize = 36;
+pub(super) const HORIZON: usize = super::HORIZONS[2];
 const HEADER: usize = 1 + FEATURES;
 const FIXED: usize = HEADER + 8;
 
@@ -21,7 +25,7 @@ pub struct MotionDatabase {
 #[derive(Clone, Copy)]
 pub(super) struct Row<'a>(pub &'a [f32]);
 
-impl Row<'_> {
+impl<'a> Row<'a> {
     pub fn remaining(self) -> usize {
         self.0[0] as usize
     }
@@ -31,14 +35,14 @@ impl Row<'_> {
             yaw: self.0[HEADER + 2],
         }
     }
-    pub fn hip(self) -> Vec3 {
-        Vec3::from_slice(&self.0[HEADER + 3..])
+    pub fn body(self) -> Body<'a> {
+        Body {
+            hip: Vec3::from_slice(&self.0[HEADER + 3..]),
+            rotations: self.0[FIXED..].as_chunks::<4>().0,
+        }
     }
     pub fn contacts(self) -> [f32; 2] {
         [self.0[HEADER + 6], self.0[HEADER + 7]]
-    }
-    pub fn rotation(self, index: usize) -> Quat {
-        Quat::from_slice(&self.0[FIXED + 4 * index..])
     }
 }
 
@@ -100,20 +104,20 @@ impl MotionDatabase {
         (self.width - FIXED) / 4
     }
 
-    pub(super) fn row(&self, index: usize) -> Row<'_> {
+    pub(super) fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rows, &other.rows)
+    }
+
+    fn row(&self, index: usize) -> Row<'_> {
         Row(&self.rows[index * self.width..][..self.width])
     }
 
-    pub(super) fn anticipated(&self, frame: usize) -> [f32; 2] {
+    fn anticipated(&self, frame: usize) -> [f32; 2] {
         self.row(frame + 3.min(self.row(frame).remaining()))
             .contacts()
     }
 
-    pub(super) fn search(
-        &self,
-        cursor: Option<usize>,
-        query: &[f32; FEATURES],
-    ) -> Result<usize, MotionError> {
+    fn search(&self, cursor: Option<usize>, query: &[f32; FEATURES]) -> Result<usize, MotionError> {
         let cost = |row: Row<'_>| {
             let mut score = 0.;
             for (j, &target) in query.iter().enumerate() {
@@ -122,7 +126,7 @@ impl MotionDatabase {
             }
             score
         };
-        let mut best = cursor.filter(|&i| self.row(i).remaining() >= super::PERIOD);
+        let mut best = cursor.filter(|&i| self.row(i).remaining() >= PERIOD);
         let mut limit = best.map_or(f32::INFINITY, |i| cost(self.row(i)) * 0.83 - 1.5);
         for (j, r) in self.rows.chunks_exact(self.width).enumerate() {
             let row = Row(r);
@@ -136,5 +140,56 @@ impl MotionDatabase {
             }
         }
         best.ok_or(MotionError::InvalidInput)
+    }
+}
+
+/// Only the search keeps a database cursor. A posture change or action
+/// drops it while preserving the actor's outgoing motion and observations.
+#[derive(Default)]
+pub(super) struct Cursor {
+    frame: Option<usize>,
+    phase: usize,
+}
+impl Cursor {
+    pub fn advance<'a>(
+        &mut self,
+        db: &'a MotionDatabase,
+        root: MotionRoot,
+        trajectory: MotionTrajectory,
+        feedback: &[f32; 18],
+        first: bool,
+    ) -> Result<Sample<'a>, MotionError> {
+        let matched = match self.frame {
+            Some(i) if self.phase != 0 && db.row(i).remaining() > 0 => i,
+            _ => {
+                let mut query = [0.; FEATURES];
+                trajectory_features(root, trajectory.future, &mut query);
+                query[12..].copy_from_slice(feedback);
+                db.search(self.frame, &query)?
+            }
+        };
+        // After startup the winning row aligns with the previous tick.
+        // Its successor supplies the first incoming displayed sample.
+        let changed = !first && self.frame != Some(matched);
+        let prev = db.row(matched);
+        let frame = matched + usize::from(!first);
+        let row = db.row(frame);
+        self.frame = Some(frame);
+        self.phase = (self.phase + 1) % PERIOD;
+        Ok(Sample {
+            body: row.body(),
+            alignment: changed.then(|| prev.body()),
+            delta: prev.root().relative(row.root()),
+            source: MotionSource::Locomotion(frame),
+            contacts: Some(row.contacts()),
+            anticipated: db.anticipated(frame),
+        })
+    }
+}
+
+fn trajectory_features(root: MotionRoot, future: [MotionRoot; 3], query: &mut [f32; FEATURES]) {
+    for (chunk, target) in query[..12].chunks_exact_mut(4).zip(future) {
+        let goal = root.relative(target);
+        chunk.copy_from_slice(&[goal.pos.x, goal.pos.z, goal.yaw.sin(), goal.yaw.cos()]);
     }
 }

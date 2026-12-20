@@ -560,11 +560,11 @@ additive pose's difference from a reference pose, as three.js r187's
 additive mode does. Both additive methods accept signed finite weights and
 leave the pose untouched for non-finite weights. None of it holds time, weights or state between calls,
 and none of it allocates once a pose's buffers have their size. Clocks,
-transitions, state machines and layer order are the game's. `BoneMask`
+state machines and selection of clip layers are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Character motion (D-254).** Option E is the CPU character motion path
+**Character motion (D-254, D-256).** Option E is the CPU character motion path
 in content/animation. It uses the same Pose, IK and secondary motion as
 clip playback and adds no stage, renderer state or GPU contract. A game
 supplies one desired next world root and three future ground positions
@@ -579,8 +579,12 @@ continuous yaw, hip XYZ, two contacts and parent-local XYZW rotations
 (hips in the moving yaw frame). Keep full f32 precision and order. Reject
 invalid dimensions, nonfinite data, inconsistent take boundaries and a
 database without a searchable frame at load. A binding maps the moving
-root, joints, leg chains and ankle-space sole geometry to a single rig.
-The game supplies the rest pose, character-specific adjustments, motion
+root, joints, leg chains, knee bend axes and sole geometry to a single
+rig. Use a unit rotation to map a shoe (+X across, +Z towards the toes)
+into each ankle's local frame. Measure sole offsets in metres relative
+to the ankle. Twists between the main joints retain their local pose.
+Restore ankle orientation relative to its actual parent after IK.
+The game supplies character-specific adjustments, motion
 assets and retargeting. No character names or model-specific joint order
 are built into the library.
 
@@ -593,11 +597,30 @@ and sine/cosine of relative yaw. Then store left ankle position and
 velocity, right ankle position and velocity, and hip velocity (XYZ
 triples). Positions are relative to the ground root. Rotate world
 velocities into the current heading frame, retaining root travel.
-Finish with pelvis Y and left and right knee X angular rates from shortest
-rotation differences. Use heading space for the pelvis, undoing any static
+Finish with pelvis Y and signed knee flexion rates from shortest
+rotation differences projected onto the bound axes. Use heading space for the pelvis, undoing any static
 parent rotation, and parent space for knees. Score each difference times
 its multiplier before squaring. A change in ordering, scaling or sample
 timing is a change in search behaviour.
+
+A `MotionTake` is a series of `MotionFrame` values with rotations in
+binding order. Play it as an authored action or prepare grounded takes
+with `MotionDatabase::bake` outside the tick. Return the existing byte
+format. Take selection, root extraction, support annotation, retargeting
+and mirroring belong to the game. Baking requires planar roots (Y=0)
+and both support scores on every sample. Preserve take order and
+boundaries. Compute ankle positions by FK on the authored pose without
+grounding. Use centred world differences for linear velocity with
+one-sided endpoints, preceding-sample differences for angular velocity
+(zero first) and clamp each future target at the last sample. Gameplay
+has no future pose, so live feedback keeps backward differences.
+
+Fit feature weights over all searchable rows. Divide each group weight
+by the mean of its component population standard deviations, using f64
+statistics and zero for a constant group. Use 2.2 for trajectory with
+an extra 1.25 on planar offsets, 1 for each ankle position triple, 0.7
+for each ankle velocity triple, 1 for hip velocity and 0.4 for angular
+rates. Retain the original prepared data for exact replay.
 
 Each actor owns its cursor, steering, transition history, foot plants and
 observations. On the first tick score against zero kinematics. Search
@@ -625,6 +648,30 @@ anchors. Read back the solved ankles and joint rates
 and the world hip from the blended sample after posing. Keep this feedback
 separate from the pre-IK transition history. Reset on discontinuities.
 Reuse storage across ticks including cuts on native and wasm32.
+
+One `CharacterAnimator::tick` owns an entire character update. Restore
+the base pose, sample one source and apply the two-sample transition.
+Let the game resolve the proposed displacement once. Apply body layers,
+rolling support at each supported foot and world-space hand targets.
+Run presentation (including secondary motion) before observing the solved
+pose. Only the completed pose is exposed to rendering. Hooks run inside
+the tick and cannot call individual matching, grounding or observation
+passes. The game owns the simulation clock and may supply a recorded
+trajectory or predict it from planar velocity and facing.
+
+Use a separate compatible database for a posture with distinct eligible
+takes. A change forces a fresh search without losing history. A full-body
+action consists of 60 Hz samples in binding order with a root, hip,
+rotations and optional foot support. On entry or interruption, align the
+first sample with the preceding tick and fit the same offsets using its
+successor. Apply XYZ and yaw deltas relative to the resolved root.
+Unsupported phases release anchors and bypass foot IK. On completion or
+cancellation, search immediately with the last observation, free of the
+old row bias, retaining the outgoing pre-IK pair and actual planar root
+velocity. A teleport discards both histories. A game can sample ordinary
+clips into separate poses for masked or additive layers. No second
+locomotion controller, transition clock or game-specific asset in the
+published crate.
 
 Before secondary motion, games can use a reusable
 `IkWorkspace` to query asset-space node transforms, solve a two-bone limb

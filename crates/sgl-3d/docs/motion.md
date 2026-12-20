@@ -1,57 +1,159 @@
 # Character motion
 
-Option E matches a biped's movement to a desired path. Supply a recorded
-path for playback or predict it from live input. The matcher picks poses
-from the available performances. Use takes covering the speeds, directions
-and turns the game needs.
+A `CharacterAnimator` owns one biped's pose, locomotion search, action
+playback, transition history and contacts. Games supply input, collision
+resolution and character-specific layers. Use the same actor through
+turns, posture changes, jumps and landings. Run its simulation at 60 Hz
+on native or WebAssembly.
 
 ## Bind once
 
-Load one `MotionDatabase::from_bytes(bytes, joints.len())` per set of
-retargeted takes. Pass it to `MotionMatcher::new(&db, &rig, &joints, feet)`
-for each actor. The joint indices must follow the database column order,
-hips first. Retarget in metres with +Y up and +Z forward, continuous yaw
-and knee flexion about parent-local X. Keep hip ancestors at rest and
-leg chains at positive uniform scale. The ankle must be a child of the
-knee. Supply two `MotionFoot` values, left then right, each with a
-`TwoBoneIk` chain, heel/ball/toe points measured from the ankle, half
-the shoe width and the desired clearance. Keep the rig and mapping
-unchanged for the actor's lifetime.
+A character supplies its own rig, ordered joint mapping, foot geometry
+and prepared motion. Share the same immutable takes among actors with
+compatible anatomy and local axes. Different proportions or a different
+rest pose generally require retargeting the samples and rebuilding their
+search features offline. Use `MotionDatabase::bake` to compute those features for a new rig.
+Retargeting is a separate authoring step.
+
+```rust
+let neutral = MotionDatabase::from_bytes(bytes, joints.len())?;
+let mut actor = CharacterAnimator::new(&neutral, &rig, &joints, feet)?;
+```
+
+Map distinct joint indices in database column order, hips first. Use
+metres, +Y up, +Z forward and continuous yaw. Keep hip ancestors at
+rest and leg chains at positive uniform scale. Intermediate nodes such
+as shin twists retain their local poses. Supply two `MotionFoot` values,
+left then right.
+
+- `leg` is a `TwoBoneIk` chain through thigh, knee and ankle.
+- `knee_axis` is the unit direction of signed knee flexion in the knee
+  parent's coordinates. Use the same direction to prepare the database.
+- `ankle_from_shoe` rotates shoe vectors into the ankle's local frame.
+  Use identity for ankles with +X across the shoe, +Y up and +Z forward.
+- Supply heel, ball and toe points in those shoe coordinates relative to
+  the ankle, the half width and the desired ground clearance in metres.
+
+Keep the same rig and joint order for the actor, all postures and actions.
+The loader checks dimensions and sample values. Only the content author
+knows whether columns with the same count refer to the same joints.
 
 ## Advance at 60 Hz
 
-Each simulation tick begins at the previous resolved world root. Supply
-the desired next root plus world targets 12, 24 and 36 ticks from **that
-previous instant**. At startup use the starting root as the next root.
-For finite paths, hold the final target past the end.
-
 ```rust
-pose.nodes.copy_from_slice(&base.nodes);
-pose.morph_weights.copy_from_slice(&base.morph_weights);
-let step = actor.step(root, MotionTrajectory { next, future }, &mut pose)?;
-root = resolve_collisions(root, step.root);
-// Apply any masked body layers here.
-actor.ground(&rig, &mut pose, root, floor_y)?;
-// Apply look-at and spring motion here.
-actor.observe(&rig, &pose, root)?;
+// Once per simulation tick, using the previous resolved world root.
+let targets = MotionTrajectory::from_velocity(root, world_velocity, facing);
+let step = actor.tick(&rig, root, targets, &mut hooks)?;
+root = step.root;
+let pose = actor.pose();
 ```
 
-The proposed root carries movement from the selected take and a correction
-toward the next target. The game owns collision resolution. Grounding uses
-a horizontal world plane and the resolved root. It preserves ankle rotation
-while rolling the foot from heel to toe. Skip grounding for an unsupported
-tick to release both anchors. Observation reads back the solved
-ankles, pelvis rotation and knee rotations. The hip velocity comes from
-the blended hip in the resolved root frame. Cut smoothing keeps its own
-pre-IK history. Applying another smoothing pass changes the motion.
+`from_velocity` predicts level travel in world metres per second and a
+short turn toward a heading in radians. Face independently to strafe.
+Choose speeds the recordings support. For walls, curved paths or replay,
+supply `MotionTrajectory { next, future }` directly or constrain its
+targets. Predict 12, 24 and 36 ticks from the **previous** instant. At
+startup use the starting root as the next recorded target. Hold the
+last target past the end of a finite path.
 
-Use `Pose::local_matrices`, `Rig::joint_matrices` and the normal instance
-deformation path for display. Interpolate between completed simulation
-poses at other refresh rates. Call `reset()` after a teleport or a seek.
+Pass `&mut ()` for a flat floor at zero. Otherwise implement the relevant
+methods on `CharacterHooks`. One tick calls them in this order.
 
-## Prepare the database
+1. `resolve` receives the proposed movement. Return the actual world root
+   after gameplay constraints. Matched movement combines source travel and
+   steering. An action supplies relative XYZ and yaw deltas. Games can
+   carry momentum, own gravity or align travel with a ledge here.
+2. `layers` receives the sampled body on the rest pose. For a gesture,
+   sample a `Clip` into a scratch `Pose` and use `blend_masked` or
+   `add_masked` with a `BoneMask`. Keep the mask off the legs for a
+   wave that preserves footwork.
+3. `floor_height` supplies world Y per ankle. Return `None` for a missing
+   surface. The solver rolls each supported foot from heel to toe.
+4. `hands` supplies up to two world-space wrist targets and elbow poles.
+   Fade the weights into and out of the reachable part of a grip.
+5. `secondary` runs gaze, facial morphs and springs after limb placement.
+   Keep solved limbs and their ancestors intact.
 
-Write little-endian f32 values, with no padding. Begin with 30 feature
+The animator observes the solved ankles and joint rates after these
+callbacks. Hip velocity uses the blended hip in the resolved root frame.
+The two-sample transition retains its own pre-IK history. Applying a
+second body crossfade or feeding a display pose into the simulation
+changes later matches.
+
+Use `Pose::local_matrices`, `Rig::joint_matrices` and the regular instance
+deformation path for rendering. At other refresh rates interpolate copies
+of the last two completed poses and roots. On a teleport call `reset()`
+and reset game-owned secondary motion. A hook that returns invalid
+movement or breaks the pose layout can fail the tick and reset history.
+
+## Postures and actions
+
+Use `set_locomotion(&crouched)` to change the eligible takes, including
+during an action. A different database triggers a fresh search on the
+next locomotion tick. Reusing the same database keeps the cursor.
+
+Prepare a full-body performance once with
+`MotionTake::new(&frames, &rotations)`. Supply at least two 60 Hz
+`MotionFrame`s, each with the authored world root, heading-relative hip
+and optional foot scores. Flatten one unit quaternion per mapped joint
+per frame. Use heading space for the hips and parent space elsewhere.
+An airborne or suspended sample uses `contacts: None` to release both
+feet and bypass clearance. `Some([0., 0.])` still prevents penetration.
+
+Call `play(&action)` once to start or interrupt. Sample zero aligns
+with the preceding tick on a cut. The next sample supplies the incoming
+velocity. A cold start displays sample zero. Check `MotionStep::source`
+for the current sample and the last action frame. Completion and
+`cancel_action()` resume matching from the solved body, retaining the
+outgoing velocity without resuming the pre-action row. See
+[the playable regression test](../../../tests/sgl-3d/fixtures/character/README.md)
+for a complete binding, original replay, live controls and action examples.
+The test rig, clips, database, controls and renderer all live in the
+unpublished test package.
+
+## Prepare another character
+
+Use `Pose::sample` on a rig's existing `Clip` at 60 Hz or supply samples
+from your own authoring tool. For each sample choose the ground root and
+continuous heading, then read the global hip from the sampled pose and
+remove that movement. Keep other rotations parent-local. For example,
+inside a sampling loop with a game-supplied `root` and support scores, the loop body can use this code.
+
+```rust
+pose.sample(&rig, clip, time, Wrap::Clamp);
+let hips = pose.node_global(&rig, joints[0], &mut workspace).unwrap();
+let (_, rotation, translation) = hips.to_scale_rotation_translation();
+let inv = root.rotation().inverse();
+frames.push(MotionFrame {
+    root,
+    hip: inv * (translation - root.pos),
+    contacts: Some(support),
+});
+rotations.push((inv * rotation).normalize());
+rotations.extend(joints[1..].iter().map(|&i| pose.nodes[i].rotation.normalize()));
+```
+
+For in-place clips, keep the local hip motion in place and supply a
+separate travel path. Use the above subtraction only for clips that
+already contain the travel. Non-hip translations, scales and morph
+tracks stay on the rig or in game-applied pose layers.
+
+```rust
+let walk = MotionTake::new(&frames, &rotations)?;
+let bytes = MotionDatabase::bake(&rig, &joints, feet, &[idle, walk, run])?;
+// Save the bytes with the rig, or use them immediately.
+let database = MotionDatabase::from_bytes(&bytes, joints.len())?;
+```
+
+Bake outside the frame loop. Supply a level root at Y=0 and both foot
+scores on every frame. Include at least one take of 37 frames or longer.
+The baker measures the posed ankles, hips and joint rates, derives
+trajectory features and fits the weights. Include mirrors explicitly if
+appropriate. Play airborne actions directly with `play`.
+
+## Database format
+
+For external compilers, write little-endian f32 values with no padding. Begin with 30 feature
 multipliers, then concatenate takes in a stable order. Each 60 Hz row
 contains the following values.
 

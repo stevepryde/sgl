@@ -519,13 +519,16 @@ mod gpu {
 #[wasm_bindgen_test(unsupported = test)]
 fn motion_matching_and_rolling_support_reuse_storage() {
     use sgl_3d::animation::{
-        MotionDatabase, MotionFoot, MotionMatcher, MotionRoot, MotionTrajectory,
+        CharacterAnimator, MotionDatabase, MotionFoot, MotionFrame, MotionRoot, MotionTake,
+        MotionTrajectory,
     };
     let rig = rig();
-    let mut pose = Pose::rest(&rig);
+
     let joints = [0, 16, 17, 18, 21, 22, 23].map(|n| NODES - 1 - n);
     let feet = [1, 4].map(|i| MotionFoot {
         leg: TwoBoneIk::new(joints[i], joints[i + 1], joints[i + 2]),
+        knee_axis: Vec3::X,
+        ankle_from_shoe: Quat::IDENTITY,
         sole: [Vec3::NEG_Y * 0.1; 3],
         half_width: 0.04,
         margin: 0.,
@@ -541,25 +544,32 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         data.extend(row);
     }
     let db = MotionDatabase::from_bytes(bytemuck::cast_slice(&data), joints.len()).unwrap();
-    let mut actor = MotionMatcher::new(&db, &rig, &joints, feet).unwrap();
+    let mut actor = CharacterAnimator::new(&db, &rig, &joints, feet).unwrap();
     let root = MotionRoot::default();
     let target = MotionTrajectory {
         next: root,
         future: [root; 3],
     };
-    let base = Pose::rest(&rig);
-    let mut tick = || {
-        pose.nodes.copy_from_slice(&base.nodes);
-        pose.morph_weights.copy_from_slice(&base.morph_weights);
-        let step = actor.step(root, target, &mut pose).unwrap();
-        actor.ground(&rig, &mut pose, step.root, 0.).unwrap();
-        actor.observe(&rig, &pose, step.root).unwrap();
-    };
-    tick();
+    let action = MotionTake::new(
+        &[MotionFrame {
+            root,
+            hip: Vec3::Y,
+            contacts: None,
+        }; 4],
+        &[Quat::IDENTITY; 28],
+    )
+    .unwrap();
+    actor.tick(&rig, root, target, &mut ()).unwrap();
     let made = allocations(|| {
-        for _ in 0..100 {
-            tick();
+        for tick in 0..100 {
+            if tick == 50 {
+                actor.play(&action).unwrap();
+            }
+            actor.tick(&rig, root, target, &mut ()).unwrap();
         }
     });
-    assert_eq!(made, 0, "allocations over 100 steps including cuts");
+    assert_eq!(
+        made, 0,
+        "allocations across take changes, action and re-entry"
+    );
 }
