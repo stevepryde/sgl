@@ -1604,3 +1604,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   coverage, casters and previous-frame geometry agree without introducing stochastic
   coverage. A batch owns its placements together and excludes ray and probe geometry. Keep
   independently editable objects on the existing instance path.
+
+- **D-254 — Character motion from Option E (2026-12-20).**
+  Extract the working 60 Hz motion matching loop from sgl-tech ab71397
+  (MIT, Steve Pryde) into SGL3D content. Replace the unreleased neural
+  inference and zero-incoming-velocity transition paths. Preserve full
+  precision, exhaustive ordered search, discrete two-sample transitions
+  and solved-pose feedback together. A single changed winner alters later
+  observations. Prioritise identical decisions and displayed movement over
+  database compression. Games own intent, collision resolution, rig-specific
+  presentation and playback clocks. Clip layers and IK operate on the same
+  pose. No renderer change.

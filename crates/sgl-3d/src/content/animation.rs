@@ -1,8 +1,7 @@
-//! Sampling and blending a rig's animation clips into poses, on the CPU: a
-//! game calls it with its own times and weights, and feeds the pose to
-//! `Rig::joint_matrices` and `Scene::set_instance_deformation`. Games own
-//! clocks, transition decisions and layer order. An optional [`Inertializer`]
-//! keeps output history across pose changes.
+//! Character animation on the CPU. A [`MotionMatcher`] drives a pose from a
+//! 60 Hz trajectory. A game can layer clips, resolve movement, ground the
+//! feet and apply secondary motion before feeding the displayed pose back
+//! to the matcher. Games own clocks, input, collision and composition.
 //!
 //! Sampling follows the glTF 2.0 specification's animation sampler
 //! interpolation (Appendix C), whose shortest-path spherical interpolation
@@ -15,13 +14,11 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use super::deformation::{Channel, ChannelValues, Clip, Interpolation, Rig, Transform};
 
 mod ik;
-mod inertialize;
-mod neural;
+mod motion;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
-pub use inertialize::Inertializer;
-pub use neural::{
-    NeuralMotionError, NeuralMotionFrame, NeuralMotionModel, NeuralMotionQuery, NeuralMotionRig,
-    NeuralMotionState, integrate_root,
+pub use motion::{
+    MotionDatabase, MotionError, MotionFoot, MotionMatcher, MotionRoot, MotionStep,
+    MotionTrajectory,
 };
 
 /// Per-node layer weights and one independent weight for all morphs.
@@ -502,7 +499,3 @@ fn unit(q: Quat) -> Quat {
 #[cfg(test)]
 #[path = "animation_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "animation/neural_tests.rs"]
-mod neural_tests;

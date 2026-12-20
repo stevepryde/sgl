@@ -15,8 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
-- `sgl-3d` adds `animation::NeuralMotionModel` for SGLM v1 pose and root motion inference. No game-code changes are needed.
-- `sgl-3d` adds `animation::Inertializer` for full or masked pose transitions. No game-code changes are needed.
+- `sgl-3d::animation` replaces unreleased SGLM inference and `Inertializer` with [motion matching](crates/sgl-3d/docs/motion.md). Prepare full-precision takes and run `MotionMatcher::step`, `ground` and `observe` at 60 Hz.
 
 ## 0.22.0 — 2026-12-20
 

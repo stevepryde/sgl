@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use sgl_3d::animation::{BoneMask, IkWorkspace, Inertializer, LookAtBone, Pose, TwoBoneIk, Wrap};
+use sgl_3d::animation::{BoneMask, IkWorkspace, LookAtBone, Pose, TwoBoneIk, Wrap};
 use sgl_3d::deformation::{
     Channel, ChannelValues, Clip, Interpolation, Joint, JointMatrices, MorphWeight, Node, Rig,
     Transform,
@@ -247,29 +247,6 @@ fn a_steady_animation_frame_allocates_nothing() {
         }
     });
     assert_eq!(made, 0, "allocations in 29 steady frames");
-}
-
-// Rebuilding history, queuing masks or copying poses on each switch would
-// allocate even after the sampler and spring buffers reached their size.
-#[wasm_bindgen_test(unsupported = test)]
-fn full_and_masked_inertialization_allocate_nothing() {
-    let rig = rig();
-    let mut pose = Pose::rest(&rig);
-    let mut inertia = Inertializer::new(&rig);
-    let mask = BoneMask::subtree(&rig, NODES - 7, 1.);
-    let made = allocations(|| {
-        inertia.apply(&mut pose, 0.);
-        for frame in 1..60 {
-            pose.sample(&rig, &rig.clips[frame % 2], frame as f32 / 60., Wrap::Loop);
-            if frame % 5 == 1 {
-                inertia.transition(0.2);
-                inertia.transition_masked(&mask, 0.08);
-            }
-            inertia.apply(&mut pose, 1. / 60.);
-            std::hint::black_box(&pose);
-        }
-    });
-    assert_eq!(made, 0, "allocations while recording or switching poses");
 }
 
 // Plausible defect: the allocation count missing allocations, so the test
@@ -537,47 +514,52 @@ mod gpu {
     }
 }
 
-#[path = "../../../crates/sgl-3d/tests/fixtures/neural.rs"]
-mod neural_fixture;
-
-// Per-tick command lookup, network temporaries, filter history and pose
-// transitions must all reuse the storage allocated for this actor.
+// A short take forces repeated cuts, covering search, blend history,
+// limb correction and solved-pose feedback after warm-up.
 #[wasm_bindgen_test(unsupported = test)]
-fn neural_motion_through_inertialization_allocates_nothing() {
-    use sgl_3d::animation::{NeuralMotionModel, NeuralMotionRig, NeuralMotionState};
-    let model =
-        NeuralMotionModel::from_bytes(&neural_fixture::file(&neural_fixture::header())).unwrap();
-    let mut rig = rig();
-    rig.nodes[NODES - 1].name = Some("hip".into());
-    rig.nodes[NODES - 2].name = Some("knee".into());
-    let binding = NeuralMotionRig::bind(&model, &rig).unwrap();
-    let mut state = NeuralMotionState::new(&model);
-    state.set_smoothing(true);
-    let mut raw = model.x_mean().to_vec();
-    let mut pose = Pose::rest(&rig);
-    let mut inertia = Inertializer::new(&rig);
-    let mut frame = |tick: usize| {
-        model
-            .command_query(&mut raw, "stride", (tick % 4) as f32 / 4., false)
-            .unwrap();
-        raw[0] += (tick % 7) as f32;
-        state.project(&model, &raw).unwrap();
-        state
-            .step(&model, &raw[raw.len() - model.intent_dim()..])
-            .unwrap();
-        std::hint::black_box(state.decode(&model).unwrap());
-        state.write_pose(&binding, &rig, &mut pose);
-        if tick.is_multiple_of(8) {
-            inertia.transition_masked(binding.model_mask(), 0.1);
-        }
-        inertia.apply(&mut pose, model.rate().recip());
-        std::hint::black_box(&pose);
+fn motion_matching_and_rolling_support_reuse_storage() {
+    use sgl_3d::animation::{
+        MotionDatabase, MotionFoot, MotionMatcher, MotionRoot, MotionTrajectory,
     };
-    frame(0);
+    let rig = rig();
+    let mut pose = Pose::rest(&rig);
+    let joints = [0, 16, 17, 18, 21, 22, 23].map(|n| NODES - 1 - n);
+    let feet = [1, 4].map(|i| MotionFoot {
+        leg: TwoBoneIk::new(joints[i], joints[i + 1], joints[i + 2]),
+        sole: [Vec3::NEG_Y * 0.1; 3],
+        half_width: 0.04,
+        margin: 0.,
+    });
+    let mut data = vec![1f32; 30];
+    for i in (0..40).rev() {
+        let mut row = [0.; 67];
+        row[0] = i as f32;
+        row[37..39].fill(1.);
+        for q in row[39..].chunks_exact_mut(4) {
+            q[3] = 1.;
+        }
+        data.extend(row);
+    }
+    let db = MotionDatabase::from_bytes(bytemuck::cast_slice(&data), joints.len()).unwrap();
+    let mut actor = MotionMatcher::new(&db, &rig, &joints, feet).unwrap();
+    let root = MotionRoot::default();
+    let target = MotionTrajectory {
+        next: root,
+        future: [root; 3],
+    };
+    let base = Pose::rest(&rig);
+    let mut tick = || {
+        pose.nodes.copy_from_slice(&base.nodes);
+        pose.morph_weights.copy_from_slice(&base.morph_weights);
+        let step = actor.step(root, target, &mut pose).unwrap();
+        actor.ground(&rig, &mut pose, step.root, 0.).unwrap();
+        actor.observe(&rig, &pose, step.root).unwrap();
+    };
+    tick();
     let made = allocations(|| {
-        for tick in 1..61 {
-            frame(tick);
+        for _ in 0..100 {
+            tick();
         }
     });
-    assert_eq!(made, 0, "allocations in 60 neural animation frames");
+    assert_eq!(made, 0, "allocations over 100 steps including cuts");
 }

@@ -564,49 +564,67 @@ transitions, state machines and layer order are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Neural motion.** The optional CPU animation path loads SGLM v1 from a
-byte slice. `NeuralMotionModel` checks the UTF-8 JSON layout, command table,
-four network shapes and exact little-endian payload size before expanding
-finite binary16 parameters to f32. Statistics are finite f32 with positive
-deviations. Metadata is limited to 4 MiB and expanded statistics, weights
-and biases together to 256 MiB. The layout requires three future frames,
-six clock components even without actions, and a positive latent width.
-A shareable `NeuralMotionRig` binds distinct joints to unambiguous nodes
-in the first joint's subtree. Its static ancestors must have positive
-uniform scale and a finite, invertible combined transform.
+**Character motion (D-254).** Option E is the CPU character motion path
+in content/animation. It uses the same Pose, IK and secondary motion as
+clip playback and adds no stage, renderer state or GPU contract. A game
+supplies one desired next world root and three future ground positions
+and headings (12, 24 and 36 ticks from the last displayed tick), relative
+to the same world as the actual root. The caller advances at 60 Hz,
+resolves movement against gameplay constraints and may interpolate for
+display. Interpolated poses never drive the search.
 
-Each actor owns a `NeuralMotionState`. Project a raw query or advance one
-tick with the raw intent suffix. The stepper adds its residual to the
-carry-scaled normalised feature and latent state. Physical skills, hip
-speed and effector velocities drive a softmax gate. Decoder layers mix
-expert affine outputs before hidden ELUs. Decode returns physical features,
-gate weights, contact probabilities, parent-local rotations and root motion.
-Project and step reject non-finite updates without replacing the last
-valid state. Decode reports non-finite output before changing the pose or
-filter history. Degenerate rotation bases yield identity. Yaw and position
-advance together only for finite inputs and results.
-Optional causal [1,2,1]/4 smoothing affects only rotation bases, root
-position and rates. Pose writes restore bind translations below the model
-root and leave other nodes and morphs alone. Games own command selection,
-reprojection, yaw-first integration and pose layering. These operations
-reuse caller buffers on native and WASM and add no rendering stage.
+A shareable database holds ordered 60 Hz takes, with a remaining-frame
+count to the end of each take, unscaled features, ground root XZ and
+continuous yaw, hip XYZ, two contacts and parent-local XYZW rotations
+(hips in the moving yaw frame). Keep full f32 precision and order. Reject
+invalid dimensions, nonfinite data, inconsistent take boundaries and a
+database without a searchable frame at load. A binding maps the moving
+root, joints, leg chains and ankle-space sole geometry to a single rig.
+The game supplies the rest pose, character-specific adjustments, motion
+assets and retargeting. No character names or model-specific joint order
+are built into the library.
 
-A game may keep an `Inertializer` per actor and call `apply` on each fresh
-local pose before IK. On a game-signalled transition, critically damped
-offsets carry the last output and its estimated velocity into the new pose,
-assuming no incoming velocity. Translation, scale and morphs use additive
-offsets, rotation the shortest scaled axis in parent space. The decay rate
-is `4 ln(2) / half_life` per second. A masked transition scales the initial
-offset and velocity by coverage. The last positive coverage wins per node
-and for morphs, leaving other transitions running. Invalid half-lives are
-ignored. A nonfinite transform or morph weight leaves the entire pose,
-history and pending transitions unchanged. Rotations are normalised in
-history and written back only when a rotation offset is applied.
-Nonpositive or nonfinite time steps advance neither springs nor velocity
-estimates. Every positive finite step uses its actual duration.
-First use, reset or changed node or morph counts seed
-history from the current pose with zero velocity and no transition.
-This caller-owned history is independent of submitted scene motion.
+The prepared float layout starts with 30 multipliers, then rows of
+`39 + 4 × joint_count` values. A row stores remaining ticks (zero on
+the last sample), 30 features, X/Z/yaw, hip XYZ, left and right contact,
+and joint quaternions in binding order. Store distances in metres, angles
+in radians and rates per second. For each horizon store X/Z displacement
+and sine/cosine of relative yaw. Then store left ankle position and
+velocity, right ankle position and velocity, and hip velocity (XYZ
+triples). Positions are relative to the ground root. Rotate world
+velocities into the current heading frame, retaining root travel.
+Finish with pelvis Y and left and right knee X angular rates from shortest
+rotation differences. Use heading space for the pelvis, undoing any static
+parent rotation, and parent space for knees. Score each difference times
+its multiplier before squaring. A change in ordering, scaling or sample
+timing is a change in search behaviour.
+
+Each actor owns its cursor, steering, transition history, foot plants and
+observations. On the first tick score against zero kinematics. Search
+every eight ticks or at take exhaustion. Accumulate squared weighted
+differences in source order over 12 future ground/facing components,
+both ankle positions and velocities, hip velocity and signed pelvis yaw
+and knee flexion rates. Use the actual root frame. Candidates need 36
+remaining ticks and after startup exclude row distances below 18.
+Prefer continuing at 0.83 times current cost minus 1.5 while at least
+eight ticks remain. Strict improvement wins, in database order. Never
+read across a take. At a switch the selected row aligns with the last
+displayed tick and its successor supplies the new sample. Seed critically
+damped translation and shortest-axis rotation offsets from the two
+previous blended bodies and this incoming pair. Fit the offsets at ticks
+zero and one to continue outgoing motion, then evaluate at integer ages
+starting at one with rate 0.32 per tick. No second smoothing pass.
+
+Steering proposes world movement from captured local displacement and
+the next target (62/38, velocity and turn response 0.29). A game may
+resolve that proposal before grounding and observation. Rolling support
+uses the prior lowest material point, contact hysteresis (0.65/0.32),
+three-frame anticipation bounded to the take, softened reach and the
+source ankle orientation. Skipping grounding for a tick releases both
+anchors. Read back the solved ankles and joint rates
+and the world hip from the blended sample after posing. Keep this feedback
+separate from the pre-IK transition history. Reset on discontinuities.
+Reuse storage across ticks including cuts on native and wasm32.
 
 Before secondary motion, games can use a reusable
 `IkWorkspace` to query asset-space node transforms, solve a two-bone limb
