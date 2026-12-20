@@ -536,3 +536,48 @@ mod gpu {
         );
     }
 }
+
+#[path = "../../../crates/sgl-3d/tests/fixtures/neural.rs"]
+mod neural_fixture;
+
+// Per-tick command lookup, network temporaries, filter history and pose
+// transitions must all reuse the storage allocated for this actor.
+#[wasm_bindgen_test(unsupported = test)]
+fn neural_motion_through_inertialization_allocates_nothing() {
+    use sgl_3d::animation::{NeuralMotionModel, NeuralMotionRig, NeuralMotionState};
+    let model =
+        NeuralMotionModel::from_bytes(&neural_fixture::file(&neural_fixture::header())).unwrap();
+    let mut rig = rig();
+    rig.nodes[NODES - 1].name = Some("hip".into());
+    rig.nodes[NODES - 2].name = Some("knee".into());
+    let binding = NeuralMotionRig::bind(&model, &rig).unwrap();
+    let mut state = NeuralMotionState::new(&model);
+    state.set_smoothing(true);
+    let mut raw = model.x_mean().to_vec();
+    let mut pose = Pose::rest(&rig);
+    let mut inertia = Inertializer::new(&rig);
+    let mut frame = |tick: usize| {
+        model
+            .command_query(&mut raw, "stride", (tick % 4) as f32 / 4., false)
+            .unwrap();
+        raw[0] += (tick % 7) as f32;
+        state.project(&model, &raw).unwrap();
+        state
+            .step(&model, &raw[raw.len() - model.intent_dim()..])
+            .unwrap();
+        std::hint::black_box(state.decode(&model).unwrap());
+        state.write_pose(&binding, &rig, &mut pose);
+        if tick.is_multiple_of(8) {
+            inertia.transition_masked(binding.model_mask(), 0.1);
+        }
+        inertia.apply(&mut pose, model.rate().recip());
+        std::hint::black_box(&pose);
+    };
+    frame(0);
+    let made = allocations(|| {
+        for tick in 1..61 {
+            frame(tick);
+        }
+    });
+    assert_eq!(made, 0, "allocations in 60 neural animation frames");
+}

@@ -8,6 +8,7 @@
 //! [`crate::View::capture_output`] are native-only blocking convenience
 //! wrappers.
 
+use crate::content::f16_to_f32;
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -471,24 +472,6 @@ fn unpack_rows(
         }
     }
     Ok(rgba8)
-}
-
-fn f16_to_f32(bytes: [u8; 2]) -> f32 {
-    let bits = u16::from_le_bytes(bytes);
-    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
-    let exponent = ((bits >> 10) & 31) as i32;
-    let fraction = (bits & 1023) as f32;
-    sign * if exponent == 0 {
-        fraction * 2f32.powi(-24)
-    } else if exponent == 31 {
-        if fraction == 0.0 {
-            f32::INFINITY
-        } else {
-            f32::NAN
-        }
-    } else {
-        (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15)
-    }
 }
 
 fn srgb_float_to_u8(srgb: f32) -> u8 {

@@ -564,6 +564,33 @@ transitions, state machines and layer order are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
+**Neural motion.** The optional CPU animation path loads SGLM v1 from a
+byte slice. `NeuralMotionModel` checks the UTF-8 JSON layout, command table,
+four network shapes and exact little-endian payload size before expanding
+finite binary16 parameters to f32. Statistics are finite f32 with positive
+deviations. Metadata is limited to 4 MiB and expanded statistics, weights
+and biases together to 256 MiB. The layout requires three future frames,
+six clock components even without actions, and a positive latent width.
+A shareable `NeuralMotionRig` binds distinct joints to unambiguous nodes
+in the first joint's subtree. Its static ancestors must have positive
+uniform scale and a finite, invertible combined transform.
+
+Each actor owns a `NeuralMotionState`. Project a raw query or advance one
+tick with the raw intent suffix. The stepper adds its residual to the
+carry-scaled normalised feature and latent state. Physical skills, hip
+speed and effector velocities drive a softmax gate. Decoder layers mix
+expert affine outputs before hidden ELUs. Decode returns physical features,
+gate weights, contact probabilities, parent-local rotations and root motion.
+Project and step reject non-finite updates without replacing the last
+valid state. Decode reports non-finite output before changing the pose or
+filter history. Degenerate rotation bases yield identity. Yaw and position
+advance together only for finite inputs and results.
+Optional causal [1,2,1]/4 smoothing affects only rotation bases, root
+position and rates. Pose writes restore bind translations below the model
+root and leave other nodes and morphs alone. Games own command selection,
+reprojection, yaw-first integration and pose layering. These operations
+reuse caller buffers on native and WASM and add no rendering stage.
+
 A game may keep an `Inertializer` per actor and call `apply` on each fresh
 local pose before IK. On a game-signalled transition, critically damped
 offsets carry the last output and its estimated velocity into the new pose,

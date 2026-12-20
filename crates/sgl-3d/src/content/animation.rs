@@ -16,8 +16,13 @@ use super::deformation::{Channel, ChannelValues, Clip, Interpolation, Rig, Trans
 
 mod ik;
 mod inertialize;
+mod neural;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
 pub use inertialize::Inertializer;
+pub use neural::{
+    NeuralMotionError, NeuralMotionFrame, NeuralMotionModel, NeuralMotionQuery, NeuralMotionRig,
+    NeuralMotionState, integrate_root,
+};
 
 /// Per-node layer weights and one independent weight for all morphs.
 /// `all` includes morphs. `none` and `subtree` preserve the receiving pose's
@@ -497,3 +502,7 @@ fn unit(q: Quat) -> Quat {
 #[cfg(test)]
 #[path = "animation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "animation/neural_tests.rs"]
+mod neural_tests;
