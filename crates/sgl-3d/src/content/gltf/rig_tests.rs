@@ -1,5 +1,6 @@
 //! Skins, morph targets and clips imported from a hand-built document.
 use super::*;
+use crate::animation::{Pose, Wrap};
 use crate::content::identity::Identity;
 use crate::deformation::{ChannelValues, Interpolation, JointMatrices};
 use glam::{Quat, Vec3};
@@ -451,6 +452,120 @@ fn rigged(edit: impl FnOnce(&mut Value, &mut Buffer)) -> Vec<u8> {
     });
     edit(&mut document, &mut buffer);
     buffer.glb(document)
+}
+
+// A mesh and bone sharing a name must not bind a gesture to whichever
+// happens to come first. The unique lower bone is the clip's turn target.
+#[wasm_bindgen_test(unsupported = test)]
+fn name_binding_distinguishes_nodes_from_skin_joints_and_rejects_ambiguity() {
+    let asset = load_slice(&rigged(|doc, _| doc["nodes"][3]["name"] = json!("upper"))).unwrap();
+    let rig = &asset.rig;
+    assert_eq!(rig.node_index("upper"), None);
+    assert_eq!(rig.node_index("Lower"), None);
+    assert_eq!(rig.node_index("lower"), Some(rig.clips[0].channels[0].node));
+}
+
+// A mesh-relative index, or the first matching name across the whole rig,
+// would animate both lids. Only one has a channel in the file.
+#[wasm_bindgen_test(unsupported = test)]
+fn named_morphs_on_a_shared_mesh_address_independent_pose_weights() {
+    let asset = load_slice(&rigged(|doc, _| {
+        doc["meshes"][1]["extras"] = json!({"targetNames": ["Lift"], "other": true});
+        doc["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "spare", "mesh": 1}));
+        doc["scenes"][0]["nodes"] = json!([0, 5, 4]);
+    }))
+    .unwrap();
+    let rig = &asset.rig;
+    let lid = rig.node_index("lid").unwrap();
+    let spare = rig.node_index("spare").unwrap();
+    let mut pose = Pose::rest(rig);
+    pose.sample(rig, &rig.clips[0], 1., Wrap::Clamp);
+    assert_eq!(
+        pose.morph_weights[rig.morph_index(lid, "Lift").unwrap()],
+        1.
+    );
+    assert_eq!(
+        pose.morph_weights[rig.morph_index(spare, "Lift").unwrap()],
+        0.5
+    );
+    assert_eq!(rig.morph_index(lid, "lift"), None);
+    assert_eq!(rig.morph_index(usize::MAX, "Lift"), None);
+}
+
+// Geometry and clips need less than 16 KiB. The escaped name is 64 KiB
+// in JSON and 48 KiB as UTF-8. Only one decoded copy fits with the scene.
+#[wasm_bindgen_test(unsupported = test)]
+fn only_retained_morph_names_count_toward_the_decoded_budget_once_per_mesh() {
+    let load = |names: Value| {
+        let bytes = rigged(|doc, _| {
+            doc["meshes"][1]["extras"] = json!({"targetNames": names});
+            doc["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"mesh": 1}));
+            doc["scenes"][0]["nodes"] = json!([0, 4, 5]);
+        });
+        load_slice_with_options(
+            &bytes,
+            LoadOptions {
+                budget: LoadBudget::new(1 << 20, 64 << 10).unwrap(),
+                ..LoadOptions::default()
+            },
+        )
+    };
+    let name = "é\\".repeat(16 << 10);
+    let rig = load(json!([name])).unwrap().rig;
+    assert_ne!(
+        rig.morph_index(4, &name).unwrap(),
+        rig.morph_index(5, &name).unwrap()
+    );
+    let oversized = "y".repeat(64 << 10);
+    let err = load(json!([oversized]))
+        .err()
+        .expect("oversized name loaded");
+    assert!(err.to_string().contains("decoded load budget"), "{err}");
+    // A wrong-length list is ignored, even if one element alone exceeds the cap.
+    let rig = load(json!([oversized, "extra"])).unwrap().rig;
+    assert_eq!(rig.morph_index(4, &oversized), None);
+}
+
+// A partial list can bind a name to the wrong expression. Invalid extras
+// must still allow the ordinary indexed animation to play.
+#[wasm_bindgen_test(unsupported = test)]
+fn malformed_and_ambiguous_morph_names_do_not_misbind_or_disable_clips() {
+    for extras in [
+        json!([["Lift", "Tilt"]]),
+        json!({"targetNames": "Lift"}),
+        json!({"targetNames": ["Lift"]}),
+        json!({"targetNames": ["Lift", "Tilt", "Twist"]}),
+        json!({"targetNames": ["Lift", 7]}),
+        json!({"targetNames": ["Lift", "Lift"]}),
+    ] {
+        let asset = load_slice(&rigged(|doc, buffer| {
+            let mesh = &mut doc["meshes"][1];
+            mesh["extras"] = extras;
+            let targets = mesh["primitives"][0]["targets"].as_array_mut().unwrap();
+            let tilt = targets[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("NORMAL")
+                .unwrap();
+            targets.push(json!({"NORMAL": tilt}));
+            mesh["weights"] = json!([0.5, 0.]);
+            doc["nodes"][4]["weights"] = json!([0.25, 0.]);
+            doc["animations"][0]["samplers"][1]["output"] =
+                json!(buffer.floats(&[0., 1., 1., 0.], "SCALAR", 1));
+        }))
+        .unwrap();
+        let rig = &asset.rig;
+        assert_eq!(rig.morph_index(4, "Lift"), None);
+        let mut pose = Pose::rest(rig);
+        pose.sample(rig, &rig.clips[0], 1., Wrap::Clamp);
+        assert_eq!(pose.morph_weights, [1., 0.]);
+    }
 }
 
 // Plausible defects: a skinned mesh baked with its node's transform, which

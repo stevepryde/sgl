@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds [`Rig::node_index` and `Rig::morph_index`](crates/sgl-3d/docs/motion.md#bind-once) for named bindings. `MorphWeight` gains `name` and loses `Copy`. Add `name: None` to unnamed literals and borrow or clone weights.
 - `sgl-3d` `CharacterAnimator::tick` now skips a failed hand target instead of resetting the actor. No game-code changes are needed.
 - [`sgl-velox`](crates/sgl-velox/README.md) adds a separately selectable 3D renderer with its own scene and frame inputs. Both renderers check game shader loops using [`sgl-wgsl`](crates/sgl-wgsl/README.md). No game-code changes are needed.
 - `sgl-3d::animation` replaces unreleased SGLM, `Inertializer` and separate matching, grounding and observation calls with [`CharacterAnimator`](crates/sgl-3d/docs/motion.md). Bake or load grounded takes, call `tick` at 60 Hz with `CharacterHooks`, play actions with `play` and render `pose()`.

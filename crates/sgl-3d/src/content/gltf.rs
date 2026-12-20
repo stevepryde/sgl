@@ -43,6 +43,7 @@ mod meshes;
 mod meshopt;
 #[cfg(test)]
 mod meshopt_tests;
+mod morph_names;
 mod rig;
 #[cfg(test)]
 mod rig_tests;
@@ -397,7 +398,13 @@ fn decode(
     let default_material = materials.len();
     materials.push(Material::default());
     let buffer_bytes = buffers.iter().map(|buffer| buffer.0.len()).sum();
-    let mut rigging = Rigging::new(&document, &parents, (buffers, buffer_bytes), spring_system)?;
+    let mut rigging = Rigging::new(
+        &document,
+        &parents,
+        (buffers, buffer_bytes),
+        spring_system,
+        decoded_budget,
+    )?;
     let include_node = options.nodes.unwrap_or(&|_| true);
     let mut walk = Walk::default();
     for node in scene.nodes() {

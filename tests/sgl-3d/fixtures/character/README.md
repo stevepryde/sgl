@@ -32,7 +32,9 @@ presses and releases through the live controls. Append
 
 The [player](../../examples/character/player.rs) chooses actions. The
 [fixture adapter](../../examples/character/actions.rs) decodes them and
-poses the hand. Run its jump and gesture tests with
+poses the hand. [Kaze](kaze.rs) binds the skeleton by node name and the
+facial targets by their names on the `Face` node at load time.
+Run the jump and gesture tests with
 `cargo test --locked -p sgl-3d-tests --example character`.
 
 `cargo test --locked --release -p sgl-3d-tests --test character_motion`

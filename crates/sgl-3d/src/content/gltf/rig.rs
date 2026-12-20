@@ -1,7 +1,8 @@
 //! A glTF document's rig as plain data: its node hierarchy, its skins'
 //! joints in one list, the morph weights of its morphed mesh nodes, and its
 //! animation clips.
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use gltf::accessor::{DataType, Dimensions};
@@ -12,6 +13,7 @@ use super::super::deformation::{
     Channel, ChannelValues, Clip, Influence, Interpolation, Joint, MAX_INDEX, MorphDelta,
     MorphTarget, MorphWeight, Node, Rig, Transform,
 };
+use super::super::load_budget::Budget;
 use super::super::spring_bones::SpringSystem;
 use super::Ignored;
 use super::attributes;
@@ -32,17 +34,18 @@ fn matches_matrix(transform: gltf::scene::Transform, rest: Transform) -> bool {
 }
 
 /// The rig being imported, where each skin's joints and each morphed
-/// node's weights start in it, and each mesh's morph-target count.
+/// node's weights start in it, and each mesh's morph targets.
 pub(super) struct Rigging {
     pub rig: Rig,
     /// Each skin's first joint, by skin index.
     skins: Vec<u32>,
     /// Each morphed node's first weight.
     morphs: HashMap<usize, u32>,
-    /// Each mesh's morph-target count (`morph_target_count`), by mesh
-    /// index, counted once rather than for each node or channel that
-    /// names a mesh.
+    /// Each mesh's morph-target count, read once even for many channels.
     targets: Vec<usize>,
+    /// Read and charge names on the first use of each morphed mesh.
+    names: HashMap<usize, Vec<Arc<str>>>,
+    decoded_budget: Budget,
 }
 
 impl Rigging {
@@ -55,6 +58,7 @@ impl Rigging {
         parents: &[Option<usize>],
         (buffers, buffer_bytes): (&[gltf::buffer::Data], usize),
         springs: SpringSystem,
+        decoded_budget: Budget,
     ) -> Result<Self> {
         let mut rigging = Self {
             rig: Rig::default(),
@@ -64,6 +68,8 @@ impl Rigging {
                 .meshes()
                 .map(|mesh| morph_target_count(&mesh))
                 .collect(),
+            names: HashMap::new(),
+            decoded_budget,
         };
         let morphed = rigging.targets.iter().any(|&targets| targets > 0);
         let has_springs = !springs.springs.is_empty() || !springs.colliders.is_empty();
@@ -186,15 +192,16 @@ impl Rigging {
         (self.skins[skin.index()], skin.joints().count() as u32)
     }
 
-    /// The first of the `count` morph weights of `node`, added on first use
+    /// The first of the morph weights of `node`, added on first use
     /// with its rest weights (the node's, else its mesh's, else zero).
-    pub fn morph_weights(&mut self, node: &gltf::Node<'_>, count: usize) -> Result<u32> {
+    pub fn morph_weights(&mut self, node: &gltf::Node<'_>, mesh: &gltf::Mesh<'_>) -> Result<u32> {
         if let Some(&first) = self.morphs.get(&node.index()) {
             return Ok(first);
         }
+        let count = self.mesh_targets(mesh);
         let rest = node
             .weights()
-            .or_else(|| node.mesh().and_then(|mesh| mesh.weights()))
+            .or_else(|| mesh.weights())
             .map(<[f32]>::to_vec)
             .unwrap_or_else(|| vec![0.; count]);
         if rest.len() != count || rest.iter().any(|w| !w.is_finite()) {
@@ -213,10 +220,19 @@ impl Rigging {
             )
             .into());
         }
+        let names = match self.names.entry(mesh.index()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(super::morph_names::read(
+                mesh,
+                count,
+                &mut self.decoded_budget,
+            )?),
+        };
         self.rig
             .morph_weights
-            .extend(rest.into_iter().map(|rest| MorphWeight {
+            .extend(rest.into_iter().enumerate().map(|(i, rest)| MorphWeight {
                 node: node.index(),
+                name: names.get(i).cloned(),
                 rest,
             }));
         self.morphs.insert(node.index(), first);

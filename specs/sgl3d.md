@@ -93,6 +93,13 @@ settings SGL3D has today.
    become the triangle list glTF 2.0 3.7.2.1 defines once at import, after
    the decoded budget is charged for that list, with triangles that repeat
    an index left out; point and line primitives fail the load.
+   For the optional [glTF morph target naming convention](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#morph-targets),
+   a mesh's `extras.targetNames` array of one string per target supplies
+   `MorphWeight::name` in target order. Nodes using the same mesh share
+   the names and have independent weights. Read at most one name per
+   target and charge retained UTF-8 bytes to the decoded budget once
+   per mesh. Missing or malformed lists leave the weights unnamed
+   without affecting the load or animation.
    The integer vertex attributes and morph displacements
    `KHR_mesh_quantization` allows become floats in one step where their
    accessors are read, by the extension's int-to-float equations

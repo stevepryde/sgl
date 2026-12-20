@@ -544,7 +544,13 @@ sets it each frame, and its motion is measured from its deformation in the
 last submitted frame under the same rule.
 
 **Animation.** Sampling and blending a rig's clips is opt-in CPU code in
-content (`animation`), beside the rig it reads. A `Pose` holds each node's
+content (`animation`), beside the rig it reads. At binding time
+`Rig::node_index` resolves a node name to its index. For a given node,
+`Rig::morph_index` resolves a target name to its index in the rig's
+and pose's flat `morph_weights` arrays. Both lookups are exact and
+case-sensitive. Missing or ambiguous names and invalid node indices
+return `None`. Games can also bind explicit indices.
+A `Pose` holds each node's
 transform relative to its parent and each morph weight, in the rig's order.
 `Pose::sample` sets a pose to the rig's rest pose and then sets each channel
 of a clip at a time, as

@@ -4,6 +4,8 @@
 //! by its own means) and gives each deforming instance its joint matrices
 //! and morph weights every frame (`Scene::set_instance_deformation`); SGL3D
 //! renders the pose it is given.
+use std::sync::Arc;
+
 use glam::{Mat4, Quat, Vec3};
 
 use super::spring_bones::SpringSystem;
@@ -111,9 +113,12 @@ pub struct Joint {
 
 /// One morph weight: the node whose animation channels set it, and its
 /// value at rest. A node's weights are consecutive, in its targets' order.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MorphWeight {
     pub node: usize,
+    /// The target's name from glTF `mesh.extras.targetNames`, shared by
+    /// nodes that use the same mesh. A missing or malformed list gives `None`.
+    pub name: Option<Arc<str>>,
     pub rest: f32,
 }
 
@@ -181,7 +186,29 @@ pub struct Rig {
     pub springs: SpringSystem,
 }
 
+fn unique_index<T>(items: &[T], matches: impl Fn(&T) -> bool) -> Option<usize> {
+    let mut indices = items.iter().enumerate().filter(|(_, item)| matches(item));
+    let (index, _) = indices.next()?;
+    indices.next().is_none().then_some(index)
+}
+
 impl Rig {
+    /// Resolve a unique, case-sensitive node name when binding a rig. Returns
+    /// `None` for an absent or ambiguous name. Keep the index for posing.
+    pub fn node_index(&self, name: &str) -> Option<usize> {
+        unique_index(&self.nodes, |node| node.name.as_deref() == Some(name))
+    }
+
+    /// Resolve a unique, case-sensitive target name on `node` to its index
+    /// in both `Rig::morph_weights` and `Pose::morph_weights`. Returns `None`
+    /// for an invalid node or an absent or ambiguous name on that node.
+    pub fn morph_index(&self, node: usize, name: &str) -> Option<usize> {
+        self.nodes.get(node)?;
+        unique_index(&self.morph_weights, |weight| {
+            weight.node == node && weight.name.as_deref() == Some(name)
+        })
+    }
+
     /// Each joint's matrix with the nodes posed at `locals` (each node's
     /// transform relative to its parent, in node order), into `joints`:
     /// its node's transform in the asset's space times its inverse bind

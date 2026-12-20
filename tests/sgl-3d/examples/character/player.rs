@@ -48,6 +48,7 @@ impl Player {
         let world = World {
             fists: Fists::new(&rig)?,
             wave: Wave::new(&rig, &kaze),
+            smile: face_morph(&rig, "Fcl_MTH_Fun")?,
             kaze,
             active: None,
             start: root,
@@ -196,6 +197,7 @@ struct World {
     carry: Vec3,
     above: bool,
     wave: Wave,
+    smile: usize,
     fists: Fists,
 }
 
@@ -294,7 +296,7 @@ impl CharacterHooks for World {
             self.kaze.gaze_weight *= 1. - ease(0., 18., t) * ease(80., 60., t);
         }
         self.kaze.secondary(rig, pose, previous, step);
-        pose.morph_weights[32] = 0.5 * self.wave.weight();
+        pose.morph_weights[self.smile] = 0.5 * self.wave.weight();
     }
 }
 

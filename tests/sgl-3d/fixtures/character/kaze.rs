@@ -65,6 +65,9 @@ pub struct Kaze {
     pub ik: IkWorkspace,
     gaze: [LookAtBone; 4],
     pub gaze_weight: f32,
+    blink: usize,
+    fun: usize,
+    surprised: usize,
     coat: [usize; 10],
     pub springs: SpringBones,
     pub ticks: u64,
@@ -99,6 +102,9 @@ impl Kaze {
             limbs,
             gaze,
             gaze_weight: 0.77,
+            blink: face_morph(rig, "Fcl_EYE_Close")?,
+            fun: face_morph(rig, "Fcl_ALL_Fun")?,
+            surprised: face_morph(rig, "Fcl_EYE_Surprised")?,
             coat,
             springs,
             ticks: 0,
@@ -147,13 +153,13 @@ impl CharacterHooks for Kaze {
             &mut self.ik,
         );
         let weights = &mut pose.morph_weights;
-        weights[13] = ease(
+        weights[self.blink] = ease(
             0.095,
             0.015,
             ((t + 0.18 * (1.38 * t).sin()).rem_euclid(3.81) - 2.78).abs(),
         );
-        weights[2] = 0.09;
-        weights[21] = 0.14 * (1. - weights[13]);
+        weights[self.fun] = 0.09;
+        weights[self.surprised] = 0.14 * (1. - weights[self.blink]);
         let body = Mat4::from_rotation_translation(m.rotation(), m.pos);
         // Drive coat roots from thigh flexion, leaving the free edges to the sheets.
         for side in 0..2 {
@@ -211,10 +217,13 @@ impl CharacterHooks for Kaze {
 }
 
 pub fn node(rig: &Rig, name: &str) -> Result<usize> {
-    rig.nodes
-        .iter()
-        .position(|n| n.name.as_deref() == Some(name))
-        .ok_or_else(|| format!("Missing hero bone {name}").into())
+    rig.node_index(name)
+        .ok_or_else(|| format!("Expected one hero node named {name}").into())
+}
+
+pub fn face_morph(rig: &Rig, name: &str) -> Result<usize> {
+    rig.morph_index(node(rig, "Face")?, name)
+        .ok_or_else(|| format!("Expected one Face target named {name}").into())
 }
 
 fn springs(rig: &mut Rig) -> Result<SpringBones> {

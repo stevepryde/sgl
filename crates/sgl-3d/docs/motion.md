@@ -20,8 +20,23 @@ let neutral = MotionDatabase::from_bytes(bytes, joints.len())?;
 let mut actor = CharacterAnimator::new(&neutral, &rig, &joints, feet)?;
 ```
 
-Map distinct joint indices in database column order, hips first. Use
-metres, +Y up, +Z forward and continuous yaw. Keep hip ancestors at
+Map distinct rig node indices in database column order, hips first.
+Use `rig.node_index("Hips")` for a named bone. Bind a morph on the
+node that owns the mesh, then keep its index for `pose.morph_weights`.
+
+```rust
+let face = rig.node_index("Face").ok_or("expected one Face node")?;
+let blink = rig.morph_index(face, "Blink").ok_or("expected one Blink target on Face")?;
+```
+
+Both lookups are case-sensitive and return `None` for missing or duplicate
+names in their scope. A mesh shared by two nodes gives each node its own
+weights. The glTF loader reads `mesh.extras.targetNames` when it has one
+string per target. For unnamed or ambiguous targets, use explicit indices.
+When building a rig, give each `MorphWeight` a `name` such as
+`Some("Blink".into())` or `None`.
+
+Use metres, +Y up, +Z forward and continuous yaw. Keep hip ancestors at
 rest and leg chains at positive uniform scale. Intermediate nodes such
 as shin twists retain their local poses. Supply two `MotionFoot` values,
 left then right.

@@ -617,7 +617,7 @@ fn read_primitives(
             let mut morph_targets = if target_count == 0 {
                 Vec::new()
             } else {
-                let first = rigging.morph_weights(node, target_count)?;
+                let first = rigging.morph_weights(node, mesh)?;
                 read_morph_targets(
                     (&primitive, buffers),
                     first,

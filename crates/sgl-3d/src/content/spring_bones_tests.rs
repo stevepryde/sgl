@@ -181,10 +181,12 @@ fn step_writes_only_the_chains_unit_rotations() {
     rig.morph_weights = vec![
         MorphWeight {
             node: 0,
+            name: None,
             rest: 0.25,
         },
         MorphWeight {
             node: 0,
+            name: None,
             rest: 0.75,
         },
     ];

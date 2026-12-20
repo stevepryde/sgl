@@ -361,7 +361,11 @@ fn deforming() -> Asset {
                 node: 0,
                 inverse_bind: Mat4::IDENTITY,
             }],
-            morph_weights: vec![MorphWeight { node: 0, rest: 0. }],
+            morph_weights: vec![MorphWeight {
+                node: 0,
+                name: None,
+                rest: 0.,
+            }],
             clips: Vec::new(),
             springs: Default::default(),
         },

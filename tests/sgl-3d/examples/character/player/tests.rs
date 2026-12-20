@@ -88,12 +88,14 @@ fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
 #[test]
 fn wave_lifts_the_wrist_without_changing_footwork() -> Result<()> {
     let mut p = player()?;
+    let smile = face_morph(&p.rig, "Fcl_MTH_Fun")?;
     let mut baseline = Vec::new();
     let mut keys = Controls::default();
     keys.key(KeyCode::AltLeft, true);
     keys.key(KeyCode::KeyA, true);
     let b = p.world.kaze.bones;
     let mut high = f32::NEG_INFINITY;
+    let mut smiled = false;
     for gesture in [false, true] {
         p.restart();
         for tick in 0..120 {
@@ -103,14 +105,18 @@ fn wave_lifts_the_wrist_without_changing_footwork() -> Result<()> {
             }
             let step = p.step(keys.sample(0.))?;
             let feet = [b[16], b[20]].map(|i| joint(&mut p, i));
+            let mouth = p.animator.pose().morph_weights[smile];
             if gesture {
                 assert_eq!(
                     (step.source, step.root, feet),
                     baseline[tick],
                     "changed gait at {tick}"
                 );
-                high = high.max(joint(&mut p, b[13]).w_axis.y - joint(&mut p, b[5]).w_axis.y);
+                let wrist = joint(&mut p, b[13]).w_axis.y - joint(&mut p, b[5]).w_axis.y;
+                high = high.max(wrist);
+                smiled |= wrist > 0. && mouth > 0.;
             } else {
+                assert_eq!(mouth, 0., "smiled without waving at {tick}");
                 baseline.push((step.source, step.root, feet));
             }
         }
@@ -119,6 +125,12 @@ fn wave_lifts_the_wrist_without_changing_footwork() -> Result<()> {
         high > 0. && p.root.pos.x > 0.5,
         "highest wrist relative to base of head {high}, root {:?}",
         p.root
+    );
+    assert!(smiled, "the raised wave never drove the smile");
+    assert_eq!(
+        p.animator.pose().morph_weights[smile],
+        0.,
+        "smile held after the wave"
     );
     Ok(())
 }

@@ -30,7 +30,11 @@ fn rig(nodes: usize, morphs: &[(usize, f32)]) -> Rig {
             .collect(),
         morph_weights: morphs
             .iter()
-            .map(|&(node, rest)| MorphWeight { node, rest })
+            .map(|&(node, rest)| MorphWeight {
+                node,
+                name: None,
+                rest,
+            })
             .collect(),
         ..Default::default()
     }
@@ -305,7 +309,11 @@ fn a_channel_the_clip_lacks_keeps_its_rest_value() {
     };
     let rig = Rig {
         nodes: vec![node(None, Transform::IDENTITY), node(Some(0), rest)],
-        morph_weights: vec![MorphWeight { node: 1, rest: 0.3 }],
+        morph_weights: vec![MorphWeight {
+            node: 1,
+            name: None,
+            rest: 0.3,
+        }],
         ..Default::default()
     };
     let moves_node_1 = clip(vec![
@@ -423,7 +431,11 @@ fn additive_upper_body_and_morph_layer_on_the_base() {
             ),
             node(Some(0), Transform::IDENTITY),
         ],
-        morph_weights: vec![MorphWeight { node: 1, rest: 0. }],
+        morph_weights: vec![MorphWeight {
+            node: 1,
+            name: None,
+            rest: 0.,
+        }],
         ..Default::default()
     };
     let walk = clip(vec![

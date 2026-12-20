@@ -156,6 +156,7 @@ fn rig() -> Rig {
         morph_weights: (0..4)
             .map(|_| MorphWeight {
                 node: order(5),
+                name: None,
                 rest: 0.,
             })
             .collect(),
