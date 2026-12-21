@@ -716,15 +716,19 @@ unchanged. Collision resolution has final authority even at the endpoint.
 `CharacterAnimator::set_adaptation` takes four independent strengths in
 [0,1] (default off, clamp finite values, disable nonfinite values).
 After layers, stride and orientation adjust swing offsets about the leg
-root by bounded differences between authored and resolved planar travel.
-Never move a held anchor. Gather both goals before moving either leg.
-Slope tilts shoes to locally continuous support while retaining authored
-roll. Terrain anticipates risers during lifted travel and smoothly lowers
-the pelvis once for the greater bounded reach deficit. Floor hooks can
-receive multiple world samples per foot. Unsupported frames release
-plants and settling without floor queries. Solve each supported leg once,
+root by bounded differences between authored and resolved planar travel
+smoothed in heading space. Never move a held anchor. Gather both goals
+before moving either leg. Smooth shoe tilt on continuous slopes while
+retaining authored roll. Measure clearance and rolling support against
+the current plane. Ease riser lift in and out during swing. With adaptation
+enabled, bias the knee bend toward the front of the shoe and soften
+extension. Terrain smoothly lowers the pelvis once for the greater bounded
+reach deficit, including room for knee flexion. Floor hooks can receive
+multiple world samples per foot. Unsupported frames release plants, travel
+filters and settling without floor queries. Solve each supported leg once,
 restoring the ankle through its actual parent. Keep the blended hip in
-the step and feedback. Reset clears playback and settling, retaining strengths.
+the step and feedback. Reset clears playback and adaptation history,
+retaining strengths.
 
 Before secondary motion, games can use a reusable
 `IkWorkspace` to query asset-space node transforms, solve a two-bone limb

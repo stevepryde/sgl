@@ -49,6 +49,7 @@ fn feet() -> [MotionFoot; 2] {
 }
 
 struct TestRow {
+    root: MotionRoot,
     features: [f32; 30],
     hip: Vec3,
     contacts: [f32; 2],
@@ -69,6 +70,7 @@ fn database(
         let mut rotations = Vec::new();
         for i in 0..48 {
             let mut row = TestRow {
+                root: MotionRoot::default(),
                 features: [0.; 30],
                 hip: Vec3::Y * 0.9,
                 contacts: [0.; 2],
@@ -77,7 +79,7 @@ fn database(
             edit(take, i, &mut row);
             features.push(row.features);
             frames.push(MotionFrame {
-                root: MotionRoot::default(),
+                root: row.root,
                 hip: row.hip,
                 contacts: Some(row.contacts),
             });
@@ -741,7 +743,8 @@ fn descending_step_settles_once_and_recovers_without_root_or_feedback_motion() {
             assert!(y < last && y > 0.85);
         }
         if i == 24 {
-            assert!((0.835..0.845).contains(&y));
+            // Leave some flexion without crouching more than half the step.
+            assert!((0.825..0.845).contains(&y));
             for (id, height) in [(3, -0.15), (6, 0.)] {
                 let sole = joint(&actor, &rig, id).transform_point3(feet()[0].sole[0]);
                 assert!((sole.y - height).abs() < 0.001, "{sole:?}");
@@ -785,11 +788,13 @@ fn lifted_toe_clears_riser_before_crossing_only_during_swing_travel() {
         let mut frames = [MotionFrame {
             contacts: Some([contact; 2]),
             ..airborne(Vec3::Y * 0.96)
-        }; 2];
-        frames[1].root.pos.z = travel;
+        }; 10];
+        for (i, frame) in frames.iter_mut().enumerate() {
+            frame.root.pos.z = (i as f32 - 7.) * travel;
+        }
         actor.play(&action(&frames)).unwrap();
-        let mut root = MotionRoot::default();
-        for _ in 0..2 {
+        let mut root = frames[0].root;
+        for _ in 0..frames.len() {
             root = actor
                 .tick(&rig, root, stationary(), &mut Stairs)
                 .unwrap()
@@ -837,7 +842,8 @@ fn shoe_follows_plane_under_rotated_ancestors_but_not_a_ledge() {
     actor.set_adaptation(ADAPT);
     for ledge in [false, true] {
         actor.reset();
-        for _ in 0..5 {
+        let mut up = Vec3::Y;
+        for tick in 0..60 {
             actor
                 .tick(
                     &rig,
@@ -846,19 +852,29 @@ fn shoe_follows_plane_under_rotated_ancestors_but_not_a_ledge() {
                     &mut Surface(ledge),
                 )
                 .unwrap();
-        }
-        let ankle = joint(&actor, &rig, 3);
-        let normal = ankle.transform_vector3(Vec3::Y);
-        if ledge {
-            assert!(normal.abs_diff_eq(Vec3::Y, 1e-5));
-            continue;
-        }
-        assert!(normal.abs_diff_eq(Vec3::new(-0.16, 1., -0.23).normalize(), 1e-5));
-        for z in [-0.05, 0.1] {
-            for x in [-0.04, 0.04] {
-                let p = ankle.transform_point3(twist.inverse() * Vec3::new(x, -0.1, z));
-                assert!((p.y - 0.16 * p.x - 0.23 * p.z).abs() < 0.001);
+            let ankle = joint(&actor, &rig, 3);
+            let normal = ankle.transform_vector3(Vec3::Y);
+            assert!(normal.angle_between(up) < 0.07);
+            up = normal;
+            if ledge {
+                assert!(up.abs_diff_eq(Vec3::Y, 1e-5));
+                continue;
             }
+            // While tilt catches up, even the uphill corner must clear the
+            // actual plane. Once settled, all four corners must touch it.
+            for z in [-0.05, 0.1] {
+                for x in [-0.04, 0.04] {
+                    let p = ankle.transform_point3(twist.inverse() * Vec3::new(x, -0.1, z));
+                    let gap = p.y - Surface(false).floor_height(0, p).unwrap();
+                    assert!(gap >= -0.00001, "tick {tick}: {gap}");
+                    if tick == 59 {
+                        assert!(gap < 0.001);
+                    }
+                }
+            }
+        }
+        if !ledge {
+            assert!(up.abs_diff_eq(Vec3::new(-0.16, 1., -0.23).normalize(), 1e-5));
         }
     }
 }
@@ -1413,4 +1429,472 @@ fn nonfinite_slope_and_riser_probes_fail_and_reset_cleanly() {
     actor
         .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
         .unwrap();
+}
+
+// Cross a sloping approach, then a raised flagstone. The ankle starts
+// 6 cm above the lower path, so clearance requires anticipating the stone.
+#[wasm_bindgen_test(unsupported = test)]
+fn swing_levels_gradually_and_clears_a_flagstone() {
+    struct Path;
+    impl CharacterHooks for Path {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if p.z >= 0.5 { 0.13 } else { 0.25 * p.z.min(0.) })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        slope: 1.,
+        ..Default::default()
+    });
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.96)
+    }; 130];
+    for (i, frame) in frames.iter_mut().enumerate() {
+        frame.root.pos.z = (i as f32 - 60.) * 0.01;
+    }
+    actor.play(&action(&frames)).unwrap();
+    let mut root = frames[0].root;
+    let mut up = Vec3::Y;
+    let mut height = 0.16;
+    for i in 0..frames.len() {
+        root = actor
+            .tick(&rig, root, stationary(), &mut Path)
+            .unwrap()
+            .root;
+        let ankle = joint(&actor, &rig, 3);
+        let normal = ankle.transform_vector3(Vec3::Y);
+        assert!(normal.angle_between(up) < 0.06, "tilt at {i}");
+        assert!((ankle.w_axis.y - height).abs() < 0.03, "lift at {i}");
+        up = normal;
+        height = ankle.w_axis.y;
+        if i == 45 {
+            assert!(up.abs_diff_eq(Vec3::new(0., 1., -0.25).normalize(), 0.001));
+        }
+        if i == 95 {
+            assert!(up.abs_diff_eq(Vec3::Y, 0.001));
+        }
+        for point in feet()[0].sole {
+            let p = root.pos + ankle.transform_point3(point);
+            assert!(
+                p.y >= Path.floor_height(0, p).unwrap() - 0.00001,
+                "tick {i}: {p:?}"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn jitter_is_filtered_while_sustained_travel_turns_and_lengthens_swing() {
+    let mut rig = rig();
+    rig.nodes[6].rest.translation = Vec3::new(0., -0.34, -0.04);
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        stride: 1.,
+        orientation: 1.,
+        ..Default::default()
+    });
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.9)
+    }; 96];
+    for i in 1..frames.len() {
+        let noise = if i % 2 == 0 { 1. } else { -1. };
+        frames[i].root.pos =
+            frames[i - 1].root.pos + Vec3::Z * 0.02 + Vec3::new(0.005, 0., 0.008) * noise;
+    }
+    actor.play(&action(&frames)).unwrap();
+    let mut root = MotionRoot::default();
+    let mut previous = Vec3::ZERO;
+    for i in 0..frames.len() {
+        let noise = if i % 2 == 0 { -1. } else { 1. };
+        let mean = if i < 48 {
+            Vec3::Z * 0.02
+        } else {
+            Vec3::new(0.01, 0., 0.029)
+        };
+        let mut floor = Floor {
+            root,
+            height: Some(0.),
+        };
+        floor.root.pos += mean + Vec3::new(0.007, 0., 0.008) * noise;
+        root = actor
+            .tick(&rig, root, stationary(), &mut floor)
+            .unwrap()
+            .root;
+        let swing = (joint(&actor, &rig, 6).w_axis - joint(&actor, &rig, 4).w_axis)
+            .truncate()
+            .with_y(0.);
+        // Measure both steady portions independently of the change in intent.
+        if (25..48).contains(&i) || i > 84 {
+            assert!(
+                swing.distance(previous) < 0.025,
+                "tick {i}: {previous:?} -> {swing:?}"
+            );
+            if i < 48 {
+                assert!(swing.distance(Vec3::Z * 0.16) < 0.015);
+            } else {
+                assert!(
+                    swing.length() > 0.20 && swing.angle_between(mean) < 0.08,
+                    "{swing:?}"
+                );
+            }
+        }
+        previous = swing;
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn a_nearly_straight_locked_leg_keeps_forward_flexion_and_settles() {
+    struct Lock {
+        root: MotionRoot,
+        jitter: f32,
+    }
+    impl CharacterHooks for Lock {
+        fn resolve(&mut self, _: MotionRoot, _: &MotionStep) -> MotionRoot {
+            self.root
+        }
+        fn floor_height(&mut self, _: usize, _: Vec3) -> Option<f32> {
+            Some(0.)
+        }
+        fn layers(&mut self, _: &Rig, pose: &mut Pose, _: &MotionStep) {
+            self.jitter = -self.jitter;
+            pose.nodes[2].translation.x = self.jitter;
+            pose.nodes[3].translation.x = -self.jitter;
+        }
+    }
+    let mut rig = rig();
+    rig.nodes[2].rest.translation.z = 0.002;
+    rig.nodes[3].rest.translation.z = -0.002;
+    let mut shoes = feet();
+    shoes[0].leg.max_reach = 1.;
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, shoes).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        ..Default::default()
+    });
+    let mut floor = Lock {
+        root: MotionRoot::default(),
+        jitter: 0.003,
+    };
+    let mut root = floor.root;
+    let mut last: Option<f32> = None;
+    for i in 0..55 {
+        // A lateral correction loads a locked leg at full extension.
+        floor.root.pos.x = ((i as f32 - 5.) * 0.02).clamp(0., 0.19);
+        root = actor
+            .tick(&rig, root, stationary(), &mut floor)
+            .unwrap()
+            .root;
+        let [hip, knee, ankle] = [1, 2, 3].map(|id| joint(&actor, &rig, id).w_axis.truncate());
+        let bend = knee - hip.lerp(ankle, 0.5);
+        assert!(bend.z > 0.035 && bend.x.abs() < 0.002, "tick {i}: {bend:?}");
+        if let Some(z) = last {
+            assert!((bend.z - z).abs() < 0.015, "tick {i}: {bend:?}");
+        }
+        last = Some(bend.z);
+        if i > 45 {
+            let heel = root.pos + joint(&actor, &rig, 3).transform_point3(shoes[0].sole[0]);
+            assert!(
+                heel.abs_diff_eq(Vec3::new(-0.1, 0., -0.05), 0.0001),
+                "{heel:?}"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn reset_and_airborne_samples_discard_travel_tilt_and_riser_history() {
+    struct Ramp {
+        root: MotionRoot,
+        obstacle: bool,
+    }
+    impl CharacterHooks for Ramp {
+        fn resolve(&mut self, _: MotionRoot, _: &MotionStep) -> MotionRoot {
+            self.root
+        }
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            let z = p.z - self.root.pos.z;
+            Some(if !self.obstacle {
+                0.
+            } else if z > 0.39 {
+                0.19
+            } else {
+                0.16 * (z - 0.16)
+            })
+        }
+    }
+    let mut rig = rig();
+    rig.nodes[6].rest.translation = Vec3::new(0., -0.34, -0.04);
+    let db = database(1, 0, |_, _, _| {});
+    for reset in [false, true] {
+        let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+        actor.set_adaptation(ADAPT);
+        let mut frames = [MotionFrame {
+            contacts: Some([0.; 2]),
+            ..airborne(Vec3::Y * 0.9)
+        }; 25];
+        for (i, frame) in frames.iter_mut().enumerate() {
+            frame.root.pos.z = i as f32 * 0.02;
+        }
+        frames[23].contacts = None;
+        actor.play(&action(&frames)).unwrap();
+        let mut hooks = Ramp {
+            root: MotionRoot::default(),
+            obstacle: true,
+        };
+        let mut root = hooks.root;
+        for _ in 0..22 {
+            hooks.root.pos += Vec3::new(0.01, 0., 0.028);
+            root = actor
+                .tick(&rig, root, stationary(), &mut hooks)
+                .unwrap()
+                .root;
+        }
+        let before = joint(&actor, &rig, 6);
+        assert!(before.w_axis.y > 0.20 && before.w_axis.x > 0.14 && before.y_axis.z < -0.1);
+        hooks.obstacle = false;
+        hooks.root.pos += Vec3::Z * 0.02;
+        root = actor
+            .tick(&rig, root, stationary(), &mut hooks)
+            .unwrap()
+            .root;
+        // Losing a probe alone must not drop the shoe in one tick.
+        let after = joint(&actor, &rig, 6);
+        assert!((before.w_axis.y - after.w_axis.y).abs() < 0.025);
+        if reset {
+            actor.reset();
+            actor.play(&action(&frames)).unwrap();
+            actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+        } else {
+            let step = actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+            assert!(step.contacts.is_none());
+        }
+        hooks.root.pos += Vec3::Z * 0.02;
+        actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+        let ankle = joint(&actor, &rig, 6);
+        assert!(ankle.transform_vector3(Vec3::Y).abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(
+            ankle
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(0.1, 0.16, 0.16), 1e-5),
+            "{reset}: {ankle:?}"
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn running_swing_clears_each_edge_and_eases_back_down() {
+    struct Step;
+    impl CharacterHooks for Step {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if (0.5..0.9).contains(&p.z) { 0.13 } else { 0. })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.96)
+    }; 55];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.root.pos.z = i as f32 * 0.04;
+    }
+    actor.play(&action(&frames)).unwrap();
+    let mut root = MotionRoot::default();
+    let mut previous = 0.16;
+    for i in 0..frames.len() {
+        root = actor
+            .tick(&rig, root, stationary(), &mut Step)
+            .unwrap()
+            .root;
+        let ankle = joint(&actor, &rig, 3);
+        let height = ankle.w_axis.y;
+        assert!(
+            (height - previous).abs() < 0.03,
+            "tick {i}: {previous} -> {height}"
+        );
+        previous = height;
+        for point in feet()[0].sole {
+            let p = root.pos + ankle.transform_point3(point);
+            assert!(
+                p.y >= Step.floor_height(0, p).unwrap() - 1e-5,
+                "tick {i}: {p:?}"
+            );
+        }
+        if i == 8 {
+            // Toe is still short of the step.
+            assert!((0.19..0.23).contains(&height), "{height}");
+        }
+    }
+    assert!((previous - 0.16).abs() < 0.002);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn planting_short_of_a_step_releases_anticipation() {
+    struct Step;
+    impl CharacterHooks for Step {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if p.z >= 0.4 { 0.15 } else { 0. })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.96)
+    }; 26];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.root.pos.z = i as f32 * 0.01;
+        f.contacts = Some([((i as f32 - 16.) / 12.).max(0.); 2]);
+    }
+    actor.play(&action(&frames)).unwrap();
+    let mut root = MotionRoot::default();
+    let mut previous = 0.;
+    for i in 0..frames.len() {
+        root = actor
+            .tick(&rig, root, stationary(), &mut Step)
+            .unwrap()
+            .root;
+        let ball = joint(&actor, &rig, 3).transform_point3(feet()[0].sole[1]);
+        if i == 16 {
+            assert!(ball.y > 0.14, "{ball:?}");
+        } else if i > 16 {
+            assert!(
+                (previous - ball.y).abs() < 0.04,
+                "tick {i}: {previous} -> {ball:?}"
+            );
+        }
+        if i >= 24 {
+            assert!(ball.y.abs() < 1e-5, "tick {i}: planted at {ball:?}");
+        }
+        previous = ball.y;
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn straight_leg_keeps_its_bend_across_vertical_shoe_pitch() {
+    let mut rig = rig();
+    rig.nodes[2].rest.translation.z = 0.;
+    rig.nodes[3].rest.translation.z = 0.;
+    let mut shoes = feet();
+    shoes[0].leg.max_reach = 1.;
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, shoes).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        stride: 1.,
+        ..Default::default()
+    });
+    let frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y)
+    }; 2];
+    let mut rotations = [Quat::IDENTITY; 14];
+    rotations[3] = Quat::from_rotation_x(89.9f32.to_radians());
+    rotations[10] = Quat::from_rotation_x(90.1f32.to_radians());
+    actor
+        .play(&MotionTake::new(&frames, &rotations).unwrap())
+        .unwrap();
+    let [before, after] = frames.map(|_| {
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut ())
+            .unwrap();
+        joint(&actor, &rig, 2).w_axis.truncate()
+    });
+    assert!(
+        before.z > 0.04 && after.distance(before) < 0.001,
+        "{before:?} -> {after:?}"
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn overflowing_lateral_slope_is_rejected() {
+    struct Extreme;
+    impl CharacterHooks for Extreme {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if p.x < -0.12 {
+                f32::MIN
+            } else if p.x > -0.08 {
+                f32::MAX
+            } else {
+                0.
+            })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    assert_eq!(
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut Extreme)
+            .unwrap_err(),
+        MotionError::InvalidInput
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn turning_locomotion_carries_heading_local_stride_through_a_search_cut() {
+    let mut rig = rig();
+    rig.nodes[6].rest.translation = Vec3::new(0., -0.34, -0.04);
+    let db = database(2, 0, |take, i, row| {
+        row.features[0] = take as f32;
+        // The incoming take pauses for one tick at the cut.
+        let ticks = i.saturating_sub(take);
+        row.root.pos.z = ticks as f32 * 0.02;
+    });
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        stride: 1.,
+        orientation: 1.,
+        ..Default::default()
+    });
+    let mut root = MotionRoot::default();
+    for i in 0..=12 {
+        let mut target = stationary();
+        target.future[0].pos = root.pos + root.rotation() * Vec3::X * f32::from(i >= 8);
+        let mut next = root;
+        if i != 0 && i != 8 {
+            next.pos += root.rotation() * Vec3::Z * 0.025;
+        }
+        next.yaw += 0.16;
+        let step = actor
+            .tick(
+                &rig,
+                root,
+                target,
+                &mut Floor {
+                    root: next,
+                    height: Some(0.),
+                },
+            )
+            .unwrap();
+        root = step.root;
+        if i == 8 {
+            assert!(step.changed && step.source == MotionSource::Locomotion(49));
+        }
+        if i >= 5 {
+            // Resolved travel is 25% faster. The extra 4 cm should track
+            // the incoming heading without lagging behind the turn.
+            let swing = (joint(&actor, &rig, 6).w_axis - joint(&actor, &rig, 4).w_axis)
+                .truncate()
+                .with_y(0.);
+            let extension = swing - Vec3::Z * 0.16;
+            let heading = Quat::from_rotation_y(-0.16) * Vec3::Z;
+            assert!(
+                extension.distance(heading * 0.04) < 0.003,
+                "tick {i}: {swing:?}"
+            );
+        }
+    }
 }

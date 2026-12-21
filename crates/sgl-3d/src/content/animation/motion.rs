@@ -363,7 +363,9 @@ impl CharacterAnimator {
         }
         hooks.layers(rig, &mut self.pose, step);
         self.check_layout(rig)?;
-        let travel = ground::Travel::new(authored, root.pos - previous.pos);
+        let travel = self
+            .feet
+            .travel(root.rotation(), authored, root.pos - previous.pos);
         self.feet.solve(
             &mut self.pose,
             hooks,

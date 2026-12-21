@@ -6,6 +6,7 @@ use super::{
 
 pub(super) const RELEASE: f32 = 0.32;
 pub(super) const PLANT: f32 = 0.65;
+const SOFT_REACH: f32 = 0.015;
 
 /// Leg and shoe geometry supplied per character. Shoe coordinates are
 /// metres from the ankle, with +Z forward, X across the shoe and Y up.
@@ -87,6 +88,8 @@ struct Plant {
     held: bool,
     weight: f32,
     correction: Vec3,
+    gradient: Vec3,
+    riser: f32,
 }
 
 /// Independent strengths in 0..=1. All adjustments are off by default.
@@ -111,12 +114,10 @@ pub(super) struct Travel {
 }
 
 impl Travel {
-    pub fn new(authored: Vec3, actual: Vec3) -> Self {
-        let a = authored.with_y(0.);
-        let b = actual.with_y(0.);
+    fn new(a: Vec3, b: Vec3) -> Self {
         let forward = a.normalize_or_zero();
         let direction = b.normalize_or_zero();
-        let fade = |d: f32| (d / (0.25 * DT)).min(1.);
+        let fade = |d: f32| (d / 0.25).min(1.);
         let moving = fade(b.length());
         let weight = moving * fade(a.length());
         Self {
@@ -156,14 +157,23 @@ struct Goal {
     hip: Vec3,
     span: f32,
     ankle: Vec3,
-    pole: Vec3,
+    knee: Vec3,
+    authored_ankle: Vec3,
+    forward: Vec3,
     rotation: Quat,
 }
 
 impl Goal {
+    // Reserve the soft end of the reach curve when settling. Below this
+    // distance the ankle can land exactly, even with a rig-specific limit.
+    fn soft_start(&self, leg: TwoBoneIk) -> f32 {
+        let max = self.span * leg.max_reach;
+        max - SOFT_REACH.min(max * 0.1)
+    }
+
     fn deficit(&self, leg: TwoBoneIk) -> f32 {
         let delta = self.hip - self.ankle;
-        let reach = self.span * leg.max_reach;
+        let reach = self.soft_start(leg);
         let vertical = (reach * reach - delta.with_y(0.).length_squared())
             .max(0.)
             .sqrt();
@@ -176,6 +186,8 @@ pub(super) struct Feet {
     plants: [Plant; 2],
     adaptation: MotionAdaptation,
     drop: f32,
+    authored: Vec3,
+    actual: Vec3,
 }
 impl Feet {
     pub fn new(binding: [MotionFoot; 2]) -> Self {
@@ -184,6 +196,8 @@ impl Feet {
             plants: Default::default(),
             adaptation: Default::default(),
             drop: 0.,
+            authored: Vec3::ZERO,
+            actual: Vec3::ZERO,
         }
     }
 
@@ -197,12 +211,30 @@ impl Feet {
         };
         if self.adaptation.terrain == 0. {
             self.drop = 0.;
+            for plant in &mut self.plants {
+                plant.riser = 0.;
+            }
+        }
+        if self.adaptation.slope == 0. {
+            for plant in &mut self.plants {
+                plant.gradient = Vec3::ZERO;
+            }
         }
     }
 
     pub fn release(&mut self) {
         self.plants = Default::default();
+        self.authored = Vec3::ZERO;
+        self.actual = Vec3::ZERO;
         self.drop = 0.;
+    }
+
+    pub fn travel(&mut self, yaw: Quat, authored: Vec3, actual: Vec3) -> Travel {
+        // Filter in heading space so turns rotate the entire history together.
+        let local = |delta: Vec3| yaw.inverse() * delta.with_y(0.) / DT;
+        self.authored = self.authored.lerp(local(authored), 0.14);
+        self.actual = self.actual.lerp(local(actual), 0.14);
+        Travel::new(yaw * self.authored, yaw * self.actual)
     }
 
     pub fn solve(
@@ -236,24 +268,47 @@ impl Feet {
             let leg = foot.leg;
             let hip = goal.hip - Vec3::Y * self.drop;
             let d = goal.ankle - hip;
-            let gap = goal.span - d.length();
-            let reach = goal.span - 0.5 * (gap + gap.hypot(0.015));
-            // The IK chain already limits extension. With terrain settling,
-            // remove the soft gap so a reachable sole can make contact.
-            let target = hip + d.normalize_or_zero() * reach;
-            let target = if terrain == 0. {
-                target
+            let distance = d.length();
+            let (target, pole) = if self.adaptation == MotionAdaptation::default() {
+                // Preserve the reference replay's soft reach and pole.
+                let gap = goal.span - distance;
+                let reach = goal.span - 0.5 * (gap + gap.hypot(SOFT_REACH));
+                let pole =
+                    goal.knee + (goal.ankle - goal.authored_ankle) * 0.5 + goal.forward * 0.035;
+                (hip + d.normalize_or_zero() * reach, pole)
             } else {
-                target.lerp(goal.ankle, terrain)
+                let start = goal.soft_start(leg);
+                let target = if distance <= start {
+                    goal.ankle
+                } else {
+                    // A hyperbola tangent to exact reach at start, approaching
+                    // the IK limit without hitting its hard extension clamp.
+                    let width = goal.span * leg.max_reach - start;
+                    let excess = distance - start;
+                    hip + d * ((start + width * excess / (width + excess)) / distance)
+                };
+                // Remove the authored axial component before projecting onto
+                // the new plane so a lateral lock never steers the knee.
+                let authored = (goal.authored_ankle - goal.hip).normalize_or_zero();
+                let thigh = goal.knee - goal.hip;
+                let axis = d.normalize_or_zero();
+                // Positive flexion about +X swings the shin back, so a
+                // downward leg bends toward +Z. Respect intervening twists.
+                let parent = rig.nodes[leg.mid].parent.ok_or(MotionError::InvalidRig)?;
+                let flexion = pose
+                    .node_global(rig, parent, workspace)
+                    .ok_or(MotionError::InvalidRig)?
+                    .transform_vector3(foot.knee_axis)
+                    .normalize_or_zero();
+                let front = axis.cross(flexion).normalize_or_zero();
+                // Fade shoe guidance as it pitches along the leg or points
+                // behind the knee, where its projected direction can reverse.
+                let guide = front.lerp(goal.forward, front.dot(goal.forward).clamp(0., 1.));
+                let bend = thigh - authored * thigh.dot(authored) + guide * (0.25 * goal.span);
+                let pole = hip.lerp(goal.ankle, 0.5) + bend - axis * bend.dot(axis);
+                (target, pole)
             };
-            if !pose.solve_two_bone_ik(
-                rig,
-                leg,
-                target,
-                goal.pole - Vec3::Y * (0.5 * self.drop),
-                1.,
-                workspace,
-            ) {
+            if !pose.solve_two_bone_ik(rig, leg, target, pole, 1., workspace) {
                 return Err(MotionError::InvalidRig);
             }
             // Restore through the actual parent, including any shin twist.
@@ -316,11 +371,13 @@ impl Feet {
         };
         let mut shoe = rotation * foot.ankle_from_shoe;
         let mut boot = yaw * shoe;
-        let mut gradient = Vec3::ZERO;
+        let mut raw_gradient = Vec3::ZERO;
         if slope > 0. {
-            gradient = foot.gradient(surface, boot, floor, &mut sample)?;
-            if gradient != Vec3::ZERO {
-                let normal = (Vec3::Y - gradient).normalize();
+            raw_gradient = foot.gradient(surface, boot, floor, &mut sample)?;
+            // Tilt lags the edge, but clearance and contact use today's plane.
+            p.gradient = p.gradient.lerp(raw_gradient, 0.20);
+            if p.gradient != Vec3::ZERO {
+                let normal = (Vec3::Y - p.gradient).normalize();
                 let tilt = Quat::from_rotation_arc(Vec3::Y, normal);
                 // Apply only ground swing, retaining the shoe's twist and roll.
                 let tilt =
@@ -337,9 +394,9 @@ impl Feet {
             let support = p.support;
             p.anchor += p.rotation * support - boot * support;
         }
-        let up = Vec3::Y - gradient;
+        let up = Vec3::Y - raw_gradient;
         p.rotation = boot;
-        p.support = if gradient == Vec3::ZERO {
+        p.support = if raw_gradient == Vec3::ZERO {
             foot.lowest(boot)
         } else {
             foot.lowest_along(boot, up)
@@ -351,7 +408,7 @@ impl Feet {
             p.correction.with_y(0.) * 0.80
         };
         let shift_from_surface = (world + horizontal - surface).with_y(0.);
-        let sole = if gradient == Vec3::ZERO {
+        let sole = if raw_gradient == Vec3::ZERO {
             (boot * p.support).y - foot.half_width * (shoe * Vec3::X).y.abs()
         } else {
             // Height above the support plane at each rotated material point.
@@ -368,33 +425,57 @@ impl Feet {
         let limit = span * 0.22 * terrain;
         let mut lift = (-clearance * if clearance < 0. { 1. } else { amount })
             .clamp(-limit.max(0.075), limit.max(0.1));
-        let anticipate = terrain
-            * swing
-            * ground.travel.moving
-            * (clearance / (0.05 * span).max(1e-6)).clamp(0., 1.);
-        if anticipate > 0. {
-            let dir = ground.travel.direction;
-            let side = boot * Vec3::X;
-            let lead = foot
-                .sole
-                .map(|v| boot * v)
-                .into_iter()
-                .max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))
-                .unwrap()
-                + side * foot.half_width * side.dot(dir).signum();
-            let range = (foot.sole[2] - foot.sole[0]).length().max(0.18 * span);
-            let mut rise = 0f32;
-            for probe in 0..=3 {
-                let point = world + horizontal + lead + dir * (range * probe as f32 / 3.);
-                let rel = (point - surface).with_y(0.);
-                if let Some(h) = sample(point)? {
-                    rise = rise.max(h - floor - gradient.dot(rel));
+        if swing == 0. {
+            p.riser = 0.;
+        } else if terrain > 0. {
+            let mut riser = 0.;
+            if ground.travel.moving > 0. {
+                let dir = ground.travel.direction;
+                let side = boot * Vec3::X;
+                let lateral = side * foot.half_width;
+                let edge = lateral * side.dot(dir).signum();
+                let mut required = lift;
+                // Sample both lateral edges of the sole so a yawed heel
+                // leaving a step cannot lose clearance prematurely.
+                for v in foot.sole {
+                    let base = world + horizontal + boot * v;
+                    for sign in [-1., 1.] {
+                        let point = base + lateral * sign;
+                        if let Some(h) = sample(point)? {
+                            required = required.max(h + foot.margin - point.y);
+                        }
+                    }
                 }
+                if clearance > 0. {
+                    let lead = foot
+                        .sole
+                        .map(|v| boot * v + edge)
+                        .into_iter()
+                        .max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))
+                        .unwrap();
+                    let range = (foot.sole[2] - foot.sole[0]).length().max(0.18 * span);
+                    let mut rise = 0f32;
+                    for probe in 1..=3 {
+                        let point = world + horizontal + lead + dir * (range * probe as f32 / 3.);
+                        let rel = (point - surface).with_y(0.);
+                        if let Some(h) = sample(point)? {
+                            rise = rise.max(h - floor - raw_gradient.dot(rel));
+                        }
+                    }
+                    if rise > clearance {
+                        let anticipate = terrain
+                            * ground.travel.moving
+                            * (clearance / (0.05 * span).max(1e-6)).min(1.);
+                        riser = ((rise - clearance).min(span * 0.22) - lift) * anticipate;
+                    }
+                }
+                lift += (required.min(span * 0.22) - lift).max(0.) * terrain;
             }
-            // Missing or level probes leave the normal landing curve intact.
-            if rise > clearance {
-                lift += ((rise - clearance).min(span * 0.22) - lift) * anticipate;
-            }
+            // Carry actual lift into the descent, but taper only the
+            // anticipation into contact. Direct clearance always wins.
+            p.riser += (riser - p.riser) * if riser > p.riser { 0.35 } else { 0.14 };
+            p.riser = p.riser.max(lift * terrain);
+            lift = lift.max(lift.min(0.) + p.riser * swing);
         }
         p.correction = horizontal.with_y(lift);
         let goal = ankle + yaw.inverse() * (offset + p.correction);
@@ -402,7 +483,9 @@ impl Feet {
             hip,
             span,
             ankle: goal,
-            pole: knee + (goal - ankle) * 0.5 + shoe * Vec3::Z * 0.035,
+            knee,
+            authored_ankle: ankle,
+            forward: shoe * Vec3::Z,
             rotation,
         }))
     }
@@ -434,11 +517,15 @@ impl MotionFoot {
         };
         let dz = (front - back) / (ball - heel);
         let dx = (right - left) / (2. * width);
+        let gradient = forward * dz + side * dx;
+        if !dz.is_finite() || !dx.is_finite() || !gradient.is_finite() {
+            return Err(MotionError::InvalidInput);
+        }
         // A ledge split across the shoe disagrees with the centre height.
         if (back - heel * dz - floor).abs() > 0.005 || ((left + right) * 0.5 - floor).abs() > 0.005
         {
             return Ok(Vec3::ZERO);
         }
-        Ok(forward * dz + side * dx)
+        Ok(gradient)
     }
 }

@@ -119,13 +119,15 @@ actor.set_adaptation(MotionAdaptation {
 });
 ```
 
-Terrain lifts a moving swing foot before a riser and lowers the pelvis
-for reachable descending steps. Slope tilts shoes to the local support
-plane. Stride scales longitudinal swing and orientation turns it toward
-actual travel. Both fade at contact and low speeds. These adjustments
-leave root movement to the game. `step.hip` remains the blended value.
-Read the finished pose for the settled pelvis. `reset()` clears settling
-and cancels playback while retaining the strengths.
+Terrain lifts a swinging foot ahead of a step, eases it down as the step
+passes and lowers the pelvis to keep the knees flexed at full stride.
+Slope smooths shoe tilt while clearance follows the current support plane.
+Stride scales longitudinal swing and orientation turns it toward actual
+travel. Both use smoothed travel in heading space and fade at contact
+and low speeds. These adjustments leave root movement to the game.
+`step.hip` remains the blended value. Read the finished pose for the
+settled pelvis. Airborne samples and `reset()` clear adaptation history
+while retaining the strengths. `reset()` also cancels playback.
 
 ## Postures and actions
 
