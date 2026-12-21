@@ -67,7 +67,8 @@ Keep this credit, licence link and change description with distributed derivativ
   Run the [trainer](../../../../scripts/motion_compiler/README.md#train-in-betweens)
   from sgl-tech with that database, its provenance, both Quaternius libraries,
   `--legs 14 15 16 18 19 20 --actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword`.
-  Live play uses it across postures and actions. At 33 seconds the demo
+  The trainer fits full-body poses and supporting heel, ball and toe
+  motion. Live play uses it across postures and actions. At 33 seconds the demo
   interrupts the dance with a punch. The reference replay excludes
   it because the training corpus also includes the replay interval.
 - `mm_db.bin` contains 77,718 samples in the [SGL motion format](../../../../crates/sgl-3d/docs/motion.md).

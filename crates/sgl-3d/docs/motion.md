@@ -156,6 +156,9 @@ the same rig, rest axes and column order. Binding checks joint count and
 the six leg columns. Rest axes and the identity of other joints are the
 caller’s responsibility. Retrain SGTN v1 assets with the
 [SGTN v2 trainer](../../../scripts/motion_compiler/README.md#train-in-betweens).
+When training with action libraries, the target rig lets the trainer fit
+heel, ball and toe motion during stance. This uses the same v2 weights
+layout and adds no inference work.
 
 On a match, posture change, action entry, replacement or exit, the CPU
 evaluates the network once. It sees the last two actual pre-IK poses,
@@ -184,8 +187,11 @@ actor.set_adaptation(MotionAdaptation {
 });
 ```
 
-Terrain lifts a swinging foot ahead of a step, eases it down as the step
-passes and lowers the pelvis to keep the knees flexed at full stride.
+Terrain looks ahead across the width of a swinging shoe. It accounts for
+how fast the ankle is already rising and shortens the lookahead as the
+foot passes the hip. An unloading boot eases over gaps at a ledge. A loaded foot
+can still follow a step down immediately.
+Terrain also lowers the pelvis to keep the knees flexed at full stride.
 Slope smooths shoe tilt while clearance follows the current support plane.
 Stride scales longitudinal swing and orientation turns it toward actual
 travel. Both use smoothed travel in heading space and fade at contact
@@ -195,8 +201,10 @@ At walking pace, the search also favors steps that keep at least one
 foot down. Orientation lets the foot pivot within reach of the hip.
 Nonzero orientation also checks both rotated soles together before IK,
 moves the less loaded leg first, guides knee bend away from the other
-leg and resists twisting a planted shoe into an action. At rest it
-also shifts the displayed pelvis over the planted feet. Set shoe
+leg and resists twisting a planted shoe into an action. While the boot
+continues to carry weight, its tilt eases into the action until the
+upcoming toe-off. At rest, orientation shifts the displayed pelvis over
+the planted feet. Set shoe
 dimensions for the actual footwear. This uses the rig and shoe geometry,
 so it cannot guarantee clearance for arbitrary outfits or acrobatics.
 These adjustments leave root movement to the game.
@@ -204,8 +212,11 @@ These adjustments leave root movement to the game.
 settled pelvis. Airborne samples release the plants and terrain history.
 Leg separation stays active and any twist correction fades in flight.
 In the air, knee guidance scales with the actual ankle correction to
-preserve the recorded bend. After landing, the first stride takes up
-travel adjustments gradually as the supporting foot unloads.
+preserve the recorded bend. If the airborne leg is already straighter
+than its IK reach limit, separation can retain that extension.
+Each stride takes up travel adjustments as that foot unloads. When an
+action starts mid-stride, released feet shed the remaining horizontal
+offsets over the last supported ticks before takeoff.
 `reset()` clears all history and cancels playback, retaining the strengths.
 
 ## Postures and actions

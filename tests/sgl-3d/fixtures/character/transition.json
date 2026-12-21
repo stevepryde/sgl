@@ -169,7 +169,7 @@
       "creator": "Quaternius",
       "license": "CC0-1.0",
       "source_url": "https://quaternius.itch.io/universal-animation-library-2",
-      "modifications": "Sword attack retargeted to Kaze and resampled with stance correction. Retargeted and mirrored for full-body in-between training.",
+      "modifications": "Sword attack and matching recovery retargeted to Kaze and resampled with stance correction. Retargeted and mirrored for full-body in-between training.",
       "notice_file": "~/projects/games/animations/packs/quaternius-ual2-standard/License.txt",
       "root": "root",
       "align_floor": true,
@@ -285,9 +285,9 @@
     "Slide",
     "Sword"
   ],
-  "processing": "5-12 tick gaps. Held out final tenth of each SGMM take and whole action clips with mirrors. Full-body tangent-space residuals fitted with 16 full-pose features and shared 32-unit joint layers. Retain the supplied source credits and terms with these weights.",
-  "trainer_sha256": "e919c4439403458206657c7c28ddf66c45dda5b167b06afee9b984fcf3ddd402",
-  "weights_sha256": "65de88abab40d65a26f74a057a902d27f0fca29f109ed6d27a6485578ef28a36",
+  "processing": "5-12 tick gaps. Held out final tenth of each SGMM take and whole action clips with mirrors. Full-body tangent-space residuals fitted with 16 full-pose features and shared 32-unit joint layers. Fitted world-space support position and displacement on the verified target rig. Retain the supplied source credits and terms with these weights.",
+  "trainer_sha256": "48cdd5cbee82ce8080333c6406087f968d97bfc3a7b70e51f80ef1ab0126765a",
+  "weights_sha256": "72147cbeb484264697857df4e635ded6cac43385e815803c0be0f3771e8dbf77",
   "training_windows": 80948,
   "held_out_actions": [
     "UAL1/Jump_Land",
@@ -319,13 +319,21 @@
       "mean_joint_degrees": 1.2221783349447626,
       "mean_leg_degrees": 2.139523514585449,
       "mean_other_degrees": 0.8781738925795053,
-      "mean_hip_mm": 2.0192906021433936
+      "mean_hip_mm": 2.0192906021433936,
+      "support_samples": 78490,
+      "mean_support_mm": 4.529526343385937,
+      "support_pairs": 65634,
+      "mean_support_step_error_mm": 1.4079855373049148
     },
     "network": {
-      "mean_joint_degrees": 1.0706415478822906,
-      "mean_leg_degrees": 1.878221796093657,
-      "mean_other_degrees": 0.7677989548030284,
-      "mean_hip_mm": 1.5949744841061968
+      "mean_joint_degrees": 1.0735640869013805,
+      "mean_leg_degrees": 1.8883581076906693,
+      "mean_other_degrees": 0.7680163291053972,
+      "mean_hip_mm": 1.62818459392176,
+      "support_samples": 78490,
+      "mean_support_mm": 4.2297420664518,
+      "support_pairs": 65634,
+      "mean_support_step_error_mm": 1.4311831668754982
     }
   },
   "actions": {
@@ -334,13 +342,21 @@
       "mean_joint_degrees": 1.5208773736223549,
       "mean_leg_degrees": 2.6224977458825367,
       "mean_other_degrees": 1.1077697340247865,
-      "mean_hip_mm": 6.736234059703849
+      "mean_hip_mm": 6.736234059703849,
+      "support_samples": 40728,
+      "mean_support_mm": 10.194744654571807,
+      "support_pairs": 35554,
+      "mean_support_step_error_mm": 3.2177546343850527
     },
     "network": {
-      "mean_joint_degrees": 1.3907324493472408,
-      "mean_leg_degrees": 2.448445107251378,
-      "mean_other_degrees": 0.9940902026331897,
-      "mean_hip_mm": 6.020676952282003
+      "mean_joint_degrees": 1.380048961008305,
+      "mean_leg_degrees": 2.4212591745985517,
+      "mean_other_degrees": 0.9895951309119627,
+      "mean_hip_mm": 5.979853837502777,
+      "support_samples": 40728,
+      "mean_support_mm": 10.339126058155856,
+      "support_pairs": 35554,
+      "mean_support_step_error_mm": 3.34073835423013
     }
   }
 }

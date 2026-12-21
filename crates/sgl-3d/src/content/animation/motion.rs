@@ -400,6 +400,19 @@ impl CharacterAnimator {
         let travel = self
             .feet
             .travel(root.rotation(), authored, root.pos - previous.pos);
+        // A roll can start mid-stride with a large residual foot lock.
+        // Look ahead through the six-tick unload. With n ticks until
+        // flight, retain at most n/(n+1) of the previous correction.
+        let takeoff_retention = self
+            .action
+            .as_ref()
+            .and_then(|play| {
+                play.action.frames[play.current?..]
+                    .iter()
+                    .take(7)
+                    .position(|sample| sample.contacts.is_none())
+            })
+            .map_or(1., |n| n as f32 / (n + 1) as f32);
         self.feet.solve(
             &mut self.pose,
             hooks,
@@ -408,6 +421,7 @@ impl CharacterAnimator {
                 binding: &self.binding,
                 step,
                 travel,
+                takeoff_retention,
                 workspace: &mut self.workspace,
             },
         )?;

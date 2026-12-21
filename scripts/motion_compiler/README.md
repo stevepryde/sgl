@@ -141,9 +141,22 @@ sampling 5–12 tick gaps. It works relative to each outgoing rotation.
 Two residual functions vanish at ticks 0, 1, N−1 and N. The network
 learns how much of each boundary velocity deviation to use in each
 function, sharing the same layers across joints. A channel moving at
-constant velocity receives no residual. The report compares reconstructed
-ticks 2–10 of twelve-tick gaps with the original recordings. Measure
-cross-take cuts, the captured action path and contacts separately in game.
+constant velocity receives no residual.
+
+With `--actions`, the verified target rig also supplies an offline contact
+loss for locomotion and actions. For a recorded support score above 0.65,
+fit the world position of the lowest heel, ball or toe. Fit displacement
+between consecutive loaded samples only while the same point supports
+the foot. This allows a pivot or toe-off. The fit linearizes forward
+kinematics at the recording and adds both feet’s gradients at the pelvis.
+Database-only training still works without a target GLB and fits pose alone.
+
+The report compares reconstructed ticks 2–10 of twelve-tick gaps with the
+recordings. With the rig it evaluates the capped prediction using full
+forward kinematics and the recorded root. `mean_support_mm` measures
+position error. `mean_support_step_error_mm` measures error in displacement
+per tick. Both include intentional motion in the reference, so they measure
+reconstruction accuracy. Check actual cuts, sliding and terrain in game.
 Keep the JSON record and the input credits with distributed weights.
 
 SGTN v2 uses little-endian values without padding. The header is ASCII

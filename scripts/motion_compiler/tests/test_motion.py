@@ -4,7 +4,8 @@ from scipy.spatial.transform import Rotation
 
 import physics
 import sgmm
-from sources import Take, bvh, inv, local, log, yaw
+import train_transitions as trainer
+from sources import Take, bvh, exp, inv, local, log, yaw
 from synthesis import Posture, cadence, curve, match_transition, transition
 
 
@@ -25,6 +26,45 @@ def skating(rig):
     t = Take(root, hip, rot)
     hip[:, 1] -= physics.sole_points(rig, t)[0, ..., 1].min() + 0.012
     return t
+
+
+def test_contact_loss_matches_a_small_sole_displacement(rig):
+    # Check the offline derivative against a real FK perturbation in a
+    # turned, bent pose. Only the first of two samples bears weight.
+    take = skating(rig)
+    take.root[:, 3] = 1.1
+    take.contacts = np.zeros((len(take), 2))
+    take.contacts[54, 0] = 1
+    start = 40
+    frames = np.array([[54, 55]])
+    v = log(take.rot[frames] @ inv(take.rot[start]))
+    truth = np.concatenate([np.zeros((1, 2, 3)), v.reshape(1, 2, -1)], axis=-1)
+    chains = list(trainer.support_chains(rig))
+    ids = chains[0]
+    geometry = next(trainer.support_geometry(rig, take, chains))
+    rng = np.random.default_rng(24)
+    bend = rng.normal(size=(1, len(rig.names) + 1, 2, 3))
+    # Isolate the first coefficient of each active channel.
+    basis = np.array([[1., 0.], [0., 1.]])
+    q = trainer.contact_loss(geometry, ids, frames, truth, truth, bend, basis)[0]
+    direction = rng.normal(size=len(ids))
+    weights = np.zeros(4 * len(ids))
+    weights[::4] = direction
+    predicted = weights @ q[:, :-1] @ weights
+
+    def point(step):
+        pose = take.slice([54])
+        delta = 0.1 * step * direction[:, None] * bend[0, ids, 0]
+        pose.hip += delta[0]
+        local_v = v[0, 0].copy()
+        local_v[np.array(ids[1:]) - 1] += delta[1:]
+        pose.rot[0] = exp(local_v) @ take.rot[start]
+        sole = physics.sole_points(rig, pose)[0, 0]
+        return sole[sole[:, 1].argmin()]
+
+    epsilon = 1e-5
+    velocity = (point(epsilon) - point(-epsilon)) / (2 * epsilon)
+    assert predicted == pytest.approx(velocity @ velocity / 2, rel=1e-5)
 
 
 def test_stance_lock_and_swing(rig):

@@ -23,6 +23,7 @@ struct Plant {
     correction: Vec3,
     gradient: Vec3,
     riser: f32,
+    ankle_y: Option<f32>,
 }
 
 /// Independent strengths in 0..=1. All adjustments are off by default.
@@ -86,6 +87,7 @@ pub(super) struct Ground<'a> {
     pub binding: &'a Binding,
     pub step: &'a MotionStep,
     pub travel: Travel,
+    pub takeoff_retention: f32,
     pub workspace: &'a mut IkWorkspace,
 }
 
@@ -149,7 +151,6 @@ pub(super) struct Feet {
     adaptation: MotionAdaptation,
     drop: f32,
     balance: Vec3,
-    landing: bool,
     authored: Vec3,
     actual: Vec3,
     twist: [f32; 2],
@@ -162,7 +163,6 @@ impl Feet {
             adaptation: Default::default(),
             drop: 0.,
             balance: Vec3::ZERO,
-            landing: false,
             authored: Vec3::ZERO,
             actual: Vec3::ZERO,
             twist: [0.; 2],
@@ -205,7 +205,6 @@ impl Feet {
     pub fn release(&mut self) {
         self.twist = [0.; 2];
         self.unplant();
-        self.landing = false;
     }
 
     fn unplant(&mut self) {
@@ -233,7 +232,6 @@ impl Feet {
         let flight = ground.step.contacts.is_none();
         if flight {
             self.unplant();
-            self.landing = true;
             if self.adaptation.orientation == 0. {
                 return Ok(());
             }
@@ -280,6 +278,10 @@ impl Feet {
         }
         let center = separation::balance(self, &goals, ground.travel.moving);
         self.balance = self.balance.lerp(center, 0.18);
+        if ground.takeoff_retention < 1. && !self.plants.iter().any(|p| p.held) {
+            self.drop *= ground.takeoff_retention;
+            self.balance *= ground.takeoff_retention;
+        }
         let offset = self.balance - Vec3::Y * self.drop;
         if offset != Vec3::ZERO {
             ground.binding.shift_pelvis(pose, offset);
@@ -287,7 +289,7 @@ impl Feet {
         let Ground { rig, workspace, .. } = ground;
         for (i, (foot, goal)) in self.binding.into_iter().zip(goals).enumerate() {
             let Some(goal) = goal else { continue };
-            let leg = foot.leg;
+            let mut leg = foot.leg;
             let hip = goal.hip + offset;
             let d = goal.ankle - hip;
             let distance = d.length();
@@ -299,13 +301,21 @@ impl Feet {
                     goal.knee + (goal.ankle - goal.authored_ankle) * 0.5 + goal.forward * 0.035;
                 (hip + d.normalize_or_zero() * reach, pole)
             } else {
-                let start = goal.soft_start(leg);
+                // An airborne leg may already be straighter than its
+                // reach limit. Switching IK on for a small separation
+                // must not shorten the leg and kick the knee out.
+                let mut start = goal.soft_start(leg);
+                if flight {
+                    let authored = (goal.authored_ankle - hip).length();
+                    start = start.max(authored);
+                    leg.max_reach = leg.max_reach.max((authored / goal.span).min(1.));
+                }
                 let mut target = if distance <= start {
                     goal.ankle
                 } else {
                     // A hyperbola tangent to exact reach at start, approaching
                     // the IK limit without hitting its hard extension clamp.
-                    let width = goal.span * leg.max_reach - start;
+                    let width = (goal.span * leg.max_reach - start).max(0.);
                     let excess = distance - start;
                     hip + d * ((start + width * excess / (width + excess)) / distance)
                 };
@@ -393,11 +403,13 @@ impl Feet {
         let span = hip.distance(knee) + knee.distance(ankle);
         let p = &mut self.plants[i];
         let on = contact > if p.held { RELEASE } else { PLANT };
+        let loaded_action =
+            on && p.held && matches!(step.source, super::MotionSource::Action { .. });
         // Carry the planted boot's heading through an action's load phase.
         // Preserve heel-to-toe roll and release the twist as the foot lifts.
         self.twist[i] = if self.adaptation.orientation == 0. {
             0.
-        } else if on && p.held && matches!(step.source, super::MotionSource::Action { .. }) {
+        } else if loaded_action {
             let old = (p.rotation * Vec3::Z).with_y(0.);
             let new = (yaw * rotation * foot.ankle_from_shoe * Vec3::Z).with_y(0.);
             new.cross(old).y.atan2(new.dot(old)).clamp(-0.5, 0.5) * 0.96
@@ -432,9 +444,9 @@ impl Feet {
         } else {
             (1. - contact / PLANT).max(0.)
         };
-        // A landing can go straight from locked to most of a swing.
-        // Ease the first stride in as this boot transfers its weight.
-        let travel_weight = if self.landing { 1. - p.weight } else { 1. };
+        // A contact can drop straight from locked to a full swing. Fade
+        // stride and turn in as that boot unloads, even on level ground.
+        let travel_weight = 1. - p.weight;
         let offset =
             ground
                 .travel
@@ -485,12 +497,23 @@ impl Feet {
                 boot = yaw * shoe;
             }
         }
-        if on && !p.held {
-            p.anchor = world + p.correction;
+        // As an action loads an already planted foot, ease the sole
+        // normal into the new pose. Release it ahead of toe-off.
+        let load = contact.min(step.anticipated[i]);
+        if loaded_action && orientation > 0. && load > PLANT {
+            let weight = (load - PLANT) / (1. - PLANT) * orientation;
+            let normal = Quat::from_rotation_arc(boot * Vec3::Y, p.rotation * Vec3::Y);
+            let tilt = Quat::IDENTITY.slerp(normal, 0.65 * weight);
+            rotation = (yaw.inverse() * tilt * yaw * rotation).normalize();
+            shoe = rotation * foot.ankle_from_shoe;
+            boot = yaw * shoe;
         }
-        if on && p.held {
+        let releasing = p.held && !on;
+        if p.held {
             let support = p.support;
             p.anchor += p.rotation * support - boot * support;
+        } else if on {
+            p.anchor = world + p.correction;
         }
         let up = Vec3::Y - raw_gradient;
         p.rotation = boot;
@@ -504,7 +527,19 @@ impl Feet {
         let horizontal = if on {
             correction(p.anchor)
         } else {
-            p.correction.with_y(0.) * 0.80
+            let mut retain = 0.8 + 0.17 * p.weight * orientation;
+            if orientation > 0. {
+                retain = retain.min(ground.takeoff_retention);
+            }
+            let released = p.correction.with_y(0.) * retain;
+            // A fast toe pivot can carry the ankle against its swing
+            // direction. Limit how far the support can move on release.
+            if releasing && orientation > 0. {
+                let delta = released - correction(p.anchor);
+                released + (delta.clamp_length_max(0.055 * span) - delta) * orientation
+            } else {
+                released
+            }
         };
         Ok(Landing {
             goal: Goal {
@@ -570,58 +605,71 @@ impl Feet {
             clearance += (nearest - clearance) * terrain;
         }
         let anticipate = step.anticipated[i] > PLANT && clearance < 0.07;
-        let loaded = p.weight > 0.;
         p.weight = (p.weight + if p.held || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
-        if loaded && p.weight == 0. {
-            self.landing = false;
-        }
         let amount = p.weight * p.weight * (3. - 2. * p.weight);
         let limit = span * 0.22 * terrain;
         let mut lift = (-clearance * if clearance < 0. { 1. } else { amount })
             .clamp(-limit.max(0.075), (span * 0.60 * terrain).max(0.1));
+        let previous_y = p.ankle_y.replace(world.y);
+        let rising = (world.y - previous_y.unwrap_or(world.y)).max(0.);
         if swing == 0. {
             p.riser = 0.;
         } else if terrain > 0. {
-            let mut riser = 0.;
+            let mut riser = 0f32;
             if ground.travel.moving > 0. {
                 let dir = ground.travel.direction;
-                let side = boot * Vec3::X;
-                let edge = lateral * side.dot(dir).signum();
-                if clearance > 0. {
-                    let lead = foot
-                        .sole
-                        .map(|v| boot * v + edge)
-                        .into_iter()
-                        .max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))
-                        .unwrap();
-                    let range = (foot.sole[2] - foot.sole[0]).length().max(0.18 * span);
-                    let mut rise = 0f32;
-                    // A tall step needs more time than a low curb. Look
-                    // up to two shoe lengths ahead for the vertical face.
-                    for probe in 1..=6 {
-                        let point = world + horizontal + lead + dir * (range * probe as f32 / 3.);
-                        let rel = (point - surface).with_y(0.);
-                        if let Some(h) = sample(point)? {
-                            let height = h - floor - raw_gradient.dot(rel);
-                            // A wall above leg reach is a climb, not a step.
-                            if height < span && (probe <= 3 || height > 0.18 * span) {
-                                rise = rise.max(height);
+                let point = world + horizontal;
+                // Probe the full width of the upcoming step in travel
+                // space. A toe pointing down during swing will unfold
+                // before landing. Its current projection is too short.
+                let range = (foot.sole[2] - foot.sole[0]).length().max(0.18 * span);
+                let side = Vec3::Y.cross(dir) * foot.half_width;
+                let lead = foot.sole[2].z;
+                let bottom = world.y + (boot * foot.lowest(boot)).y - lateral.y.abs() - foot.margin;
+                // Once past the hip, shorten the lookahead so a boot
+                // about to land does not climb the *following* step.
+                let extension = (point - step.root.pos - yaw * goal.hip).dot(dir).max(0.);
+                for probe in 1..=6 {
+                    let distance = range * probe as f32 / 3.;
+                    let ahead = point + dir * (lead + distance);
+                    let weight = (2.5 - (distance + extension) / range).clamp(0., 1.);
+                    if weight == 0. {
+                        break;
+                    }
+                    for pos in [ahead - side, ahead, ahead + side] {
+                        if let Some(h) = sample(pos)? {
+                            // Account for lift already in the animation,
+                            // including the uphill motion of the root.
+                            let height = h - bottom - rising * probe as f32;
+                            if h - floor < span && (probe <= 3 || height > 0.12 * span) {
+                                riser = riser.max(height * weight);
                             }
                         }
                     }
-                    if rise > clearance {
-                        let anticipate = terrain
-                            * ground.travel.moving
-                            * (clearance / (0.05 * span).max(1e-6)).min(1.);
-                        riser = ((rise - clearance).min(span * 0.55) - lift) * anticipate;
-                    }
                 }
+                riser = riser.min(span * 0.55) * terrain * ground.travel.moving;
             }
             // Carry actual lift into the descent, but taper only the
             // anticipation into contact. Direct clearance always wins.
-            p.riser += (riser - p.riser) * if riser > p.riser { 0.35 } else { 0.14 };
+            p.riser +=
+                ((riser - p.riser) * if riser > p.riser { 0.35 } else { 0.16 }).min(span * 0.06);
             p.riser = p.riser.max(lift * terrain);
-            lift = lift.max(lift.min(0.) + p.riser * swing);
+            let extra = (p.riser - lift.max(0.)).max(0.);
+            let landing = step.anticipated[i] * (extra / (0.25 * span)).min(1.).powi(2);
+            let target = lift + extra * swing * (1. - landing);
+            // Only limit the extra lift. The sole must clear the ground now.
+            let budget = (0.075 * span - rising).max(0.);
+            lift = target.min(p.correction.y + budget).max(lift);
+        }
+        // A toe leaving a ledge can see the bottom of a gap for just one
+        // tick. Bound changes in the terrain offset as the boot unloads.
+        // The authored swing, direct clearance and loaded steps stay free.
+        if terrain > 0. && previous_y.is_some() && (!p.held || step.anticipated[i] < PLANT) {
+            let previous = p.correction.y;
+            let descent = if p.held || anticipate { 0.03 } else { 0.012 };
+            let lower = previous - descent * span;
+            let upper = previous + (0.045 * span - rising).max(0.012 * span);
+            lift = lift.max(lower).min(upper.max(-clearance));
         }
         p.correction = horizontal.with_y(lift);
         goal.ankle += yaw.inverse() * p.correction;

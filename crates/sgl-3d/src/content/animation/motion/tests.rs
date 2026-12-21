@@ -717,6 +717,41 @@ fn rotated_parent(rig: &mut Rig) {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
+fn unloading_boot_does_not_chase_a_gap_between_steps() {
+    struct Floor(f32);
+    impl CharacterHooks for Floor {
+        fn floor_height(&mut self, i: usize, _: Vec3) -> Option<f32> {
+            Some(if i == 0 { self.0 } else { 0. })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut frames = [MotionFrame {
+        contacts: Some([1., 1.]),
+        ..airborne(Vec3::Y * 0.9)
+    }; 12];
+    for frame in &mut frames[6..] {
+        frame.contacts = Some([0., 1.]);
+    }
+    actor.play(&action(&frames)).unwrap();
+    // The toe passes over a gap just as it unloads. The motion is level
+    // and the next step is flush with the old one.
+    for i in 0..frames.len() {
+        let mut floor = Floor(if i == 6 { -0.18 } else { 0. });
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut floor)
+            .unwrap();
+        let ball = joint(&actor, &rig, 3).transform_point3(feet()[0].sole[1]);
+        assert!(
+            ball.y > -0.02 && ball.y >= floor.0 - 1e-5,
+            "tick {i}: {ball:?}"
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
 fn descending_step_settles_once_and_recovers_without_root_or_feedback_motion() {
     struct Steps(f32);
     impl CharacterHooks for Steps {
@@ -776,7 +811,9 @@ fn lifted_toe_clears_riser_before_crossing_only_during_swing_travel() {
             if p.z > 0.30 {
                 None
             } else {
-                Some(if p.z >= 0.20 { 0.13 } else { 0. })
+                // Only the outside edge of the left shoe crosses this
+                // step. Looking along the opposite edge misses it.
+                Some(if p.z >= 0.20 && p.x < -0.12 { 0.13 } else { 0. })
             }
         }
     }
@@ -804,6 +841,11 @@ fn lifted_toe_clears_riser_before_crossing_only_during_swing_travel() {
         assert!(toe.z < 0.20);
         if travel > 0. && contact == 0. {
             assert!(toe.y >= 0.13, "{toe:?}");
+            let other = joint(&actor, &rig, 6).transform_point3(feet()[1].sole[2]);
+            assert!(
+                other.y < 0.09,
+                "right boot lifted over flat ground: {other:?}"
+            );
         } else {
             assert!(toe.y < 0.09, "{toe:?}");
         }
@@ -1724,6 +1766,41 @@ fn reset_and_airborne_samples_discard_travel_tilt_and_riser_history() {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
+fn a_wide_plant_unwinds_before_flight() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    // Advance the hips 16 cm over the grounded boots, then leave
+    // four unloaded ticks to recover the stride before takeoff.
+    let mut frames = [airborne(Vec3::Y * 0.9); 10];
+    for (i, frame) in frames[..9].iter_mut().enumerate() {
+        frame.contacts = Some([if i < 5 { 1. } else { 0. }; 2]);
+    }
+    actor.play(&action(&frames)).unwrap();
+    let mut floor = Floor {
+        root: MotionRoot::default(),
+        height: Some(0.),
+    };
+    let mut previous = 0.;
+    for i in 0..frames.len() {
+        floor.root.pos.z = 0.04 * i.min(4) as f32;
+        actor
+            .tick(&rig, floor.root, stationary(), &mut floor)
+            .unwrap();
+        let z = floor.root.pos.z + joint(&actor, &rig, 3).w_axis.z;
+        if i < 5 {
+            assert!(z.abs() < 0.001, "plant slipped at {i}: {z}");
+        }
+        assert!(
+            (z - previous).abs() < 0.06,
+            "takeoff snap at {i}: {previous} -> {z}"
+        );
+        previous = z;
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
 fn running_swing_clears_each_edge_and_eases_back_down() {
     struct Step;
     impl CharacterHooks for Step {
@@ -2177,6 +2254,34 @@ fn airborne_knees_can_cross_even_with_the_ankles_apart() {
     let x = |id| joint(&actor, &rig, id).w_axis.x;
     assert!(x(5) - x(2) > 0.08, "knees overlap");
     assert!((x(6) - x(3) - 0.2).abs() < 0.001, "feet drifted apart");
+}
+
+// During a roll a small inward turn can activate knee guidance for one
+// tick. Shortening a nearly straight leg then throws the knee far forward.
+#[wasm_bindgen_test(unsupported = test)]
+fn airborne_knee_guidance_preserves_an_extended_leg() {
+    let mut rig = rig();
+    rig.nodes[2].rest.translation.z = 0.02;
+    rig.nodes[3].rest.translation.z = -0.02;
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut pose = [Quat::IDENTITY; 7];
+    pose[1] = Quat::from_rotation_y(std::f32::consts::FRAC_PI_3);
+    pose[3] = pose[1].inverse();
+    let take = MotionTake::new(&[airborne(Vec3::Y * 1.5); 2], &[pose, pose].concat()).unwrap();
+    actor.play(&take).unwrap();
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut ())
+        .unwrap();
+    let hip = joint(&actor, &rig, 1).w_axis.truncate();
+    let knee = joint(&actor, &rig, 2).w_axis.truncate() - hip;
+    let ankle = joint(&actor, &rig, 3).w_axis.truncate() - hip;
+    assert!(knee.x < 0.015, "knee still turned inward: {knee:?}");
+    assert!(
+        ankle.abs_diff_eq(-0.8 * Vec3::Y, 0.001),
+        "ankle moved: {ankle:?}"
+    );
 }
 
 // An in-place pivot can carry the root beyond both anchors. After

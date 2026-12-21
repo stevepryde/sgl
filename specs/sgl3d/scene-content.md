@@ -687,7 +687,10 @@ An actor may bind a shared `MotionTransitionModel` using
 locomotion-only model and moves ownership from the database to the actor.
 Fit missing intervals across the complete rig from separate recorded
 takes and retargeted actions. Hold out disjoint intervals or entire clips
-with their mirrors. Validate the model layout, column count and leg binding.
+with their mirrors. With a verified target rig, fit supporting sole positions
+and displacements across each gap. Omit displacement across a change of
+pivot or contact. Evaluate the reconstructed points with full forward
+kinematics. Validate the model layout, column count and leg binding.
 Use the last two actual pre-layer, pre-IK outputs and last support scores
 even after a cancellation, posture swap or interruption. On any cut
 (including action entry, exit and replacement), infer once for the hip
@@ -772,8 +775,11 @@ unchanged. Collision resolution has final authority even at the endpoint.
 After layers, stride and orientation adjust swing offsets about the leg
 root by bounded differences between authored and resolved planar travel
 smoothed in heading space. Leave held anchors out of swing warping.
-After flight, ease travel corrections in as weight transfers to the
-first stride.
+Ease travel corrections into each swing as that foot unloads, including
+the first stride after flight. With orientation enabled, limit the initial
+displacement away from a moving pivot on release. Before an airborne
+action interval, spread residual unlocked offsets over the remaining
+supported ticks. Ease out pelvis settling once both feet release.
 Orientation shifts the horizontal reach limit from a 20 cm circle at the
 free ankle toward 70% of usable leg length around the hip. Preserve at
 least the authored horizontal extension. With orientation enabled, keep
@@ -782,8 +788,12 @@ using shoe dimensions to reserve clearance and preferring the more
 strongly supported foot. Apply the adjustment before clearance and
 guide knee bend away from the opposite leg. Maintain a loaded shoe's
 heading into an action, releasing the bounded twist as the foot lifts.
+Ease changes to the sole normal while the current and anticipated
+contacts both indicate a loaded foot.
 In flight, limit shoe guidance to the ankle displacement needed for leg
 separation so a small correction preserves the recorded bend plane.
+Retain at least the authored airborne extension when applying reach limits
+so turning on knee guidance alone does not shorten the leg.
 As travel stops with both feet planted, ease the displayed pelvis back between the
 ankles without moving their anchors or the gameplay root. Gather both goals
 before moving either leg. Smooth shoe tilt on continuous slopes while
@@ -792,7 +802,11 @@ the current plane. Terrain adaptation refines this clearance with point
 heights under the transformed heel, ball and toe, including both lateral
 edges. Pivot at the contacting edge when only it rests on a ledge.
 Ignore missing probes. Recheck the sole if soft reach shifts the ankle.
-Anticipate tall risers up to two shoe lengths ahead. Ease lift in and out during swing. With
+Probe across the shoe width in the direction of travel up to two shoe
+lengths past the projected toe. Reduce anticipation as the foot passes
+the hip, rises or approaches contact. Limit changes in terrain offset during
+unloading and swing so a transient gap cannot pull a boot down. Keep
+direct sole clearance and loaded step descent immediate. With
 adaptation enabled, bias the knee bend toward the front of the shoe and soften
 extension. Terrain smoothly lowers the pelvis once for the greater bounded
 reach deficit, including room for knee flexion. Floor hooks can receive
