@@ -116,6 +116,8 @@ sgl-tech `ab71397ca046fdff9653533b706ca9cfd0b58f9f1846c165d2e13031a5159a35`,
 The same revision supplied the comparison's matching and foot placement
 source in `src/bin/motion_compare`, the test's cel, noise, sky, foliage
 and stone shaders, courtyard details, `mountains.glb` and `sakura_tree.glb`.
+`MotionIntent` and `MotionLean` derive from sgl-tech `c6321fa`
+(`src/bin/kaze/{camera,motion}.rs`, same MIT notice).
 The model uses a [Mazat](https://mazat.maravilla.fun/) base by Maravilla Labs
 ([MIT](LICENSE-mazat.txt)), original field gear and retargeted motions
 from Quaternius Universal Animation Library 1 Standard

@@ -616,3 +616,33 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         "allocations across take changes, action and re-entry"
     );
 }
+
+// Count prediction, resolved movement history and both torso writes together.
+#[wasm_bindgen_test(unsupported = test)]
+fn live_intent_and_torso_lean_allocate_nothing() {
+    use sgl_3d::animation::{MotionIntent, MotionLean, MotionRoot};
+    let mut pose = Pose::rest(&rig());
+    let mut intent = MotionIntent::default();
+    let mut lean = MotionLean::new();
+    let mut root = MotionRoot::default();
+    let mut tick = |direction, facing| {
+        let path = intent.update(root, direction, 1.5, facing);
+        lean.advance(root, path.next);
+        lean.apply(&mut pose, 1, 0.6);
+        lean.apply(&mut pose, 2, 0.4);
+        root = path.next;
+        std::hint::black_box((&pose, path));
+    };
+    tick(Vec3::Z, None);
+    let made = allocations(|| {
+        for dir in [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::ZERO] {
+            for _ in 0..30 {
+                tick(dir, (dir == Vec3::NEG_Z).then_some(0.));
+            }
+        }
+    });
+    assert_eq!(
+        made, 0,
+        "allocations during travel, turning, strafing and braking"
+    );
+}

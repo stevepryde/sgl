@@ -34,7 +34,7 @@ pub struct Player {
     path: Vec<MotionRoot>,
     library: Library,
     world: World,
-    facing: f32,
+    intent: MotionIntent,
     velocity: Vec3,
 }
 
@@ -64,6 +64,7 @@ impl Player {
             start: root,
             carry: Vec3::ZERO,
             above: false,
+            lean: MotionLean::new(),
         };
         Ok(Self {
             root,
@@ -72,7 +73,7 @@ impl Player {
             library,
             path,
             world,
-            facing: root.yaw,
+            intent: MotionIntent::new(root.yaw),
             camera: root.pos,
             tick: 0,
             velocity: Vec3::ZERO,
@@ -81,7 +82,8 @@ impl Player {
 
     pub fn restart(&mut self) {
         self.root = MotionRoot::default();
-        self.facing = 0.;
+        self.intent.reset(self.root.yaw);
+        self.world.lean.reset();
         self.camera = self.root.pos;
         self.velocity = Vec3::ZERO;
         self.world.above = false;
@@ -117,11 +119,9 @@ impl Player {
     }
 
     fn control(&mut self, input: Input) -> Result<MotionStep> {
-        let v = input.direction.normalize_or_zero();
-        if !input.strafe && v != Vec3::ZERO {
-            self.facing = v.x.atan2(v.z);
-        }
-        self.facing += input.turn * 3. * DT;
+        let moving = input.direction != Vec3::ZERO;
+        let facing = (input.strafe || input.turn != 0.)
+            .then_some(self.intent.facing() + input.turn * 3. * DT);
         // Use speeds covered by the available performances.
         let speed = match (input.crouch, input.strafe, input.run) {
             (true, _, _) => 0.65,
@@ -137,7 +137,7 @@ impl Player {
         };
         self.animator.set_locomotion(db)?;
         let world = &mut self.world;
-        if world.active == Some(Action::Dance) && (input.action.is_some() || v != Vec3::ZERO) {
+        if world.active == Some(Action::Dance) && (input.action.is_some() || moving) {
             world.active = None;
             self.animator.cancel_action();
         }
@@ -161,22 +161,15 @@ impl Player {
             }
         }
         world.wave.advance(world.active.is_some());
-        // Ease off the accelerator while turning back. A sidestep keeps
-        // its independent facing even when travelling backwards.
-        let facing = self.root.rotation() * Vec3::Z;
-        let throttle = if input.strafe {
-            1.
-        } else {
-            ease(-0.7, 1., facing.dot(v))
-        };
-        let mut intent =
-            MotionTrajectory::from_velocity(self.root, v * speed * throttle, self.facing);
+        let mut intent = self
+            .intent
+            .update(self.root, input.direction, speed, facing);
         for target in std::iter::once(&mut intent.next).chain(&mut intent.future) {
             world.limit(target);
         }
         let step = self.animator.tick(&self.rig, self.root, intent, world)?;
         if world.active == Some(Action::Jump)
-            && v != Vec3::ZERO
+            && moving
             && matches!(step.source, MotionSource::Action { frame: 70.., .. })
         {
             // Resume at the loaded landing pose when travel is requested.
@@ -207,6 +200,7 @@ struct World {
     start: MotionRoot,
     carry: Vec3,
     above: bool,
+    lean: MotionLean,
     wave: Wave,
     smile: usize,
     fists: Fists,
@@ -234,7 +228,7 @@ impl CharacterHooks for World {
         })
     }
 
-    fn resolve(&mut self, _: MotionRoot, step: &MotionStep) -> MotionRoot {
+    fn resolve(&mut self, previous: MotionRoot, step: &MotionStep) -> MotionRoot {
         let mut r = step.root;
         if let MotionSource::Action { frame, .. } = step.source {
             let t = frame as f32;
@@ -252,6 +246,12 @@ impl CharacterHooks for World {
         if self.active != Some(Action::Climb) {
             self.limit(&mut r);
         }
+        if matches!(step.source, MotionSource::Locomotion(_)) {
+            self.lean.advance(previous, r);
+        } else {
+            // Full-body actions supply their own torso motion.
+            self.lean.reset();
+        }
         r
     }
 
@@ -266,6 +266,10 @@ impl CharacterHooks for World {
     }
 
     fn layers(&mut self, rig: &Rig, pose: &mut Pose, step: &MotionStep) {
+        if matches!(step.source, MotionSource::Locomotion(_)) {
+            self.lean.apply(pose, self.kaze.bones[1], 0.6);
+            self.lean.apply(pose, self.kaze.bones[2], 0.4);
+        }
         self.kaze.layers(rig, pose, step);
         self.wave.apply(rig, pose, &self.kaze);
         if self.active == Some(Action::Attack)

@@ -1898,3 +1898,191 @@ fn turning_locomotion_carries_heading_local_stride_through_a_search_cut() {
         }
     }
 }
+
+#[wasm_bindgen_test(unsupported = test)]
+fn live_intent_ramps_up_and_brakes_faster_than_it_accelerates() {
+    let root = MotionRoot::default();
+    let mut walk = MotionIntent::new(0.);
+    let mut run = MotionIntent::new(0.);
+    for _ in 0..10 {
+        let before = run.velocity().z;
+        let path = run.update(root, Vec3::Z, 2., None);
+        walk.update(root, Vec3::new(0., 3., 4.), 0.8, None);
+        assert!(run.velocity().z > before && run.velocity().z < 2.);
+        assert!(path.next.pos.z > 0. && path.next.pos.z < 2. / 60.);
+        assert!(path.future[2].pos.z > path.next.pos.z);
+        assert!(walk.velocity().z / 0.8 > run.velocity().z / 2.);
+    }
+    assert!((1.1..1.5).contains(&run.velocity().z));
+    assert!((0.55..0.7).contains(&walk.velocity().z));
+    for _ in 0..20 {
+        run.update(root, Vec3::ZERO, 2., None);
+    }
+    assert!(run.velocity().length() < 0.01);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn reversing_brakes_until_the_pivot_but_strafing_keeps_full_speed() {
+    let root = MotionRoot::default();
+    let mut pivot = MotionIntent::default();
+    let mut strafe = MotionIntent::default();
+    let mut ahead = MotionIntent::default();
+    for _ in 0..30 {
+        pivot.update(root, Vec3::Z, 2., None);
+    }
+    for _ in 0..30 {
+        let before = pivot.velocity().z;
+        let path = pivot.update(root, Vec3::NEG_Z, 2., None);
+        assert!(pivot.velocity().z >= 0. && pivot.velocity().z < before);
+        assert!(path.next.yaw.abs() > 0.);
+        let back = strafe.update(root, Vec3::NEG_Z, 2., Some(0.));
+        let forward = ahead.update(root, Vec3::Z, 2., None);
+        assert_eq!(back.next.yaw, 0.);
+        assert_eq!(back.next.pos, -forward.next.pos);
+    }
+    assert!(pivot.velocity().z < 0.1);
+    pivot.update(MotionRoot { yaw: PI, ..root }, Vec3::NEG_Z, 2., None);
+    assert!(pivot.velocity().z < 0.);
+    pivot.reset(1.);
+    let idle = pivot.update(root, Vec3::ZERO, 2., None);
+    assert_eq!(idle.next.pos, root.pos);
+    assert!((idle.future[2].yaw - 1.).abs() < 1e-6);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn invalid_live_input_cannot_poison_later_predictions() {
+    let mut input = MotionIntent::new(f32::NAN);
+    let root = MotionRoot::default();
+    for (dir, speed) in [
+        (Vec3::NAN, 1.),
+        (Vec3::Z, f32::INFINITY),
+        (Vec3::X, -1.),
+        (Vec3::X, 0.),
+    ] {
+        let path = input.update(root, dir, speed, Some(f32::NAN));
+        for target in std::iter::once(path.next).chain(path.future) {
+            assert!(target.finite());
+            assert_eq!(target.pos, root.pos);
+            assert_eq!(target.yaw, root.yaw);
+        }
+    }
+    input.set_facing(-1.);
+    input.set_facing(f32::INFINITY);
+    assert!(input.update(root, Vec3::ZERO, 0., None).next.yaw < 0.);
+    input.reset(f32::NAN);
+    assert_eq!(input.update(root, Vec3::ZERO, 0., None).next, root);
+    assert!(input.update(root, Vec3::Z, 1., None).next.pos.z > 0.);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn lean_tracks_acceleration_in_heading_space_then_settles() {
+    // Facing +X makes forward acceleration a pitch, not a lateral bank.
+    let mut lean = MotionLean::new();
+    let mut from = MotionRoot {
+        pos: Vec3::ZERO,
+        yaw: PI / 2.,
+    };
+    let mut to = from;
+    to.pos.x += 0.01;
+    assert_eq!(lean.advance(from, to), Quat::IDENTITY);
+    for i in 1..=60 {
+        from = to;
+        to.pos.x += 0.01 * (i + 1) as f32;
+        let rotation = lean.advance(from, to);
+        let up = rotation * Vec3::Y;
+        assert!(up.z > 0. && up.x.abs() < 1e-5);
+        assert!(rotation.to_scaled_axis().length() <= 0.12);
+    }
+    assert!((lean.rotation() * Vec3::Y).z > 0.09);
+    for _ in 0..90 {
+        from = to;
+        to.pos.x += 0.61;
+        lean.advance(from, to);
+    }
+    assert!(lean.rotation().to_scaled_axis().length() < 1e-4);
+    assert!((lean.advance(to, to) * Vec3::Y).z < 0.);
+    lean.reset();
+    assert_eq!(lean.rotation(), Quat::IDENTITY);
+    assert_eq!(lean.advance(from, to), Quat::IDENTITY);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn lean_banks_into_lateral_acceleration_and_shortest_yaw_change() {
+    let root = MotionRoot::default();
+    let mut lean = MotionLean::new();
+    lean.advance(root, root);
+    let side = MotionRoot {
+        pos: Vec3::X * 0.02,
+        ..root
+    };
+    assert!((lean.advance(root, side) * Vec3::Y).x > 0.);
+    let left = MotionRoot {
+        yaw: PI - 0.02,
+        ..root
+    };
+    let right = MotionRoot {
+        yaw: -PI + 0.02,
+        ..root
+    };
+    lean.reset();
+    lean.advance(left, left);
+    let bank = lean.advance(left, right);
+    assert!((bank * Vec3::Y).x > 0.);
+    for invalid in [
+        MotionRoot {
+            pos: Vec3::NAN,
+            ..root
+        },
+        MotionRoot {
+            yaw: f32::INFINITY,
+            ..root
+        },
+    ] {
+        assert!(lean.advance(root, invalid).is_finite());
+        assert!(lean.advance(invalid, root).is_finite());
+        assert_eq!(lean.advance(root, side), Quat::IDENTITY);
+    }
+    // A finite teleport saturates the bounded lean safely and recovers at rest.
+    lean.reset();
+    lean.advance(root, root);
+    let jump = MotionRoot {
+        pos: Vec3::new(0., 0., 100.),
+        ..root
+    };
+    let spiked = lean.advance(root, jump);
+    assert!(spiked.is_finite() && spiked.to_scaled_axis().length() <= 0.12);
+    for _ in 0..120 {
+        lean.advance(jump, jump);
+    }
+    assert!(lean.rotation().to_scaled_axis().length() < 1e-4);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn lean_weights_compose_in_the_sampled_joint_frame() {
+    let mut lean = MotionLean::new();
+    let root = MotionRoot::default();
+    lean.advance(root, root);
+    let tilt = lean.advance(
+        root,
+        MotionRoot {
+            pos: Vec3::Z,
+            ..root
+        },
+    );
+    let mut pose = Pose::rest(&rig());
+    let base = Quat::from_rotation_y(PI / 2.);
+    pose.nodes[1].rotation = base;
+    let before = pose.clone();
+    for weight in [f32::NAN, f32::INFINITY, 0., -1.] {
+        lean.apply(&mut pose, 1, weight);
+    }
+    lean.apply(&mut pose, usize::MAX, 1.);
+    assert_eq!(pose, before);
+    lean.apply(&mut pose, 1, 2.);
+    let up = pose.nodes[1].rotation * Vec3::Y;
+    assert!(up.x > 0. && up.z.abs() < 1e-6);
+    assert!((up.x - (tilt * Vec3::Y).z).abs() < 1e-6);
+    lean.apply(&mut pose, 2, 0.5);
+    let half = pose.nodes[2].rotation;
+    assert!((half * half).abs_diff_eq(tilt, 1e-6));
+}

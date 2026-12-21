@@ -690,6 +690,18 @@ the tick and cannot call individual matching, grounding or observation
 passes. The game owns the simulation clock and may supply a recorded
 trajectory or predict it from planar velocity and facing.
 
+Two optional, game-held 60 Hz helpers use fixed storage on both platforms.
+`MotionIntent` predicts from a normalized world XZ direction and speed in
+metres per second. Ease off for sharp turns unless strafing with independent
+yaw. Smooth velocity, brake faster on release and retain heading at rest.
+Invalid direction or speed requests a stop. Ignore invalid yaw overrides.
+`MotionLean` takes successive resolved roots and springs toward a bounded
+local pitch and bank from acceleration and shortest-arc yaw rate. The first
+pair seeds velocity without a jolt. Apply weighted local rotations in
+`layers` before contact solving. Ignore missing nodes and nonpositive or
+nonfinite weights, and cap weights at one. Reset both on discontinuities.
+Recorded targets and authored layers remain under game control.
+
 Use a separate compatible database for a posture with distinct eligible
 takes. A change forces a fresh search without losing history. A full-body
 action consists of 60 Hz samples in binding order with a root, hip,

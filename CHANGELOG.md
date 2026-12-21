@@ -15,6 +15,7 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` adds [`MotionIntent` and `MotionLean`](crates/sgl-3d/docs/motion.md#live-controls-and-torso-lean) for optional live input smoothing and torso pitch and bank. No game-code changes are needed.
 - `sgl-3d` [`CharacterAnimator`](crates/sgl-3d/docs/motion.md#terrain-and-travel) now smooths swing, shoe tilt and step lift and keeps knees flexed with adaptation enabled. No game-code changes are needed.
 - `sgl-3d` [`CharacterAnimator`](crates/sgl-3d/docs/motion.md#terrain-and-travel) adds optional terrain, stride, orientation and slope adjustments and action targets via `MotionTake::with_warp_window`. No game-code changes are needed.
 - `sgl-3d` [`MotionDatabase`](crates/sgl-3d/docs/motion.md#database-format) replaces float rows with SGMM v1 and scores separately weighted features and queries. Re-bake locomotion databases from the original takes.

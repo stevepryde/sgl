@@ -71,6 +71,37 @@ targets. Predict 12, 24 and 36 ticks from the **previous** instant. At
 startup use the starting root as the next recorded target. Hold the
 last target past the end of a finite path.
 
+### Live controls and torso lean
+
+Keep a `MotionIntent::new(root.yaw)` per actor. For keyboard or stick
+input, replace the `from_velocity` call above with this prediction.
+
+```rust
+let targets = intent.update(root, direction, speed, strafe_yaw);
+```
+
+Supply a world direction and speed in m/s. Put stick strength in speed
+because the direction is normalized on XZ. With `None` the actor brakes
+into sharp turns and faces travel. `Some(yaw)` allows full-speed strafing
+and turning in place. Release direction to brake and keep the last heading.
+`velocity()` reports filtered intent before collision. Use resolved root
+displacement for actual travel. Keep recorded paths unfiltered.
+
+For torso inertia, store a `MotionLean::new()` in your hooks. In `resolve`,
+call `self.lean.advance(previous, resolved)` once after collision. In
+`layers`, split its rotation across joints with local +Y up and +Z forward.
+
+```rust
+self.lean.apply(pose, spine, 0.6);
+self.lean.apply(pose, chest, 0.4);
+```
+
+Skip the layer and reset lean when a full-body action supplies its own
+pitch and bank. On teleport call `intent.reset(root.yaw)` and `lean.reset()`
+alongside the animator reset.
+
+### Tick hooks
+
 Pass `&mut ()` for a flat floor at zero. Otherwise implement the relevant
 methods on `CharacterHooks`. One tick calls them in this order.
 

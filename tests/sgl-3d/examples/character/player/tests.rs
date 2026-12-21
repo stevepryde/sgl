@@ -24,7 +24,7 @@ fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
     keys.key(KeyCode::ShiftLeft, true);
     let boots = p.world.kaze.feet();
     // Opposite mid-stance phases on the same approach.
-    for (approach, loaded) in [(97, boots[1]), (122, boots[0])] {
+    for (approach, loaded) in [(91, boots[1]), (116, boots[0])] {
         p.restart();
         for _ in 0..approach {
             p.step(keys.sample(0.))?;
