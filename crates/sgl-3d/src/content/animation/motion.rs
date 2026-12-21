@@ -12,6 +12,7 @@ mod ground;
 mod hooks;
 mod intent;
 mod take;
+mod transition;
 mod warp;
 use binding::{Binding, Observation};
 use blend::{Blend, Body};
@@ -23,6 +24,7 @@ pub use hooks::{CharacterHooks, HandTarget};
 pub use intent::{MotionIntent, MotionLean};
 use take::Playback;
 pub use take::{MotionFrame, MotionTake};
+pub use transition::MotionTransitionModel;
 pub use warp::{MotionWarpTarget, MotionWarpWindow};
 #[cfg(test)]
 mod tests;
@@ -119,7 +121,7 @@ pub enum MotionSource {
 /// Both kinds of source provide a body and the *incoming* pair on a cut.
 /// History belongs to the actor, not to an individual take.
 struct Sample<'a> {
-    gap: Option<database::transition::Gap<'a>>,
+    gap: Option<transition::Gap<'a>>,
     body: Body<'a>,
     alignment: Option<Body<'a>>,
     delta: MotionRoot,
@@ -197,7 +199,6 @@ impl CharacterAnimator {
         if joints.len() != db.joints() {
             return Err(MotionError::InvalidRig);
         }
-        db.check_model(joints, feet)?;
         let rest = Pose::rest(rig);
         let mut workspace = IkWorkspace::default();
         let binding = Binding::new(rig, joints, feet, &rest, &mut workspace)?;
@@ -215,6 +216,21 @@ impl CharacterAnimator {
             observed: None,
             feedback: [0.; 18],
         })
+    }
+
+    /// Bind shared, rig-specific SGTN weights for full-body cuts. Call
+    /// during construction, before playing any samples. The training
+    /// skeleton, joint order and rest axes must match the supplied rig.
+    pub fn with_transition_model(
+        mut self,
+        model: &MotionTransitionModel,
+    ) -> Result<Self, MotionError> {
+        if self.observed.is_some() {
+            return Err(MotionError::InvalidInput);
+        }
+        self.blend
+            .bind(model, &self.binding.joints, self.feet.binding)?;
+        Ok(self)
     }
 
     /// Set pose adjustments. Clamp strengths to 0..=1, disabling nonfinite values.
@@ -246,7 +262,6 @@ impl CharacterAnimator {
             return Err(MotionError::InvalidRig);
         }
         if !self.db.same_storage(db) {
-            db.check_model(&self.binding.joints, self.feet.binding)?;
             self.db = db.clone();
             self.cursor = Cursor::default();
         }
@@ -256,11 +271,22 @@ impl CharacterAnimator {
     /// Start or interrupt a full-body action on the next tick. Its final
     /// sample automatically leads back into matching without a reset.
     pub fn play(&mut self, action: &MotionTake) -> Result<(), MotionError> {
+        self.play_from(action, 0)
+    }
+
+    /// Align any non-final sample to the last displayed tick. The next tick
+    /// uses its successor and original frame number, including for warping.
+    /// With no history, display the alignment sample at the supplied root.
+    pub fn play_from(&mut self, action: &MotionTake, alignment: usize) -> Result<(), MotionError> {
+        if alignment >= action.frames.len() - 1 {
+            return Err(MotionError::InvalidTake);
+        }
         if action.joints() != self.binding.joints.len() {
             return Err(MotionError::InvalidRig);
         }
         self.action = Some(Playback {
             action: action.clone(),
+            start: alignment,
             current: None,
         });
         Ok(())
@@ -306,8 +332,7 @@ impl CharacterAnimator {
                 self.feet.support(),
             )?
         };
-        self.blend
-            .advance(sample.body, sample.alignment, sample.gap, first);
+        self.blend.advance(&sample, first);
         let hip = self.blend.hip();
         self.binding
             .write_pose(&mut self.pose, rig, hip, self.blend.rotations());
@@ -331,12 +356,14 @@ impl CharacterAnimator {
         };
         let authored = root.rotation() * sample.delta.pos;
         if let MotionSource::Action { frame, last } = step.source {
-            step.root = self
-                .action
-                .as_ref()
-                .unwrap()
-                .action
-                .warp(root, frame, proposed, hooks);
+            if !first {
+                step.root = self
+                    .action
+                    .as_ref()
+                    .unwrap()
+                    .action
+                    .warp(root, frame, proposed, hooks);
+            }
             if last {
                 self.action = None;
             }

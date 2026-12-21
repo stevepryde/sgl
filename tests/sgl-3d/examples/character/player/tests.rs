@@ -42,11 +42,16 @@ fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
         let point = loaded.ankle_from_shoe * point;
         let anchor = sole.transform_point3(point);
         let mut clearance = 0f32;
+        let mut apex = Vec::new();
+        let mut recovery = Vec::new();
         // A quick tap between two frames must register exactly once.
         keys.key(KeyCode::Space, true);
         keys.key(KeyCode::Space, false);
         for tick in 0..86 {
-            p.step(keys.sample(0.))?;
+            let step = p.step(keys.sample(0.))?;
+            if matches!(step.source, MotionSource::Locomotion(_)) {
+                recovery.push(boots.map(|boot| joint(&mut p, boot.leg.tip).w_axis.z));
+            }
             if tick < 12 {
                 // The same point of the planted boot must stay down as the
                 // knees bend. Swapping the leading leg drags it forwards.
@@ -68,8 +73,31 @@ fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
                 .fold(f32::INFINITY, f32::min);
             assert!(low >= -0.001, "foot through floor at {approach}+{tick}");
             clearance = clearance.max(low);
+            if p.root.pos.y > 0.5 {
+                apex.push(boots.map(|boot| joint(&mut p, boot.leg.mid).w_axis.truncate()));
+            }
         }
         assert!(clearance > 0.5, "feet never cleared the floor");
+        // A one-frame change of bend plane at the apex used to pull
+        // the knees several centimetres sideways and immediately back.
+        for trio in apex.windows(3) {
+            for side in 0..2 {
+                let midpoint = trio[0][side].lerp(trio[2][side], 0.5);
+                let error = trio[1][side].distance(midpoint);
+                assert!(error < 0.01, "knee {side} popped {error} m near the apex");
+            }
+        }
+        // Once the boot rolls forward, releasing the plant should not
+        // kick it several centimetres backward for a single frame.
+        for frame in recovery.windows(3) {
+            for side in 0..2 {
+                let back = frame[0][side].min(frame[2][side]) - frame[1][side];
+                assert!(
+                    back < 0.01,
+                    "boot {side} bounced back {back} m after landing"
+                );
+            }
+        }
         let start = p.root.pos;
         for _ in 0..18 {
             assert!(matches!(
@@ -239,6 +267,78 @@ fn running_reversal_keeps_weight_on_the_ground() -> Result<()> {
             p.root.pos.z < start.z - 0.3,
             "did not push off into the run"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupt_a_punch_and_rejoin_the_middle_of_a_dance() -> Result<()> {
+    use sgl_3d::glam::Quat;
+    // Observe the actual blend before any game layers or foot corrections.
+    struct Capture([usize; 22], [Quat; 22]);
+    impl CharacterHooks for Capture {
+        fn layers(&mut self, _: &Rig, pose: &mut Pose, _: &MotionStep) {
+            self.1 = self.0.map(|j| pose.nodes[j].rotation);
+        }
+    }
+    let mut p = player()?;
+    let mut take = |action| {
+        p.library
+            .get(action, p.animator.pose(), &p.rig, &mut p.world.kaze)
+            .clone()
+    };
+    let punch = take(Action::Attack);
+    let dance = take(Action::Dance);
+    let mut capture = Capture(p.world.kaze.bones, [Quat::IDENTITY; 22]);
+    let mut tick = |actor: &mut CharacterAnimator| -> Result<_> {
+        let targets = MotionTrajectory::from_velocity(p.root, Vec3::ZERO, 0.);
+        let step = actor.tick(&p.rig, p.root, targets, &mut capture)?;
+        p.root = step.root;
+        Ok((capture.1, step.hip, step.source))
+    };
+    let actor = &mut p.animator;
+    // Reference the same take uninterrupted. Include a five-tick tail.
+    for (alignment, length) in [(67, 12), (175, 5)] {
+        actor.reset();
+        actor.play_from(&dance, alignment + length - 2)?;
+        tick(actor)?;
+        let reference = [tick(actor)?, tick(actor)?];
+        actor.reset();
+        actor.play_from(&dance, 35)?;
+        tick(actor)?;
+        tick(actor)?;
+        actor.play_from(&punch, 4)?;
+        for _ in 0..4 {
+            tick(actor)?;
+        }
+        let (a, x, _) = tick(actor)?;
+        let (b, y, _) = tick(actor)?;
+        actor.play_from(&dance, alignment)?;
+        let (c, z, _) = tick(actor)?;
+        assert!((z - y).abs_diff_eq(y - x, 1e-5));
+        for i in 0..22 {
+            let expected = b[i] * a[i].inverse() * b[i];
+            assert!(
+                c[i].abs_diff_eq(expected, 1e-5) || c[i].abs_diff_eq(-expected, 1e-5),
+                "velocity at {}",
+                JOINTS[i]
+            );
+        }
+        for _ in 2..length - 1 {
+            tick(actor)?;
+        }
+        for (expected, hip, source) in reference {
+            let (actual, now, frame) = tick(actor)?;
+            assert_eq!(frame, source);
+            assert!(hip.abs_diff_eq(now, 1e-5));
+            for i in 0..22 {
+                assert!(
+                    actual[i].abs_diff_eq(expected[i], 1e-5),
+                    "rejoin at {}",
+                    JOINTS[i]
+                );
+            }
+        }
     }
     Ok(())
 }

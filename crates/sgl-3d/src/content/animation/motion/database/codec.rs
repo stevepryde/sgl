@@ -94,7 +94,6 @@ pub(super) fn load(bytes: &[u8], joints: usize) -> Option<MotionDatabase> {
     let index = Arc::new(index::Index::new(weights, rows, &remaining));
     Some(MotionDatabase {
         samples,
-        network: None,
         remaining,
         index,
     })
@@ -168,7 +167,7 @@ impl Samples {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Row<'a> {
+pub(in super::super) struct Row<'a> {
     ranges: &'a [u8],
     data: &'a [u8],
     joints: usize,
@@ -181,7 +180,7 @@ impl Row<'_> {
             yaw: float(self.data, 8),
         }
     }
-    pub(super) fn contacts(self) -> [f32; 2] {
+    pub(in super::super) fn contacts(self) -> [f32; 2] {
         [18, 20].map(|i| word(self.data, i) as f32 / SCALE)
     }
     fn component(self, channel: usize, offset: usize) -> f32 {
@@ -189,7 +188,7 @@ impl Row<'_> {
         let h = float(self.ranges, channel * 8 + 4);
         l + (h - l) * (word(self.data, offset) as f32 / SCALE)
     }
-    pub(super) fn hip(self) -> Vec3 {
+    pub(in super::super) fn hip(self) -> Vec3 {
         Vec3::from_array([0, 1, 2].map(|j| self.component(j, 12 + 2 * j)))
     }
     fn omitted(self, j: usize) -> usize {
@@ -208,7 +207,7 @@ impl Row<'_> {
         }
         (q, sum)
     }
-    pub(super) fn rotation(self, j: usize) -> Quat {
+    pub(in super::super) fn rotation(self, j: usize) -> Quat {
         let omitted = self.omitted(j);
         let (mut values, sum) = self.retained(j, omitted);
         values[omitted] = (1. - sum).max(0.).sqrt();

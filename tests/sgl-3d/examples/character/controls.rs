@@ -74,6 +74,7 @@ impl Controls {
             (KeyV, 1660..1661),
             (KeyF, 1780..1781),
             (KeyB, 1860..1861),
+            (KeyF, 1980..1981), // Interrupt the dance mid-step.
         ] {
             if tick == interval.start || tick == interval.end {
                 self.key(key, tick == interval.start);

@@ -539,8 +539,12 @@ fn motion_matching_and_rolling_support_reuse_storage() {
     }
     let rig = rig();
 
-    let joints = [0, 16, 17, 18, 21, 22, 23].map(|n| NODES - 1 - n);
-    let feet = [1, 4].map(|i| MotionFoot {
+    // Exercise the real full-body model on this rig's corresponding limbs.
+    let joints = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24,
+    ]
+    .map(|n| NODES - 1 - n);
+    let feet = [14, 18].map(|i| MotionFoot {
         leg: TwoBoneIk::new(joints[i], joints[i + 1], joints[i + 2]),
         knee_axis: Vec3::X,
         ankle_from_shoe: Quat::IDENTITY,
@@ -555,7 +559,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
                 hip: Vec3::Y * height,
                 contacts: Some([1.; 2]),
             }; 40],
-            &[Quat::IDENTITY; 280],
+            &[Quat::IDENTITY; 40 * 22],
         )
         .unwrap();
         let bytes = MotionDatabase::bake(&rig, &joints, feet, &[take]).unwrap();
@@ -563,7 +567,14 @@ fn motion_matching_and_rolling_support_reuse_storage() {
     };
     let db = prepare(0.);
     let crouched = prepare(-0.1);
-    let mut actor = CharacterAnimator::new(&db, &rig, &joints, feet).unwrap();
+    let model = sgl_3d::animation::MotionTransitionModel::from_bytes(include_bytes!(
+        "../fixtures/character/transition.sgtn"
+    ))
+    .unwrap();
+    let mut actor = CharacterAnimator::new(&db, &rig, &joints, feet)
+        .unwrap()
+        .with_transition_model(&model)
+        .unwrap();
     actor.set_adaptation(MotionAdaptation {
         terrain: 1.,
         stride: 1.,
@@ -575,7 +586,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         next: root,
         future: [root; 3],
     };
-    let frames: [_; 4] = std::array::from_fn(|i| MotionFrame {
+    let frames: [_; 14] = std::array::from_fn(|i| MotionFrame {
         root: MotionRoot {
             pos: Vec3::Z * (0.02 * i as f32),
             yaw: 0.,
@@ -583,7 +594,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         hip: Vec3::Y,
         contacts: (i != 3).then_some([0., 1.]),
     });
-    let action = MotionTake::new(&frames, &[Quat::IDENTITY; 28])
+    let action = MotionTake::new(&frames, &[Quat::IDENTITY; 14 * 22])
         .unwrap()
         .with_warp_window(MotionWarpWindow { start: 0, end: 3 })
         .unwrap();

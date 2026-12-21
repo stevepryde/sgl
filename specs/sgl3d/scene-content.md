@@ -682,18 +682,25 @@ pair. Fit the offsets at ticks
 zero and one to continue outgoing motion, then evaluate at integer ages
 starting at one with rate 0.32 per tick. No second smoothing pass.
 
-A game may attach a rig-specific in-between model to a locomotion database
-with `MotionDatabase::with_transition_model`. The offline compiler fits
-missing intervals inside independent recorded takes. SGTN v1 stores a
-fixed dense network and the ordered leg columns. Validate the model and
-leg binding at load/bind time. Only cuts within that database use it.
-From the last two pre-IK poses and the incoming poses at ticks 11 and 12
-relative to alignment, infer a paired leg and pelvis curve once per cut.
-Match outgoing velocity on tick one and rejoin the recorded positions
-and velocity on ticks 11 and 12. An interruption starts from actual
-outputs. Keep inertialization on other channels, actions, database changes
-and unsupported rotations. Reset discards the curve. Use fixed scratch
-space on both native and wasm32.
+An actor may bind a shared `MotionTransitionModel` using
+`CharacterAnimator::with_transition_model`. SGTN v2 replaces the v1
+locomotion-only model and moves ownership from the database to the actor.
+Fit missing intervals across the complete rig from separate recorded
+takes and retargeted actions. Hold out disjoint intervals or entire clips
+with their mirrors. Validate the model layout, column count and leg binding.
+Use the last two actual pre-layer, pre-IK outputs and last support scores
+even after a cancellation, posture swap or interruption. On any cut
+(including action entry, exit and replacement), infer once for the hip
+translation and every rotation in binding order. Work in a quaternion
+chart relative to each outgoing joint. Continue its angular velocity on
+tick one, join the incoming sample and velocity on the final two ticks
+and bound learned deviations between them. Preserve the intervening
+authored action arc in proportion to how closely the channel already
+matches the incoming pose and velocity. Use up to twelve ticks, limited
+by the remaining take. With fewer than five ticks or without weights use
+the ordinary two-sample blend. Keep root deltas, contacts, gameplay timing,
+layers, IK and observations on their original clock. Discard stale curves
+on reset. Allocate scratch at bind time on both native and wasm32.
 
 Steering proposes world movement from captured local displacement and
 the next target (62/38, velocity and turn response 0.29). A game may
@@ -738,9 +745,12 @@ Use a separate compatible database for a posture with distinct eligible
 takes. A change forces a fresh search without losing history. A full-body
 action consists of 60 Hz samples in binding order with a root, hip,
 rotations and optional foot support. On entry or interruption, align the
-first sample with the preceding tick and fit the same offsets using its
-successor. Apply XYZ and yaw deltas relative to the resolved root.
-Unsupported phases release anchors and bypass foot IK. On completion or
+selected sample with the preceding tick and continue with its successor.
+`play_from` selects any alignment with at least one successor, retaining
+original indices for warp windows, contact lookahead and completion.
+`play` selects zero. A cold start displays the alignment itself without
+displacement or warp. Apply XYZ and yaw deltas relative to the resolved
+root. Unsupported phases release anchors and skip floor probes. On completion or
 cancellation, search immediately with the last observation, free of the
 old row bias, retaining the outgoing pre-IK pair and actual planar root
 velocity. A teleport discards both histories. A game can sample ordinary
@@ -762,6 +772,8 @@ unchanged. Collision resolution has final authority even at the endpoint.
 After layers, stride and orientation adjust swing offsets about the leg
 root by bounded differences between authored and resolved planar travel
 smoothed in heading space. Leave held anchors out of swing warping.
+After flight, ease travel corrections in as weight transfers to the
+first stride.
 Orientation shifts the horizontal reach limit from a 20 cm circle at the
 free ankle toward 70% of usable leg length around the hip. Preserve at
 least the authored horizontal extension. With orientation enabled, keep
@@ -770,8 +782,9 @@ using shoe dimensions to reserve clearance and preferring the more
 strongly supported foot. Apply the adjustment before clearance and
 guide knee bend away from the opposite leg. Maintain a loaded shoe's
 heading into an action, releasing the bounded twist as the foot lifts.
-Leg separation remains active without floor support. As travel stops
-with both feet planted, ease the displayed pelvis back between the
+In flight, limit shoe guidance to the ankle displacement needed for leg
+separation so a small correction preserves the recorded bend plane.
+As travel stops with both feet planted, ease the displayed pelvis back between the
 ankles without moving their anchors or the gameplay root. Gather both goals
 before moving either leg. Smooth shoe tilt on continuous slopes while
 retaining authored roll. Measure clearance and rolling support against

@@ -2208,3 +2208,53 @@ fn settling_after_lateral_motion_keeps_weight_over_the_planted_feet() {
     let x = root.pos.x + joint(&actor, &rig, 0).w_axis.x;
     assert!((-0.1..0.1).contains(&x), "hips outside the stance at {x}");
 }
+
+#[wasm_bindgen_test(unsupported = test)]
+fn mid_take_start_skips_past_travel_and_keeps_the_warp_clock() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let mut frames = [airborne(Vec3::Y); 5];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.root.pos = Vec3::Z * (i * i) as f32;
+    }
+    let take = action(&frames)
+        .with_warp_window(MotionWarpWindow { start: 0, end: 3 })
+        .unwrap();
+    let root = MotionRoot {
+        pos: Vec3::X,
+        yaw: 0.,
+    };
+    let target = MotionRoot {
+        pos: Vec3::Z * 4.,
+        yaw: 0.,
+    };
+    let mut hooks = Warp {
+        target: Some(target),
+        ..Default::default()
+    };
+    actor.play_from(&take, 2).unwrap();
+    let start = actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+    assert_eq!(start.root, root);
+    assert!(hooks.calls.is_empty());
+    assert_eq!(actor.play_from(&take, 4), Err(MotionError::InvalidTake));
+    let aligned = actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+    assert_eq!(hooks.calls, [3]);
+    assert_eq!(aligned.root, target);
+    actor.play_from(&take, 3).unwrap();
+    let end = actor.tick(&rig, target, stationary(), &mut hooks).unwrap();
+    assert_eq!(end.root.pos, Vec3::Z * 11.);
+    assert_eq!(
+        end.source,
+        MotionSource::Action {
+            frame: 4,
+            last: true
+        }
+    );
+    assert!(
+        actor
+            .tick(&rig, end.root, stationary(), &mut ())
+            .unwrap()
+            .changed
+    );
+}

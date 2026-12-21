@@ -65,8 +65,10 @@ Keep this credit, licence link and change description with distributed derivativ
 - `transition.sgtn` and `transition.json` are the trained weights and
   source record from [Kaze's compiled Neutral database](https://github.com/stevepryde/sgl-tech/blob/c6321fa631a8c512698668c748b479a0ee788947cd45c07771f6b22a896a6c01/assets/kaze/locomotion.sgmm).
   Run the [trainer](../../../../scripts/motion_compiler/README.md#train-in-betweens)
-  on that file with its provenance and the same six columns to rebuild.
-  Live neutral locomotion uses the network. The reference replay excludes
+  from sgl-tech with that database, its provenance, both Quaternius libraries,
+  `--legs 14 15 16 18 19 20 --actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword`.
+  Live play uses it across postures and actions. At 33 seconds the demo
+  interrupts the dance with a punch. The reference replay excludes
   it because the training corpus also includes the replay interval.
 - `mm_db.bin` contains 77,718 samples in the [SGL motion format](../../../../crates/sgl-3d/docs/motion.md).
   The 22 joint names in [kaze.rs](kaze.rs)

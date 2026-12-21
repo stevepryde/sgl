@@ -149,6 +149,7 @@ pub(super) struct Feet {
     adaptation: MotionAdaptation,
     drop: f32,
     balance: Vec3,
+    landing: bool,
     authored: Vec3,
     actual: Vec3,
     twist: [f32; 2],
@@ -161,6 +162,7 @@ impl Feet {
             adaptation: Default::default(),
             drop: 0.,
             balance: Vec3::ZERO,
+            landing: false,
             authored: Vec3::ZERO,
             actual: Vec3::ZERO,
             twist: [0.; 2],
@@ -203,6 +205,7 @@ impl Feet {
     pub fn release(&mut self) {
         self.twist = [0.; 2];
         self.unplant();
+        self.landing = false;
     }
 
     fn unplant(&mut self) {
@@ -230,6 +233,7 @@ impl Feet {
         let flight = ground.step.contacts.is_none();
         if flight {
             self.unplant();
+            self.landing = true;
             if self.adaptation.orientation == 0. {
                 return Ok(());
             }
@@ -339,7 +343,14 @@ impl Feet {
                 // Fade shoe guidance as it pitches along the leg or points
                 // behind the knee, where its projected direction can reverse.
                 let guide = front.lerp(goal.forward, front.dot(goal.forward).clamp(0., 1.));
-                let bend = thigh - authored * thigh.dot(authored) + guide * (0.25 * goal.span);
+                // In flight a tiny clearance correction can turn IK on for
+                // just one tick. Keep the captured bend plane as the ankle
+                // correction goes to zero, even if the shoe points away.
+                let mut guidance = 0.25 * goal.span;
+                if flight {
+                    guidance = guidance.min(target.distance(goal.authored_ankle));
+                }
+                let bend = thigh - authored * thigh.dot(authored) + guide * guidance;
                 let direction =
                     separation::bend(&goal, axis, target.distance(hip), bend, foot.half_width);
                 let pole = hip.lerp(target, 0.5) + direction;
@@ -421,9 +432,13 @@ impl Feet {
         } else {
             (1. - contact / PLANT).max(0.)
         };
-        let offset = ground
-            .travel
-            .offset(yaw * (ankle - hip), swing, self.adaptation);
+        // A landing can go straight from locked to most of a swing.
+        // Ease the first stride in as this boot transfers its weight.
+        let travel_weight = if self.landing { 1. - p.weight } else { 1. };
+        let offset =
+            ground
+                .travel
+                .offset(yaw * (ankle - hip), swing * travel_weight, self.adaptation);
         let world = step.root.pos + yaw * ankle + offset;
         let terrain = self.adaptation.terrain;
         let slope = self.adaptation.slope;
@@ -555,7 +570,11 @@ impl Feet {
             clearance += (nearest - clearance) * terrain;
         }
         let anticipate = step.anticipated[i] > PLANT && clearance < 0.07;
+        let loaded = p.weight > 0.;
         p.weight = (p.weight + if p.held || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
+        if loaded && p.weight == 0. {
+            self.landing = false;
+        }
         let amount = p.weight * p.weight * (3. - 2. * p.weight);
         let limit = span * 0.22 * terrain;
         let mut lift = (-clearance * if clearance < 0. { 1. } else { amount })

@@ -146,26 +146,32 @@ movement or breaks the pose layout can fail the tick and reset history.
 ## Learned in-betweens
 
 ```rust
-let neutral = MotionDatabase::from_bytes(motion, joints.len())?
-    .with_transition_model(weights)?;
+let model = MotionTransitionModel::from_bytes(weights)?;
+let mut actor = CharacterAnimator::new(&neutral, &rig, &joints, feet)?
+    .with_transition_model(&model)?;
 ```
 
-Train on grounded locomotion in the same rig, rest axes and column order.
-Binding checks the six leg columns. It cannot identify rest axes or a
-different character with the same mapping. See the [SGTN trainer](../../../scripts/motion_compiler/README.md#train-in-betweens).
+Bind once before the first tick. Share the model across actors using
+the same rig, rest axes and column order. Binding checks joint count and
+the six leg columns. Rest axes and the identity of other joints are the
+caller’s responsibility. Retrain SGTN v1 assets with the
+[SGTN v2 trainer](../../../scripts/motion_compiler/README.md#train-in-betweens).
 
-On a cut within this database the CPU evaluates the network once. The
-inputs are the last two pre-IK poses, destination poses at 11 and 12
-ticks after alignment and support scores at both ends. It adjusts a
-cubic path for hip position and the pelvis, thigh, shin and foot rotations.
-The first tick continues the outgoing velocity in rotation-vector space.
-The last two ticks recover the captured incoming motion. A new cut can
-interrupt the path and uses the actual last two outputs.
+On a match, posture change, action entry, replacement or exit, the CPU
+evaluates the network once. It sees the last two actual pre-IK poses,
+the final two incoming poses and support at both ends. It generates a
+hip path and all mapped rotations over up to twelve ticks. Each joint
+uses an outgoing-relative rotation vector. The first tick continues
+outgoing velocity and the final two ticks use the incoming performance
+exactly. A new cut can interrupt this path immediately.
 
-The ordinary two-sample blend handles other joints, rotations near the
-rotation-vector discontinuity, action boundaries and changes of database.
-Leaving the model off keeps ordinary blending everywhere. Grounding and
-leg separation run after blending.
+For actions, channels that already line up retain more of the recorded
+arc, including a movement that goes out and back inside the gap. The
+network shapes the transition between poses. It does not generate
+gameplay root motion, choose actions, enforce anatomical limits or solve
+collisions. Layers, grounding and leg separation still run afterwards.
+Without weights or with fewer than five ticks remaining, the actor
+uses ordinary two-sample blending. Reset clears history and keeps the model.
 
 ## Terrain and travel
 
@@ -197,6 +203,9 @@ These adjustments leave root movement to the game.
 `step.hip` remains the blended value. Read the finished pose for the
 settled pelvis. Airborne samples release the plants and terrain history.
 Leg separation stays active and any twist correction fades in flight.
+In the air, knee guidance scales with the actual ankle correction to
+preserve the recorded bend. After landing, the first stride takes up
+travel adjustments gradually as the supporting foot unloads.
 `reset()` clears all history and cancels playback, retaining the strengths.
 
 ## Postures and actions
@@ -229,9 +238,12 @@ correction. A missing or nonfinite target uses that tick's authored delta.
 Collision resolution can still stop the action short. Subsequent samples
 continue relative to the resolved endpoint.
 
-Call `play(&action)` once to start or interrupt. Sample zero aligns
-with the preceding tick on a cut. The next sample supplies the incoming
-velocity. A cold start displays sample zero. Check `MotionStep::source`
+Call `play(&action)` once to start or interrupt at sample zero.
+Use `play_from(&action, alignment)` for any sample with a successor.
+For example, alignment 18 on a running actor displays frame 19 next,
+applying travel from 18 to 19. An actor with no history displays frame
+18 at its supplied root. Warp windows and callbacks retain the original
+indices. An invalid alignment leaves the current action intact. Check `MotionStep::source`
 for the current sample and the last action frame. Completion and
 `cancel_action()` resume matching from the solved body, retaining the
 outgoing velocity without resuming the pre-action row. See

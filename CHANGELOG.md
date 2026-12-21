@@ -15,8 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
-- `sgl-3d` [`MotionDatabase::with_transition_model`](crates/sgl-3d/docs/motion.md#learned-in-betweens) optionally generates pelvis and leg motion on cuts with SGTN v1 weights. Nonzero `MotionAdaptation::orientation` now keeps the legs apart and steadies the loaded shoe at action entry. Existing games need no asset changes.
-
+- `sgl-3d` [`MotionAdaptation`](crates/sgl-3d/docs/motion.md#terrain-and-travel) now scales airborne knee guidance with boot displacement and eases stride and steering adjustments into the first step after landing. No game-code changes are needed.
+- `sgl-3d` [full-body transitions](crates/sgl-3d/docs/motion.md#learned-in-betweens) now span locomotion and actions. Retrain SGTN v1 weights as v2, load with `MotionTransitionModel::from_bytes` and move `with_transition_model(&model)` from the database to the actor. Use `play_from` to enter an action mid-take. Nonzero `MotionAdaptation::orientation` keeps legs apart and steadies the loaded shoe at action entry.
 - `sgl-3d` [`MotionIntent` and `CharacterAnimator`](crates/sgl-3d/docs/motion.md#terrain-and-travel) now predict pivot exits, prefer compatible foot contacts with stride or orientation enabled and sample the planted sole with terrain enabled. Return point heights from `floor_height` if your game previously expanded each query to the whole shoe.
 - `sgl-3d` adds an [offline compiler](crates/sgl-3d/docs/motion.md#offline-motion-compiler) for SGMM v1 locomotion and SGMT v1 actions. No game-code changes are needed.
 - `sgl-3d` adds [`MotionIntent` and `MotionLean`](crates/sgl-3d/docs/motion.md#live-controls-and-torso-lean) for optional live input smoothing and torso pitch and bank. No game-code changes are needed.

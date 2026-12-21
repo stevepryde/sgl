@@ -128,20 +128,31 @@ uv run --with numpy --with scipy python scripts/motion_compiler/train_transition
     --out target/motion/kaze/transition.sgtn
 ```
 
-The trainer splits off the final tenth of each take before making
-overlapping windows. A window uses poses at ticks −1, 0, 11 and 12,
-and the scores at 0 and 12. It learns two residual coefficients for
-each scalar of a cubic path through ticks 0, 1, 11 and 12, extrapolating
-tick 1 from the outgoing velocity. The report compares reconstructed
-ticks 2–10 against recorded samples. This measures missing motion
-within takes. Test cuts across takes and contacts in the actual game.
-Keep the adjacent JSON record and the input credits with distributed weights.
+For additional actions, pass source names from the compiled record,
+for example `--actions UAL1`. Run from the same working directory as
+the compiler with the credited donor, motion and target GLBs available.
+The trainer verifies their hashes and retargets and mirrors named actions.
+Use `--hold-out Jump Punch` to keep those entire families (the text
+before the first underscore) and their mirrors for evaluation.
+The sgl-tech Kaze build uses `--actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword`.
 
-SGTN v1 uses little-endian values without padding. The header is ASCII
-`SGTN`, u16 version 1 and the six u16 leg columns. The remaining values
-are f32 input means and scales (100 each), output means and scales
-(48 each), then dense layers 100→96→96→48. Each layer stores output-major
-weights followed by biases. The two hidden layers use tanh. See
+The trainer sets the final tenth of each database take aside before
+sampling 5–12 tick gaps. It works relative to each outgoing rotation.
+Two residual functions vanish at ticks 0, 1, N−1 and N. The network
+learns how much of each boundary velocity deviation to use in each
+function, sharing the same layers across joints. A channel moving at
+constant velocity receives no residual. The report compares reconstructed
+ticks 2–10 of twelve-tick gaps with the original recordings. Measure
+cross-take cuts, the captured action path and contacts separately in game.
+Keep the JSON record and the input credits with distributed weights.
+
+SGTN v2 uses little-endian values without padding. The header is ASCII
+`SGTN`, u16 version 2, u16 joint count J and six u16 leg columns. The
+remaining values are f32. First come means and scales for the 17 + 15J
+inputs, then a dense layer with 16 outputs. Each channel combines these
+16 pose features with nine local measurements in a shared 25→32→32→4
+network. Each layer stores output-major weights then biases. All layers
+except the final one use tanh. See
 [the runtime](../../crates/sgl-3d/docs/motion.md#learned-in-betweens).
 
 ### SGMT v1 action layout

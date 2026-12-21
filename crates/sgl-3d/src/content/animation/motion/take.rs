@@ -71,19 +71,25 @@ impl MotionTake {
 
 pub(super) struct Playback {
     pub action: MotionTake,
+    pub start: usize,
     pub current: Option<usize>,
 }
 
 impl Playback {
     pub fn advance(&mut self, first: bool) -> super::Sample<'_> {
         let cut = self.current.is_none() && !first;
-        let i = self.current.map_or(usize::from(!first), |i| i + 1);
+        let prev = self.current.unwrap_or(self.start);
+        let i = prev + usize::from(!first);
         let frames = &self.action.frames;
-        let prev = i.saturating_sub(1);
+        let n = (frames.len() - 1 - prev).min(super::transition::HORIZON_TICKS);
         let frame = frames[i];
         self.current = Some(i);
         super::Sample {
-            gap: None,
+            gap: (cut && n >= 5).then_some(super::transition::Gap::Action {
+                take: &self.action,
+                start: prev,
+                ticks: n,
+            }),
             body: self.action.body(i),
             alignment: cut.then(|| self.action.body(prev)),
             delta: frames[prev].root.relative(frame.root),

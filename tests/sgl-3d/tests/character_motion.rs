@@ -213,3 +213,69 @@ fn bake_comparison() -> Result<()> {
     }
     Ok(())
 }
+
+// An uninterrupted positive wrist spin should carry on past a half-turn,
+// even when the endpoint alone suggests a shorter negative rotation.
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn wrist_keeps_turning_through_a_half_turn() {
+    let mut rig = load_slice(include_bytes!("../fixtures/character/kaze.glb"))
+        .unwrap()
+        .rig;
+    let kaze = Kaze::new(&mut rig).unwrap();
+    let db = MotionDatabase::from_bytes(DATABASE, JOINTS.len()).unwrap();
+    let model =
+        MotionTransitionModel::from_bytes(include_bytes!("../fixtures/character/transition.sgtn"))
+            .unwrap();
+    let mut actor = CharacterAnimator::new(&db, &rig, &kaze.bones, kaze.feet())
+        .unwrap()
+        .with_transition_model(&model)
+        .unwrap();
+    let root = MotionRoot::default();
+    let target = MotionTrajectory::from_velocity(root, Vec3::ZERO, 0.);
+    let spin = |start: f32, speed: f32, count| {
+        let mut rotations = vec![Quat::IDENTITY; count * JOINTS.len()];
+        for (i, pose) in rotations.chunks_exact_mut(JOINTS.len()).enumerate() {
+            pose[9] = Quat::from_rotation_x((start + speed * i as f32).to_radians());
+        }
+        MotionTake::new(
+            &vec![
+                MotionFrame {
+                    root,
+                    hip: Vec3::Y,
+                    contacts: None
+                };
+                count
+            ],
+            &rotations,
+        )
+        .unwrap()
+    };
+    let tick = |actor: &mut CharacterAnimator| {
+        actor.tick(&rig, root, target, &mut ()).unwrap();
+        actor.pose().nodes[kaze.bones[9]].rotation
+    };
+    actor.play(&spin(-12.5, 12.5, 2)).unwrap();
+    tick(&mut actor);
+    let mut last = tick(&mut actor);
+    actor.play(&spin(31.5, 12.5, 13)).unwrap();
+    for _ in 0..12 {
+        let now = tick(&mut actor);
+        let delta = (now * last.inverse()) * Vec3::Y;
+        assert!(
+            delta.z > 0. && angle(last, now) < 25.,
+            "wrist step {:?}°",
+            angle(last, now)
+        );
+        last = now;
+    }
+    // With only two ticks left, the ordinary blend must unwrap the
+    // two incoming offsets across the same boundary.
+    actor.reset();
+    actor.play(&spin(0., 0., 2)).unwrap();
+    tick(&mut actor);
+    tick(&mut actor);
+    actor.play(&spin(179., 2., 3)).unwrap();
+    let a = tick(&mut actor);
+    let b = tick(&mut actor);
+    assert!(angle(a, b) < 25., "short tail step {:?}°", angle(a, b));
+}

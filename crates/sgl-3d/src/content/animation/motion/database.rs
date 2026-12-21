@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod bake;
 pub(super) mod codec;
 mod index;
-pub(super) mod transition;
+use super::transition::{Gap, HORIZON_TICKS};
 
 const FEATURES: usize = 30;
 const HORIZON: usize = HORIZONS[2];
@@ -17,7 +17,6 @@ type Features = [f32; FEATURES];
 #[derive(Debug, Clone)]
 pub struct MotionDatabase {
     samples: codec::Samples,
-    network: Option<Arc<transition::Network>>,
     remaining: Arc<[u32]>,
     index: Arc<index::Index>,
 }
@@ -35,11 +34,6 @@ impl MotionDatabase {
 
     pub(super) fn same_storage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.index, &other.index)
-            && match (&self.network, &other.network) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
     }
 
     fn contact_cost(&self, i: usize, support: [Option<[f32; 2]>; 2], walk: f32) -> f32 {
@@ -116,17 +110,12 @@ impl Cursor {
         let frame = matched + usize::from(!first);
         let row = db.samples.row(frame);
         let [current, alignment] = scratch;
-        // A reset cursor means action exit, startup or posture change.
-        // Only a cut within this database has two compatible endpoints.
-        let gap = match (&db.network, self.frame) {
-            (Some(net), Some(out)) if changed => Some(transition::Gap {
-                net,
-                contacts: db.samples.row(out).contacts(),
-                penultimate: db.samples.row(matched + 11),
-                end: db.samples.row(matched + 12),
-            }),
-            _ => None,
-        };
+        // Every new match has a full search horizon in its own take.
+        let gap = changed.then(|| {
+            Gap::Database(
+                [matched + HORIZON_TICKS - 1, matched + HORIZON_TICKS].map(|i| db.samples.row(i)),
+            )
+        });
         self.frame = Some(frame);
         self.phase = (self.phase + 1) % PERIOD;
         Ok(Sample {
