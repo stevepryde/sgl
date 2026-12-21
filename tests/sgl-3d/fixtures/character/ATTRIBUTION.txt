@@ -7,6 +7,8 @@ https://creativecommons.org/licenses/by/4.0/
 The game example and test data use the Neutral performances, trimmed,
 retargeted to Kaze and mirrored with computed support, trajectory and
 joint features. The crouch subset lowers the body and re-solves the legs.
+Both locomotion databases use SGMM v1 with quantized hips, support and
+rotations. A 256-frame walk excerpt retains the original float samples.
 The reference route and comparison poses derive from those recordings.
 
 Universal Animation Library 1 and 2 Standard by Quaternius

@@ -570,7 +570,7 @@ state machines and selection of clip layers are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Character motion (D-254, D-256).** Option E is the CPU character motion path
+**Character motion (D-254, D-256, D-257).** Option E is the CPU character motion path
 in content/animation. It uses the same Pose, IK and secondary motion as
 clip playback and adds no stage, renderer state or GPU contract. A game
 supplies one desired next world root and three future ground positions
@@ -579,12 +579,12 @@ to the same world as the actual root. The caller advances at 60 Hz,
 resolves movement against gameplay constraints and may interpolate for
 display. Interpolated poses never drive the search.
 
-A shareable database holds ordered 60 Hz takes, with a remaining-frame
-count to the end of each take, unscaled features, ground root XZ and
+A shareable database holds ordered 60 Hz takes, ground root XZ and
 continuous yaw, hip XYZ, two contacts and parent-local XYZW rotations
-(hips in the moving yaw frame). Keep full f32 precision and order. Reject
-invalid dimensions, nonfinite data, inconsistent take boundaries and a
-database without a searchable frame at load. A binding maps the moving
+(hips in the moving yaw frame). Keep source order and f32 features and
+roots. Derive remaining ticks per row from take lengths. Reject invalid
+dimensions, nonfinite data, inconsistent take boundaries and a database
+without a searchable frame at load. A binding maps the moving
 root, joints, leg chains, knee bend axes and sole geometry to a single
 rig. Use a unit rotation to map a shoe (+X across, +Z towards the toes)
 into each ankle's local frame. Measure sole offsets in metres relative
@@ -594,26 +594,47 @@ The game supplies character-specific adjustments, motion
 assets and retargeting. No character names or model-specific joint order
 are built into the library.
 
-The prepared float layout starts with 30 multipliers, then rows of
-`39 + 4 × joint_count` values. A row stores remaining ticks (zero on
-the last sample), 30 features, X/Z/yaw, hip XYZ, left and right contact,
-and joint quaternions in binding order. Store distances in metres, angles
-in radians and rates per second. For each horizon store X/Z displacement
+SGMM v1 is little-endian without padding. Write ASCII SGMM, u16 version 1
+and positive joint count J, u32 row count N, positive take count T and
+zero reserved word, 30 nonnegative f32 multipliers, T positive u32 lengths
+summing to N, then N rows of 30 unweighted f32 features. Require finite
+inputs and weighted features. Follow with blocks of 256 consecutive rows
+across takes (last may be short). Each starts with f32 min/max pairs for
+hip XYZ then XYZW per joint, fitted only to retained components (zero
+pairs if unused). Per row write f32 X/Z/yaw, u16 hip XYZ, two UNORM16
+contacts preserving both strict support comparisons, two bits per joint
+for the omitted index (XYZW, low bits first, zero pad to byte), then
+three u16 retained components per joint in order. Normalize, omit the
+first largest absolute component and flip sign to make it positive.
+Quantize linearly to nearest over each range (zero for constant), restore
+the positive square root of one minus retained squared length and normalize.
+Reject reversed ranges, malformed sizes, padding and squared lengths above
+1.0. Decode only the displayed body and cut alignment into reusable
+actor storage during playback.
+
+Store distances in metres, angles in radians and rates per second.
+For each horizon store X/Z displacement
 and sine/cosine of relative yaw. Then store left ankle position and
 velocity, right ankle position and velocity, and hip velocity (XYZ
 triples). Positions are relative to the ground root. Rotate world
 velocities into the current heading frame, retaining root travel.
 Finish with pelvis Y and signed knee flexion rates from shortest
-rotation differences projected onto the bound axes. Use heading space for the pelvis, undoing any static
-parent rotation, and parent space for knees. Score each difference times
-its multiplier before squaring. A change in ordering, scaling or sample
-timing is a change in search behaviour.
+rotation differences projected onto the bound axes. Use heading space for
+the pelvis, undoing any static parent rotation, and parent space for knees.
+
+Multiply each feature at load and each query component at search time by
+its multiplier in f32. Retain only weighted features in memory. Build 30D
+boxes at load on searchable rows in 16-row leaves and 256-row parents.
+Skip empty boxes and those
+whose squared distance reaches the incumbent limit. Clamp the weighted
+query into each box and use the same ordered f32 subtraction, square and
+sum as row scoring. The result must equal exhaustive weighted search.
 
 A `MotionTake` is a series of `MotionFrame` values with rotations in
 binding order. Play it as an authored action or prepare grounded takes
-with `MotionDatabase::bake` outside the tick. Return the existing byte
-format. Take selection, root extraction, support annotation, retargeting
-and mirroring belong to the game. Baking requires planar roots (Y=0)
+with `MotionDatabase::bake` outside the tick. Return SGMM v1. Take selection,
+root extraction, support annotation, retargeting and mirroring belong to
+the game. Baking requires planar roots (Y=0)
 and both support scores on every sample. Preserve take order and
 boundaries. Compute ankle positions by FK on the authored pose without
 grounding. Use centred world differences for linear velocity with
@@ -626,7 +647,7 @@ by the mean of its component population standard deviations, using f64
 statistics and zero for a constant group. Use 2.2 for trajectory with
 an extra 1.25 on planar offsets, 1 for each ankle position triple, 0.7
 for each ankle velocity triple, 1 for hip velocity and 0.4 for angular
-rates. Retain the original prepared data for exact replay.
+rates. Compute features before quantizing bodies.
 
 Each actor owns its cursor, steering, transition history, foot plants and
 observations. On the first tick score against zero kinematics. Search

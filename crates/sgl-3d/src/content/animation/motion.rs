@@ -169,6 +169,7 @@ pub struct CharacterAnimator {
 
     workspace: IkWorkspace,
     cursor: Cursor,
+    decoded: [Vec<[f32; 4]>; 2],
     action: Option<Playback>,
     blend: Blend,
     steering: Steering,
@@ -200,6 +201,7 @@ impl CharacterAnimator {
             pose: rest,
             workspace,
             cursor: Cursor::default(),
+            decoded: std::array::from_fn(|_| vec![[0.; 4]; joints.len()]),
             action: None,
             blend: Blend::new(joints.len()),
             steering: Steering::default(),
@@ -281,8 +283,14 @@ impl CharacterAnimator {
             self.cursor = Cursor::default();
             playback.advance(first)
         } else {
-            self.cursor
-                .advance(&self.db, root, trajectory, &self.feedback, first)?
+            self.cursor.advance(
+                &self.db,
+                &mut self.decoded,
+                root,
+                trajectory,
+                &self.feedback,
+                first,
+            )?
         };
         self.blend.advance(sample.body, sample.alignment, first);
         let hip = self.blend.hip();

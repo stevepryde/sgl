@@ -48,26 +48,45 @@ fn feet() -> [MotionFoot; 2] {
     })
 }
 
+struct TestRow {
+    features: [f32; 30],
+    hip: Vec3,
+    contacts: [f32; 2],
+    rotations: [Quat; 7],
+}
+
 fn database(
     takes: usize,
     feature: usize,
-    mut edit: impl FnMut(usize, usize, &mut [f32]),
+    mut edit: impl FnMut(usize, usize, &mut TestRow),
 ) -> MotionDatabase {
-    let mut data = vec![0.; 30];
-    data[feature] = 10.;
+    let mut weights = [0.; 30];
+    weights[feature] = 10.;
+    let mut features = Vec::new();
+    let mut clips = Vec::new();
     for take in 0..takes {
+        let mut frames = Vec::new();
+        let mut rotations = Vec::new();
         for i in 0..48 {
-            let mut row = [0.; 67];
-            row[0] = (47 - i) as f32;
-            row[35] = 0.9;
-            for q in row[39..].chunks_exact_mut(4) {
-                q[3] = 1.;
-            }
+            let mut row = TestRow {
+                features: [0.; 30],
+                hip: Vec3::Y * 0.9,
+                contacts: [0.; 2],
+                rotations: [Quat::IDENTITY; 7],
+            };
             edit(take, i, &mut row);
-            data.extend(row);
+            features.push(row.features);
+            frames.push(MotionFrame {
+                root: MotionRoot::default(),
+                hip: row.hip,
+                contacts: Some(row.contacts),
+            });
+            rotations.extend(row.rotations);
         }
+        clips.push(MotionTake::new(&frames, &rotations).unwrap());
     }
-    MotionDatabase::from_bytes(bytemuck::cast_slice(&data), 7).unwrap()
+    let bytes = database::codec::encode(&clips, &features, weights).unwrap();
+    MotionDatabase::from_bytes(&bytes, 7).unwrap()
 }
 
 struct Floor {
@@ -97,17 +116,18 @@ fn cut_preserves_the_last_displayed_translation_and_spin() {
     let db = database(2, 0, |take, i, r| {
         let t = i as f32;
         let q = if take == 0 {
-            r[34] = 0.01 * t;
+            r.hip.x = 0.01 * t;
             Quat::from_rotation_z(t * 0.04)
         } else {
-            r[1] = 1.;
-            r[34] = 0.3 - t * 0.03;
+            r.features[0] = 1.;
+            r.hip.x = 0.3 - t * 0.03;
             Quat::from_rotation_x(0.5 + t * 0.06)
         };
-        r[39..43].copy_from_slice(&q.to_array());
+        r.rotations[0] = q;
     });
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let mut history = [(0f32, Quat::IDENTITY); 2];
     for i in 0..=8 {
         let mut target = stationary();
         if i == 8 {
@@ -119,19 +139,20 @@ fn cut_preserves_the_last_displayed_translation_and_spin() {
         if i == 8 {
             assert!(step.changed);
             assert_eq!(step.source, MotionSource::Locomotion(49));
-            assert!((step.hip.x - 0.08).abs() < 1e-6);
-            assert!(
-                m.pose().nodes[0]
-                    .rotation
-                    .abs_diff_eq(Quat::from_rotation_z(0.32), 1e-5)
-            );
+            let [(x0, q0), (x1, q1)] = history;
+            assert!((x1 - x0 - 0.01).abs() < 0.0001);
+            assert!((step.hip.x - x1 - (x1 - x0)).abs() < 1e-6);
+            let spin = q1 * q0.inverse();
+            assert!(spin.abs_diff_eq(Quat::from_rotation_z(0.04), 0.0001));
+            assert!(m.pose().nodes[0].rotation.abs_diff_eq(spin * q1, 1e-5));
         }
+        history = [history[1], (step.hip.x, m.pose().nodes[0].rotation)];
     }
     m.reset();
     let step = m
         .tick(&rig, MotionRoot::default(), stationary(), &mut ())
         .unwrap();
-    assert!(!step.changed && step.hip.x.abs() < 1e-6);
+    assert!(!step.changed && step.hip.x.abs() < 0.0001);
     assert!(m.pose().nodes[0].rotation.abs_diff_eq(Quat::IDENTITY, 1e-6));
 }
 
@@ -139,7 +160,9 @@ fn cut_preserves_the_last_displayed_translation_and_spin() {
 // its own uncorrected body instead will continue the first take.
 #[wasm_bindgen_test(unsupported = test)]
 fn next_search_uses_the_solved_ankle_in_heading_space() {
-    let db = database(2, 12, |t, _, r| r[13] = if t == 0 { -0.1 } else { 0.25 });
+    let db = database(2, 12, |t, _, r| {
+        r.features[12] = if t == 0 { -0.1 } else { 0.25 }
+    });
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     let root = MotionRoot {
@@ -167,7 +190,7 @@ fn next_search_uses_the_solved_ankle_in_heading_space() {
 // ankle or locking in asset space would drift by 5 cm at the end.
 #[wasm_bindgen_test(unsupported = test)]
 fn a_planted_sole_stays_in_world_space_across_root_corrections() {
-    let db = database(1, 0, |_, _, r| r[37..39].fill(1.));
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     let mut ik = IkWorkspace::default();
@@ -195,22 +218,8 @@ fn a_planted_sole_stays_in_world_space_across_root_corrections() {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
-fn broken_take_boundaries_and_misbound_legs_are_rejected() {
-    // Without a complete lookahead, an exhausted cursor could step off the end.
-    let mut rows = vec![0f32; 30 + 37 * 67];
-    for (i, r) in rows[30..].chunks_exact_mut(67).enumerate() {
-        r[0] = (36 - i) as f32;
-        for q in r[39..].chunks_exact_mut(4) {
-            q[3] = 1.;
-        }
-    }
-    // Truncate the first sample, leaving an otherwise valid short take.
-    let mut short = rows.clone();
-    short.drain(30..30 + 67);
-    assert!(MotionDatabase::from_bytes(bytemuck::cast_slice(&short), 7).is_err());
-    let db = MotionDatabase::from_bytes(bytemuck::cast_slice(&rows), 7).unwrap();
-    rows[30 + 67] = 0.;
-    assert!(MotionDatabase::from_bytes(bytemuck::cast_slice(&rows), 7).is_err());
+fn misbound_legs_are_rejected() {
+    let db = database(1, 0, |_, _, _| {});
     let mut legs = feet();
     legs[0].leg.tip = 6;
     assert!(CharacterAnimator::new(&db, &rig(), &JOINTS, legs).is_err());
@@ -222,9 +231,9 @@ fn broken_take_boundaries_and_misbound_legs_are_rejected() {
 fn pelvis_yaw_is_measured_in_the_same_frame_as_the_database() {
     let db = database(2, 27, |t, i, r| {
         if t == 0 {
-            r[39..43].copy_from_slice(&Quat::from_rotation_y(i as f32 / 60.).to_array());
+            r.rotations[0] = Quat::from_rotation_y(i as f32 / 60.);
         } else {
-            r[28] = 1.;
+            r.features[27] = 1.;
         }
     });
     let mut rig = rig();
@@ -254,10 +263,10 @@ fn pelvis_yaw_is_measured_in_the_same_frame_as_the_database() {
 fn support_lookahead_stops_at_the_take_boundary() {
     let db = database(2, 0, |take, i, r| {
         if take == 0 && i == 47 {
-            r[37] = 1.;
+            r.contacts[0] = 1.;
         }
         if take == 1 {
-            r[38] = 1.;
+            r.contacts[1] = 1.;
         }
     });
     let rig = rig();
@@ -278,7 +287,7 @@ fn support_lookahead_stops_at_the_take_boundary() {
 // A fresh landing after a gap must not pull the feet back to the old floor anchors.
 #[wasm_bindgen_test(unsupported = test)]
 fn skipping_grounding_releases_the_old_plants() {
-    let db = database(1, 0, |_, _, r| r[37..39].fill(1.));
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     for i in 0..3 {
@@ -327,7 +336,9 @@ fn landed_pose_selects_new_take_without_falling_through_floor() {
             panic!("grounding a suspended actor")
         }
     }
-    let db = database(2, 12, |t, _, r| r[13] = if t == 0 { -0.1 } else { 0.25 });
+    let db = database(2, 12, |t, _, r| {
+        r.features[12] = if t == 0 { -0.1 } else { 0.25 }
+    });
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     let mut root = MotionRoot::default();
@@ -356,13 +367,14 @@ fn landed_pose_selects_new_take_without_falling_through_floor() {
 // the incoming samples and standing take are moving differently.
 #[wasm_bindgen_test(unsupported = test)]
 fn interruption_and_cancellation_keep_outgoing_velocity() {
-    let db = database(1, 0, |_, i, r| r[34] = 0.01 * i as f32);
+    let db = database(1, 0, |_, i, r| r.hip.x = 0.01 * i as f32);
     let rig = rig();
     let mut m = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
     let a = action(&[airborne(Vec3::new(-0.4, 0.9, 0.)); 6]);
     let mut second = [airborne(Vec3::new(0.3, 0.9, 0.)); 4];
     second[1].root.pos.z = 0.025;
     let b = action(&second);
+    let mut history = [0.; 2];
     for i in 0..=5 {
         match i {
             3 => m.play(&a).unwrap(),
@@ -373,7 +385,13 @@ fn interruption_and_cancellation_keep_outgoing_velocity() {
         let step = m
             .tick(&rig, MotionRoot::default(), stationary(), &mut ())
             .unwrap();
-        assert!((step.hip.x - 0.01 * i as f32).abs() < 1e-5);
+        if i < 3 {
+            assert!((step.hip.x - 0.01 * i as f32).abs() < 1e-5);
+        } else {
+            let [x0, x1] = history;
+            assert!((step.hip.x - x1 - (x1 - x0)).abs() < 1e-6);
+        }
+        history = [history[1], step.hip.x];
         if i == 4 {
             // Only the interrupting take travels forward.
             assert!(step.root.pos.z > 0.02);
@@ -389,7 +407,7 @@ fn interruption_and_cancellation_keep_outgoing_velocity() {
 #[wasm_bindgen_test(unsupported = test)]
 fn crouch_limits_eligible_takes_without_a_height_snap() {
     let standing = database(1, 0, |_, _, _| {});
-    let crouch = database(1, 0, |_, _, r| r[35] = 0.52);
+    let crouch = database(1, 0, |_, _, r| r.hip.y = 0.52);
     let rig = rig();
     let mut m = CharacterAnimator::new(&standing, &rig, &JOINTS, feet()).unwrap();
     for _ in 0..3 {
@@ -587,8 +605,8 @@ fn longer_legs_restore_the_shoe_under_a_rotated_twist_bone() {
         shoe.ankle_from_shoe = roll.inverse();
     }
     let db = database(1, 0, |_, _, row| {
-        row[35] = 1.06;
-        row[37..39].fill(1.);
+        row.hip.y = 1.06;
+        row.contacts.fill(1.);
     });
     let mut actor = CharacterAnimator::new(&db, &rig, &[0, 6, 4, 5, 3, 1, 2], shoes).unwrap();
     let mut work = IkWorkspace::default();
@@ -619,9 +637,9 @@ fn longer_legs_restore_the_shoe_under_a_rotated_twist_bone() {
 fn signed_knee_rate_follows_the_bound_axis() {
     let db = database(2, 28, |take, i, row| {
         if take == 0 {
-            row[47..51].copy_from_slice(&Quat::from_rotation_z(-(i as f32) / 60.).to_array());
+            row.rotations[2] = Quat::from_rotation_z(-(i as f32) / 60.);
         } else {
-            row[29] = 1.;
+            row.features[28] = 1.;
         }
     });
     let rig = rig();
@@ -649,7 +667,7 @@ fn failed_grounding_and_incompatible_layers_stop_before_presentation() {
             panic!("passed an invalid pose to presentation");
         }
     }
-    let db = database(1, 0, |_, _, r| r[37..39].fill(1.));
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
     let mut rig = rig();
     let root = MotionRoot::default();
     let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();

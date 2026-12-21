@@ -171,29 +171,64 @@ appropriate. Play airborne actions directly with `play`.
 
 ## Database format
 
-For external compilers, write little-endian f32 values with no padding. Begin with 30 feature
-multipliers, then concatenate takes in a stable order. Each 60 Hz row
-contains the following values.
+Re-bake previous float databases from the original takes. Direct action
+playback still borrows the authored samples. Locomotion keeps f32 roots
+and search features, and compresses the body after feature calculation.
+
+External compilers write SGMM v1 in little-endian order without padding.
+
+| Byte offset | Contents |
+| --- | --- |
+| 0 | Four ASCII bytes `SGMM` |
+| 4 | u16 version 1, u16 positive joint count J |
+| 8 | u32 row count N, u32 positive take count T, u32 reserved zero |
+| 20 | 30 nonnegative f32 multipliers |
+| 140 | T positive u32 take lengths summing to N, at least one ≥ 37 |
+| 140 + 4T | N rows of 30 unweighted f32 features, in take order |
+| 140 + 4T + 120N | Playback blocks |
+
+Write finite values, including after weighting. The 30 features in order are
 
 | Values | Contents |
 | --- | --- |
-| 1 | Remaining ticks in this take, counting down to zero |
 | 12 | For each horizon, heading-local X/Z displacement and sine/cosine of the change in yaw |
 | 12 | Left ankle position and velocity, then right, XYZ each |
 | 3 | Hip velocity XYZ |
 | 3 | Pelvis yaw in the heading frame and left/right knee flexion in parent space, all signed rates in radians per second |
-| 3 | Ground root X, Z and continuous yaw in radians |
-| 3 | Hip translation in the moving heading frame |
-| 2 | Left and right support scores in [0, 1] |
-| 4 per joint | Unit XYZW rotations, hips in the heading frame and other joints parent-local |
+
+Group consecutive rows in blocks of 256 across take boundaries. The last
+block can be shorter. Start each block with f32 (minimum, maximum) pairs
+for hip XYZ and then XYZW for each joint in binding order. Fit only the
+components stored in that block. Write (0, 0) for unused components.
+Follow with these fields per sample.
+
+| Type | Contents |
+| --- | --- |
+| 3 f32 | Ground root X, Z and continuous yaw in radians |
+| 3 u16 | Hip XYZ in the moving heading frame |
+| 2 u16 | Left and right support, UNORM16 |
+| ceil(J / 4) bytes | Two-bit omitted indices, first joint in low bits, unused high bits zero |
+| 3 u16 per joint | Remaining quaternion components in XYZW order |
+
+Hips rotate in the heading frame and other joints in parent space.
+Normalize each quaternion. Omit the first largest absolute component
+(X=0 through W=3), negating all four if that component is negative.
+For hips and retained components pack `round(65535 * (x - min) / (max - min))`,
+or zero for a constant range. Decode as `min + (max - min) * (u / 65535)`.
+Recover the positive omitted component from the unit length and normalize.
+The loader rejects retained squared lengths above 1.0. For support
+round to nearest, moving one step if needed to preserve both `> 0.32`
+and `> 0.65` decisions.
 
 Express ankle positions relative to the root. Rotate world velocities
 into the current heading frame, retaining world travel. Compute each
 take independently, including mirrored takes. Each candidate needs 36
 following ticks. Keep the tail for playback and contact prediction.
-The matcher multiplies each raw difference by its feature multiplier
-before squaring. Fit those multipliers to the prepared takes and retain
-them with the data. Reordering tied candidates can change later poses.
+The loader multiplies each feature by its multiplier and builds search
+bounds in memory. The matcher weights the query once and sums squared
+differences in component order using f32. It skips a group only if no
+eligible row can beat the current limit. Reordering tied candidates can
+change later poses.
 
 To reproduce the Option E preparation, compute world velocities with
 centred differences at 60 Hz, one-sided at each end. Use the preceding

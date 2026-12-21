@@ -1,6 +1,9 @@
 //! Rolling support from sgl-tech ab71397, motion_compare/hero.rs.
 use super::{CharacterHooks, MotionError, MotionStep, Pose, Quat, Rig, TwoBoneIk, Vec3, within};
 
+pub(super) const RELEASE: f32 = 0.32;
+pub(super) const PLANT: f32 = 0.65;
+
 /// Leg and shoe geometry supplied per character. Shoe coordinates are
 /// metres from the ankle, with +Z forward, X across the shoe and Y up.
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +128,7 @@ impl Feet {
             let boot = yaw * shoe;
             let sole = (boot * foot.lowest(boot)).y - foot.half_width * (shoe * Vec3::X).y.abs();
             let clearance = world.y + sole - foot.margin - floor;
-            let on = contact[i] > if p.held { 0.32 } else { 0.65 };
+            let on = contact[i] > if p.held { RELEASE } else { PLANT };
             if on && !p.held {
                 p.anchor = world + p.correction;
             }
@@ -136,7 +139,7 @@ impl Feet {
             }
             p.rotation = boot;
             p.held = on;
-            let anticipate = future[i] > 0.65 && clearance < 0.07;
+            let anticipate = future[i] > PLANT && clearance < 0.07;
             p.weight = (p.weight + if on || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
             let amount = p.weight * p.weight * (3. - 2. * p.weight);
             let horizontal = if on {

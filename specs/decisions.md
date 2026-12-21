@@ -1640,3 +1640,15 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   supply their own rigs, knee and shoe axes and compatible motion data.
   Bake searchable rows from the same grounded takes that an actor can
   play. Keep feature calculation in SGL and character authoring outside.
+
+- **D-257 — Indexed character motion and SGMM v1 (2026-12-21).**
+  Amend D-254's storage and scoring rules. Keep D-256 tick sequencing.
+  Replace float rows with ordered take lengths, original f32 features and
+  roots, and block-quantized hips, support and smallest-three rotations.
+  Actors decode into two reusable buffers. Weight rows once at load and
+  queries once per search before subtracting. Adapt Daniel Holden's MIT
+  [Motion-Matching bounds](https://github.com/orangeduck/Motion-Matching/blob/57b7250/database.h)
+  to prune only provably losing ranges in source order. Preserve strict
+  ties, continuation and exclusions. Require exact held-out selections
+  and cuts and measure movement error against the independent capture.
+  Re-bake old assets. No alternate format or search setting.

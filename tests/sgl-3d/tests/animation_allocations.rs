@@ -534,17 +534,21 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         half_width: 0.04,
         margin: 0.,
     });
-    let mut data = vec![1f32; 30];
-    for i in (0..40).rev() {
-        let mut row = [0.; 67];
-        row[0] = i as f32;
-        row[37..39].fill(1.);
-        for q in row[39..].chunks_exact_mut(4) {
-            q[3] = 1.;
-        }
-        data.extend(row);
-    }
-    let db = MotionDatabase::from_bytes(bytemuck::cast_slice(&data), joints.len()).unwrap();
+    let prepare = |height| {
+        let take = MotionTake::new(
+            &[MotionFrame {
+                root: MotionRoot::default(),
+                hip: Vec3::Y * height,
+                contacts: Some([1.; 2]),
+            }; 40],
+            &[Quat::IDENTITY; 280],
+        )
+        .unwrap();
+        let bytes = MotionDatabase::bake(&rig, &joints, feet, &[take]).unwrap();
+        MotionDatabase::from_bytes(&bytes, joints.len()).unwrap()
+    };
+    let db = prepare(0.);
+    let crouched = prepare(-0.1);
     let mut actor = CharacterAnimator::new(&db, &rig, &joints, feet).unwrap();
     let root = MotionRoot::default();
     let target = MotionTrajectory {
@@ -562,9 +566,24 @@ fn motion_matching_and_rolling_support_reuse_storage() {
     .unwrap();
     actor.tick(&rig, root, target, &mut ()).unwrap();
     let made = allocations(|| {
-        for tick in 0..100 {
-            if tick == 50 {
+        for tick in 0..160 {
+            if tick == 45 {
+                actor.set_locomotion(&crouched).unwrap();
+            }
+            if tick == 105 {
+                actor.set_locomotion(&db).unwrap();
+            }
+            if tick == 90 {
                 actor.play(&action).unwrap();
+            }
+            if tick == 92 {
+                actor.cancel_action();
+            }
+            if tick == 120 {
+                actor.play(&action).unwrap();
+            }
+            if tick == 135 {
+                actor.reset();
             }
             actor.tick(&rig, root, target, &mut ()).unwrap();
         }

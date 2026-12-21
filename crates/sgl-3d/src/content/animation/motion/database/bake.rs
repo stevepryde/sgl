@@ -2,7 +2,7 @@
 //! and prepare.py (MIT, Steve Pryde). No source rig or importer is assumed.
 use super::super::{Binding, HORIZONS, IkWorkspace, MotionFoot, MotionTake, Pose, Rig};
 use super::{
-    FEATURES, FIXED, HORIZON, MotionDatabase, MotionError, Quat, Vec3, trajectory_features,
+    FEATURES, HORIZON, MotionDatabase, MotionError, Quat, Vec3, codec, trajectory_features,
 };
 
 impl MotionDatabase {
@@ -22,7 +22,7 @@ impl MotionDatabase {
         let mut pose = Pose::rest(rig);
         let mut work = IkWorkspace::default();
         let binding = Binding::new(rig, joints, feet, &pose, &mut work)?;
-        let mut bytes = vec![0; FEATURES * 4];
+        let mut rows = Vec::new();
         let mut stats = Scales::default();
         let mut samples = Vec::new();
         for take in takes {
@@ -31,21 +31,13 @@ impl MotionDatabase {
             }
             let frames = &take.frames;
             let last = frames.len() - 1;
-            // The countdown column is stored as f32 and must remain exact.
-            if last > 1 << 24
-                || frames
-                    .iter()
-                    .any(|f| f.root.pos.y != 0. || f.contacts.is_none())
+            if frames
+                .iter()
+                .any(|f| f.root.pos.y != 0. || f.contacts.is_none())
             {
                 return Err(MotionError::InvalidTake);
             }
-            let width = FIXED + 4 * joints.len();
-            let size = width
-                .checked_mul(4)
-                .and_then(|stride| stride.checked_mul(frames.len()))
-                .ok_or(MotionError::InvalidDatabase)?;
-            bytes
-                .try_reserve(size)
+            rows.try_reserve(frames.len())
                 .map_err(|_| MotionError::InvalidDatabase)?;
             samples.clear();
             for (i, frame) in frames.iter().enumerate() {
@@ -88,20 +80,10 @@ impl MotionDatabase {
                 if last - i >= HORIZON {
                     stats.include(&features);
                 }
-                let root = frame.root;
-                let row = std::iter::once((last - i) as f32)
-                    .chain(features)
-                    .chain([root.pos.x, root.pos.z, root.yaw])
-                    .chain(frame.hip.to_array())
-                    .chain(frame.contacts.unwrap())
-                    .chain(take.body(i).rotations.as_flattened().iter().copied());
-                bytes.extend(row.flat_map(f32::to_le_bytes));
+                rows.push(features);
             }
         }
-        for (chunk, weight) in bytes.chunks_exact_mut(4).zip(stats.weights()?) {
-            chunk.copy_from_slice(&weight.to_le_bytes());
-        }
-        Ok(bytes)
+        codec::encode(takes, &rows, stats.weights()?)
     }
 }
 

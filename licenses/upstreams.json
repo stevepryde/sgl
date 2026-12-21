@@ -83,6 +83,12 @@
     "prefix": "Linearly transformed cosines fit for GGX, https://github.com/selfshadow/ltc_code\nRevision 31e5e96b54f98f33098f8503003119ba2231a1c6, LICENSE. The table SGL3D\nembeds (src/scene/ltc_ggx.rgba16) is this fit as Bevy 9d12036 ships it\n(crates/bevy_pbr/src/ltc/ltc.ktx2).\n\n"
   },
   {
+    "component": "Motion-Matching",
+    "path": "crates/sgl-3d/src/content/animation/motion/database/LICENSE-motion-matching.txt",
+    "url": "https://raw.githubusercontent.com/orangeduck/Motion-Matching/57b7250e0d34a4e456a34d47e24c2f05fdcc711e/LICENSE",
+    "prefix": "Motion-Matching, https://github.com/orangeduck/Motion-Matching\nRevision 57b7250e0d34a4e456a34d47e24c2f05fdcc711e, LICENSE. SGL3D adapts\nthe hierarchical search bounds in database.h to ordered weighted features\nin content/animation/motion/database/index.rs.\n\n"
+  },
+  {
     "component": "NVIDIA Falcor",
     "path": "crates/sgl-3d/src/LICENSE-falcor.txt",
     "url": "https://raw.githubusercontent.com/NVIDIAGameWorks/Falcor/759aad033ff610fb0d82c74f7e0a508d0096d5f2/LICENSE.md",
