@@ -168,3 +168,30 @@ fn move_after_footfall_interrupts_standing_recovery() -> Result<()> {
     assert!(matches!(p.step(walk)?.source, MotionSource::Locomotion(_)));
     Ok(())
 }
+
+#[test]
+fn angled_climb_lines_up_at_hand_contact_and_finishes_on_terrace() -> Result<()> {
+    let mut p = player()?;
+    p.root = MotionRoot {
+        pos: Vec3::new(1., 0., LIP - 0.73),
+        yaw: 0.24,
+    };
+    let mut step = p.step(Input {
+        action: Some(Action::Climb),
+        ..Input::default()
+    })?;
+    for _ in 0..18 {
+        step = p.step(Input::default())?;
+    }
+    assert!(matches!(
+        step.source,
+        MotionSource::Action { frame: 18, .. }
+    ));
+    assert!(p.root.yaw.abs() < 1e-5 && (p.root.pos.x - 1.).abs() < 1e-5);
+    assert!((LIP - p.root.pos.z - 0.357).abs() < 0.001);
+    for _ in 18..64 {
+        p.step(Input::default())?;
+    }
+    assert!(p.world.above && p.root.pos.z > LIP + 0.45 && (p.root.pos.y - HEIGHT).abs() < 1e-5);
+    Ok(())
+}

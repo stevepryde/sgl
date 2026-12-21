@@ -686,3 +686,731 @@ fn failed_grounding_and_incompatible_layers_stop_before_presentation() {
         MotionError::InvalidRig
     );
 }
+
+fn joint(actor: &CharacterAnimator, rig: &Rig, id: usize) -> glam::Mat4 {
+    actor
+        .pose()
+        .node_global(rig, id, &mut IkWorkspace::default())
+        .unwrap()
+}
+
+const ADAPT: MotionAdaptation = MotionAdaptation {
+    terrain: 1.,
+    stride: 1.,
+    orientation: 1.,
+    slope: 1.,
+};
+
+fn rotated_parent(rig: &mut Rig) {
+    rig.nodes[0].parent = Some(rig.nodes.len());
+    rig.nodes.push(Node {
+        name: None,
+        parent: None,
+        rest: Transform {
+            rotation: Quat::from_rotation_z(0.8),
+            translation: Vec3::X * 0.2,
+            ..Transform::IDENTITY
+        },
+    });
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn descending_step_settles_once_and_recovers_without_root_or_feedback_motion() {
+    struct Steps(f32);
+    impl CharacterHooks for Steps {
+        fn floor_height(&mut self, i: usize, _: Vec3) -> Option<f32> {
+            Some(if i == 0 { self.0 } else { 0. })
+        }
+    }
+    let mut rig = rig();
+    rotated_parent(&mut rig);
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut floor = Steps(0.);
+    let root = MotionRoot::default();
+    let mut last = 0.9;
+    for i in 0..60 {
+        floor.0 = if (5..25).contains(&i) { -0.15 } else { 0. };
+        let step = actor.tick(&rig, root, stationary(), &mut floor).unwrap();
+        assert_eq!(step.root, root);
+        assert!((step.hip.y - 0.9).abs() < 1e-5 && actor.feedback[13].abs() < 1e-4);
+        let y = joint(&actor, &rig, 0).w_axis.y;
+        assert!((y - last).abs() < 0.03);
+        if i == 5 {
+            assert!(y < last && y > 0.85);
+        }
+        if i == 24 {
+            assert!((0.835..0.845).contains(&y));
+            for (id, height) in [(3, -0.15), (6, 0.)] {
+                let sole = joint(&actor, &rig, id).transform_point3(feet()[0].sole[0]);
+                assert!((sole.y - height).abs() < 0.001, "{sole:?}");
+            }
+            let [hip, knee, ankle] = [1, 2, 3].map(|id| joint(&actor, &rig, id).w_axis.truncate());
+            assert!((knee - hip).angle_between(ankle - knee) > 0.15);
+        }
+        if i == 25 {
+            assert!(y > last && y < 0.87);
+        }
+        last = y;
+    }
+    assert!((last - 0.9).abs() < 0.001);
+    for _ in 0..10 {
+        actor
+            .tick(&rig, root, stationary(), &mut Steps(-0.15))
+            .unwrap();
+    }
+    actor.reset();
+    actor.tick(&rig, root, stationary(), &mut ()).unwrap();
+    assert!((joint(&actor, &rig, 0).w_axis.y - 0.9).abs() < 1e-5);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn lifted_toe_clears_riser_before_crossing_only_during_swing_travel() {
+    struct Stairs;
+    impl CharacterHooks for Stairs {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            if p.z > 0.30 {
+                None
+            } else {
+                Some(if p.z >= 0.20 { 0.13 } else { 0. })
+            }
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    for (travel, contact) in [(0.02, 0.), (0., 0.), (0.02, 1.)] {
+        let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+        actor.set_adaptation(ADAPT);
+        let mut frames = [MotionFrame {
+            contacts: Some([contact; 2]),
+            ..airborne(Vec3::Y * 0.96)
+        }; 2];
+        frames[1].root.pos.z = travel;
+        actor.play(&action(&frames)).unwrap();
+        let mut root = MotionRoot::default();
+        for _ in 0..2 {
+            root = actor
+                .tick(&rig, root, stationary(), &mut Stairs)
+                .unwrap()
+                .root;
+        }
+        let toe = root.pos + joint(&actor, &rig, 3).transform_point3(feet()[0].sole[2]);
+        assert!(toe.z < 0.20);
+        if travel > 0. && contact == 0. {
+            assert!(toe.y >= 0.13, "{toe:?}");
+        } else {
+            assert!(toe.y < 0.09, "{toe:?}");
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn shoe_follows_plane_under_rotated_ancestors_but_not_a_ledge() {
+    struct Surface(bool);
+    impl CharacterHooks for Surface {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if self.0 {
+                if p.z > 0.05 { 0.12 } else { 0. }
+            } else {
+                0.16 * p.x + 0.23 * p.z
+            })
+        }
+    }
+    let mut rig = rig();
+    rotated_parent(&mut rig);
+    let mut shoes = feet();
+    let twist = Quat::from_rotation_y(0.7);
+    rig.nodes[3].parent = Some(rig.nodes.len());
+    rig.nodes.push(Node {
+        name: None,
+        parent: Some(2),
+        rest: Transform {
+            rotation: twist,
+            ..rig.nodes[3].rest
+        },
+    });
+    rig.nodes[3].rest.translation = Vec3::ZERO;
+    shoes[0].ankle_from_shoe = twist.inverse();
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, shoes).unwrap();
+    actor.set_adaptation(ADAPT);
+    for ledge in [false, true] {
+        actor.reset();
+        for _ in 0..5 {
+            actor
+                .tick(
+                    &rig,
+                    MotionRoot::default(),
+                    stationary(),
+                    &mut Surface(ledge),
+                )
+                .unwrap();
+        }
+        let ankle = joint(&actor, &rig, 3);
+        let normal = ankle.transform_vector3(Vec3::Y);
+        if ledge {
+            assert!(normal.abs_diff_eq(Vec3::Y, 1e-5));
+            continue;
+        }
+        assert!(normal.abs_diff_eq(Vec3::new(-0.16, 1., -0.23).normalize(), 1e-5));
+        for z in [-0.05, 0.1] {
+            for x in [-0.04, 0.04] {
+                let p = ankle.transform_point3(twist.inverse() * Vec3::new(x, -0.1, z));
+                assert!((p.y - 0.16 * p.x - 0.23 * p.z).abs() < 0.001);
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn swing_tracks_speed_and_strafe_without_moving_the_other_plant() {
+    let mut rig = rig();
+    rig.nodes[6].rest.translation = Vec3::new(0., -0.34, -0.04);
+    let db = database(1, 0, |_, _, _| {});
+    let mut frames = [MotionFrame {
+        contacts: Some([1., 0.]),
+        ..airborne(Vec3::Y * 0.9)
+    }; 2];
+    frames[1].root.pos.z = 0.02;
+    let take = action(&frames);
+    for travel in [
+        Vec3::Z * 0.03,
+        Vec3::Z * 0.01,
+        Vec3::X * 0.02,
+        Vec3::NEG_X * 0.02,
+    ] {
+        let run = |settings| {
+            let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+            actor.set_adaptation(settings);
+            actor.play(&take).unwrap();
+            actor
+                .tick(&rig, MotionRoot::default(), stationary(), &mut ())
+                .unwrap();
+            let root = MotionRoot {
+                pos: travel,
+                yaw: 0.,
+            };
+            let step = actor
+                .tick(
+                    &rig,
+                    MotionRoot::default(),
+                    stationary(),
+                    &mut Floor {
+                        root,
+                        height: Some(0.),
+                    },
+                )
+                .unwrap();
+            assert_eq!(step.root, root);
+            let planted = travel + joint(&actor, &rig, 3).w_axis.truncate();
+            assert!(planted.abs_diff_eq(Vec3::new(-0.1, 0.1, 0.), 0.001));
+            let swing =
+                joint(&actor, &rig, 6).w_axis.truncate() - joint(&actor, &rig, 4).w_axis.truncate();
+            swing.with_y(0.)
+        };
+        let target = travel * 8.;
+        let base = run(MotionAdaptation::default());
+        let adapted = run(ADAPT);
+        assert!(adapted.distance(target) < base.distance(target));
+        assert!(adapted.length() <= 0.217 && adapted.angle_between(Vec3::Z) < 0.61);
+        assert!(
+            run(MotionAdaptation {
+                terrain: f32::NAN,
+                stride: f32::INFINITY,
+                orientation: -1.,
+                slope: f32::NEG_INFINITY
+            })
+            .abs_diff_eq(base, 1e-6)
+        );
+        assert!(
+            run(MotionAdaptation {
+                stride: 2.,
+                orientation: 2.,
+                ..ADAPT
+            })
+            .abs_diff_eq(adapted, 1e-6)
+        );
+    }
+}
+
+#[derive(Default)]
+struct Warp {
+    target: Option<MotionRoot>,
+    calls: Vec<usize>,
+    resolved: usize,
+    wall: Option<f32>,
+}
+impl CharacterHooks for Warp {
+    fn warp_target(&mut self, _: MotionRoot, frame: usize) -> Option<MotionWarpTarget> {
+        self.calls.push(frame);
+        self.target.map(|root| MotionWarpTarget { root })
+    }
+    fn resolve(&mut self, _: MotionRoot, step: &MotionStep) -> MotionRoot {
+        self.resolved += 1;
+        let mut root = step.root;
+        if let Some(wall) = self.wall {
+            root.pos.x = root.pos.x.min(wall);
+        }
+        root
+    }
+    fn floor_height(&mut self, _: usize, _: Vec3) -> Option<f32> {
+        panic!("floor query in suspension")
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn turning_warp_rotates_about_predicted_endpoint_and_tracks_changes() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut frames = [airborne(Vec3::Y); 4];
+    frames[1].root.pos = Vec3::Z;
+    frames[1].root.yaw = PI / 2.;
+    frames[2].root.pos = Vec3::Z + Vec3::X;
+    frames[2].root.yaw = PI / 2.;
+    frames[3].root = frames[2].root;
+    frames[3].root.pos.x += 1.;
+    let take = action(&frames)
+        .with_warp_window(MotionWarpWindow { start: 0, end: 2 })
+        .unwrap();
+    actor.play(&take).unwrap();
+    let mut root = MotionRoot {
+        pos: Vec3::ZERO,
+        yaw: TAU,
+    };
+    let mut hooks = Warp {
+        target: Some(MotionRoot {
+            pos: Vec3::new(3., 2., 1.),
+            yaw: -PI,
+        }),
+        ..Default::default()
+    };
+    root = actor
+        .tick(&rig, root, stationary(), &mut hooks)
+        .unwrap()
+        .root;
+    root = actor
+        .tick(&rig, root, stationary(), &mut hooks)
+        .unwrap()
+        .root;
+    // With half of the error removed the remaining metre along +Z
+    // must now end at (2,1,1), facing 135 degrees.
+    assert!((root.pos + root.rotation() * Vec3::Z).abs_diff_eq(Vec3::new(2., 1., 1.), 1e-5));
+    assert!((root.yaw - TAU - 0.75 * PI).abs() < 1e-5);
+    let target = MotionRoot {
+        pos: Vec3::new(4., 3., 2.),
+        yaw: -PI + 0.2,
+    };
+    hooks.target = Some(target);
+    root = actor
+        .tick(&rig, root, stationary(), &mut hooks)
+        .unwrap()
+        .root;
+    assert_eq!(root.pos, target.pos);
+    assert!((root.yaw - TAU - PI - 0.2).abs() < 1e-5);
+    let after = actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+    assert!(
+        after
+            .root
+            .pos
+            .abs_diff_eq(target.pos + target.rotation() * Vec3::Z, 1e-5)
+    );
+    assert_eq!(hooks.calls, [1, 2]);
+    assert_eq!(hooks.resolved, 4);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn stationary_warp_replans_after_collision_and_obeys_final_clamp() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let take = action(&[airborne(Vec3::Y); 6])
+        .with_warp_window(MotionWarpWindow { start: 1, end: 5 })
+        .unwrap();
+    let mut root = MotionRoot::default();
+    actor.tick(&rig, root, stationary(), &mut ()).unwrap();
+    actor.play(&take).unwrap();
+    let mut hooks = Warp {
+        target: Some(MotionRoot {
+            pos: Vec3::X,
+            yaw: 0.,
+        }),
+        ..Default::default()
+    };
+    // The wall holds the actor at x=0.25 at mid-window. Of the
+    // remaining 75 cm, the next tick consumes 68.75 percent.
+    for (x, wall) in [
+        (0., None),
+        (0.15625, None),
+        (0.25, Some(0.25)),
+        (0.765625, None),
+        (0.8, Some(0.8)),
+    ] {
+        hooks.wall = wall;
+        root = actor
+            .tick(&rig, root, stationary(), &mut hooks)
+            .unwrap()
+            .root;
+        assert!(root.pos.abs_diff_eq(Vec3::X * x, 1e-6));
+    }
+    assert_eq!(hooks.calls, [2, 3, 4, 5]);
+    assert_eq!(hooks.resolved, 5);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn skipped_targets_and_interrupted_windows_leave_no_pending_motion() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let mut frames = [airborne(Vec3::Y); 5];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.root.pos.z = i as f32 * 0.1;
+    }
+    let take = action(&frames)
+        .with_warp_window(MotionWarpWindow { start: 0, end: 4 })
+        .unwrap();
+    let mut root = MotionRoot::default();
+    actor.tick(&rig, root, stationary(), &mut ()).unwrap();
+    actor.play(&take).unwrap();
+    let mut hooks = Warp::default();
+    for yaw in [None, Some(f32::NAN)] {
+        hooks.target = yaw.map(|yaw| MotionRoot { pos: Vec3::X, yaw });
+        let step = actor.tick(&rig, root, stationary(), &mut hooks).unwrap();
+        assert!(step.root.pos.abs_diff_eq(root.pos + Vec3::Z * 0.1, 1e-6));
+        root = step.root;
+    }
+    hooks.target = Some(MotionRoot {
+        pos: Vec3::X,
+        yaw: 0.,
+    });
+    root = actor
+        .tick(&rig, root, stationary(), &mut hooks)
+        .unwrap()
+        .root;
+    assert!(root.pos.x > 0.);
+    actor.play(&action(&[airborne(Vec3::Y); 3])).unwrap();
+    assert_eq!(
+        actor
+            .tick(&rig, root, stationary(), &mut hooks)
+            .unwrap()
+            .root,
+        root
+    );
+    for reset in [false, true] {
+        actor.play(&take).unwrap();
+        root = actor
+            .tick(&rig, root, stationary(), &mut hooks)
+            .unwrap()
+            .root;
+        if reset {
+            actor.reset();
+        } else {
+            actor.cancel_action();
+        }
+        let step = actor.tick(&rig, root, stationary(), &mut ()).unwrap();
+        assert!(matches!(step.source, MotionSource::Locomotion(_)));
+        if reset {
+            assert_eq!(step.root, root);
+        }
+        root = step.root;
+    }
+    assert_eq!(hooks.calls, [1, 2, 3, 1, 1]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn windows_belong_only_to_valid_action_intervals() {
+    let take = action(
+        &[MotionFrame {
+            contacts: Some([1.; 2]),
+            ..airborne(Vec3::Y)
+        }; 40],
+    );
+    for (start, end) in [(2, 2), (3, 2), (0, 40)] {
+        assert!(matches!(
+            take.clone()
+                .with_warp_window(MotionWarpWindow { start, end }),
+            Err(MotionError::InvalidTake)
+        ));
+    }
+    let windowed = take
+        .with_warp_window(MotionWarpWindow { start: 0, end: 39 })
+        .unwrap();
+    assert_eq!(
+        MotionDatabase::bake(&rig(), &JOINTS, feet(), &[windowed]),
+        Err(MotionError::InvalidTake)
+    );
+}
+
+// Anticipated contact draws a low swing down. Empty space beyond the toe
+// must not turn that correction into a lift or delay landing.
+#[wasm_bindgen_test(unsupported = test)]
+fn missing_riser_probes_preserve_landing() {
+    struct Edge;
+    impl CharacterHooks for Edge {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            (p.z < 0.1).then_some(0.)
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.955)
+    }; 5];
+    frames[4].contacts = Some([1.; 2]);
+    for (i, frame) in frames.iter_mut().enumerate() {
+        frame.root.pos.z = i as f32 * 0.02;
+    }
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        ..Default::default()
+    });
+    actor.play(&action(&frames)).unwrap();
+    let mut root = MotionRoot::default();
+    for _ in 0..4 {
+        root = actor
+            .tick(&rig, root, stationary(), &mut Edge)
+            .unwrap()
+            .root;
+    }
+    let heel = joint(&actor, &rig, 3).transform_point3(feet()[0].sole[0]);
+    assert!(heel.y < 0.015, "{heel:?}");
+}
+
+// Interrupt a turn before it settles, including opposite sides of the
+// quaternion seam. At each cut the displayed angular step must continue.
+#[wasm_bindgen_test(unsupported = test)]
+fn repeated_half_turn_cuts_preserve_displayed_spin() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    let mut prior = Quat::IDENTITY;
+    let mut spin = Quat::IDENTITY;
+    for (degrees, ticks) in [
+        (0f32, 4),
+        (179., 1),
+        (-179., 2),
+        (180., 4),
+        (181., 7),
+        (-181., 30),
+    ] {
+        let mut rotations = [Quat::IDENTITY; 31 * 7];
+        for (i, joints) in rotations.chunks_exact_mut(7).enumerate() {
+            joints[0] = Quat::from_rotation_y(degrees.to_radians() + 0.01 * i as f32);
+        }
+        actor
+            .play(&MotionTake::new(&[airborne(Vec3::Y); 31], &rotations).unwrap())
+            .unwrap();
+        for i in 0..ticks {
+            actor
+                .tick(&rig, MotionRoot::default(), stationary(), &mut ())
+                .unwrap();
+            let now = actor.pose().nodes[0].rotation;
+            let delta = now * prior.inverse();
+            if i == 0 && degrees != 0. {
+                assert!((delta * Vec3::Z).abs_diff_eq(spin * Vec3::Z, 1e-5));
+            }
+            spin = delta;
+            prior = now;
+        }
+    }
+    assert!((prior * Vec3::Z).abs_diff_eq(
+        Quat::from_rotation_y((-181f32).to_radians() + 0.30) * Vec3::Z,
+        0.005
+    ));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn planted_foot_samples_support_at_held_anchor_across_step_or_void() {
+    struct StepOrVoid {
+        root: MotionRoot,
+        missing: bool,
+    }
+    impl CharacterHooks for StepOrVoid {
+        fn resolve(&mut self, _: MotionRoot, _: &MotionStep) -> MotionRoot {
+            self.root
+        }
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            // Left foot plants at x = -0.10. Shifting root +0.12 moves the
+            // animated ankle to x = +0.02 (past the step/void edge at x = -0.02),
+            // while the held sole remains squarely on the lower terrace.
+            if p.x >= -0.02 {
+                (!self.missing).then_some(0.13)
+            } else {
+                Some(0.)
+            }
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    for missing in [false, true] {
+        let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+        actor.set_adaptation(ADAPT);
+        let mut hooks = StepOrVoid {
+            root: MotionRoot::default(),
+            missing,
+        };
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+            .unwrap();
+        let planted_before = joint(&actor, &rig, 3).transform_point3(feet()[0].sole[0]);
+        hooks.root = MotionRoot {
+            pos: Vec3::new(0.12, 0., 0.),
+            yaw: 0.,
+        };
+        for _ in 0..3 {
+            actor
+                .tick(&rig, hooks.root, stationary(), &mut hooks)
+                .unwrap();
+        }
+        let planted_after =
+            hooks.root.pos + joint(&actor, &rig, 3).transform_point3(feet()[0].sole[0]);
+        assert!(
+            (planted_after.x - planted_before.x).abs() < 0.01,
+            "missing={missing}: expected planted sole to stay anchored, before={planted_before:?} after={planted_after:?}"
+        );
+        assert!(
+            planted_after.y.abs() < 0.015,
+            "missing={missing}: expected planted sole to stay on lower surface, after={planted_after:?}"
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn uphill_rolling_contact_pivots_around_plane_relative_support_point() {
+    struct Uphill {
+        root: MotionRoot,
+    }
+    impl CharacterHooks for Uphill {
+        fn resolve(&mut self, _: MotionRoot, _: &MotionStep) -> MotionRoot {
+            self.root
+        }
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(0.30 * p.z)
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    // 0.1 rad forward ankle pitch on a 30% uphill slope puts the ball in
+    // plane contact while the heel sits lowest in world Y.
+    let mut frames = [MotionFrame {
+        contacts: Some([1.; 2]),
+        ..airborne(Vec3::Y * 0.9)
+    }; 6];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.root.yaw = 0.04 * i as f32;
+    }
+    let mut rotations = [Quat::IDENTITY; 6 * 7];
+    for joints in rotations.chunks_exact_mut(7) {
+        joints[3] = Quat::from_rotation_x(0.1);
+        joints[6] = Quat::from_rotation_x(0.1);
+    }
+    let take = MotionTake::new(&frames, &rotations).unwrap();
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        slope: 1.,
+        ..Default::default()
+    });
+    actor.play(&take).unwrap();
+    let mut hooks = Uphill {
+        root: MotionRoot::default(),
+    };
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+        .unwrap();
+    let ball_world = |actor: &CharacterAnimator, root: MotionRoot| {
+        let local = joint(actor, &rig, 3).transform_point3(feet()[0].sole[1]);
+        root.pos + root.rotation() * local
+    };
+    let initial = ball_world(&actor, hooks.root);
+    for i in 1..=5 {
+        hooks.root.yaw = 0.04 * i as f32;
+        actor
+            .tick(&rig, hooks.root, stationary(), &mut hooks)
+            .unwrap();
+    }
+    let final_ball = ball_world(&actor, hooks.root);
+    assert!(
+        (final_ball - initial).with_y(0.).length() < 0.005,
+        "uphill ball drifted during 0.2 rad yaw turn: initial={initial:?} final={final_ball:?}"
+    );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn nonfinite_slope_and_riser_probes_fail_and_reset_cleanly() {
+    struct BadProbe {
+        nan_offset_probe: bool,
+        calls: usize,
+    }
+    impl CharacterHooks for BadProbe {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            self.calls += 1;
+            if self.nan_offset_probe && (p.z.abs() > 0.01 || (p.x.abs() - 0.1).abs() > 0.01) {
+                Some(f32::NAN)
+            } else {
+                Some(0.)
+            }
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, _, r| r.contacts.fill(1.));
+    // Case 1: nonfinite slope probe after contact is established.
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut hooks = BadProbe {
+        nan_offset_probe: false,
+        calls: 0,
+    };
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+        .unwrap();
+    hooks.nan_offset_probe = true;
+    assert_eq!(
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+            .unwrap_err(),
+        MotionError::InvalidInput
+    );
+    hooks.nan_offset_probe = false;
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+        .unwrap();
+
+    // Case 2: nonfinite riser probe during swing travel after contact.
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        ..Default::default()
+    });
+    let mut frames = [MotionFrame {
+        contacts: Some([0.; 2]),
+        ..airborne(Vec3::Y * 0.96)
+    }; 3];
+    frames[0].contacts = Some([1.; 2]);
+    frames[1].root.pos.z = 0.02;
+    frames[2].root.pos.z = 0.04;
+    actor.play(&action(&frames)).unwrap();
+    let mut hooks = BadProbe {
+        nan_offset_probe: false,
+        calls: 0,
+    };
+    let root = actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+        .unwrap()
+        .root;
+    hooks.nan_offset_probe = true;
+    assert_eq!(
+        actor
+            .tick(&rig, root, stationary(), &mut hooks)
+            .unwrap_err(),
+        MotionError::InvalidInput
+    );
+    hooks.nan_offset_probe = false;
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut hooks)
+        .unwrap();
+}

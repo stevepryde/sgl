@@ -22,6 +22,7 @@ pub struct Library {
     jump: [MotionTake; 2],
     roll: [MotionTake; 2],
     climb: MotionTake,
+    pub climb_offset: Vec3,
     attack: MotionTake,
     dance: MotionTake,
 }
@@ -34,12 +35,17 @@ impl Library {
                 JOINTS.len(),
             )?)
         };
+        let (frames, rotations) = samples("climb.bin")?;
+        let window = MotionWarpWindow { start: 0, end: 18 };
+        let climb = MotionTake::new(&frames, &rotations)?.with_warp_window(window)?;
+        let climb_offset = frames[window.end].root.pos - frames[window.start].root.pos;
         Ok(Self {
             neutral: db("mm_db.bin")?,
             crouch: db("crouch.bin")?,
             jump: [take("jump.bin")?, take("jump_left.bin")?],
             roll: [take("roll.bin")?, take("roll_left.bin")?],
-            climb: take("climb.bin")?,
+            climb,
+            climb_offset,
             attack: take("attack.bin")?,
             dance: take("dance.bin")?,
         })
@@ -67,9 +73,14 @@ impl Library {
     }
 }
 
+fn take(name: &str) -> Result<MotionTake> {
+    let (frames, rotations) = samples(name)?;
+    Ok(MotionTake::new(&frames, &rotations)?)
+}
+
 // These five performances face +Z. Root XYZ, local hip XYZ, two support
 // scores (-1,-1 when unsupported), then the same joint order as locomotion.
-fn take(name: &str) -> Result<MotionTake> {
+fn samples(name: &str) -> Result<(Vec<MotionFrame>, Vec<Quat>)> {
     const WIDTH: usize = 8 + 4 * JOINTS.len();
     let bytes = std::fs::read(asset(name))?;
     if !bytes.len().is_multiple_of(4 * WIDTH) {
@@ -91,7 +102,7 @@ fn take(name: &str) -> Result<MotionTake> {
         });
         rotations.extend(row[8..].chunks_exact(4).map(Quat::from_slice));
     }
-    Ok(MotionTake::new(&frames, &rotations)?)
+    Ok((frames, rotations))
 }
 
 pub struct Wave {

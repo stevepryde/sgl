@@ -74,22 +74,26 @@ last target past the end of a finite path.
 Pass `&mut ()` for a flat floor at zero. Otherwise implement the relevant
 methods on `CharacterHooks`. One tick calls them in this order.
 
-1. `resolve` receives the proposed movement. Return the actual world root
+1. `warp_target` optionally supplies the desired world root at the end
+   of an active action window. Skip this hook for ordinary playback.
+2. `resolve` receives the proposed movement. Return the actual world root
    after gameplay constraints. Matched movement combines source travel and
    steering. An action supplies relative XYZ and yaw deltas. Games can
-   carry momentum, own gravity or align travel with a ledge here.
-2. `layers` receives the sampled body on the rest pose. For a gesture,
+   carry momentum or own gravity here. This runs once even during a warp.
+3. `layers` receives the sampled body on the rest pose. For a gesture,
    sample a `Clip` into a scratch `Pose` and use `blend_masked` or
    `add_masked` with a `BoneMask`. Keep the mask off the legs for a
    wave that preserves footwork.
-3. `floor_height` supplies world Y per ankle. Return `None` for a missing
-   surface. The solver rolls each supported foot from heel to toe.
-4. `hands` supplies up to two world-space wrist targets and elbow poles.
+4. `floor_height` supplies world Y at a world position. Terrain and slope
+   can request multiple points per foot each tick. Return `None` for a
+   missing surface. A missing ankle sample releases that foot. Missing
+   probes give no information about a riser or incline.
+5. `hands` supplies up to two world-space wrist targets and elbow poles.
    Fade each grip from zero to one. The actor skips an invalid or
    unsolvable target without losing the other grip or resetting motion.
    Nonpositive and nonfinite weights disable a grip. Finite weights
    above one give full strength.
-5. `secondary` runs gaze, facial morphs and springs after limb placement.
+6. `secondary` runs gaze, facial morphs and springs after limb placement.
    Keep solved limbs and their ancestors intact.
 
 The animator observes the solved ankles and joint rates after these
@@ -104,6 +108,25 @@ of the last two completed poses and roots. On a teleport call `reset()`
 and reset game-owned secondary motion. A hook that returns invalid
 movement or breaks the pose layout can fail the tick and reset history.
 
+## Terrain and travel
+
+All four strengths default to zero. Finite values clamp to 0..=1 and
+nonfinite values disable that adjustment. On uneven paths, enable the adjustments that suit the performance.
+
+```rust
+actor.set_adaptation(MotionAdaptation {
+    terrain: 1., slope: 1., stride: 0.6, orientation: 0.5,
+});
+```
+
+Terrain lifts a moving swing foot before a riser and lowers the pelvis
+for reachable descending steps. Slope tilts shoes to the local support
+plane. Stride scales longitudinal swing and orientation turns it toward
+actual travel. Both fade at contact and low speeds. These adjustments
+leave root movement to the game. `step.hip` remains the blended value.
+Read the finished pose for the settled pelvis. `reset()` clears settling
+and cancels playback while retaining the strengths.
+
 ## Postures and actions
 
 Use `set_locomotion(&crouched)` to change the eligible takes, including
@@ -116,7 +139,23 @@ Prepare a full-body performance once with
 and optional foot scores. Flatten one unit quaternion per mapped joint
 per frame. Use heading space for the hips and parent space elsewhere.
 An airborne or suspended sample uses `contacts: None` to release both
-feet and bypass clearance. `Some([0., 0.])` still prevents penetration.
+feet and skip all floor queries. `Some([0., 0.])` still prevents penetration.
+
+To meet a ledge or moving platform, mark the approach on the take.
+
+```rust
+let climb = climb.with_warp_window(MotionWarpWindow { start: 0, end: 18 })?;
+actor.play(&climb)?;
+```
+
+Use `start < end < frames.len()`. Only action playback accepts windows.
+For each sample after start through end, return
+`Some(MotionWarpTarget { root: destination })` from `warp_target`.
+Supply the desired **endpoint** in world space. The animator redistributes
+the remaining error from the last resolved root, including the short yaw
+correction. A missing or nonfinite target uses that tick's authored delta.
+Collision resolution can still stop the action short. Subsequent samples
+continue relative to the resolved endpoint.
 
 Call `play(&action)` once to start or interrupt. Sample zero aligns
 with the preceding tick on a cut. The next sample supplies the incoming

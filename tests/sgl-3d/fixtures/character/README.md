@@ -25,7 +25,8 @@ cargo run --locked --release -p sgl-3d-tests --example character -- --demo --rec
 | F, V, B | Punch, wave, dance |
 | Backspace, Escape | Return to the lower terrace, exit |
 
-`--replay` feeds in the ten-second Option E path. `--demo` sends key
+`--replay` feeds in the ten-second Option E path with adaptation off.
+Live play and the demo enable terrain, stride, orientation and slope. `--demo` sends key
 presses and releases through the live controls. Append
 `--record FILE.mp4` to either mode for an offline 60 fps recording with
 `sgl-capture` and FFmpeg. Playing and testing require no encoder or download.
@@ -34,7 +35,10 @@ The [player](../../examples/character/player.rs) chooses actions. The
 [fixture adapter](../../examples/character/actions.rs) decodes them and
 poses the hand. [Kaze](kaze.rs) binds the skeleton by node name and the
 facial targets by their names on the `Face` node at load time.
-Run the jump and gesture tests with
+The climb targets the ledge at frame 18 using the recorded approach
+offset and an action window starting at frame zero. The fixture bytes
+are unchanged.
+Run the climb, jump and gesture tests with
 `cargo test --locked -p sgl-3d-tests --example character`.
 
 `cargo test --locked --release -p sgl-3d-tests --test character_motion`

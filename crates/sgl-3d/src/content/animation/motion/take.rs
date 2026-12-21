@@ -1,5 +1,5 @@
 //! A single sample format for locomotion preparation and action playback.
-use super::{MotionError, MotionRoot, Quat, Vec3, blend::Body};
+use super::{MotionError, MotionRoot, MotionWarpWindow, Quat, Vec3, blend::Body};
 use std::sync::Arc;
 
 /// One authored sample at 60 Hz. The root follows the take in metres with
@@ -18,6 +18,7 @@ pub struct MotionFrame {
 #[derive(Clone, Debug)]
 pub struct MotionTake {
     pub(super) frames: Arc<[MotionFrame]>,
+    pub(super) window: Option<MotionWarpWindow>,
     rotations: Arc<[[f32; 4]]>,
 }
 
@@ -41,8 +42,18 @@ impl MotionTake {
         }
         Ok(Self {
             frames: frames.into(),
+            window: None,
             rotations: rotations.iter().map(|q| q.to_array()).collect(),
         })
+    }
+
+    /// Align this action to a live world target. Windowed takes cannot be baked.
+    pub fn with_warp_window(mut self, window: MotionWarpWindow) -> Result<Self, MotionError> {
+        if window.start >= window.end || window.end >= self.frames.len() {
+            return Err(MotionError::InvalidTake);
+        }
+        self.window = Some(window);
+        Ok(self)
     }
 
     pub(super) fn joints(&self) -> usize {

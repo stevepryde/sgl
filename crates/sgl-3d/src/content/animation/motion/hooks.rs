@@ -1,5 +1,5 @@
 //! Game-owned decisions within a single fixed simulation tick.
-use super::{MotionRoot, MotionStep, Pose, Rig, TwoBoneIk, Vec3};
+use super::{MotionRoot, MotionStep, MotionWarpTarget, Pose, Rig, TwoBoneIk, Vec3};
 
 /// A world-space hand constraint for the current tick, e.g. a rung or a
 /// ledge. Put the pole on the desired elbow side. Nonpositive or nonfinite
@@ -17,6 +17,12 @@ pub struct HandTarget {
 /// Keep the pose's layout and rig fixed. Use layers for intentional changes
 /// to the body and secondary for details that follow the solved limbs.
 pub trait CharacterHooks {
+    /// Desired action endpoint for this tick inside a warp window.
+    /// None or a nonfinite root keeps the ordinary authored movement.
+    fn warp_target(&mut self, _previous: MotionRoot, _frame: usize) -> Option<MotionWarpTarget> {
+        None
+    }
+
     /// Resolve the proposed movement against the world once. Return the
     /// actual root, including any gameplay-owned vertical motion.
     fn resolve(&mut self, _previous: MotionRoot, proposal: &MotionStep) -> MotionRoot {
@@ -26,8 +32,9 @@ pub trait CharacterHooks {
     /// Apply masked gestures, offsets or spine aiming before solving contacts.
     fn layers(&mut self, _rig: &Rig, _pose: &mut Pose, _step: &MotionStep) {}
 
-    /// World floor Y at the proposed ankle (left 0, right 1). None releases
-    /// that foot. An unsupported action skips both floor queries.
+    /// World floor Y (left 0, right 1). Terrain and slope may query multiple
+    /// world-space points per foot per tick. None at the ankle releases that
+    /// foot. Missing probes are ignored. Unsupported frames skip all queries.
     fn floor_height(&mut self, _foot: usize, _ankle: Vec3) -> Option<f32> {
         Some(0.)
     }

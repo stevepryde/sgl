@@ -1652,3 +1652,14 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   ties, continuation and exclusions. Require exact held-out selections
   and cuts and measure movement error against the independent capture.
   Re-bake old assets. No alternate format or search setting.
+
+- **D-258 — Adapt the pose after resolution and warp action proposals before it (2026-12-21).**
+  Keep four opt-in strengths, one shared pelvis drop and world anchors outside D-256 history.
+  Reproject remaining action motion from actual travel so collisions and moving goals compose.
+  Retain Blend over [Holden’s Dead Blending](https://theorangeduck.com/page/dead-blending) (22-tick window matched to Blend’s 1% static residual, smoothstep, 5.5-tick velocity half-life).
+  Blend → Dead, cuts every 1/2/4/7 ticks, pooled hip X (m) and yaw (rad) RMS third difference 0.01604118 → 0.00245605, peak 0.07191253 → 0.00956011.
+  Peak cut velocity error (m, rad per tick) (7.45e-9, 2.38e-7) → (0.0008944, 0.0048714). Both allocated zero.
+  ±179°, 180°, ±181° turns peaked at 0.374289 → 0.217016 rad/tick, wrist/ankle acceleration 0.151774/0.023403 → 0.030054/0.004754 m/tick², three reversals each.
+  Entry/interrupt/cancel hip steps (mm) 4.000/7.663/−10.457 → 4.228/3.793/−0.796. Settled within 1 mm and 0.01 rad in 17 → 19 ticks, overshoot 10.272 → 0 mm, plant drift 0.02478 → 0.01711 mm.
+  Replay matched 600 → 104 rows and 600 → 96 cumulative counts (22 → 27 cuts). Dead missed hip tolerance at tick 32.
+  The 84.7% jerk reduction does not justify losing discrete velocity continuity and replay. Delete the candidate and harness.

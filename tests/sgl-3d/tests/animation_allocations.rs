@@ -520,9 +520,23 @@ mod gpu {
 #[wasm_bindgen_test(unsupported = test)]
 fn motion_matching_and_rolling_support_reuse_storage() {
     use sgl_3d::animation::{
-        CharacterAnimator, MotionDatabase, MotionFoot, MotionFrame, MotionRoot, MotionTake,
-        MotionTrajectory,
+        CharacterAnimator, CharacterHooks, MotionAdaptation, MotionDatabase, MotionFoot,
+        MotionFrame, MotionRoot, MotionTake, MotionTrajectory, MotionWarpTarget, MotionWarpWindow,
     };
+    struct Moving;
+    impl CharacterHooks for Moving {
+        fn warp_target(&mut self, previous: MotionRoot, frame: usize) -> Option<MotionWarpTarget> {
+            Some(MotionWarpTarget {
+                root: MotionRoot {
+                    pos: previous.pos + Vec3::X * (0.02 * frame as f32),
+                    yaw: 0.2,
+                },
+            })
+        }
+        fn floor_height(&mut self, _: usize, point: Vec3) -> Option<f32> {
+            Some(0.1 * point.z)
+        }
+    }
     let rig = rig();
 
     let joints = [0, 16, 17, 18, 21, 22, 23].map(|n| NODES - 1 - n);
@@ -530,7 +544,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
         leg: TwoBoneIk::new(joints[i], joints[i + 1], joints[i + 2]),
         knee_axis: Vec3::X,
         ankle_from_shoe: Quat::IDENTITY,
-        sole: [Vec3::NEG_Y * 0.1; 3],
+        sole: [-0.05, 0.10, 0.14].map(|z| Vec3::new(0., -0.1, z)),
         half_width: 0.04,
         margin: 0.,
     });
@@ -550,20 +564,29 @@ fn motion_matching_and_rolling_support_reuse_storage() {
     let db = prepare(0.);
     let crouched = prepare(-0.1);
     let mut actor = CharacterAnimator::new(&db, &rig, &joints, feet).unwrap();
-    let root = MotionRoot::default();
+    actor.set_adaptation(MotionAdaptation {
+        terrain: 1.,
+        stride: 1.,
+        orientation: 1.,
+        slope: 1.,
+    });
+    let mut root = MotionRoot::default();
     let target = MotionTrajectory {
         next: root,
         future: [root; 3],
     };
-    let action = MotionTake::new(
-        &[MotionFrame {
-            root,
-            hip: Vec3::Y,
-            contacts: None,
-        }; 4],
-        &[Quat::IDENTITY; 28],
-    )
-    .unwrap();
+    let frames: [_; 4] = std::array::from_fn(|i| MotionFrame {
+        root: MotionRoot {
+            pos: Vec3::Z * (0.02 * i as f32),
+            yaw: 0.,
+        },
+        hip: Vec3::Y,
+        contacts: (i != 3).then_some([0., 1.]),
+    });
+    let action = MotionTake::new(&frames, &[Quat::IDENTITY; 28])
+        .unwrap()
+        .with_warp_window(MotionWarpWindow { start: 0, end: 3 })
+        .unwrap();
     actor.tick(&rig, root, target, &mut ()).unwrap();
     let made = allocations(|| {
         for tick in 0..160 {
@@ -573,7 +596,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
             if tick == 105 {
                 actor.set_locomotion(&db).unwrap();
             }
-            if tick == 90 {
+            if tick == 90 || tick == 91 {
                 actor.play(&action).unwrap();
             }
             if tick == 92 {
@@ -585,7 +608,7 @@ fn motion_matching_and_rolling_support_reuse_storage() {
             if tick == 135 {
                 actor.reset();
             }
-            actor.tick(&rig, root, target, &mut ()).unwrap();
+            root = actor.tick(&rig, root, target, &mut Moving).unwrap().root;
         }
     });
     assert_eq!(

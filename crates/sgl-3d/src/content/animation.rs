@@ -16,8 +16,9 @@ mod ik;
 mod motion;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
 pub use motion::{
-    CharacterAnimator, CharacterHooks, HandTarget, MotionDatabase, MotionError, MotionFoot,
-    MotionFrame, MotionRoot, MotionSource, MotionStep, MotionTake, MotionTrajectory,
+    CharacterAnimator, CharacterHooks, HandTarget, MotionAdaptation, MotionDatabase, MotionError,
+    MotionFoot, MotionFrame, MotionRoot, MotionSource, MotionStep, MotionTake, MotionTrajectory,
+    MotionWarpTarget, MotionWarpWindow,
 };
 
 /// Per-node layer weights and one independent weight for all morphs.

@@ -44,8 +44,18 @@ impl Player {
         let path = if replay { recording() } else { Vec::new() };
         let root = path.first().copied().unwrap_or_default();
         let library = Library::load()?;
-        let animator = CharacterAnimator::new(&library.neutral, &rig, &kaze.bones, kaze.feet())?;
+        let mut animator =
+            CharacterAnimator::new(&library.neutral, &rig, &kaze.bones, kaze.feet())?;
+        if !replay {
+            animator.set_adaptation(MotionAdaptation {
+                terrain: 1.,
+                stride: 1.,
+                orientation: 1.,
+                slope: 1.,
+            });
+        }
         let world = World {
+            climb_offset: library.climb_offset,
             fists: Fists::new(&rig)?,
             wave: Wave::new(&rig, &kaze),
             smile: face_morph(&rig, "Fcl_MTH_Fun")?,
@@ -191,6 +201,7 @@ impl Player {
 }
 
 struct World {
+    climb_offset: Vec3,
     kaze: Kaze,
     active: Option<Action>,
     start: MotionRoot,
@@ -214,7 +225,16 @@ impl World {
 }
 
 impl CharacterHooks for World {
-    fn resolve(&mut self, previous: MotionRoot, step: &MotionStep) -> MotionRoot {
+    fn warp_target(&mut self, _: MotionRoot, _: usize) -> Option<MotionWarpTarget> {
+        Some(MotionWarpTarget {
+            root: MotionRoot {
+                pos: self.start.pos.with_z(LIP - REACH) + self.climb_offset,
+                yaw: 0.,
+            },
+        })
+    }
+
+    fn resolve(&mut self, _: MotionRoot, step: &MotionStep) -> MotionRoot {
         let mut r = step.root;
         if let MotionSource::Action { frame, .. } = step.source {
             let t = frame as f32;
@@ -225,17 +245,7 @@ impl CharacterHooks for World {
                     let speed = 1. - 0.63 * ease(0., 7., t) * ease(20., 12., t);
                     r.pos += self.carry * DT * speed * ease(72., 62., t);
                 }
-                Some(Action::Climb) => {
-                    // Approach the lip along its normal. Close the remaining
-                    // gap before the palm takes weight without a teleport.
-                    let gap = LIP - REACH - self.start.pos.z;
-                    let offset = gap * (ease(0., 18., t) - ease(0., 18., t - 1.));
-                    r.pos = previous.pos
-                        + previous.rotation().inverse() * (r.pos - previous.pos)
-                        + Vec3::Z * offset;
-                    let angle = self.start.yaw.sin().atan2(self.start.yaw.cos());
-                    r.yaw = self.start.yaw - angle * ease(0., 18., t);
-                }
+                Some(Action::Climb) => {}
                 _ => r.pos += self.carry * DT * ease(9., 0., t),
             }
         }

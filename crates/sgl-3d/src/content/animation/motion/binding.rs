@@ -73,6 +73,10 @@ impl Binding {
         node.rotation = self.parent_rotation * node.rotation;
     }
 
+    pub fn lower(&self, pose: &mut Pose, drop: f32) {
+        pose.nodes[self.joints[0]].translation -= self.to_parent.transform_vector3(Vec3::Y * drop);
+    }
+
     pub fn observe(
         &self,
         pose: &Pose,

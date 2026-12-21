@@ -570,7 +570,7 @@ state machines and selection of clip layers are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Character motion (D-254, D-256, D-257).** Option E is the CPU character motion path
+**Character motion (D-254, D-256, D-257, D-258).** Option E is the CPU character motion path
 in content/animation. It uses the same Pose, IK and secondary motion as
 clip playback and adds no stage, renderer state or GPU contract. A game
 supplies one desired next world root and three future ground positions
@@ -676,8 +676,8 @@ and the world hip from the blended sample after posing. Keep this feedback
 separate from the pre-IK transition history. Reset on discontinuities.
 Reuse storage across ticks including cuts on native and wasm32.
 
-One `CharacterAnimator::tick` owns an entire character update. Restore
-the base pose, sample one source and apply the two-sample transition.
+One `CharacterAnimator::tick` owns an entire character update. Sample
+one source, apply the two-sample transition and restore the base pose.
 Let the game resolve the proposed displacement once. Apply body layers,
 rolling support at each supported foot and world-space hand targets.
 Each hand is optional. Ignore a rejected two-bone solve without changing
@@ -703,6 +703,28 @@ velocity. A teleport discards both histories. A game can sample ordinary
 clips into separate poses for masked or additive layers. No second
 locomotion controller, transition clock or game-specific asset in the
 published crate.
+
+An action can specify one `MotionWarpWindow` with start < end < sample count.
+Reject windowed takes when baking. For start < frame ≤ end, ask
+`CharacterHooks::warp_target` for a world root before resolution. Project
+the authored endpoint from the previous resolved root and distribute
+the remaining position and shortest heading error by remaining smoothstep
+weight. Compensate for rotation of the unplayed displacement. Preserve
+continuous yaw. Missing or nonfinite targets leave the authored delta
+unchanged. Collision resolution has final authority even at the endpoint.
+
+`CharacterAnimator::set_adaptation` takes four independent strengths in
+[0,1] (default off, clamp finite values, disable nonfinite values).
+After layers, stride and orientation adjust swing offsets about the leg
+root by bounded differences between authored and resolved planar travel.
+Never move a held anchor. Gather both goals before moving either leg.
+Slope tilts shoes to locally continuous support while retaining authored
+roll. Terrain anticipates risers during lifted travel and smoothly lowers
+the pelvis once for the greater bounded reach deficit. Floor hooks can
+receive multiple world samples per foot. Unsupported frames release
+plants and settling without floor queries. Solve each supported leg once,
+restoring the ankle through its actual parent. Keep the blended hip in
+the step and feedback. Reset clears playback and settling, retaining strengths.
 
 Before secondary motion, games can use a reusable
 `IkWorkspace` to query asset-space node transforms, solve a two-bone limb

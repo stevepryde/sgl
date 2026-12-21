@@ -11,15 +11,17 @@ mod database;
 mod ground;
 mod hooks;
 mod take;
+mod warp;
 use binding::{Binding, Observation};
 use blend::{Blend, Body};
 use database::Cursor;
 pub use database::MotionDatabase;
 use ground::Feet;
-pub use ground::MotionFoot;
+pub use ground::{MotionAdaptation, MotionFoot};
 pub use hooks::{CharacterHooks, HandTarget};
 use take::Playback;
 pub use take::{MotionFrame, MotionTake};
+pub use warp::{MotionWarpTarget, MotionWarpWindow};
 #[cfg(test)]
 mod tests;
 
@@ -210,6 +212,12 @@ impl CharacterAnimator {
         })
     }
 
+    /// Set pose adjustments. Clamp strengths to 0..=1, disabling nonfinite values.
+    /// Reset preserves these settings.
+    pub fn set_adaptation(&mut self, adaptation: MotionAdaptation) {
+        self.feet.set_adaptation(adaptation);
+    }
+
     /// Discard all motion history on a teleport or a restart. Reuse storage.
     pub fn reset(&mut self) {
         self.cursor = Cursor::default();
@@ -314,11 +322,20 @@ impl CharacterAnimator {
             contacts: sample.contacts,
             anticipated: sample.anticipated,
         };
-        if matches!(step.source, MotionSource::Action { last: true, .. }) {
-            self.action = None;
+        let authored = root.rotation() * sample.delta.pos;
+        if let MotionSource::Action { frame, last } = step.source {
+            step.root = self
+                .action
+                .as_ref()
+                .unwrap()
+                .action
+                .warp(root, frame, proposed, hooks);
+            if last {
+                self.action = None;
+            }
         }
         step.root = hooks.resolve(root, &step);
-        if let Err(err) = self.finish(rig, root, &step, hooks) {
+        if let Err(err) = self.finish(rig, root, authored, &step, hooks) {
             self.reset();
             self.pose.set_rest(rig);
             return Err(err);
@@ -336,6 +353,7 @@ impl CharacterAnimator {
         &mut self,
         rig: &Rig,
         previous: MotionRoot,
+        authored: Vec3,
         step: &MotionStep,
         hooks: &mut impl CharacterHooks,
     ) -> Result<(), MotionError> {
@@ -345,8 +363,18 @@ impl CharacterAnimator {
         }
         hooks.layers(rig, &mut self.pose, step);
         self.check_layout(rig)?;
-        self.feet
-            .solve(rig, &mut self.pose, step, hooks, &mut self.workspace)?;
+        let travel = ground::Travel::new(authored, root.pos - previous.pos);
+        self.feet.solve(
+            &mut self.pose,
+            hooks,
+            ground::Ground {
+                rig,
+                binding: &self.binding,
+                step,
+                travel,
+                workspace: &mut self.workspace,
+            },
+        )?;
         for hand in hooks.hands(step).into_iter().flatten() {
             if hand.weight == 0. {
                 continue;

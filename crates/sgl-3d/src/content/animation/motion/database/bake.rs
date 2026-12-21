@@ -31,9 +31,10 @@ impl MotionDatabase {
             }
             let frames = &take.frames;
             let last = frames.len() - 1;
-            if frames
-                .iter()
-                .any(|f| f.root.pos.y != 0. || f.contacts.is_none())
+            if take.window.is_some()
+                || frames
+                    .iter()
+                    .any(|f| f.root.pos.y != 0. || f.contacts.is_none())
             {
                 return Err(MotionError::InvalidTake);
             }
