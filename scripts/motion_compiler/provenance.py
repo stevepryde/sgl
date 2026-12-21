@@ -73,7 +73,7 @@ def _walk_strings(obj):
             yield from _walk_strings(item)
 
 
-def audit(entries):
+def audit(entries, *, compiled=False):
     records = {}
     for entry in entries:
         for field in ("name", "license", "creator", "source_url", "modifications"):
@@ -111,10 +111,15 @@ def audit(entries):
             raise LicenseError(f"{name}: missing attribution")
         if "notice_file" in entry or license_id not in LINKS.keys() | {"Public-Domain"}:
             try:
-                notice = Path(entry["notice_file"]).expanduser().read_text()
+                # A compiled record travels with its original notices. Resolving
+                # source paths again can silently pick up an unrelated licence.
+                if compiled:
+                    notice = entry["notice"]
+                else:
+                    notice = Path(entry["notice_file"]).expanduser().read_text()
             except (KeyError, TypeError, OSError, UnicodeError) as e:
-                raise LicenseError(f"{name}: missing or unreadable notice_file") from e
-            if not notice.strip():
+                raise LicenseError(f"{name}: missing or unreadable notice_file or embedded notice") from e
+            if not isinstance(notice, str) or not notice.strip():
                 raise LicenseError(f"{name}: empty notice")
             reject_restricted(name, notice)
             record["notice"] = "\n".join(line.rstrip() for line in notice.strip().splitlines())

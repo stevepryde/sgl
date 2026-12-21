@@ -1,0 +1,185 @@
+{
+  "database": {
+    "takes": [
+      "idle",
+      "idle/mirror",
+      "walk_fwd",
+      "walk_fwd/mirror",
+      "run_fwd",
+      "run_fwd/mirror",
+      "walk_bwd",
+      "walk_bwd/mirror",
+      "run_bwd",
+      "run_bwd/mirror",
+      "strafe_walk",
+      "strafe_walk/mirror",
+      "strafe_run",
+      "strafe_run/mirror",
+      "transitions",
+      "transitions/mirror"
+    ],
+    "generators": {},
+    "sha256": "306831572b6a1ee8551ce8f5b9cfee0288f7c933ead734c43c19f7f5ea7524bc"
+  },
+  "sources": [
+    {
+      "name": "Kaze",
+      "version": "d170090",
+      "creator": "Steve Pryde",
+      "license": "MIT",
+      "source_url": "https://github.com/stevepryde/sgl-tech",
+      "notice_file": "LICENSE",
+      "modifications": "Kaze rig and cast sampled from the original hero. Cast derived from UAL1.",
+      "path": "assets/kaze/hero.glb",
+      "clips": {
+        "cast": "Cast"
+      },
+      "notice": "MIT License\n\nCopyright (c) 2026 Steve Pryde\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+      "sha256": {
+        "hero.glb": "7705147e60b3b69f191e6bcda8bce13383f12917aa450d2462b1ae74c2124012"
+      }
+    },
+    {
+      "name": "Mazat",
+      "version": "1.0.2",
+      "creator": "Maravilla Labs LLC",
+      "license": "MIT",
+      "source_url": "https://mazat.maravilla.fun/",
+      "notice_file": "art/motion_compiler/LICENSE-mazat.txt",
+      "modifications": "Base rig adapted for Kaze in art/kaze_hero.py.",
+      "notice": "MIT License\n\nCopyright (c) 2026 Maravilla Labs LLC\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+      "sha256": {}
+    },
+    {
+      "path": "~/projects/games/animations/packs/quaternius-ual1-standard/Unreal-Godot/UAL1_Standard.glb",
+      "motion": "~/projects/games/animations/packs/quaternius-ual1-standard/Unreal-Godot/UAL1_Standard_RM.glb",
+      "map": "ual",
+      "scale": 0.89,
+      "clips": {
+        "roll": "Roll"
+      },
+      "name": "UAL1",
+      "version": "1 Standard",
+      "creator": "Quaternius",
+      "license": "CC0-1.0",
+      "source_url": "https://quaternius.itch.io/universal-animation-library",
+      "modifications": "Roll retargeted to Kaze and resampled with flight and warp windows. UAL1 also supplied the original cast motion.",
+      "notice_file": "~/projects/games/animations/packs/quaternius-ual1-standard/License.txt",
+      "root": "root",
+      "align_floor": true,
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "notice": "-------------------------------------------------------\nLicense:\nCC0 1.0 Universal (CC0 1.0)\nPublic Domain Dedication\nhttps://creativecommons.org/publicdomain/zero/1.0/\n\n------------------------------------------------------\nModels by @Quaternius\nConsider supporting me on Patreon!\n\nhttps://www.patreon.com/quaternius",
+      "sha256": {
+        "UAL1_Standard_RM.glb": "be684571ed655a1b892c2c07e6e2aeca053b606c442d34004adaf1d944090d01",
+        "UAL1_Standard.glb": "69591853d817488edaa8fd9bf8fc1d821eaeaf789f8627b3cd23b41c4ed67997"
+      }
+    },
+    {
+      "path": "~/projects/games/animations/packs/quaternius-ual2-standard/Unreal-Godot/UAL2_Standard.glb",
+      "motion": "~/projects/games/animations/packs/quaternius-ual2-standard/Unreal-Godot/UAL2_Standard_RM.glb",
+      "map": "ual",
+      "scale": 0.89,
+      "clips": {
+        "attack": "Sword_Regular_A"
+      },
+      "name": "UAL2",
+      "version": "2 Standard",
+      "creator": "Quaternius",
+      "license": "CC0-1.0",
+      "source_url": "https://quaternius.itch.io/universal-animation-library-2",
+      "modifications": "Sword attack retargeted to Kaze and resampled with stance correction.",
+      "notice_file": "~/projects/games/animations/packs/quaternius-ual2-standard/License.txt",
+      "root": "root",
+      "align_floor": true,
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "notice": "-------------------------------------------------------\nLicense:\nCC0 1.0 Universal (CC0 1.0)\nPublic Domain Dedication\nhttps://creativecommons.org/publicdomain/zero/1.0/\n\n------------------------------------------------------\nModels by @Quaternius\nConsider supporting me on Patreon!\n\nhttps://www.patreon.com/quaternius",
+      "sha256": {
+        "UAL2_Standard_RM.glb": "814eee878f82934992d3ea746c539df25e981487109c591f5efbb8dd03286f99",
+        "UAL2_Standard.glb": "8cee20ab1bc55130092447e810e26df22dd2803eccc54f52137a7d54d7ab88a8"
+      }
+    },
+    {
+      "path": "target/mocap/{style}_{}.bvh",
+      "cuts": "target/mocap/Frame_Cuts.csv",
+      "scale": 0.92,
+      "map": [
+        "Hips",
+        "Chest",
+        "Chest3",
+        "Chest4",
+        "Neck",
+        "Head",
+        "LeftCollar",
+        "LeftShoulder",
+        "LeftElbow",
+        "LeftWrist",
+        "RightCollar",
+        "RightShoulder",
+        "RightElbow",
+        "RightWrist",
+        "LeftHip",
+        "LeftKnee",
+        "LeftAnkle",
+        "LeftToe",
+        "RightHip",
+        "RightKnee",
+        "RightAnkle",
+        "RightToe"
+      ],
+      "clips": {
+        "idle": "ID",
+        "walk_fwd": "FW",
+        "run_fwd": "FR",
+        "walk_bwd": "BW",
+        "run_bwd": "BR",
+        "strafe_walk": "SW",
+        "strafe_run": "SR",
+        "transitions": "TR1"
+      },
+      "name": "100STYLE",
+      "version": "8127870",
+      "license": "CC-BY-4.0",
+      "creator": "Ian Mason",
+      "source_url": "https://zenodo.org/records/8127870",
+      "attribution": "The 100STYLE Dataset - Ian Mason, https://www.ianxmason.com/100style/",
+      "modifications": "Neutral takes trimmed with Frame_Cuts.csv, scaled and retargeted to Kaze, floor aligned, mirrored, contact corrected and encoded with search features in locomotion.sgmm.",
+      "style": "Neutral",
+      "align_floor": true,
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "terms": "No additional legal or technological restrictions apply to the CC BY 4.0 material.",
+      "sha256": {
+        "Frame_Cuts.csv": "e3c1d2beab6486e083622cef6a5402fe9b20edc75a9963ea30675c67ec29ee82",
+        "Neutral_ID.bvh": "71aead2e3246bdb47a5b839cb3e60e0574e9a1a046c071cc147e2922a35f259f",
+        "Neutral_FW.bvh": "2f28800baa299547c42c257d1c926172542a1e69b46a3d3e6aa0aded0e9b40f6",
+        "Neutral_FR.bvh": "f46ca526027a3654c8939a0123413f6008906fb32125d5e885eafcaa830831cb",
+        "Neutral_BW.bvh": "cfa225ff3a29a38d11ecd1b72fa0d917ca6c3dc3b24b3d09a4cb5c28ee9dc5b9",
+        "Neutral_BR.bvh": "5661951058a5ec50e02a6708a5f9d3ccd09ff768051584cac9611aee8402ea13",
+        "Neutral_SW.bvh": "07225ded6df11c4eb97a7b42e6121a9e985ae7e8d0f56f9ca971429f9c507ad9",
+        "Neutral_SR.bvh": "804046d4d29109515fa3f6268f85873bab1dc3d08b87dabbe644eddbf00aec71",
+        "Neutral_TR1.bvh": "11e5f654daae97e3cc80432a7a89965749337b32571cad6ad71a1d1e6e8ff746"
+      }
+    }
+  ],
+  "columns": [
+    "J_Bip_C_Hips",
+    "J_Bip_L_UpperLeg",
+    "J_Bip_L_LowerLeg",
+    "J_Bip_L_Foot",
+    "J_Bip_R_UpperLeg",
+    "J_Bip_R_LowerLeg",
+    "J_Bip_R_Foot"
+  ],
+  "processing": "12-tick missing motion windows, last tenth of each take held out. Paired leg and pelvis residuals fitted with a 96x96 tanh MLP. Retain the supplied source credits and terms with these weights.",
+  "trainer_sha256": "99dcc415c60e26e2d7f8dfbeda00206982ce54bb6cb40fa7176c79cf4438b689",
+  "weights_sha256": "53c17d3689a45ad734c75497ab69876143fbee79fe0020ff8cb7b575669f40c6",
+  "training_windows": 70812,
+  "held_out_windows": 7690,
+  "cubic": {
+    "mean_joint_degrees": 1.896071592879025,
+    "mean_hip_mm": 2.0192906043332277
+  },
+  "network": {
+    "mean_joint_degrees": 1.346454185399916,
+    "mean_hip_mm": 1.3173161617880802
+  }
+}

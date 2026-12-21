@@ -195,3 +195,50 @@ fn angled_climb_lines_up_at_hand_contact_and_finishes_on_terrace() -> Result<()>
     assert!(p.world.above && p.root.pos.z > LIP + 0.45 && (p.root.pos.y - HEIGHT).abs() < 1e-5);
     Ok(())
 }
+
+// Exercise both planted feet with different input-to-search offsets. A
+// plausible landing must be near the floor when it starts carrying weight.
+#[test]
+fn running_reversal_keeps_weight_on_the_ground() -> Result<()> {
+    let mut p = player()?;
+    let boots = p.world.kaze.feet();
+    for (approach, side) in [(93, 0.01), (116, -0.01)] {
+        p.restart();
+        let mut input = Input {
+            direction: Vec3::Z,
+            run: true,
+            ..Input::default()
+        };
+        for _ in 0..approach {
+            p.step(input)?;
+        }
+        input.direction = Vec3::new(side, 0., -1.);
+        let mut loaded = [false; 2];
+        for _ in 0..60 {
+            let contacts = p.step(input)?.contacts.unwrap();
+            for (k, boot) in boots.iter().enumerate() {
+                if contacts[k] > 0.85 {
+                    let ankle = joint(&mut p, boot.leg.tip);
+                    let low = boot
+                        .sole
+                        .map(|v| ankle.transform_point3(boot.ankle_from_shoe * v).y)
+                        .into_iter()
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(low.abs() < 0.03, "boot {k} took weight at {low} m");
+                    loaded[k] = true;
+                }
+            }
+        }
+        assert!(loaded[0] && loaded[1], "never transferred weight");
+        assert!((p.root.rotation() * Vec3::Z).z < -0.95);
+        let start = p.root.pos;
+        for _ in 0..20 {
+            p.step(input)?;
+        }
+        assert!(
+            p.root.pos.z < start.z - 0.3,
+            "did not push off into the run"
+        );
+    }
+    Ok(())
+}

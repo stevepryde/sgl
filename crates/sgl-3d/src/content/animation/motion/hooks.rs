@@ -32,10 +32,10 @@ pub trait CharacterHooks {
     /// Apply masked gestures, offsets or spine aiming before solving contacts.
     fn layers(&mut self, _rig: &Rig, _pose: &mut Pose, _step: &MotionStep) {}
 
-    /// World floor Y (left 0, right 1). Terrain and slope may query multiple
+    /// Floor Y at this point (left 0, right 1). Terrain and slope may query multiple
     /// world-space points per foot per tick. None at the ankle releases that
     /// foot. Missing probes are ignored. Unsupported frames skip all queries.
-    fn floor_height(&mut self, _foot: usize, _ankle: Vec3) -> Option<f32> {
+    fn floor_height(&mut self, _foot: usize, _point: Vec3) -> Option<f32> {
         Some(0.)
     }
 

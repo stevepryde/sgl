@@ -1,84 +1,16 @@
 //! Rolling support from sgl-tech ab71397, motion_compare/hero.rs.
 use super::{
     Binding, CharacterHooks, DT, IkWorkspace, MotionError, MotionStep, Pose, Quat, Rig, TwoBoneIk,
-    Vec3, within,
+    Vec3,
 };
 
 pub(super) const RELEASE: f32 = 0.32;
 pub(super) const PLANT: f32 = 0.65;
 const SOFT_REACH: f32 = 0.015;
 
-/// Leg and shoe geometry supplied per character. Shoe coordinates are
-/// metres from the ankle, with +Z forward, X across the shoe and Y up.
-#[derive(Clone, Copy, Debug)]
-pub struct MotionFoot {
-    pub leg: TwoBoneIk,
-    /// Unit knee flexion axis in the knee parent's local frame. Use the
-    /// same signed axis when preparing angular rates for this database.
-    pub knee_axis: Vec3,
-    /// Rotate shoe vectors into the ankle joint's local coordinates.
-    pub ankle_from_shoe: Quat,
-    /// Heel, ball and toe material points relative to the ankle.
-    pub sole: [Vec3; 3],
-    pub half_width: f32,
-    /// Desired outsole clearance in metres.
-    pub margin: f32,
-}
-
-impl MotionFoot {
-    pub(super) fn validate(self, rig: &Rig, joints: &[usize]) -> Result<(), MotionError> {
-        let leg = self.leg;
-        if ![leg.root, leg.mid, leg.tip]
-            .iter()
-            .all(|i| joints.contains(i))
-            || leg.root == joints[0]
-            || leg.root == leg.mid
-            || leg.tip == leg.mid
-            || !within(rig, leg.mid, leg.root)
-            || !within(rig, leg.tip, leg.mid)
-            || !self.knee_axis.is_normalized()
-            || !self.ankle_from_shoe.is_normalized()
-            || !(leg.max_reach > 0. && leg.max_reach <= 1.)
-            || !self.sole.iter().all(|v| v.is_finite())
-            || ![self.half_width, self.margin]
-                .iter()
-                .all(|x| x.is_finite() && *x >= 0.)
-        {
-            return Err(MotionError::InvalidRig);
-        }
-        let mut node = Some(leg.tip);
-        for _ in 0..rig.nodes.len() {
-            let Some(i) = node else { return Ok(()) };
-            let n = rig.nodes.get(i).ok_or(MotionError::InvalidRig)?;
-            let s = n.rest.scale;
-            if !s.is_finite()
-                || s.min_element() <= 0.
-                || s.max_element() - s.min_element() > s.max_element() * 1e-5
-            {
-                return Err(MotionError::InvalidRig);
-            }
-            node = n.parent;
-        }
-        if node.is_some() {
-            return Err(MotionError::InvalidRig);
-        }
-        Ok(())
-    }
-
-    fn lowest(self, rotation: Quat) -> Vec3 {
-        self.sole
-            .into_iter()
-            .min_by(|a, b| (rotation * *a).y.total_cmp(&(rotation * *b).y))
-            .unwrap()
-    }
-
-    fn lowest_along(self, rotation: Quat, up: Vec3) -> Vec3 {
-        self.sole
-            .into_iter()
-            .min_by(|a, b| up.dot(rotation * *a).total_cmp(&up.dot(rotation * *b)))
-            .unwrap()
-    }
-}
+mod foot;
+mod separation;
+pub use foot::MotionFoot;
 
 #[derive(Default, Clone, Copy)]
 struct Plant {
@@ -86,6 +18,7 @@ struct Plant {
     support: Vec3,
     anchor: Vec3,
     held: bool,
+    contact: Option<[f32; 2]>,
     weight: f32,
     correction: Vec3,
     gradient: Vec3,
@@ -93,6 +26,8 @@ struct Plant {
 }
 
 /// Independent strengths in 0..=1. All adjustments are off by default.
+/// Enabling stride or orientation also favors transitions with matching
+/// foot contacts. Orientation shifts plant reach toward the hip.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MotionAdaptation {
     /// Lower the pelvis for reach and lift swinging feet ahead of steps.
@@ -100,6 +35,7 @@ pub struct MotionAdaptation {
     /// Scale longitudinal swing to match travel speed.
     pub stride: f32,
     /// Turn swing offsets toward resolved travel.
+    /// Nonzero values also separate the legs and guide the knees.
     pub orientation: f32,
     /// Tilt shoes to continuous ground.
     pub slope: f32,
@@ -153,6 +89,31 @@ pub(super) struct Ground<'a> {
     pub workspace: &'a mut IkWorkspace,
 }
 
+fn floor_sample(
+    hooks: &mut impl CharacterHooks,
+    i: usize,
+    point: Vec3,
+) -> Result<Option<f32>, MotionError> {
+    match hooks.floor_height(i, point) {
+        Some(h) if !h.is_finite() => Err(MotionError::InvalidInput),
+        height => Ok(height),
+    }
+}
+
+struct Landing {
+    goal: Goal,
+    horizontal: Vec3,
+    support: Option<Support>,
+}
+
+struct Support {
+    world: Vec3,
+    surface: Vec3,
+    gradient: Vec3,
+    floor: f32,
+    swing: f32,
+}
+
 struct Goal {
     hip: Vec3,
     span: f32,
@@ -161,6 +122,7 @@ struct Goal {
     authored_ankle: Vec3,
     forward: Vec3,
     rotation: Quat,
+    outward: Vec3,
 }
 
 impl Goal {
@@ -186,8 +148,10 @@ pub(super) struct Feet {
     plants: [Plant; 2],
     adaptation: MotionAdaptation,
     drop: f32,
+    balance: Vec3,
     authored: Vec3,
     actual: Vec3,
+    twist: [f32; 2],
 }
 impl Feet {
     pub fn new(binding: [MotionFoot; 2]) -> Self {
@@ -196,8 +160,10 @@ impl Feet {
             plants: Default::default(),
             adaptation: Default::default(),
             drop: 0.,
+            balance: Vec3::ZERO,
             authored: Vec3::ZERO,
             actual: Vec3::ZERO,
+            twist: [0.; 2],
         }
     }
 
@@ -209,6 +175,10 @@ impl Feet {
             orientation: strength(settings.orientation),
             slope: strength(settings.slope),
         };
+        if self.adaptation.orientation == 0. {
+            self.twist = [0.; 2];
+            self.balance = Vec3::ZERO;
+        }
         if self.adaptation.terrain == 0. {
             self.drop = 0.;
             for plant in &mut self.plants {
@@ -222,8 +192,22 @@ impl Feet {
         }
     }
 
+    pub fn support(&self) -> [Option<[f32; 2]>; 2] {
+        if self.adaptation.stride > 0. || self.adaptation.orientation > 0. {
+            self.plants.map(|p| p.contact)
+        } else {
+            [None; 2]
+        }
+    }
+
     pub fn release(&mut self) {
+        self.twist = [0.; 2];
+        self.unplant();
+    }
+
+    fn unplant(&mut self) {
         self.plants = Default::default();
+        self.balance = Vec3::ZERO;
         self.authored = Vec3::ZERO;
         self.actual = Vec3::ZERO;
         self.drop = 0.;
@@ -243,30 +227,64 @@ impl Feet {
         hooks: &mut impl CharacterHooks,
         mut ground: Ground<'_>,
     ) -> Result<(), MotionError> {
-        let Some(contact) = ground.step.contacts else {
-            self.release();
-            return Ok(());
-        };
+        let flight = ground.step.contacts.is_none();
+        if flight {
+            self.unplant();
+            if self.adaptation.orientation == 0. {
+                return Ok(());
+            }
+        }
+        let contact = ground.step.contacts.unwrap_or_default();
+        let mut left = self.gather(0, contact[0], pose, hooks, &mut ground)?;
+        let mut right = self.gather(1, contact[1], pose, hooks, &mut ground)?;
+        if self.adaptation.orientation > 0. {
+            separation::separate(
+                self,
+                &mut left,
+                &mut right,
+                contact,
+                ground.step.root.rotation(),
+            );
+        }
         let mut goals = [None, None];
         let mut needed = 0f32;
-        for (i, goal) in goals.iter_mut().enumerate() {
-            *goal = self.gather(i, contact[i], pose, hooks, &mut ground)?;
-            if let Some(g) = goal {
-                needed = needed.max(g.deficit(self.binding[i].leg));
+        for (i, landing) in [left, right].into_iter().enumerate() {
+            let Landing {
+                mut goal,
+                horizontal,
+                support,
+            } = landing;
+            if let Some(surface) = support {
+                self.clearance(i, &mut goal, horizontal, surface, hooks, &ground)?;
+                needed = needed.max(goal.deficit(self.binding[i].leg));
+            } else {
+                if horizontal == Vec3::ZERO
+                    && self.twist[i] == 0.
+                    && !separation::knee_crosses(&goal, self.binding[i].half_width)
+                {
+                    continue;
+                }
+                goal.ankle += ground.step.root.rotation().inverse() * horizontal;
             }
+            goals[i] = Some(goal);
         }
         let terrain = self.adaptation.terrain;
         if terrain > 0. {
             let target = needed * terrain;
             // Settle promptly on loading, rise more slowly on release.
             self.drop += (target - self.drop) * if target > self.drop { 0.4 } else { 0.18 };
-            ground.binding.lower(pose, self.drop);
+        }
+        let center = separation::balance(self, &goals, ground.travel.moving);
+        self.balance = self.balance.lerp(center, 0.18);
+        let offset = self.balance - Vec3::Y * self.drop;
+        if offset != Vec3::ZERO {
+            ground.binding.shift_pelvis(pose, offset);
         }
         let Ground { rig, workspace, .. } = ground;
-        for (foot, goal) in self.binding.into_iter().zip(goals) {
+        for (i, (foot, goal)) in self.binding.into_iter().zip(goals).enumerate() {
             let Some(goal) = goal else { continue };
             let leg = foot.leg;
-            let hip = goal.hip - Vec3::Y * self.drop;
+            let hip = goal.hip + offset;
             let d = goal.ankle - hip;
             let distance = d.length();
             let (target, pole) = if self.adaptation == MotionAdaptation::default() {
@@ -278,7 +296,7 @@ impl Feet {
                 (hip + d.normalize_or_zero() * reach, pole)
             } else {
                 let start = goal.soft_start(leg);
-                let target = if distance <= start {
+                let mut target = if distance <= start {
                     goal.ankle
                 } else {
                     // A hyperbola tangent to exact reach at start, approaching
@@ -287,11 +305,28 @@ impl Feet {
                     let excess = distance - start;
                     hip + d * ((start + width * excess / (width + excess)) / distance)
                 };
+                // Soft reach can pull a sole onto the high side of a ledge.
+                // Recheck the final horizontal footprint before solving IK.
+                if terrain > 0. && self.plants[i].contact.is_some() && target != goal.ankle {
+                    let root = ground.step.root;
+                    let point = root.pos + root.rotation() * target;
+                    let plant = &mut self.plants[i];
+                    if let Some((gap, material)) =
+                        foot.probe(point, plant.rotation, plant.gradient, &mut |v| {
+                            floor_sample(hooks, i, v)
+                        })?
+                        && gap < 0.
+                    {
+                        target.y += (-gap * terrain).min((hip.y - target.y).max(0.));
+                        plant.support = material;
+                    }
+                }
+                let axis = (target - hip).normalize_or_zero();
                 // Remove the authored axial component before projecting onto
                 // the new plane so a lateral lock never steers the knee.
                 let authored = (goal.authored_ankle - goal.hip).normalize_or_zero();
                 let thigh = goal.knee - goal.hip;
-                let axis = d.normalize_or_zero();
+
                 // Positive flexion about +X swings the shin back, so a
                 // downward leg bends toward +Z. Respect intervening twists.
                 let parent = rig.nodes[leg.mid].parent.ok_or(MotionError::InvalidRig)?;
@@ -305,7 +340,9 @@ impl Feet {
                 // behind the knee, where its projected direction can reverse.
                 let guide = front.lerp(goal.forward, front.dot(goal.forward).clamp(0., 1.));
                 let bend = thigh - authored * thigh.dot(authored) + guide * (0.25 * goal.span);
-                let pole = hip.lerp(goal.ankle, 0.5) + bend - axis * bend.dot(axis);
+                let direction =
+                    separation::bend(&goal, axis, target.distance(hip), bend, foot.half_width);
+                let pole = hip.lerp(target, 0.5) + direction;
                 (target, pole)
             };
             if !pose.solve_two_bone_ik(rig, leg, target, pole, 1., workspace) {
@@ -330,7 +367,7 @@ impl Feet {
         pose: &Pose,
         hooks: &mut impl CharacterHooks,
         ground: &mut Ground<'_>,
-    ) -> Result<Option<Goal>, MotionError> {
+    ) -> Result<Landing, MotionError> {
         let foot = self.binding[i];
         let leg = foot.leg;
         let step = ground.step;
@@ -345,6 +382,40 @@ impl Feet {
         let span = hip.distance(knee) + knee.distance(ankle);
         let p = &mut self.plants[i];
         let on = contact > if p.held { RELEASE } else { PLANT };
+        // Carry the planted boot's heading through an action's load phase.
+        // Preserve heel-to-toe roll and release the twist as the foot lifts.
+        self.twist[i] = if self.adaptation.orientation == 0. {
+            0.
+        } else if on && p.held && matches!(step.source, super::MotionSource::Action { .. }) {
+            let old = (p.rotation * Vec3::Z).with_y(0.);
+            let new = (yaw * rotation * foot.ankle_from_shoe * Vec3::Z).with_y(0.);
+            new.cross(old).y.atan2(new.dot(old)).clamp(-0.5, 0.5) * 0.96
+        } else if self.twist[i].abs() > 0.001 {
+            self.twist[i] * 0.75
+        } else {
+            0.
+        };
+        if self.twist[i] != 0. {
+            rotation = Quat::from_rotation_y(self.twist[i]) * rotation;
+        }
+        let goal = Goal {
+            hip,
+            span,
+            ankle,
+            knee,
+            authored_ankle: ankle,
+            forward: rotation * foot.ankle_from_shoe * Vec3::Z,
+            rotation,
+            outward: Vec3::ZERO,
+        };
+        let free = Landing {
+            goal,
+            horizontal: Vec3::ZERO,
+            support: None,
+        };
+        if step.contacts.is_none() {
+            return Ok(free);
+        }
         let swing = if on {
             0.
         } else {
@@ -356,18 +427,30 @@ impl Feet {
         let world = step.root.pos + yaw * ankle + offset;
         let terrain = self.adaptation.terrain;
         let slope = self.adaptation.slope;
+        // During a pivot the free ankle can rotate well past the boot.
+        // Shift the reach limit toward the hip with orientation adaptation,
+        // keeping at least the authored leg extension.
+        let orientation = self.adaptation.orientation;
+        let planar = (yaw * (ankle - hip) + offset).with_y(0.) * orientation;
+        let reach = (0.2 + orientation * (0.70 * span * leg.max_reach - 0.2)).max(planar.length());
+        let correction = |anchor: Vec3| {
+            let delta = (anchor - world).with_y(0.);
+            let target = planar + delta;
+            if target.length_squared() > reach * reach {
+                target.clamp_length_max(reach) - planar
+            } else {
+                delta
+            }
+        };
         let surface = if on && p.held && (terrain > 0. || slope > 0.) {
-            world + (p.anchor - world).with_y(0.).clamp_length_max(0.20)
+            world + correction(p.anchor)
         } else {
             world
         };
-        let mut sample = |point| match hooks.floor_height(i, point) {
-            Some(h) if !h.is_finite() => Err(MotionError::InvalidInput),
-            height => Ok(height),
-        };
+        let mut sample = |point| floor_sample(hooks, i, point);
         let Some(floor) = sample(surface)? else {
             *p = Plant::default();
-            return Ok(None);
+            return Ok(free);
         };
         let mut shoe = rotation * foot.ankle_from_shoe;
         let mut boot = yaw * shoe;
@@ -402,14 +485,58 @@ impl Feet {
             foot.lowest_along(boot, up)
         };
         p.held = on;
+        p.contact = Some([contact, step.anticipated[i]]);
         let horizontal = if on {
-            (p.anchor - world).with_y(0.).clamp_length_max(0.20)
+            correction(p.anchor)
         } else {
             p.correction.with_y(0.) * 0.80
         };
+        Ok(Landing {
+            goal: Goal {
+                ankle: ankle + yaw.inverse() * offset,
+                forward: shoe * Vec3::Z,
+                rotation,
+                ..free.goal
+            },
+            horizontal,
+            support: Some(Support {
+                world,
+                surface,
+                gradient: raw_gradient,
+                floor,
+                swing,
+            }),
+        })
+    }
+
+    fn clearance(
+        &mut self,
+        i: usize,
+        goal: &mut Goal,
+        horizontal: Vec3,
+        support: Support,
+        hooks: &mut impl CharacterHooks,
+        ground: &Ground<'_>,
+    ) -> Result<(), MotionError> {
+        let Support {
+            world,
+            surface,
+            gradient: raw_gradient,
+            floor,
+            swing,
+        } = support;
+        let foot = self.binding[i];
+        let step = ground.step;
+        let yaw = step.root.rotation();
+        let span = goal.span;
+        let p = &mut self.plants[i];
+        let terrain = self.adaptation.terrain;
+        let boot = p.rotation;
+        let up = Vec3::Y - raw_gradient;
+        let mut sample = |point| floor_sample(hooks, i, point);
         let shift_from_surface = (world + horizontal - surface).with_y(0.);
         let sole = if raw_gradient == Vec3::ZERO {
-            (boot * p.support).y - foot.half_width * (shoe * Vec3::X).y.abs()
+            (boot * p.support).y - foot.half_width * (boot * Vec3::X).y.abs()
         } else {
             // Height above the support plane at each rotated material point.
             foot.sole
@@ -418,13 +545,21 @@ impl Feet {
                 .fold(f32::INFINITY, f32::min)
                 - foot.half_width * up.dot(boot * Vec3::X).abs()
         };
-        let clearance = world.y + sole - foot.margin - floor;
+        let mut clearance = world.y + sole - foot.margin - floor;
+        let lateral = boot * Vec3::X * foot.half_width;
+        if terrain > 0.
+            && let Some((nearest, material)) =
+                foot.probe(world + horizontal, boot, raw_gradient, &mut sample)?
+        {
+            p.support = material;
+            clearance += (nearest - clearance) * terrain;
+        }
         let anticipate = step.anticipated[i] > PLANT && clearance < 0.07;
-        p.weight = (p.weight + if on || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
+        p.weight = (p.weight + if p.held || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
         let amount = p.weight * p.weight * (3. - 2. * p.weight);
         let limit = span * 0.22 * terrain;
         let mut lift = (-clearance * if clearance < 0. { 1. } else { amount })
-            .clamp(-limit.max(0.075), limit.max(0.1));
+            .clamp(-limit.max(0.075), (span * 0.60 * terrain).max(0.1));
         if swing == 0. {
             p.riser = 0.;
         } else if terrain > 0. {
@@ -432,20 +567,7 @@ impl Feet {
             if ground.travel.moving > 0. {
                 let dir = ground.travel.direction;
                 let side = boot * Vec3::X;
-                let lateral = side * foot.half_width;
                 let edge = lateral * side.dot(dir).signum();
-                let mut required = lift;
-                // Sample both lateral edges of the sole so a yawed heel
-                // leaving a step cannot lose clearance prematurely.
-                for v in foot.sole {
-                    let base = world + horizontal + boot * v;
-                    for sign in [-1., 1.] {
-                        let point = base + lateral * sign;
-                        if let Some(h) = sample(point)? {
-                            required = required.max(h + foot.margin - point.y);
-                        }
-                    }
-                }
                 if clearance > 0. {
                     let lead = foot
                         .sole
@@ -455,21 +577,26 @@ impl Feet {
                         .unwrap();
                     let range = (foot.sole[2] - foot.sole[0]).length().max(0.18 * span);
                     let mut rise = 0f32;
-                    for probe in 1..=3 {
+                    // A tall step needs more time than a low curb. Look
+                    // up to two shoe lengths ahead for the vertical face.
+                    for probe in 1..=6 {
                         let point = world + horizontal + lead + dir * (range * probe as f32 / 3.);
                         let rel = (point - surface).with_y(0.);
                         if let Some(h) = sample(point)? {
-                            rise = rise.max(h - floor - raw_gradient.dot(rel));
+                            let height = h - floor - raw_gradient.dot(rel);
+                            // A wall above leg reach is a climb, not a step.
+                            if height < span && (probe <= 3 || height > 0.18 * span) {
+                                rise = rise.max(height);
+                            }
                         }
                     }
                     if rise > clearance {
                         let anticipate = terrain
                             * ground.travel.moving
                             * (clearance / (0.05 * span).max(1e-6)).min(1.);
-                        riser = ((rise - clearance).min(span * 0.22) - lift) * anticipate;
+                        riser = ((rise - clearance).min(span * 0.55) - lift) * anticipate;
                     }
                 }
-                lift += (required.min(span * 0.22) - lift).max(0.) * terrain;
             }
             // Carry actual lift into the descent, but taper only the
             // anticipation into contact. Direct clearance always wins.
@@ -478,54 +605,7 @@ impl Feet {
             lift = lift.max(lift.min(0.) + p.riser * swing);
         }
         p.correction = horizontal.with_y(lift);
-        let goal = ankle + yaw.inverse() * (offset + p.correction);
-        Ok(Some(Goal {
-            hip,
-            span,
-            ankle: goal,
-            knee,
-            authored_ankle: ankle,
-            forward: shoe * Vec3::Z,
-            rotation,
-        }))
-    }
-}
-
-impl MotionFoot {
-    fn gradient(
-        self,
-        world: Vec3,
-        boot: Quat,
-        floor: f32,
-        sample: &mut impl FnMut(Vec3) -> Result<Option<f32>, MotionError>,
-    ) -> Result<Vec3, MotionError> {
-        let forward = (boot * Vec3::Z).with_y(0.).normalize_or_zero();
-        let side = Vec3::Y.cross(forward);
-        let heel = self.sole[0].z;
-        let ball = self.sole[1].z;
-        let width = self.half_width;
-        if ball - heel < 1e-5 || width < 1e-5 {
-            return Ok(Vec3::ZERO);
-        }
-        let [Some(back), Some(front), Some(left), Some(right)] = [
-            sample(world + forward * heel)?,
-            sample(world + forward * ball)?,
-            sample(world - side * width)?,
-            sample(world + side * width)?,
-        ] else {
-            return Ok(Vec3::ZERO);
-        };
-        let dz = (front - back) / (ball - heel);
-        let dx = (right - left) / (2. * width);
-        let gradient = forward * dz + side * dx;
-        if !dz.is_finite() || !dx.is_finite() || !gradient.is_finite() {
-            return Err(MotionError::InvalidInput);
-        }
-        // A ledge split across the shoe disagrees with the centre height.
-        if (back - heel * dz - floor).abs() > 0.005 || ((left + right) * 0.5 - floor).abs() > 0.005
-        {
-            return Ok(Vec3::ZERO);
-        }
-        Ok(gradient)
+        goal.ankle += yaw.inverse() * p.correction;
+        Ok(())
     }
 }

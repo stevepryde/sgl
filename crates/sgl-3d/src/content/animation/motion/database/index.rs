@@ -82,6 +82,7 @@ impl Index {
         remaining: &[u32],
         cursor: Option<usize>,
         query: Features,
+        cut_cost: impl Fn(usize) -> f32,
     ) -> Result<usize, MotionError> {
         let query = weighted(query, &self.weights).ok_or(MotionError::InvalidInput)?;
         let cost = |i: usize| distance(&query, |j| self.rows[i][j]);
@@ -103,7 +104,13 @@ impl Index {
                     if left < HORIZON as u32 || cursor.is_some_and(|j| i.abs_diff(j) < 18) {
                         continue;
                     }
+                    // Cut cost is nonnegative. Only read contact data for
+                    // rows whose trajectory and pose can beat the incumbent.
                     let score = cost(i);
+                    if score >= limit {
+                        continue;
+                    }
+                    let score = score + cut_cost(i);
                     if score < limit {
                         best = Some(i);
                         limit = score;
@@ -137,7 +144,12 @@ mod tests {
         let unique_query: Features = std::array::from_fn(|j| 120. + j as f32);
         rows[720] = std::array::from_fn(|j| unique_query[j] * weights[j]);
         let index = Index::new(weights, rows, &remaining);
-        assert_eq!(index.search(&remaining, None, unique_query).unwrap(), 720);
+        assert_eq!(
+            index
+                .search(&remaining, None, unique_query, |_| 0.)
+                .unwrap(),
+            720
+        );
         for cursor in [None, Some(0), Some(17), Some(282), Some(283), Some(517)] {
             for seed in 0..32 {
                 let query = std::array::from_fn(|j| (seed * (j + 7) % 113) as f32 - 55.);
@@ -157,7 +169,7 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    index.search(&remaining, cursor, query).unwrap(),
+                    index.search(&remaining, cursor, query, |_| 0.).unwrap(),
                     expected.unwrap()
                 );
             }

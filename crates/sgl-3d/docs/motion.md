@@ -82,7 +82,9 @@ let targets = intent.update(root, direction, speed, strafe_yaw);
 
 Supply a world direction and speed in m/s. Put stick strength in speed
 because the direction is normalized on XZ. With `None` the actor brakes
-into sharp turns and faces travel. `Some(yaw)` allows full-speed strafing
+into sharp turns and faces travel. The search predicts the turn and
+push-off while steering responds to input on the current tick.
+`Some(yaw)` allows full-speed strafing
 and turning in place. Release direction to brake and keep the last heading.
 `velocity()` reports filtered intent before collision. Use resolved root
 displacement for actual travel. Keep recorded paths unfiltered.
@@ -116,7 +118,9 @@ methods on `CharacterHooks`. One tick calls them in this order.
    `add_masked` with a `BoneMask`. Keep the mask off the legs for a
    wave that preserves footwork.
 4. `floor_height` supplies world Y at a world position. Terrain and slope
-   can request multiple points per foot each tick. Return `None` for a
+   can request multiple points per foot each tick. Return the height at
+   the requested point. SGL checks the heel, ball and toe across the
+   width of the shoe after correcting the foot position. Return `None` for a
    missing surface. A missing ankle sample releases that foot. Missing
    probes give no information about a riser or incline.
 5. `hands` supplies up to two world-space wrist targets and elbow poles.
@@ -139,6 +143,30 @@ of the last two completed poses and roots. On a teleport call `reset()`
 and reset game-owned secondary motion. A hook that returns invalid
 movement or breaks the pose layout can fail the tick and reset history.
 
+## Learned in-betweens
+
+```rust
+let neutral = MotionDatabase::from_bytes(motion, joints.len())?
+    .with_transition_model(weights)?;
+```
+
+Train on grounded locomotion in the same rig, rest axes and column order.
+Binding checks the six leg columns. It cannot identify rest axes or a
+different character with the same mapping. See the [SGTN trainer](../../../scripts/motion_compiler/README.md#train-in-betweens).
+
+On a cut within this database the CPU evaluates the network once. The
+inputs are the last two pre-IK poses, destination poses at 11 and 12
+ticks after alignment and support scores at both ends. It adjusts a
+cubic path for hip position and the pelvis, thigh, shin and foot rotations.
+The first tick continues the outgoing velocity in rotation-vector space.
+The last two ticks recover the captured incoming motion. A new cut can
+interrupt the path and uses the actual last two outputs.
+
+The ordinary two-sample blend handles other joints, rotations near the
+rotation-vector discontinuity, action boundaries and changes of database.
+Leaving the model off keeps ordinary blending everywhere. Grounding and
+leg separation run after blending.
+
 ## Terrain and travel
 
 All four strengths default to zero. Finite values clamp to 0..=1 and
@@ -155,10 +183,21 @@ passes and lowers the pelvis to keep the knees flexed at full stride.
 Slope smooths shoe tilt while clearance follows the current support plane.
 Stride scales longitudinal swing and orientation turns it toward actual
 travel. Both use smoothed travel in heading space and fade at contact
-and low speeds. These adjustments leave root movement to the game.
+and low speeds. Enabling either also favors locomotion matches with
+the same supporting foot and the same upcoming takeoff or landing.
+At walking pace, the search also favors steps that keep at least one
+foot down. Orientation lets the foot pivot within reach of the hip.
+Nonzero orientation also checks both rotated soles together before IK,
+moves the less loaded leg first, guides knee bend away from the other
+leg and resists twisting a planted shoe into an action. At rest it
+also shifts the displayed pelvis over the planted feet. Set shoe
+dimensions for the actual footwear. This uses the rig and shoe geometry,
+so it cannot guarantee clearance for arbitrary outfits or acrobatics.
+These adjustments leave root movement to the game.
 `step.hip` remains the blended value. Read the finished pose for the
-settled pelvis. Airborne samples and `reset()` clear adaptation history
-while retaining the strengths. `reset()` also cancels playback.
+settled pelvis. Airborne samples release the plants and terrain history.
+Leg separation stays active and any twist correction fades in flight.
+`reset()` clears all history and cancels playback, retaining the strengths.
 
 ## Postures and actions
 

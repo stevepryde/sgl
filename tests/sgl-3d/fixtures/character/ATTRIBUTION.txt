@@ -10,6 +10,10 @@ joint features. The crouch subset lowers the body and re-solves the legs.
 Both locomotion databases use SGMM v1 with quantized hips, support and
 rotations. A 256-frame walk excerpt retains the original float samples.
 The reference route and comparison poses derive from those recordings.
+The transition.sgtn network was trained to fill missing pelvis and leg
+motion in retargeted, mirrored Neutral recordings. Retain transition.json
+with the weights. Training database by Steve Pryde:
+https://github.com/stevepryde/sgl-tech/blob/c6321fa631a8c512698668c748b479a0ee788947cd45c07771f6b22a896a6c01/assets/kaze/locomotion.sgmm
 
 Universal Animation Library 1 and 2 Standard by Quaternius
 https://quaternius.com/

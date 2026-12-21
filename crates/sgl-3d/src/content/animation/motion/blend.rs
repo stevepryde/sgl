@@ -1,5 +1,8 @@
 //! Discrete two-sample fit from sgl-tech ab71397, motion_compare/motion.rs.
-use super::{Quat, Vec3, axis};
+use super::{
+    Quat, Vec3, axis,
+    database::transition::{Curve, Gap},
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Body<'a> {
@@ -43,6 +46,7 @@ pub(super) struct Blend {
     hip: Channel<Vec3>,
     rotations: Vec<Channel<Quat>>,
     age: f32,
+    curve: Option<Curve>,
 }
 
 impl Blend {
@@ -53,11 +57,19 @@ impl Blend {
             hip: Channel::default(),
             rotations,
             age: 0.,
+            curve: None,
         }
     }
 
-    pub fn advance(&mut self, row: Body<'_>, incoming_previous: Option<Body<'_>>, first: bool) {
+    pub fn advance(
+        &mut self,
+        row: Body<'_>,
+        incoming_previous: Option<Body<'_>>,
+        gap: Option<Gap<'_>>,
+        first: bool,
+    ) {
         if first {
+            self.curve = None;
             self.hip = Channel::default();
             self.rotations.fill_with(Channel::default);
             self.age = 0.;
@@ -65,6 +77,12 @@ impl Blend {
         let h = &mut self.hip;
         if let Some(prev) = incoming_previous {
             self.age = 0.;
+            self.curve = gap.and_then(|g| {
+                g.predict([h.older, h.out], |i| {
+                    let q = &self.rotations[i];
+                    [q.older, q.out]
+                })
+            });
             h.offset
                 .fit(h.out - prev.hip, h.out + (h.out - h.older) - row.hip);
             for (j, q) in self.rotations.iter_mut().enumerate() {
@@ -84,6 +102,19 @@ impl Blend {
                 (Quat::from_scaled_axis(q.offset.at(self.age)) * row.rotation(j)).normalize();
             q.older = if first { rotation } else { q.out };
             q.out = rotation;
+        }
+        if let Some(curve) = &self.curve {
+            let pose = curve.at(self.age);
+            h.out = pose[0];
+            h.offset = Offset::default();
+            for (&j, v) in curve.columns.iter().zip(&pose[1..]) {
+                let q = &mut self.rotations[j];
+                q.out = Quat::from_scaled_axis(*v);
+                q.offset = Offset::default();
+            }
+            if self.age >= 11. {
+                self.curve = None;
+            }
         }
     }
 

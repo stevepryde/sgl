@@ -115,6 +115,35 @@ in mm per tick when the same foot exceeds 0.65 support on both samples.
 Penetration uses the lowest of six probes. Speed and yaw histograms count
 consecutive intervals, including bins below and above the listed edges.
 
+## Train in-betweens
+
+Use a compiled 60 Hz SGMM file with its adjacent `provenance.json`.
+Supply zero-based left thigh, shin and ankle columns followed by the
+same three on the right. The pelvis is column zero. For example, from
+the SGL root with the compiler example output:
+
+```sh
+uv run --with numpy --with scipy python scripts/motion_compiler/train_transitions.py \
+    target/motion/kaze/locomotion.sgmm --legs 14 15 16 18 19 20 \
+    --out target/motion/kaze/transition.sgtn
+```
+
+The trainer splits off the final tenth of each take before making
+overlapping windows. A window uses poses at ticks −1, 0, 11 and 12,
+and the scores at 0 and 12. It learns two residual coefficients for
+each scalar of a cubic path through ticks 0, 1, 11 and 12, extrapolating
+tick 1 from the outgoing velocity. The report compares reconstructed
+ticks 2–10 against recorded samples. This measures missing motion
+within takes. Test cuts across takes and contacts in the actual game.
+Keep the adjacent JSON record and the input credits with distributed weights.
+
+SGTN v1 uses little-endian values without padding. The header is ASCII
+`SGTN`, u16 version 1 and the six u16 leg columns. The remaining values
+are f32 input means and scales (100 each), output means and scales
+(48 each), then dense layers 100→96→96→48. Each layer stores output-major
+weights followed by biases. The two hidden layers use tanh. See
+[the runtime](../../crates/sgl-3d/docs/motion.md#learned-in-betweens).
+
 ### SGMT v1 action layout
 
 Each `<label>.sgmt` uses little-endian fields without padding at 60 Hz.

@@ -29,6 +29,7 @@ mod tests;
 
 const DT: f32 = 1. / 60.;
 const PERIOD: usize = 8;
+const CONTACT_LOOKAHEAD: usize = 3;
 const HORIZONS: [usize; 3] = [12, 24, 36];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,7 @@ pub enum MotionSource {
 /// Both kinds of source provide a body and the *incoming* pair on a cut.
 /// History belongs to the actor, not to an individual take.
 struct Sample<'a> {
+    gap: Option<database::transition::Gap<'a>>,
     body: Body<'a>,
     alignment: Option<Body<'a>>,
     delta: MotionRoot,
@@ -195,6 +197,7 @@ impl CharacterAnimator {
         if joints.len() != db.joints() {
             return Err(MotionError::InvalidRig);
         }
+        db.check_model(joints, feet)?;
         let rest = Pose::rest(rig);
         let mut workspace = IkWorkspace::default();
         let binding = Binding::new(rig, joints, feet, &rest, &mut workspace)?;
@@ -243,6 +246,7 @@ impl CharacterAnimator {
             return Err(MotionError::InvalidRig);
         }
         if !self.db.same_storage(db) {
+            db.check_model(&self.binding.joints, self.feet.binding)?;
             self.db = db.clone();
             self.cursor = Cursor::default();
         }
@@ -298,11 +302,12 @@ impl CharacterAnimator {
                 &mut self.decoded,
                 root,
                 trajectory,
-                &self.feedback,
-                first,
+                (!first).then_some(&self.feedback),
+                self.feet.support(),
             )?
         };
-        self.blend.advance(sample.body, sample.alignment, first);
+        self.blend
+            .advance(sample.body, sample.alignment, sample.gap, first);
         let hip = self.blend.hip();
         self.binding
             .write_pose(&mut self.pose, rig, hip, self.blend.rotations());

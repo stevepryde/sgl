@@ -94,6 +94,7 @@ pub(super) fn load(bytes: &[u8], joints: usize) -> Option<MotionDatabase> {
     let index = Arc::new(index::Index::new(weights, rows, &remaining));
     Some(MotionDatabase {
         samples,
+        network: None,
         remaining,
         index,
     })
@@ -188,7 +189,7 @@ impl Row<'_> {
         let h = float(self.ranges, channel * 8 + 4);
         l + (h - l) * (word(self.data, offset) as f32 / SCALE)
     }
-    fn hip(self) -> Vec3 {
+    pub(super) fn hip(self) -> Vec3 {
         Vec3::from_array([0, 1, 2].map(|j| self.component(j, 12 + 2 * j)))
     }
     fn omitted(self, j: usize) -> usize {
@@ -207,12 +208,15 @@ impl Row<'_> {
         }
         (q, sum)
     }
+    pub(super) fn rotation(self, j: usize) -> Quat {
+        let omitted = self.omitted(j);
+        let (mut values, sum) = self.retained(j, omitted);
+        values[omitted] = (1. - sum).max(0.).sqrt();
+        Quat::from_array(values).normalize()
+    }
     pub(super) fn body(self, rotations: &mut [[f32; 4]]) -> Body<'_> {
         for (j, q) in rotations.iter_mut().enumerate() {
-            let omitted = self.omitted(j);
-            let (mut values, sum) = self.retained(j, omitted);
-            values[omitted] = (1. - sum).max(0.).sqrt();
-            *q = Quat::from_array(values).normalize().to_array();
+            *q = self.rotation(j).to_array();
         }
         Body {
             hip: self.hip(),

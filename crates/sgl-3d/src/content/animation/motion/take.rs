@@ -83,6 +83,7 @@ impl Playback {
         let frame = frames[i];
         self.current = Some(i);
         super::Sample {
+            gap: None,
             body: self.action.body(i),
             alignment: cut.then(|| self.action.body(prev)),
             delta: frames[prev].root.relative(frame.root),
@@ -91,7 +92,7 @@ impl Playback {
                 last: i + 1 == frames.len(),
             },
             contacts: frame.contacts,
-            anticipated: frames[(i + 3).min(frames.len() - 1)]
+            anticipated: frames[(i + super::CONTACT_LOOKAHEAD).min(frames.len() - 1)]
                 .contacts
                 .unwrap_or_default(),
         }

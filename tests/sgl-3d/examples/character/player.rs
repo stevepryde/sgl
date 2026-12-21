@@ -43,7 +43,12 @@ impl Player {
         let kaze = Kaze::new(&mut rig)?;
         let path = if replay { recording() } else { Vec::new() };
         let root = path.first().copied().unwrap_or_default();
-        let library = Library::load()?;
+        let mut library = Library::load()?;
+        if !replay {
+            library.neutral = library
+                .neutral
+                .with_transition_model(&std::fs::read(super::asset("transition.sgtn"))?)?;
+        }
         let mut animator =
             CharacterAnimator::new(&library.neutral, &rig, &kaze.bones, kaze.feet())?;
         if !replay {

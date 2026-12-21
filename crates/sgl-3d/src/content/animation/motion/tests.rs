@@ -1240,6 +1240,40 @@ fn repeated_half_turn_cuts_preserve_displayed_spin() {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
+fn planted_toe_pivots_on_the_only_edge_touching_a_step() {
+    struct Step;
+    impl CharacterHooks for Step {
+        fn floor_height(&mut self, _: usize, p: Vec3) -> Option<f32> {
+            Some(if p.x < -0.12 && p.z > 0.12 { 0.07 } else { 0. })
+        }
+    }
+    let rig = rig();
+    let db = database(1, 0, |_, i, r| {
+        r.contacts.fill(1.);
+        r.rotations[3] = Quat::from_rotation_y(i as f32 * 0.08);
+    });
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let boot = feet()[0];
+    let corner = boot.sole[2] - Vec3::X * boot.half_width;
+    for _ in 0..8 {
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut Step)
+            .unwrap();
+        // Only this corner touches the step. Turning around the toe's
+        // centre would pull the corner along the lip.
+        let toe = joint(&actor, &rig, 3).transform_point3(corner);
+        assert!(
+            toe.distance(Vec3::new(-0.14, 0.07, 0.14)) < 0.001,
+            "toe at {toe:?}"
+        );
+    }
+    assert!(joint(&actor, &rig, 3).transform_vector3(Vec3::Z).x > 0.4);
+    let heel = joint(&actor, &rig, 6).transform_point3(feet()[1].sole[0]);
+    assert!(heel.y.abs() < 0.001, "opposite heel at {heel:?}");
+}
+
+#[wasm_bindgen_test(unsupported = test)]
 fn planted_foot_samples_support_at_held_anchor_across_step_or_void() {
     struct StepOrVoid {
         root: MotionRoot,
@@ -2085,4 +2119,92 @@ fn lean_weights_compose_in_the_sampled_joint_frame() {
     lean.apply(&mut pose, 2, 0.5);
     let half = pose.nodes[2].rotation;
     assert!((half * half).abs_diff_eq(tilt, 1e-6));
+}
+
+// The incoming thigh points through the standing leg. Independent foot
+// locks or a post-IK ankle clamp can leave the shin inside the other knee.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_crossing_swing_clears_the_loaded_leg() {
+    struct Edge(usize);
+    impl CharacterHooks for Edge {
+        fn floor_height(&mut self, foot: usize, _: Vec3) -> Option<f32> {
+            (foot == self.0).then_some(0.)
+        }
+    }
+    let rig = rig();
+    for (loaded, stance, swing, sign) in [(0, 1, 4, 1.), (1, 4, 1, -1.)] {
+        let db = database(1, 0, |_, _, r| {
+            r.contacts.fill(1.);
+            r.rotations[swing] = Quat::from_rotation_z(-sign * 0.45);
+            r.rotations[swing + 2] = r.rotations[swing].inverse();
+        });
+        let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+        actor.set_adaptation(ADAPT);
+        actor
+            .tick(&rig, MotionRoot::default(), stationary(), &mut Edge(loaded))
+            .unwrap();
+        let planted = joint(&actor, &rig, stance + 2);
+        assert!(
+            (planted.w_axis.x + sign * 0.1).abs() < 0.001,
+            "stance displaced"
+        );
+        for part in [1, 2] {
+            let gap = joint(&actor, &rig, swing + part).w_axis.x
+                - joint(&actor, &rig, stance + part).w_axis.x;
+            assert!(sign * gap > 0.08, "part {part} overlaps at {gap}");
+        }
+    }
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn airborne_knees_can_cross_even_with_the_ankles_apart() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, _| {});
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut pose = [Quat::IDENTITY; 7];
+    // The ankle lies directly under the hip, so thigh yaw only moves
+    // the knee. The counter-rotated soles remain parallel.
+    for (i, sign) in [(1, 1.), (4, -1.)] {
+        pose[i] = Quat::from_rotation_y(sign * std::f32::consts::FRAC_PI_3);
+        pose[i + 2] = pose[i].inverse();
+    }
+    let take = MotionTake::new(&[airborne(Vec3::Y * 1.5); 2], &[pose, pose].concat()).unwrap();
+    actor.play(&take).unwrap();
+    actor
+        .tick(&rig, MotionRoot::default(), stationary(), &mut ())
+        .unwrap();
+    let x = |id| joint(&actor, &rig, id).w_axis.x;
+    assert!(x(5) - x(2) > 0.08, "knees overlap");
+    assert!((x(6) - x(3) - 0.2).abs() < 0.001, "feet drifted apart");
+}
+
+// An in-place pivot can carry the root beyond both anchors. After
+// braking, recover balance without sliding either boot to fake a step.
+#[wasm_bindgen_test(unsupported = test)]
+fn settling_after_lateral_motion_keeps_weight_over_the_planted_feet() {
+    let rig = rig();
+    let db = database(1, 0, |_, _, row| row.contacts.fill(1.));
+    let mut actor = CharacterAnimator::new(&db, &rig, &JOINTS, feet()).unwrap();
+    actor.set_adaptation(ADAPT);
+    let mut root = MotionRoot::default();
+    for tick in 0..72 {
+        let mut floor = Floor {
+            root: MotionRoot {
+                pos: Vec3::X * (0.0075 * tick.min(24) as f32),
+                yaw: 0.,
+            },
+            height: Some(0.),
+        };
+        root = actor
+            .tick(&rig, root, stationary(), &mut floor)
+            .unwrap()
+            .root;
+        for (ankle, x) in [(3, -0.1), (6, 0.1)] {
+            let foot = root.pos + joint(&actor, &rig, ankle).transform_point3(feet()[0].sole[0]);
+            assert!((foot.x - x).abs() < 0.001, "boot slid at {tick}: {foot:?}");
+        }
+    }
+    let x = root.pos.x + joint(&actor, &rig, 0).w_axis.x;
+    assert!((-0.1..0.1).contains(&x), "hips outside the stance at {x}");
 }

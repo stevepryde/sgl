@@ -664,13 +664,36 @@ both ankle positions and velocities, hip velocity and signed pelvis yaw
 and knee flexion rates. Use the actual root frame. Candidates need 36
 remaining ticks and after startup exclude row distances below 18.
 Prefer continuing at 0.83 times current cost minus 1.5 while at least
-eight ticks remain. Strict improvement wins, in database order. Never
-read across a take. At a switch the selected row aligns with the last
-displayed tick and its successor supplies the new sample. Seed critically
-damped translation and shortest-axis rotation offsets from the two
-previous blended bodies and this incoming pair. Fit the offsets at ticks
+eight ticks remain. With stride or orientation adaptation, add a nonnegative
+cost to cuts for disagreement in each foot's support at alignment and
+three ticks later. For each score difference d, add 48 times the square
+of max(0, |d| − 0.2). Skip a foot with no floor on its last solve.
+If both feet have floor data, favor continuous support at walking pace.
+Sample the higher contact score every three ticks through tick 12. Add
+48 times the squared shortfall of the lowest such score below 0.65.
+Fade this cost linearly from full at 0.9 m/s to zero at 1.2 m/s using
+planar speed between the last two predicted targets. Continuation has
+no cut cost. The 30D boxes remain lower bounds. Strict improvement wins
+in database order. Never read across a take. At a switch the selected
+row aligns with the last displayed tick and its successor supplies the
+new sample. Seed critically damped translation and shortest-axis
+rotation offsets from the two previous blended bodies and this incoming
+pair. Fit the offsets at ticks
 zero and one to continue outgoing motion, then evaluate at integer ages
 starting at one with rate 0.32 per tick. No second smoothing pass.
+
+A game may attach a rig-specific in-between model to a locomotion database
+with `MotionDatabase::with_transition_model`. The offline compiler fits
+missing intervals inside independent recorded takes. SGTN v1 stores a
+fixed dense network and the ordered leg columns. Validate the model and
+leg binding at load/bind time. Only cuts within that database use it.
+From the last two pre-IK poses and the incoming poses at ticks 11 and 12
+relative to alignment, infer a paired leg and pelvis curve once per cut.
+Match outgoing velocity on tick one and rejoin the recorded positions
+and velocity on ticks 11 and 12. An interruption starts from actual
+outputs. Keep inertialization on other channels, actions, database changes
+and unsupported rotations. Reset discards the curve. Use fixed scratch
+space on both native and wasm32.
 
 Steering proposes world movement from captured local displacement and
 the next target (62/38, velocity and turn response 0.29). A game may
@@ -700,7 +723,9 @@ trajectory or predict it from planar velocity and facing.
 Two optional, game-held 60 Hz helpers use fixed storage on both platforms.
 `MotionIntent` predicts from a normalized world XZ direction and speed in
 metres per second. Ease off for sharp turns unless strafing with independent
-yaw. Smooth velocity, brake faster on release and retain heading at rest.
+yaw. Predict the braking and exit travel of a sharp turn at a heading
+rate suited to captured pivots. Smooth velocity, brake faster on release
+and retain heading at rest.
 Invalid direction or speed requests a stop. Ignore invalid yaw overrides.
 `MotionLean` takes successive resolved roots and springs toward a bounded
 local pitch and bank from acceleration and shortest-arc yaw rate. The first
@@ -736,11 +761,26 @@ unchanged. Collision resolution has final authority even at the endpoint.
 [0,1] (default off, clamp finite values, disable nonfinite values).
 After layers, stride and orientation adjust swing offsets about the leg
 root by bounded differences between authored and resolved planar travel
-smoothed in heading space. Never move a held anchor. Gather both goals
+smoothed in heading space. Leave held anchors out of swing warping.
+Orientation shifts the horizontal reach limit from a 20 cm circle at the
+free ankle toward 70% of usable leg length around the hip. Preserve at
+least the authored horizontal extension. With orientation enabled, keep
+the two legs on their respective sides of the pelvis while passing,
+using shoe dimensions to reserve clearance and preferring the more
+strongly supported foot. Apply the adjustment before clearance and
+guide knee bend away from the opposite leg. Maintain a loaded shoe's
+heading into an action, releasing the bounded twist as the foot lifts.
+Leg separation remains active without floor support. As travel stops
+with both feet planted, ease the displayed pelvis back between the
+ankles without moving their anchors or the gameplay root. Gather both goals
 before moving either leg. Smooth shoe tilt on continuous slopes while
 retaining authored roll. Measure clearance and rolling support against
-the current plane. Ease riser lift in and out during swing. With adaptation
-enabled, bias the knee bend toward the front of the shoe and soften
+the current plane. Terrain adaptation refines this clearance with point
+heights under the transformed heel, ball and toe, including both lateral
+edges. Pivot at the contacting edge when only it rests on a ledge.
+Ignore missing probes. Recheck the sole if soft reach shifts the ankle.
+Anticipate tall risers up to two shoe lengths ahead. Ease lift in and out during swing. With
+adaptation enabled, bias the knee bend toward the front of the shoe and soften
 extension. Terrain smoothly lowers the pelvis once for the greater bounded
 reach deficit, including room for knee flexion. Floor hooks can receive
 multiple world samples per foot. Unsupported frames release plants, travel

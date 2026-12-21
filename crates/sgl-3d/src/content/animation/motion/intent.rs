@@ -60,28 +60,60 @@ impl MotionIntent {
             Vec3::ZERO
         };
         let speed = if speed.is_finite() { speed.max(0.) } else { 0. };
-        let throttle = if let Some(yaw) = strafe_facing.filter(|yaw| yaw.is_finite()) {
+        let strafe = strafe_facing.filter(|yaw| yaw.is_finite());
+        if let Some(yaw) = strafe {
             self.facing = yaw;
-            1.
-        } else {
-            if dir != Vec3::ZERO && speed > 0. {
-                self.facing = dir.x.atan2(dir.z);
+        } else if dir != Vec3::ZERO && speed > 0. {
+            self.facing = dir.x.atan2(dir.z);
+        }
+        let throttle = |alignment: f32| {
+            if strafe.is_some() {
+                return 1.;
             }
-            let alignment = (root.rotation() * Vec3::Z).dot(dir);
             let t = ((alignment + 0.7) / 1.7).clamp(0., 1.);
             t * t * (3. - 2. * t)
         };
-        let response = if dir == Vec3::ZERO || speed == 0. {
+        let stopping = dir == Vec3::ZERO || speed == 0.;
+        let response = if stopping {
             16.
         } else if speed <= 0.9 {
             9.
         } else {
             6.
         };
-        self.velocity = self
-            .velocity
-            .lerp(dir * speed * throttle, 1. - (-response * DT).exp());
-        MotionTrajectory::from_velocity(root, self.velocity, self.facing)
+        let mut velocity = self.velocity;
+        let goal = dir * speed;
+        let drive = throttle((root.rotation() * Vec3::Z).dot(dir));
+        self.velocity = velocity.lerp(goal * drive, 1. - (-response * DT).exp());
+        let mut path = MotionTrajectory::from_velocity(root, self.velocity, self.facing);
+        if stopping {
+            return path;
+        }
+
+        // Steering still responds this tick. Forecast a pivot at a pace
+        // the recordings can follow, easing into the exit heading.
+        const TURN_RATE: f32 = 3.9;
+        let turn = signed_angle(self.facing - root.yaw);
+        let bend = ((turn.abs() - 0.35) / 0.85).clamp(0., 1.);
+        let mut pos = root.pos;
+        let mut time = 0.;
+        for (target, ticks) in path.future.iter_mut().zip(super::HORIZONS) {
+            let end = ticks as f32 * DT;
+            let dt = end - time;
+            let limit = (TURN_RATE * end).min(turn.abs() * (1. - (-3. * end).exp()));
+            target.yaw = root.yaw + turn.clamp(-limit, limit);
+            // Integrate the exponential velocity response over this interval
+            // with throttle sampled halfway through the turn. Keep the live
+            // velocity projection for gentle steering.
+            let mid = TURN_RATE * (time + dt * 0.5);
+            let aim = goal * throttle((turn.abs() - mid).max(0.).cos());
+            let change = (aim - velocity) * (1. - (-response * dt).exp());
+            pos += aim * dt - change / response;
+            target.pos = target.pos.lerp(pos, bend);
+            velocity += change;
+            time = end;
+        }
+        path
     }
 }
 
