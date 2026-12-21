@@ -590,9 +590,16 @@ rig. Use a unit rotation to map a shoe (+X across, +Z towards the toes)
 into each ankle's local frame. Measure sole offsets in metres relative
 to the ankle. Twists between the main joints retain their local pose.
 Restore ankle orientation relative to its actual parent after IK.
-The game supplies character-specific adjustments, motion
-assets and retargeting. No character names or model-specific joint order
+The game supplies character-specific adjustments, motion assets and
+retargeting choices. No character names or model-specific joint order
 are built into the library.
+
+The optional [offline compiler](../../scripts/motion_compiler/README.md)
+reads a game-owned recipe, audits declared rights before clip loading,
+and writes SGMM v1 locomotion and separate SGMT v1 actions with source
+credits, provenance and decoded locomotion metrics. An SGMT action carries
+the ordered frames, optional contacts and optional warp window for
+`MotionTake`. No Python code or source downloads run during playback.
 
 SGMM v1 is little-endian without padding. Write ASCII SGMM, u16 version 1
 and positive joint count J, u32 row count N, positive take count T and

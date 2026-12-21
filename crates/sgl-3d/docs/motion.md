@@ -201,6 +201,50 @@ for a complete binding, original replay, live controls and action examples.
 The test rig, clips, database, controls and renderer all live in the
 unpublished test package.
 
+## Offline motion compiler
+
+Use SGL's [offline compiler](../../../scripts/motion_compiler/README.md)
+to retarget licensed GLB or BVH clips and prepare commercial game assets.
+The game owns its recipe, source rights and distribution notices. From
+the SGL root, build the [Kaze example](../../../scripts/motion_compiler/example_kaze_manifest.json)
+with Python 3.11+, curl and uv.
+
+```sh
+python3 scripts/motion_compiler/fetch_100style.py
+uv run --with numpy --with scipy python scripts/motion_compiler/compile.py scripts/motion_compiler/example_kaze_manifest.json
+```
+
+The fetcher checks pinned SHA-256 hashes for Ian Mason's
+[100STYLE](https://zenodo.org/records/8127870) Neutral BVHs and cuts,
+including cache hits. Use `--cache DIR` to change `target/mocap` and
+adjust the recipe paths. Compilation itself reads only local files.
+From a game root, invoke SGL's `compile.py` by path with the game's
+manifest. Recipe paths use the working directory or `--base-dir DIR`.
+An explicit `--out DIR` overrides `output` relative to the caller.
+
+The [JSON recipe](../../../scripts/motion_compiler/README.md#recipe)
+names the target rig, ordered joints, mirror pairs, ankle indices, knee
+axes and sole probes. Declare each source's rights, notices, clip labels
+and optional donor mapping. The compiler checks declarations before
+loading clips. List separate actions in `actions` with optional warp
+and airborne intervals. Remaining clips and their mirrors enter the
+locomotion search.
+
+The example writes these files under `target/motion/kaze/`.
+
+- Load `locomotion.sgmm` ([SGMM v1](#database-format)) with
+  `MotionDatabase::from_bytes`.
+- Read each action such as `cast.sgmt` using the
+  [SGMT v1 layout](../../../scripts/motion_compiler/README.md#sgmt-v1-action-layout).
+  Pass frames and rotations to `MotionTake::new` and apply
+  `with_warp_window` if present. See the [Rust reader](../../../scripts/motion_compiler/tests/probe.rs).
+- Inspect `qa_report.json` for decoded stance slip, penetration,
+  angular rates, speed and turn coverage.
+- Ship `ATTRIBUTION.txt` and `provenance.json` with derived motion.
+  Preserve credits, source links, licences and change descriptions,
+  including [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+  for 100STYLE. See [distribution guidance](../../../docs/licensing.md).
+
 ## Prepare another character
 
 Use `Pose::sample` on a rig's existing `Clip` at 60 Hz or supply samples
@@ -247,7 +291,7 @@ Re-bake previous float databases from the original takes. Direct action
 playback still borrows the authored samples. Locomotion keeps f32 roots
 and search features, and compresses the body after feature calculation.
 
-External compilers write SGMM v1 in little-endian order without padding.
+Compilers write SGMM v1 in little-endian order without padding.
 
 | Byte offset | Contents |
 | --- | --- |

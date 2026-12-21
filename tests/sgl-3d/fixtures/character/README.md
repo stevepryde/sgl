@@ -118,6 +118,9 @@ source in `src/bin/motion_compare`, the test's cel, noise, sky, foliage
 and stone shaders, courtyard details, `mountains.glb` and `sakura_tree.glb`.
 `MotionIntent` and `MotionLean` derive from sgl-tech `c6321fa`
 (`src/bin/kaze/{camera,motion}.rs`, same MIT notice).
+The [offline compiler](../../../../scripts/motion_compiler/README.md)
+derives from sgl-tech `398b2a0` (same MIT notice). Its example uses
+the full TR1 take, including this fixture's held-out replay.
 The model uses a [Mazat](https://mazat.maravilla.fun/) base by Maravilla Labs
 ([MIT](LICENSE-mazat.txt)), original field gear and retargeted motions
 from Quaternius Universal Animation Library 1 Standard

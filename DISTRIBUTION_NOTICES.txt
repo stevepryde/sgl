@@ -11705,7 +11705,7 @@ PBR_Neutral/pbrNeutral.glsl, translated to WGSL in tone_map.wgsl.
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- sgl-tech motion_compare and Kaze locomotion c6321fa (Stephen Pryde)
+--- sgl-tech motion_compare ab71397, Kaze locomotion c6321fa and offline motion compiler 398b2a0 (Stephen Pryde)
 Sources:
 crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt
 

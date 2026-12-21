@@ -1,0 +1,185 @@
+{
+  "joint_names": [
+    "J_Bip_C_Hips",
+    "J_Bip_C_Spine",
+    "J_Bip_C_Chest",
+    "J_Bip_C_UpperChest",
+    "J_Bip_C_Neck",
+    "J_Bip_C_Head",
+    "J_Bip_L_Shoulder",
+    "J_Bip_L_UpperArm",
+    "J_Bip_L_LowerArm",
+    "J_Bip_L_Hand",
+    "J_Bip_R_Shoulder",
+    "J_Bip_R_UpperArm",
+    "J_Bip_R_LowerArm",
+    "J_Bip_R_Hand",
+    "J_Bip_L_UpperLeg",
+    "J_Bip_L_LowerLeg",
+    "J_Bip_L_Foot",
+    "J_Bip_L_ToeBase",
+    "J_Bip_R_UpperLeg",
+    "J_Bip_R_LowerLeg",
+    "J_Bip_R_Foot",
+    "J_Bip_R_ToeBase"
+  ],
+  "mirror_pairs": [
+    [
+      6,
+      10
+    ],
+    [
+      7,
+      11
+    ],
+    [
+      8,
+      12
+    ],
+    [
+      9,
+      13
+    ],
+    [
+      14,
+      18
+    ],
+    [
+      15,
+      19
+    ],
+    [
+      16,
+      20
+    ],
+    [
+      17,
+      21
+    ]
+  ],
+  "ankles": [
+    16,
+    20
+  ],
+  "knee_axes": [
+    [
+      1,
+      0,
+      0
+    ],
+    [
+      1,
+      0,
+      0
+    ]
+  ],
+  "sole": [
+    [
+      0,
+      -0.1165,
+      -0.044
+    ],
+    [
+      0,
+      -0.1333,
+      0.125
+    ],
+    [
+      0,
+      -0.1246,
+      0.154
+    ]
+  ],
+  "target": "Kaze",
+  "output": "target/motion/kaze",
+  "sources": [
+    {
+      "name": "Kaze",
+      "version": "4c45ba7f4ac21ca170ecbdd946c9e3f1dd993837",
+      "creator": "Steve Pryde",
+      "license": "MIT",
+      "source_url": "https://github.com/stevepryde/sgl/tree/4c45ba7f4ac21ca170ecbdd946c9e3f1dd993837/tests/sgl-3d/fixtures/character",
+      "notice_file": "LICENSE-MIT",
+      "modifications": "Used the Kaze fixture as the target rig and sampled its Cast action at 60 Hz.",
+      "path": "tests/sgl-3d/fixtures/character/kaze.glb",
+      "clips": {
+        "cast": "Cast"
+      },
+      "attribution": "Copyright (c) 2026 Steve Pryde"
+    },
+    {
+      "name": "Mazat",
+      "version": "1.0.2",
+      "creator": "Maravilla Labs LLC",
+      "license": "MIT",
+      "source_url": "https://mazat.maravilla.fun/",
+      "notice_file": "tests/sgl-3d/fixtures/character/LICENSE-mazat.txt",
+      "modifications": "Base rig adapted for Kaze and used for motion retargeting."
+    },
+    {
+      "name": "UAL1",
+      "version": "1 Standard",
+      "creator": "Quaternius",
+      "license": "CC0-1.0",
+      "source_url": "https://quaternius.itch.io/universal-animation-library",
+      "modifications": "Cast from Universal Animation Library 1 Standard retargeted to Kaze, resampled and contact corrected."
+    },
+    {
+      "path": "target/mocap/Neutral_{}.bvh",
+      "cuts": "target/mocap/Frame_Cuts.csv",
+      "scale": 0.92,
+      "map": [
+        "Hips",
+        "Chest",
+        "Chest3",
+        "Chest4",
+        "Neck",
+        "Head",
+        "LeftCollar",
+        "LeftShoulder",
+        "LeftElbow",
+        "LeftWrist",
+        "RightCollar",
+        "RightShoulder",
+        "RightElbow",
+        "RightWrist",
+        "LeftHip",
+        "LeftKnee",
+        "LeftAnkle",
+        "LeftToe",
+        "RightHip",
+        "RightKnee",
+        "RightAnkle",
+        "RightToe"
+      ],
+      "clips": {
+        "idle": "ID",
+        "walk_fwd": "FW",
+        "run_fwd": "FR",
+        "walk_bwd": "BW",
+        "run_bwd": "BR",
+        "strafe_walk": "SW",
+        "strafe_run": "SR",
+        "transitions": "TR1"
+      },
+      "name": "100STYLE",
+      "version": "8127870",
+      "license": "CC-BY-4.0",
+      "creator": "Ian Mason",
+      "source_url": "https://zenodo.org/records/8127870",
+      "attribution": "The 100STYLE Dataset - Ian Mason, https://www.ianxmason.com/100style/",
+      "modifications": "Neutral takes trimmed with Frame_Cuts.csv, scaled and retargeted to Kaze, floor aligned, mirrored, contact corrected and encoded with search features in locomotion.sgmm.",
+      "style": "Neutral",
+      "align_floor": true
+    }
+  ],
+  "actions": {
+    "cast": {}
+  },
+  "cycles": {},
+  "cadences": {},
+  "curves": {},
+  "transitions": [],
+  "postures": {},
+  "stride": {}
+}
