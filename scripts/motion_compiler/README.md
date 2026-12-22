@@ -5,6 +5,10 @@ from a game-owned JSON recipe. Compilation reads local files only. The
 example uses SGL's [Kaze fixture](../../tests/sgl-3d/fixtures/character/README.md),
 its embedded Cast animation and eight Neutral recordings.
 
+For a second rig, two action libraries and learned foot contacts, follow
+the [character recipe](../../crates/sgl-3d/docs/character-recipe.md)
+with [example_biped_manifest.json](example_biped_manifest.json).
+
 Run from the SGL root with Python 3.11+, curl and uv.
 
 ```sh
@@ -128,13 +132,14 @@ uv run --with numpy --with scipy python scripts/motion_compiler/train_transition
     --out target/motion/kaze/transition.sgtn
 ```
 
-For additional actions, pass source names from the compiled record,
-for example `--actions UAL1`. Run from the same working directory as
-the compiler with the credited donor, motion and target GLBs available.
-The trainer verifies their hashes and retargets and mirrors named actions.
+For additional actions, pass names of GLB sources in the compiled record.
+The Kaze fixture's UAL1 entry is a credit only. The biped example supplies
+both libraries for `--actions UAL1 UAL2`. Run from the compiler's working
+directory with the credited donor, motion and target GLBs available.
+The trainer verifies their hashes and reads all eligible animations in
+each library, including those without an exported action.
 Use `--hold-out Jump Punch` to keep those entire families (the text
 before the first underscore) and their mirrors for evaluation.
-The sgl-tech Kaze build uses `--actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword`.
 
 The trainer sets the final tenth of each database take aside before
 sampling 5–12 tick gaps. It works relative to each outgoing rotation.
@@ -181,7 +186,7 @@ Each `<label>.sgmt` uses little-endian fields without padding at 60 Hz.
 | End of each frame | J unit f32 XYZW quaternions in database order |
 
 Both flags accept 0 or 1. A zero contacts flag means no floor queries.
-See [the Rust reader](tests/probe.rs) for constructing `MotionTake` and
+See [the Rust reader](sgmt.rs) for constructing `MotionTake` and
 applying `with_warp_window` when present.
 
 ## Tests and origin

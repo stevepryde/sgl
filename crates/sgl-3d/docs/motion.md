@@ -6,6 +6,9 @@ resolution and character-specific layers. Use the same actor through
 turns, posture changes, jumps and landings. Run its simulation at 60 Hz
 on native or WebAssembly.
 
+For a new rig, follow the [character recipe](character-recipe.md) to
+measure the feet, prepare motion, train in-betweens and test recovery.
+
 ## Bind once
 
 A character supplies its own rig, ordered joint mapping, foot geometry
@@ -299,7 +302,7 @@ The example writes these files under `target/motion/kaze/`.
 - Read each action such as `cast.sgmt` using the
   [SGMT v1 layout](../../../scripts/motion_compiler/README.md#sgmt-v1-action-layout).
   Pass frames and rotations to `MotionTake::new` and apply
-  `with_warp_window` if present. See the [Rust reader](../../../scripts/motion_compiler/tests/probe.rs).
+  `with_warp_window` if present. See the [Rust reader](../../../scripts/motion_compiler/sgmt.rs).
 - Inspect `qa_report.json` for decoded stance slip, penetration,
   angular rates, speed and turn coverage.
 - Ship `ATTRIBUTION.txt` and `provenance.json` with derived motion.

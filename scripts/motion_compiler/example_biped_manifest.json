@@ -1,0 +1,91 @@
+{
+  "target": "UAL1",
+  "output": "target/motion/biped",
+  "joint_names": [
+    "pelvis",
+    "thigh_l", "calf_l", "foot_l", "ball_l",
+    "thigh_r", "calf_r", "foot_r", "ball_r",
+    "spine_01", "spine_02", "spine_03", "neck_01", "Head",
+    "clavicle_l", "upperarm_l", "lowerarm_l", "hand_l",
+    "clavicle_r", "upperarm_r", "lowerarm_r", "hand_r"
+  ],
+  "mirror_pairs": [
+    [1, 5], [2, 6], [3, 7], [4, 8],
+    [14, 18], [15, 19], [16, 20], [17, 21]
+  ],
+  "ankles": [3, 7],
+  "knee_axes": [[1, 0, 0], [1, 0, 0]],
+  "sole": [
+    [0.000113, 0.013748, 0.109307],
+    [-0.000007, 0.212517, -0.006428],
+    [-0.000039, 0.253302, -0.037631]
+  ],
+  "sources": [
+    {
+      "name": "UAL1",
+      "version": "1 Standard",
+      "creator": "Quaternius",
+      "license": "CC0-1.0",
+      "source_url": "https://quaternius.itch.io/universal-animation-library",
+      "notice_file": "target/mocap/ual1/License.txt",
+      "modifications": "Target mannequin and rest axes. Roll sampled at 60 Hz with a flight interval and root warp window.",
+      "path": "target/mocap/ual1/Unreal-Godot/UAL1_Standard.glb",
+      "motion": "target/mocap/ual1/Unreal-Godot/UAL1_Standard_RM.glb",
+      "root": "root",
+      "align_floor": true,
+      "clips": { "roll": "Roll" }
+    },
+    {
+      "name": "UAL2",
+      "version": "2 Standard",
+      "creator": "Quaternius",
+      "license": "CC0-1.0",
+      "source_url": "https://quaternius.itch.io/universal-animation-library-2",
+      "notice_file": "target/mocap/ual2/License.txt",
+      "modifications": "Sword strike and matching recovery retargeted to the UAL1 mannequin, floor aligned and contact corrected.",
+      "path": "target/mocap/ual2/Unreal-Godot/UAL2_Standard.glb",
+      "motion": "target/mocap/ual2/Unreal-Godot/UAL2_Standard_RM.glb",
+      "root": "root",
+      "align_floor": true,
+      "clips": { "strike": "Sword_Regular_A", "recover": "Sword_Regular_A_Rec" }
+    },
+    {
+      "name": "100STYLE",
+      "version": "8127870",
+      "creator": "Ian Mason",
+      "license": "CC-BY-4.0",
+      "source_url": "https://zenodo.org/records/8127870",
+      "attribution": "The 100STYLE Dataset - Ian Mason, https://www.ianxmason.com/100style/",
+      "modifications": "Trimmed Neutral recordings, scaled and retargeted to the UAL1 mannequin, aligned to the floor, mirrored, contact corrected and compressed for locomotion and in-between training.",
+      "path": "target/mocap/Neutral_{}.bvh",
+      "cuts": "target/mocap/Frame_Cuts.csv",
+      "style": "Neutral",
+      "scale": 0.954,
+      "align_floor": true,
+      "map": [
+        "Hips",
+        "LeftHip", "LeftKnee", "LeftAnkle", "LeftToe",
+        "RightHip", "RightKnee", "RightAnkle", "RightToe",
+        "Chest", "Chest3", "Chest4", "Neck", "Head",
+        "LeftCollar", "LeftShoulder", "LeftElbow", "LeftWrist",
+        "RightCollar", "RightShoulder", "RightElbow", "RightWrist"
+      ],
+      "clips": {
+        "idle": "ID", "walk_fwd": "FW", "run_fwd": "FR",
+        "walk_bwd": "BW", "run_bwd": "BR", "strafe_walk": "SW",
+        "strafe_run": "SR", "transitions": "TR1"
+      }
+    }
+  ],
+  "actions": {
+    "roll": { "warp": [0, 52], "airborne": [[7, 47]] },
+    "strike": {},
+    "recover": {}
+  },
+  "cycles": {},
+  "cadences": {},
+  "curves": {},
+  "transitions": [],
+  "postures": {},
+  "stride": {}
+}

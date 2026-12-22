@@ -7,6 +7,7 @@ Caller-driven Rust/wgpu 3D PBR renderer for native (Metal, Vulkan, DX12) and bro
 | Need | Read |
 | --- | --- |
 | Frame loop, compile-ahead, multi-view, water/mirrors, offline capture, steering | [SGL3D agent guide](docs/README.md), [3D conventions](../../docs/3d-development.md) |
+| Rig a biped for gameplay, train transitions and diagnose footwork | [Character recipe](docs/character-recipe.md), [motion API](docs/motion.md) |
 | Full feature catalog, platform limits, animated GPU particles and velocity-facing sprites | [SGL3D features](docs/features.md) |
 | Every `Settings` and `FrameInput` field, defaults, presets | [SGL3D settings](docs/settings.md) |
 | Exact Rust signatures | [`src/lib.rs`](src/lib.rs), `cargo doc -p sgl-3d --no-deps` |

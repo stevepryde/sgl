@@ -100,6 +100,7 @@ Source: [`examples/sgl-3d/examples/`](../../../examples/sgl-3d/examples/) (in th
 | [`offscreen.rs`](../../../examples/sgl-3d/examples/offscreen.rs) | Core frame loop (`--decals`, `--motion-blur`, `--fog`, `--plume`, `--cookie`) |
 | [`browser_smoke.rs`](../../../examples/sgl-3d/examples/browser_smoke.rs) | Browser WebGPU device, procedural scene, KTX2/probes, async readback |
 | [`loading.rs`](../../../examples/sgl-3d/examples/loading.rs), [`browser_loading.rs`](../../../examples/sgl-3d/examples/browser_loading.rs) | `Renderer::compile` compile-ahead loops (native worker threads & browser) |
+| [`biped.rs`](../../../examples/sgl-3d/examples/biped.rs) | [Character recipe](character-recipe.md) from rig measurements to learned transitions and two headless action exits |
 | [Playable motion test](../../../tests/sgl-3d/fixtures/character/README.md) | [Option E character motion](motion.md), live steering, posture changes, actions, gestures and the original replay |
 | [`skinned.rs`](../../../examples/sgl-3d/examples/skinned.rs), [`spring_bones.rs`](../../../examples/sgl-3d/examples/spring_bones.rs) | `animation::Pose` skinning/morphs with [material outlines](../README.md#material-outlines), ponytail & cape `spring_bones` |
 | [`bench.rs`](../../../examples/sgl-3d/examples/bench.rs) with `--case scatter` | [Prepare and install rigid populations](../README.md#static-scatter), compare ordinary instances and distance fade |
