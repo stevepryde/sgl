@@ -15,6 +15,7 @@ use super::deformation::{Channel, ChannelValues, Clip, Interpolation, Rig, Trans
 mod ik;
 mod motion;
 pub use ik::{IkWorkspace, LookAtBone, TwoBoneIk};
+pub use motion::biped;
 pub use motion::{
     CharacterAnimator, CharacterHooks, HandTarget, MotionAdaptation, MotionDatabase, MotionError,
     MotionFoot, MotionFrame, MotionIntent, MotionLean, MotionRoot, MotionSource, MotionStep,

@@ -9,6 +9,29 @@ For a second rig, two action libraries and learned foot contacts, follow
 the [character recipe](../../crates/sgl-3d/docs/character-recipe.md)
 with [example_biped_manifest.json](example_biped_manifest.json).
 
+## Generated biped packages
+
+See the [training and playback recipe](../../crates/sgl-3d/docs/character-recipe.md#generate-motion-instead-of-searching).
+`biped` maps column indices before training. Declare shoe-local +Z forward.
+By default the rest shoes face model +Z. For turned-out shoes supply
+`biped.ankle_from_shoe` as two XYZW unit rotations. Omit `sole` and
+`biped.half_width` to measure skinned footwear using dense float positions,
+weights and inverse binds. Check the measured probes against the mesh.
+For ambiguous shoes, supply three ankle-local points (heel, ball and toe)
+shared by both feet or one triple per side, plus two half-widths in metres.
+`biped.stance` optionally specifies the two relaxed ball anchors in the
+local ground plane. The input character must use metre units.
+
+`pack_biped.py` writes SGBP, version byte 1, then seven sections with u32
+little-endian byte lengths. They contain the UTF-8 rig and action profile,
+gait, SGTN transition, refiner, gesture, footwork and action weights.
+Omitted optional sections have length zero. Retain the trainer reports
+listed at packaging, `ATTRIBUTION.txt` and `provenance.json`. Each
+trainer records its source transformations and evaluation. The Rust
+runtime needs only the resulting package and compatible rig.
+
+## Compile captured takes
+
 Run from the SGL root with Python 3.11+, curl and uv.
 
 ```sh

@@ -17,6 +17,11 @@ pub struct HandTarget {
 /// Keep the pose's layout and rig fixed. Use layers for intentional changes
 /// to the body and secondary for details that follow the solved limbs.
 pub trait CharacterHooks {
+    /// Ground height ahead of a generated stride, used for uphill cadence.
+    fn path_height(&mut self, point: Vec3) -> f32 {
+        point.y
+    }
+
     /// Desired action endpoint for this tick inside a warp window.
     /// None or a nonfinite root keeps the ordinary authored movement.
     fn warp_target(&mut self, _previous: MotionRoot, _frame: usize) -> Option<MotionWarpTarget> {

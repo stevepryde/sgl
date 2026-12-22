@@ -1,0 +1,268 @@
+{
+  "name": "100STYLE",
+  "version": "8127870",
+  "source_url": "https://zenodo.org/records/8127870",
+  "creator": "Ian Mason",
+  "license": "CC-BY-4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "attribution": "The 100STYLE Dataset - Ian Mason, https://www.ianxmason.com/100style/",
+  "terms": "No additional legal or technological restrictions apply to the CC BY 4.0 material.",
+  "files": {
+    "Balance_FW.bvh": {
+      "drive_id": "1KdhrrQxA3RUnIQ5PfGKXvNeXopKP8-uR",
+      "sha256": "4c92998563f9112c4ff2866bb76a7bb685f9555c255c0f5fa2d214b8809b18f9"
+    },
+    "Balance_SW.bvh": {
+      "drive_id": "12pyiLW_M_ayfOeIWUq1yL9qehVmJMIGv",
+      "sha256": "afdf6e386f790233e2f2e3f6b40c82c5ff0e0f1dd21d88b9cb541e6f782ffa3a"
+    },
+    "Balance_TR1.bvh": {
+      "drive_id": "1OVhd0MRniiVdFYHFqdAv4evqTo_13X4J",
+      "sha256": "d8e804ad0893de3cf5040e5c0391b79a74aca6f84266c28bbb850b997ad7d2ed"
+    },
+    "GracefulArms_FW.bvh": {
+      "drive_id": "1cUvijqGfmlpf_yhBYhxa4j8QphzYFTcC",
+      "sha256": "4620664970fbef65cf621ae756892d709a0c94b867f5ca0682b6bffcedfe3e8a"
+    },
+    "GracefulArms_SW.bvh": {
+      "drive_id": "1qzCxmK0tOcObCaI5YWpMrJxB_tDg8fqD",
+      "sha256": "2e28804675e0f70dfb1528436db574465ad610992bab29406420a852dc996ce6"
+    },
+    "GracefulArms_TR1.bvh": {
+      "drive_id": "1Laf-9WkUo63ibGcHowQfiRt2_uFzI3Ck",
+      "sha256": "5d491a86212774de831c5b6760f7ef34a489ba9fc97061b64290cc0dd90e9b01"
+    },
+    "KarateChop_FW.bvh": {
+      "drive_id": "1kbbwrqrMahm6fDLyliXL_bPqZ-2IfjbK",
+      "sha256": "a32674ca05d57d277379b87696109aa95c5fe17c820646e5010850e11c3502ad"
+    },
+    "KarateChop_SW.bvh": {
+      "drive_id": "1Z8yQc_BHKIZsPe4uLUZrXpl_cC4pWwns",
+      "sha256": "33bcc0ad7c947cb53c67ea7a0d530c9832c521382f194b1e16c389db2de7f2a0"
+    },
+    "KarateChop_TR1.bvh": {
+      "drive_id": "1DohluBc_ML6y5rwJ7q53phz0WTP4UTEg",
+      "sha256": "49dd9578bf0562b4528775a7a2f891daa4c6d288d1602e34794c27229ae34bb3"
+    },
+    "Lunge_FW.bvh": {
+      "drive_id": "10OStvJO5kghLaBc9beKE0MSFMlEQH-cb",
+      "sha256": "beff7fefffc9f2be134eb0a8c4e1cf45c3f75c796ab63f4058f1b73fcdf8e8d1"
+    },
+    "Lunge_SW.bvh": {
+      "drive_id": "1JrzleovmxhDPIspFuR5KM-dJYYr9OCba",
+      "sha256": "703fe770e9fec840a91715e2e719aafddd0d560d13994890a902f3e102ae1121"
+    },
+    "Lunge_TR1.bvh": {
+      "drive_id": "1d5LPuN6M2_-IIDqDMaiiKKv66s6lslE-",
+      "sha256": "20d1a79047760d468e446161785022e9a5ff1ff948fe1a31c983823a5e8ccb1b"
+    },
+    "Monk_FW.bvh": {
+      "drive_id": "1mMW7sV3C854V6ptFk6KxnNZxGtyIpk_U",
+      "sha256": "078f0517be4ed7802c0d8406d4a8126f797f2c556292a02d7d319c5c1e1206f6"
+    },
+    "Monk_SW.bvh": {
+      "drive_id": "1_n43_GqH4WKwu8UEHORR7lC-cRSnriqF",
+      "sha256": "a7e5bd03231e67cfc1db7f7d4807c4ab69de1835644b0c8f65f35cde53f4ab26"
+    },
+    "Monk_TR1.bvh": {
+      "drive_id": "1q0mqjA8IRyHBoGtN8c7COro925ml_30j",
+      "sha256": "b9bdb6f7e29180504ac26b757bed6dcfc0789874f52bbb44603cf1fb0ce0356e"
+    },
+    "Punch_FW.bvh": {
+      "drive_id": "14ow6kJv9GvdV0W8_m75c9PMS69aJc9As",
+      "sha256": "8df094c95075efff89002edee75355d16c16933982a9659d1973533c71658718"
+    },
+    "Punch_SW.bvh": {
+      "drive_id": "1ihu6BZsKOlvMT8DDOPDicjyFD7toYF5U",
+      "sha256": "d5b1e448e0636d93ee3d0eb3dd81a58f4acc49ef4e4d3a3c167653d3f10029c0"
+    },
+    "Punch_TR1.bvh": {
+      "drive_id": "1AKKMjropB-Uy7LHeseJVRv7LLXcBm1s1",
+      "sha256": "a481ce9f49f4dc6ea5d42d6bfa50a8eee70bc222d529b59aaaec2a6c4ee3bec4"
+    },
+    "ShieldedLeft_FW.bvh": {
+      "drive_id": "12YbXd1l-0IDAfrc4M02CrAnKemFOzH9G",
+      "sha256": "f0c6ec17dc3595c96a1d4d7f75ab531e693657777e416b555caa4c031f648376"
+    },
+    "ShieldedLeft_SW.bvh": {
+      "drive_id": "17jf1uTQttFD51jhnGIWbmV01xiJfL13D",
+      "sha256": "a2d32030387125d2258d7586d44993cb3ff5e5c33383705ce7a34637377cf8f3"
+    },
+    "ShieldedLeft_TR1.bvh": {
+      "drive_id": "1Cob3wrtqp5f-lzR4qn_-7M94_XF8GYkN",
+      "sha256": "dad4593edf84e311842190afb284175f085f0ebd54e1a0f4eb1d7d441bbbc04f"
+    },
+    "Swat_FW.bvh": {
+      "drive_id": "1fm5uB5_ILPxsAhj6vnkrS-xnKuptfMaI",
+      "sha256": "82f4d6ae94a07aafd7da538bbed8761f85518564e5ed311fad1ed81ff511f3f9"
+    },
+    "Swat_SW.bvh": {
+      "drive_id": "1wz0f4O7Onz1YuzazbAp9b6Bh1pgxgHry",
+      "sha256": "f062eb1cd88bd16ed008cf2fa2a5352c2142cb8e3855356f8b49bc3d83fd99ff"
+    },
+    "Swat_TR1.bvh": {
+      "drive_id": "1s3PAQt2I8EGIy3QFtcMrj6n58RMy1bRI",
+      "sha256": "ce8b38320977a192237183f78cc68c99d91000d367b8219503f270a217671c9c"
+    },
+    "Sweep_FW.bvh": {
+      "drive_id": "1FzskRZ0YJo7uJA4cJV8j_UnY963Om5cj",
+      "sha256": "f72787e5606a264a09fbc6b24d1df924ea9ff3bcc742be191c319a6a93e2a83d"
+    },
+    "Sweep_SW.bvh": {
+      "drive_id": "1rRiRL6ELFPYcju5SKgia-fOOQMIbign4",
+      "sha256": "99a304958bb2c571e8917223962d5558bef6e202ff06801ae3931caee1888dc5"
+    },
+    "Sweep_TR1.bvh": {
+      "drive_id": "1AoC1fJI3lIoAW8XK8f7GAp1SZFrF49k6",
+      "sha256": "33a4ab5c83a968b0a156a547a119649be6e9f13baa63dcc975adef3a6eb6de69"
+    },
+    "SwingArmsRound_FW.bvh": {
+      "drive_id": "18Udf2X2aEuKCyTbd-spXm_ZgEOAi9hkd",
+      "sha256": "8d100f3ee0c70842b02b15dcb163abf75edad1f81f686ec694fdbbef6177d2a3"
+    },
+    "SwingArmsRound_SW.bvh": {
+      "drive_id": "1eAQstDWDvErrSZnlzytlP0xTrrWN0JVg",
+      "sha256": "277350a711376376a6f96ce2dba99e14536be6aad35150cd36f800614a6a0a07"
+    },
+    "SwingArmsRound_TR1.bvh": {
+      "drive_id": "1ctXDu839-kcVw9O5cVZDQ0vXtiRHSbNv",
+      "sha256": "896302b7489aae52d5fabbd7189ee98b2b4d41f714e9a99508eaf8d3d2d01ea6"
+    },
+    "Waving_FW.bvh": {
+      "drive_id": "1VukTuYQnM_jiNnvBefneFHZU968uDnjx",
+      "sha256": "ecd0274cc26d8357b9b9760d3245aece264533407b50f38a55c1a6e88dcaf0b8"
+    },
+    "Waving_SW.bvh": {
+      "drive_id": "1YH04-244JvmM-bMNtFFyii55PlLl6fBu",
+      "sha256": "72aefcc40a3df5197f29a0313a4b4248f403ce15edc0e7674eb7caa1af31af3a"
+    },
+    "Waving_TR1.bvh": {
+      "drive_id": "1mpuOx073jwIFUVJZG7x8MbDKu3tZfA0-",
+      "sha256": "d07df931508f80ff241a8687364f9deffb1673de39b19903bf703cf164c6458e"
+    },
+    "WildArms_FW.bvh": {
+      "drive_id": "1WMg0L1AyF4suHJRCUjjAvF8C3ThPCoeE",
+      "sha256": "5bfd94adf1f9e7c56c9a78b04d871c8ea90a19d7158ecbb5b56d51469a0c08d8"
+    },
+    "WildArms_SW.bvh": {
+      "drive_id": "1kMX8_ezLs9Ng9oCvaWm0TJU0gvpYsEC7",
+      "sha256": "3e801005e033983825b091c1c67cc909d5eb2a8b2bbf8dc180ca05d6db75bb66"
+    },
+    "WildArms_TR1.bvh": {
+      "drive_id": "1B2OBrnXZB8kWddSCcA5-JBTuZ7FNsEvf",
+      "sha256": "0fe77a25d345b8475d144c66a21f8d5af40caa2feaffb00e8e61dec2c842c90b"
+    },
+    "Crouched_FR.bvh": {
+      "drive_id": "1cua_jamSDluGghSQNnHfLqixP4klK88-",
+      "sha256": "8ec7db28feddd2bb1de3d6ab52a55d5675f76e41c564ff748eb9672c6abf4622"
+    },
+    "Crouched_FW.bvh": {
+      "drive_id": "1JI5eG43F3MiK9AnJZe77wB5iaZxM_GVt",
+      "sha256": "e4242640c94810a6c5f1df0d0d0bb78c8ffaed4bb79a7569ba3391e57a34ac8a"
+    },
+    "Crouched_SW.bvh": {
+      "drive_id": "1KFo6eDIqQyaCgsxL09SsaPxdW003rhEx",
+      "sha256": "e23e286f6b8479535f021460825fc7a8981b658935ea118501c1c59a0b8059cf"
+    },
+    "Crouched_TR1.bvh": {
+      "drive_id": "134SDAlXfY2uWjYwh-2quuukXxpyLKByc",
+      "sha256": "fcb754755b3237e4b0611d5013f324b5b24ceb14364a1df1589e7669ea99dcf5"
+    },
+    "HighKnees_FR.bvh": {
+      "drive_id": "1EiXVFV5_UZyX1_zbbLaqkDvfUaVWdiAH",
+      "sha256": "0db9748c7e0db04dac04fc9217db233b609796a3f0872a2de6591e4649a18765"
+    },
+    "HighKnees_FW.bvh": {
+      "drive_id": "1l4w7LUGPKXvzGKO1tDwpMlqaX9hZ9Yse",
+      "sha256": "8a9cc9d49d277cf914fc2f1970de215f8543cd505f5c8953232baa1f45cbe729"
+    },
+    "HighKnees_SW.bvh": {
+      "drive_id": "1dL0TLptbjPfzWpT_Gz39Av9Lf8ZCFKMa",
+      "sha256": "a65110eadb032b864c7e82bf6f4b3285874df339da3e63c61c11aacc7797ee6a"
+    },
+    "HighKnees_TR1.bvh": {
+      "drive_id": "1-aOhaZD1Saa-Eg7eDslHEXMQYGjPU6Tu",
+      "sha256": "a2dbd723a681a17508d369ac97afa7e34266f8df390aab34b817b0c6396cc8e6"
+    },
+    "Skip_FR.bvh": {
+      "drive_id": "1cBGbg-82mpbM8bwfHjKfXu4H2zKnea2Z",
+      "sha256": "c0744fe7ace22feaf27b60a2e478533e0c7413caa2a65b94f94d4c0e410d5ab9"
+    },
+    "Skip_FW.bvh": {
+      "drive_id": "1XDB_3faNrvcOpCB9yReomZdr5MOKuAo8",
+      "sha256": "f5abcad6caeb5333b68fff483f87cb4e063381fe69ac4af75c74529a74fcd433"
+    },
+    "Skip_SW.bvh": {
+      "drive_id": "1tVRaHVMfVIGp4wbdpWdqUycsocIxkR7L",
+      "sha256": "5921cffb613c4495ac97ada63e37080e6ebf1c994a19c3561de076f184f7702d"
+    },
+    "Skip_TR1.bvh": {
+      "drive_id": "1DCIIdWXzAzjA7GIjzGHpoZDLX0nesNSd",
+      "sha256": "cf129d6aee5b26f544df46648fcfc0a783f846ac5a567d8c736133a11d56b07b"
+    },
+    "SpinAntiClock_FR.bvh": {
+      "drive_id": "17c8Qo6r9_6R5__KI-63biyZTaDAuUkEo",
+      "sha256": "a09aab3819c0cb031c67ab9cc6e7da84d85eaffa500a2272088f8723e8a9457b"
+    },
+    "SpinAntiClock_FW.bvh": {
+      "drive_id": "18X3rHZDBeFbYZtSXj4LGc8u8wM4U2mxU",
+      "sha256": "2d2dbf62c29decbf02f3ceb6ca08e8aa6ca620480833223a6f5c2e2c2ebb4a93"
+    },
+    "SpinAntiClock_SW.bvh": {
+      "drive_id": "1-Q_C5f9eYrLCgczNGKunFjiDmv_jNqbh",
+      "sha256": "e76fe615a4b48b83214c5de5377bba2f011629bcaa362e22096169874760c07f"
+    },
+    "SpinAntiClock_TR1.bvh": {
+      "drive_id": "1_XmQaQ0PxyyXVFZJzgrlK6KGX-7eqSla",
+      "sha256": "003f26cbf2da6f8afc2af2eb27a999e7f6c131fe11b080b09f9a763645ac9137"
+    },
+    "SpinClock_FR.bvh": {
+      "drive_id": "18hEOXQFGbOml0UWiIrjTcP9jaUHThoP-",
+      "sha256": "20cc33c265dc0d34f29fad9356f891c258619bd1726c01e4cd6dc4de59621e10"
+    },
+    "SpinClock_FW.bvh": {
+      "drive_id": "17jN02Miidjvut0dHfMRx-VR-9vZQBAUg",
+      "sha256": "ad8e88d144844a310bf2fbf825c83cc6250a9c1936417c11d4a5e3be9951f684"
+    },
+    "SpinClock_SW.bvh": {
+      "drive_id": "10J4GzkEBHxiNcXj4eFzaZVkXuFSi_Ob_",
+      "sha256": "9456ff8a954812e2e6c9199cf143c8db1d2e156a1dc87e509af680c11a9676e8"
+    },
+    "SpinClock_TR1.bvh": {
+      "drive_id": "1U1FXaoQRYN_K3IcYH3LCQkrvn3Zb21rx",
+      "sha256": "730dc142367a336101282d5a13c62c7913cba353c33038491ea65c864a28a60e"
+    },
+    "StartStop_FR.bvh": {
+      "drive_id": "1Sg_KVWaP73FuH60_bg62iHXiYh8-uq8Q",
+      "sha256": "7ce361b3bd72dc5d47cf9ae4c191a81652aa56fd3a54b021ee9b3e569010d3ca"
+    },
+    "StartStop_FW.bvh": {
+      "drive_id": "1oC6AiU55UwDs7n1rVvGPVNngDDbKBacE",
+      "sha256": "db02d6df884208115d79c3eb0864e78bdeefd021f29e5147fdd031cf18d438a8"
+    },
+    "StartStop_SW.bvh": {
+      "drive_id": "1ugMkTJ_UdS3T2HGkW_q1KciOBYiZFvHW",
+      "sha256": "9dada104924a3bb30c720d37bee6815a0be7a7aaa9fd02dea3b9d81fa048fc94"
+    },
+    "StartStop_TR1.bvh": {
+      "drive_id": "1UGfrz_IcFF7_AoWu-fGKQsLwfko23cKO",
+      "sha256": "198fdee53d301ad15b616840df01172d535b821874d0c5adc5cdbfadad149d75"
+    },
+    "TwoFootJump_FR.bvh": {
+      "drive_id": "1xbLpsA7t_lIrXaMENCfW0tOkMNNneYhp",
+      "sha256": "5afd062b65ec2b4fdbc6168c89f3436f6f5067328dad2b42b8c8890241f40511"
+    },
+    "TwoFootJump_FW.bvh": {
+      "drive_id": "1rC6D1kDGGeBcbBRLHSiVPWcttZ866s6J",
+      "sha256": "8cef86186f6536efdcbe23b2e5ac411ea9f132e05633fc05bea23a8854f871a8"
+    },
+    "TwoFootJump_SW.bvh": {
+      "drive_id": "1DCdYHIRKXEoWqLespEGgCvd42KD7Lg3i",
+      "sha256": "16945baeb182a001d7054e907ac7c3bafdf4c056bbbcf4d8c34445bc597c6dfa"
+    },
+    "TwoFootJump_TR1.bvh": {
+      "drive_id": "1ytOjawjoP4MIklniSOhxwOkbhHiC5bFL",
+      "sha256": "aad8ca84d0c94a95bc21232b0c491afcd450b3217857f3062138db0ddeebf94d"
+    }
+  }
+}

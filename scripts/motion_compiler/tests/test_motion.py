@@ -28,20 +28,24 @@ def skating(rig):
     return t
 
 
-def test_contact_loss_matches_a_small_sole_displacement(rig):
+@pytest.mark.parametrize("side", [0, 1])
+def test_contact_loss_matches_a_small_sole_displacement(rig, side):
+    # Different outsole thicknesses change the lever arms in the training loss.
+    if side == 1:
+        rig.sole = np.stack([rig.sole, rig.sole + [0., -0.018, 0.01]])
     # Check the offline derivative against a real FK perturbation in a
     # turned, bent pose. Only the first of two samples bears weight.
     take = skating(rig)
     take.root[:, 3] = 1.1
     take.contacts = np.zeros((len(take), 2))
-    take.contacts[54, 0] = 1
+    take.contacts[54, side] = 1
     start = 40
     frames = np.array([[54, 55]])
     v = log(take.rot[frames] @ inv(take.rot[start]))
     truth = np.concatenate([np.zeros((1, 2, 3)), v.reshape(1, 2, -1)], axis=-1)
     chains = list(trainer.support_chains(rig))
-    ids = chains[0]
-    geometry = next(trainer.support_geometry(rig, take, chains))
+    ids = chains[side]
+    geometry = list(trainer.support_geometry(rig, take, chains))[side]
     rng = np.random.default_rng(24)
     bend = rng.normal(size=(1, len(rig.names) + 1, 2, 3))
     # Isolate the first coefficient of each active channel.
@@ -59,7 +63,7 @@ def test_contact_loss_matches_a_small_sole_displacement(rig):
         local_v = v[0, 0].copy()
         local_v[np.array(ids[1:]) - 1] += delta[1:]
         pose.rot[0] = exp(local_v) @ take.rot[start]
-        sole = physics.sole_points(rig, pose)[0, 0]
+        sole = physics.sole_points(rig, pose)[0, side]
         return sole[sole[:, 1].argmin()]
 
     epsilon = 1e-5

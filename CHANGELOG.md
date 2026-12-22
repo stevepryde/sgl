@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `CharacterAnimator` — search only → search or generated biped gait. Handle `MotionSource::Generated` in exhaustive matches. Recompile biped recipes and omit `--legs` when training their transitions.
+
 - The `sgl-3d` [transition trainer](scripts/motion_compiler/README.md#train-in-betweens) now fits supporting foot positions and movement with `--actions`. Existing SGTN v2 weights still load. Retrain to use the new objective.
 - `sgl-3d` [`MotionAdaptation`](crates/sgl-3d/docs/motion.md#terrain-and-travel) now checks across the width of the next step, eases foot release over gaps and steering into each swing, and preserves the recorded leg extension during airborne separation. No game-code changes are needed.
 - `sgl-3d` [full-body transitions](crates/sgl-3d/docs/motion.md#learned-in-betweens) now span locomotion and actions. Retrain SGTN v1 weights as v2, load with `MotionTransitionModel::from_bytes` and move `with_transition_model(&model)` from the database to the actor. Use `play_from` to enter an action mid-take. Nonzero `MotionAdaptation::orientation` keeps legs apart and steadies the loaded shoe at action entry.

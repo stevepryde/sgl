@@ -1,6 +1,6 @@
 # Character motion
 
-A `CharacterAnimator` owns one biped's pose, locomotion search, action
+A `CharacterAnimator` owns one biped's pose, locomotion source, action
 playback, transition history and contacts. Games supply input, collision
 resolution and character-specific layers. Use the same actor through
 turns, posture changes, jumps and landings. Run its simulation at 60 Hz
@@ -8,6 +8,36 @@ on native or WebAssembly.
 
 For a new rig, follow the [character recipe](character-recipe.md) to
 measure the feet, prepare motion, train in-betweens and test recovery.
+
+## Generated locomotion
+
+Prepare a [biped package](character-recipe.md#generate-motion-instead-of-searching)
+once per compatible skeleton. Load the bytes once and bind for each actor.
+
+```rust
+let model = biped::Model::from_bytes(package)?;
+let (mut actor, body) = model.bind(&rig)?;
+let mut intent = MotionIntent::new(root.yaw);
+let path = intent.update(root, direction, speed, facing);
+root = actor.tick(&rig, root, path, &mut hooks)?.root;
+```
+
+The actor steers every tick. Six-tick predictions overlap by one alignment
+sample and look ahead three contacts. A refill may set `changed`, and
+always reports `MotionSource::Generated`. Only a real action reports
+`Action { frame, last }`. Use `CharacterHooks::path_height` for uphill
+stride anticipation. Resolve the proposed root once. Call `body.crouch`
+or `body.reach` in `layers`, before support solving. A gesture provides
+shoulder-relative targets for both hands. The game can use the right
+target with `hands` or to control an attached prop.
+
+Get independent optional planners from `model.footwork()`, `model.actions()`
+and `model.gestures()`. Plan a take at action entry and pass it to
+`play`. Plan construction allocates. Gait refills reuse per-actor memory.
+After a landing call `recover_gait` with the resolved planar velocity, or
+zero to settle. Other exits resume on the outgoing contacts. Use `reset`
+for teleports. Reset the game's intent and layered state too.
+`set_locomotion` switches to matching with a compatible database.
 
 ## Bind once
 

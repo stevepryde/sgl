@@ -19,7 +19,7 @@ pub struct MotionFrame {
 pub struct MotionTake {
     pub(super) frames: Arc<[MotionFrame]>,
     pub(super) window: Option<MotionWarpWindow>,
-    rotations: Arc<[[f32; 4]]>,
+    pub(super) rotations: Arc<[[f32; 4]]>,
 }
 
 impl MotionTake {

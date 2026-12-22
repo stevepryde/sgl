@@ -33,6 +33,9 @@ def inputs(source):
 def compile_manifest(
     config, output=None, augmenters: dict[str, tuple[str, OfflineAugmenter]] | None = None
 ):
+    if "biped" in config:
+        from biped import canonical
+        config = canonical(config)
     plugins = dict(augmenters or {})
     for name, params in config["postures"].items():
         plugins[name] = params["clip"], Posture(params["offsets"])
@@ -63,7 +66,11 @@ def compile_manifest(
             source["version"] = next(iter(source["sha256"].values()))
         active.append(source)
         active_by_name[source["name"]] = source
-    rig = Rig(GLB(active_by_name[target_name]["path"]), config)
+    target = GLB(active_by_name[target_name]["path"])
+    if "biped" in config:
+        from biped import prepare
+        prepare(config, target)
+    rig = Rig(target, config)
     clips = {}
     for source in active:
         if "clips" not in source:

@@ -127,6 +127,8 @@ struct Goal {
     outward: Vec3,
 }
 
+const TERRAIN_REACH: f32 = 0.22;
+
 impl Goal {
     // Reserve the soft end of the reach curve when settling. Below this
     // distance the ankle can land exactly, even with a rig-specific limit.
@@ -141,7 +143,9 @@ impl Goal {
         let vertical = (reach * reach - delta.with_y(0.).length_squared())
             .max(0.)
             .sqrt();
-        (delta.y - vertical).clamp(0., self.span * 0.18)
+        // Reserve the same vertical travel as the sole correction. Otherwise
+        // a loaded foot on the lower stair can hang at full extension.
+        (delta.y - vertical).clamp(0., self.span * TERRAIN_REACH)
     }
 }
 
@@ -403,8 +407,12 @@ impl Feet {
         let span = hip.distance(knee) + knee.distance(ankle);
         let p = &mut self.plants[i];
         let on = contact > if p.held { RELEASE } else { PLANT };
-        let loaded_action =
-            on && p.held && matches!(step.source, super::MotionSource::Action { .. });
+        let loaded_action = on
+            && p.held
+            && matches!(
+                step.source,
+                super::MotionSource::Action { .. } | super::MotionSource::Generated
+            );
         // Carry the planted boot's heading through an action's load phase.
         // Preserve heel-to-toe roll and release the twist as the foot lifts.
         self.twist[i] = if self.adaptation.orientation == 0. {
@@ -607,7 +615,7 @@ impl Feet {
         let anticipate = step.anticipated[i] > PLANT && clearance < 0.07;
         p.weight = (p.weight + if p.held || anticipate { 0.25 } else { -0.17 }).clamp(0., 1.);
         let amount = p.weight * p.weight * (3. - 2. * p.weight);
-        let limit = span * 0.22 * terrain;
+        let limit = span * TERRAIN_REACH * terrain;
         let mut lift = (-clearance * if clearance < 0. { 1. } else { amount })
             .clamp(-limit.max(0.075), (span * 0.60 * terrain).max(0.1));
         let previous_y = p.ankle_y.replace(world.y);

@@ -1663,3 +1663,9 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   Entry/interrupt/cancel hip steps (mm) 4.000/7.663/−10.457 → 4.228/3.793/−0.796. Settled within 1 mm and 0.01 rad in 17 → 19 ticks, overshoot 10.272 → 0 mm, plant drift 0.02478 → 0.01711 mm.
   Replay matched 600 → 104 rows and 600 → 96 cumulative counts (22 → 27 cuts). Dead missed hip tolerance at tick 32.
   The 84.7% jerk reduction does not justify losing discrete velocity continuity and replay. Delete the candidate and harness.
+
+- **D-259 — Generate biped motion inside the existing character tick (2026-12-22).**
+  A small per-skeleton CPU model trades exact recorded selection for continuous
+  steering without a resident search database. Keep matching for captured takes.
+  Compile joint roles and shoe geometry offline. Reuse D-256 transitions and
+  contact solving across refills and actions. Keep game decisions in the caller.

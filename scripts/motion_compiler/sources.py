@@ -42,18 +42,21 @@ class GLB:
         self.index = {v.get("name"): i for i, v in enumerate(self.nodes)}
         self.parent = {c: i for i, v in enumerate(self.nodes) for c in v.get("children", [])}
 
-    def read(self, i):
+    def read(self, i, *, joints=False):
         a = self.doc["accessors"][i]
         view = self.doc["bufferViews"][a["bufferView"]]
         start = view.get("byteOffset", 0) + a.get("byteOffset", 0)
-        width = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[a["type"]]
-        if a["componentType"] != 5126 or "sparse" in a:
-            raise ValueError("Expected dense float animation accessors")
+        width = {"SCALAR": 1, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
+        types = {5121: "u1", 5123: "<u2"} if joints else {5126: "<f4"}
+        if a["componentType"] not in types or "sparse" in a:
+            raise ValueError("Expected dense float data or unsigned joint indices")
+        dtype = np.dtype(types[a["componentType"]])
+        step = dtype.itemsize
         return np.ndarray(
-            (a["count"], width), "<f4", self.data, start, (view.get("byteStride", 4 * width), 4)
+            (a["count"], width), dtype, self.data, start, (view.get("byteStride", step * width), step)
         )
 
-    def sample(self, names, clip=None):
+    def sample(self, names, clip=None, *, include_scale=False):
         tracks = {}
         duration = 0
         if clip:
@@ -107,7 +110,8 @@ class GLB:
             result[i] = p, r, scale
             return result[i]
 
-        return tuple(np.stack(v, 1) for v in zip(*(visit(self.index[n])[:2] for n in names)))
+        fields = 3 if include_scale else 2
+        return tuple(np.stack(v, 1) for v in zip(*(visit(self.index[n])[:fields] for n in names)))
 
 
 def bvh(src, clip, names):

@@ -570,7 +570,7 @@ state machines and selection of clip layers are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Character motion (D-254, D-256, D-257, D-258).** Option E is the CPU character motion path
+**Character motion (D-254, D-256, D-257, D-258, D-259).** Option E is the CPU character motion path
 in content/animation. It uses the same Pose, IK and secondary motion as
 clip playback and adds no stage, renderer state or GPU contract. A game
 supplies one desired next world root and three future ground positions
@@ -754,12 +754,26 @@ original indices for warp windows, contact lookahead and completion.
 `play` selects zero. A cold start displays the alignment itself without
 displacement or warp. Apply XYZ and yaw deltas relative to the resolved
 root. Unsupported phases release anchors and skip floor probes. On completion or
-cancellation, search immediately with the last observation, free of the
+cancellation, resume the bound locomotion source immediately, free of the
 old row bias, retaining the outgoing pre-IK pair and actual planar root
 velocity. A teleport discards both histories. A game can sample ordinary
 clips into separate poses for masked or additive layers. No second
 locomotion controller, transition clock or game-specific asset in the
 published crate.
+
+Generated locomotion is an alternative source inside the same tick.
+Bind a prepared biped to one compatible rig. Check named chains, rest
+frames, dimensions and shoe geometry. Order the 22 channels by role
+(hips through head, left then right shoulder through hand, left then
+right thigh through toes) before training. Share immutable CPU weights,
+keep history and scratch per actor. Require no search database. Predict
+six ticks at a time with alignment and three contact lookahead ticks.
+Refills use the same cut blending but never emit action events. Preserve
+support and resolved momentum at action exit. Reset on discontinuities.
+A game may plan full-body steps, pivots and flight on its terrain, layer
+posture and reach, or decode an action into an ordinary take. The game
+selects actions, interruptions, equipment, targets and timing. Keep
+training, source rights, inputs and derived assets outside the crate.
 
 An action can specify one `MotionWarpWindow` with start < end < sample count.
 Reject windowed takes when baking. For start < frame ≤ end, ask

@@ -250,7 +250,7 @@
     "prefix": "MIT Media Lab KEMAR HRTF measurements, https://sound.media.mit.edu/resources/KEMAR.html\nBill Gardner and Keith Martin, \"HRTF Measurements of a KEMAR Dummy-Head\nMicrophone\", MIT Media Lab Perceptual Computing Technical Report #280, 1994.\nsgl-audio's src/hrtf_kemar.bin derives from the archive's diffuse-field\nequalized set (diffuse.tar.Z), made minimum phase, shortened and rescaled by\nscripts/kemar-hrtf.ts. The archive's README, whose notice applies, follows.\n\n"
   },
   {
-    "component": "sgl-tech motion_compare ab71397, Kaze locomotion c6321fa and offline motion compiler 398b2a0 (Steve Pryde)",
+    "component": "sgl-tech motion_compare ab71397, Kaze locomotion c6321fa, offline motion compiler 398b2a0 and generated biped motion 2373218 (Steve Pryde)",
     "path": "crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt",
     "manual": true,
     "source": "tests/sgl-3d/fixtures/character/README.md"

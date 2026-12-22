@@ -2333,7 +2333,7 @@ May 18, 1994
 
 last revision: June 20, 1996
 
---- sgl-tech motion_compare ab71397, Kaze locomotion c6321fa and offline motion compiler 398b2a0 (Steve Pryde)
+--- sgl-tech motion_compare ab71397, Kaze locomotion c6321fa, offline motion compiler 398b2a0 and generated biped motion 2373218 (Steve Pryde)
 Sources:
 crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt
 
@@ -2401,6 +2401,11 @@ joint features. The crouch subset lowers the body and re-solves the legs.
 Both locomotion databases use SGMM v1 with quantized hips, support and
 rotations. A 256-frame walk excerpt retains the original float samples.
 The reference route and comparison poses derive from those recordings.
+The transition.sgtn network was trained to fill missing full-body motion
+in retargeted, mirrored Neutral recordings and Quaternius Universal Animation
+Library 1 and 2 Standard actions, credited below. Retain transition.json
+with the weights. Training database by Steve Pryde:
+https://github.com/stevepryde/sgl-tech/blob/c6321fa631a8c512698668c748b479a0ee788947cd45c07771f6b22a896a6c01/assets/kaze/locomotion.sgmm
 
 Universal Animation Library 1 and 2 Standard by Quaternius
 https://quaternius.com/

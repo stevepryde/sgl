@@ -26,7 +26,7 @@ out=target/motion/biped
 python3 "$tools/fetch_100style.py"
 uv run --with numpy --with scipy python "$tools/compile.py" "$tools/example_biped_manifest.json"
 uv run --with numpy --with scipy python "$tools/train_transitions.py" \
-  "$out/locomotion.sgmm" --legs 1 2 3 5 6 7 \
+  "$out/locomotion.sgmm" \
   --actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword \
   --out "$out/transition.sgtn"
 cargo run --locked --release -p sgl-3d-examples --example biped -- \
@@ -39,6 +39,49 @@ With input released, both feet settle. With forward input, the right foot
 bears weight while the left swings forward into the next stride. Compare the
 exit frames, left/right support, solved hip height and subsequent travel.
 The last argument is shoe **half-width** in metres.
+
+## Generate motion instead of searching
+
+Continue from the compiled example above. The game chooses the requested
+movements. The networks synthesize each stride, predict support, generate
+whole steps and decode the requested action. Training and retargeting
+stay offline. The generated actor loads a GLB and one SGBP v1 file.
+
+```sh
+uv run --with numpy --with scipy python "$tools/controllers.py" "$out"
+uv run --with numpy --with scipy python "$tools/footwork.py" "$out" --fetch
+uv run --with numpy --with scipy python "$tools/gestures.py" "$out"
+uv run --with numpy --with scipy python "$tools/train_actions.py" "$out" punch
+uv run --with numpy --with scipy python "$tools/pack_biped.py" "$out" --include footwork gestures actions
+cargo run --locked --release -p sgl-3d-examples --example generated_biped -- \
+  target/mocap/ual1/Unreal-Godot/UAL1_Standard.glb "$out/biped.sgbp"
+```
+
+The [unarmed example](../../../examples/sgl-3d/examples/generated_biped.rs)
+crouches while moving, jumps into a run, attacks, pivots and recovers.
+[Use the same tick](motion.md#generated-locomotion) for a player or NPC.
+Share the loaded model across clothing variants with the same skeleton.
+Retrain for changed bone lengths, rest frames or action sets. Binding checks
+the names, hierarchy and global rest transforms. The supported topology
+has 22 directly linked motion roles. Additional leaf nodes are fine.
+
+The gait and transition network are required. Omit an optional trainer
+and its `--include` entry together. Add `refine` for the matching path's
+upper-body denoiser. Provide up to three forward action names in training
+order. The default action trainer learns from the corresponding SGMTs,
+including their recovery. An optional `exit` suggests a handoff frame and
+`travel_end` stops root translation after a chosen frame. The warp interval
+only controls corrections to the authored path. Supply a custom example function to
+`train_actions.train` for more involved timing, grips and extra channels.
+The optional details callback appends outputs and returns their count.
+Keep gameplay decisions and equipment mapping in the game.
+
+The footwork trainer uses the [pinned 100STYLE inputs](../../../scripts/motion_compiler/footwork_sources.json).
+Pass `--fetch` only to download missing files, with the same attribution and
+CC BY 4.0 terms as the Neutral set. Retain the emitted attribution, provenance
+and included trainers' JSON reports with the package. Compare support error,
+landing displacement and held-out control error before reviewing the result
+on the actual mesh, including transitions.
 
 ## Fit another character
 
@@ -54,8 +97,12 @@ used for compilation and training. Give each rig its own output directory.
    export skeleton if needed. Use metres, +Y up, +Z forward, positive
    uniform scales and unique names.
 2. **Keep columns aligned.** For each target column, supply the equivalent
-   joint in every donor map, including the BVH map. Update `mirror_pairs`,
-   `ankles` and `--legs` together. The six zero-based leg columns are thigh,
+   joint in every donor map, including the BVH map. In `biped`, give the
+   six spine columns (hips through head), shoulder through hand on each
+   side, then thigh through toe on each side. The compiler reorders every
+   map into that role order and derives mirror pairs, feet and loss groups.
+   Omit `--legs` for this recipe. For ordinary search-only recipes update
+   `mirror_pairs`, `ankles` and `--legs` together. The six zero-based leg columns are thigh,
    shin, ankle on the left, then the right. The [Kaze fixture](../../../scripts/motion_compiler/example_kaze_manifest.json)
    has the same joint count but uses `14 15 16 18 19 20`. Check both knee
    bends and a mirrored step. Measure each signed `knee_axes` direction in

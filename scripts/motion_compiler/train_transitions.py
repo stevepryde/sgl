@@ -119,7 +119,8 @@ def support_geometry(rig, take, chains):
     for side, ids in enumerate(chains):
         joints = np.array(ids[1:]) - 1
         ankle = joints[-1]
-        sole = p[:, ankle, None] + rig.sole @ inv(g[:, ankle])
+        probes = np.broadcast_to(rig.sole, (2, 3, 3))[side]
+        sole = p[:, ankle, None] + probes @ inv(g[:, ankle])
         pivot = sole[..., 1].argmin(-1)
         point = sole[np.arange(len(take)), pivot]
         arms = point[:, None] - p[:, joints]
@@ -416,7 +417,6 @@ def main():
     parser.add_argument("database", type=Path)
     parser.add_argument(
         "--legs",
-        required=True,
         nargs=6,
         type=int,
         help="Left thigh, shin, foot and right thigh, shin, foot columns",
@@ -442,6 +442,14 @@ def main():
     if hashlib.sha256(raw).hexdigest() != source["sha256"]:
         raise ValueError("Motion data differs from its source record")
     _, _, takes = sgmm.decode(raw)
+    cfg = record["recipe"]
+    if "biped" in cfg:
+        expected = cfg["biped"]["left_leg"][:3] + cfg["biped"]["right_leg"][:3]
+        if args.legs and args.legs != expected:
+            raise ValueError(f"Compiled biped leg columns are {expected}. Omit --legs.")
+        args.legs = expected
+    if not args.legs:
+        raise ValueError("Supply --legs for a database without biped roles")
     columns = [0, *args.legs]
     if (
         len(set(columns)) != 7
@@ -449,7 +457,6 @@ def main():
         or max(columns) >= takes[0].rot.shape[1]
     ):
         raise ValueError("Invalid leg binding")
-    cfg = record["recipe"]
     rig = Rig(verified(sources[cfg["target"]], "path"), cfg) if args.actions else None
     actions = action_takes(rig, cfg, sources, args.actions, args.hold_out)
     weights, results = fit(takes, actions, args.legs, rig)

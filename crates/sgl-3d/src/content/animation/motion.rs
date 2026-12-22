@@ -6,6 +6,7 @@ use std::f32::consts::{PI, TAU};
 use std::fmt;
 
 mod binding;
+pub mod biped;
 mod blend;
 mod database;
 mod ground;
@@ -115,10 +116,15 @@ fn signed_angle(angle: f32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MotionSource {
     Locomotion(usize),
-    Action { frame: usize, last: bool },
+    /// Continuous generated travel, including internal prediction cuts.
+    Generated,
+    Action {
+        frame: usize,
+        last: bool,
+    },
 }
 
-/// Both kinds of source provide a body and the *incoming* pair on a cut.
+/// All sources provide a body and the *incoming* pair on a cut.
 /// History belongs to the actor, not to an individual take.
 struct Sample<'a> {
     gap: Option<transition::Gap<'a>>,
@@ -170,7 +176,7 @@ impl Steering {
 /// One actor, one clock. The game supplies targets and resolves movement.
 /// Only completed simulation poses drive the next search.
 pub struct CharacterAnimator {
-    db: MotionDatabase,
+    locomotion: Locomotion,
     binding: Binding,
     feet: Feet,
     pose: Pose,
@@ -183,6 +189,11 @@ pub struct CharacterAnimator {
     steering: Steering,
     observed: Option<Observation>,
     feedback: [f32; 18],
+}
+
+enum Locomotion {
+    Matched(MotionDatabase),
+    Generated(Box<biped::Generator>),
 }
 
 impl CharacterAnimator {
@@ -199,11 +210,20 @@ impl CharacterAnimator {
         if joints.len() != db.joints() {
             return Err(MotionError::InvalidRig);
         }
+        Self::bind(Locomotion::Matched(db.clone()), rig, joints, feet)
+    }
+
+    fn bind(
+        locomotion: Locomotion,
+        rig: &Rig,
+        joints: &[usize],
+        feet: [MotionFoot; 2],
+    ) -> Result<Self, MotionError> {
         let rest = Pose::rest(rig);
         let mut workspace = IkWorkspace::default();
         let binding = Binding::new(rig, joints, feet, &rest, &mut workspace)?;
         Ok(Self {
-            db: db.clone(),
+            locomotion,
             binding,
             feet: Feet::new(feet),
             pose: rest,
@@ -247,6 +267,9 @@ impl CharacterAnimator {
         self.feet.release();
         self.observed = None;
         self.feedback.fill(0.);
+        if let Locomotion::Generated(g) = &mut self.locomotion {
+            g.resume(None);
+        }
     }
 
     /// The last completed simulation pose. Interpolate copies for display.
@@ -261,15 +284,26 @@ impl CharacterAnimator {
         if db.joints() != self.binding.joints.len() {
             return Err(MotionError::InvalidRig);
         }
-        if !self.db.same_storage(db) {
-            self.db = db.clone();
+        if !matches!(&self.locomotion, Locomotion::Matched(current) if current.same_storage(db)) {
+            self.locomotion = Locomotion::Matched(db.clone());
             self.cursor = Cursor::default();
         }
         Ok(())
     }
 
+    /// Select the settled recurrent state and carry this world-space velocity
+    /// into generated gait after a planned landing. Call after the last action
+    /// tick or cancellation. Ordinary exits use the last contact phase.
+    pub fn recover_gait(&mut self, velocity: Vec3) {
+        if let Locomotion::Generated(g) = &mut self.locomotion
+            && velocity.is_finite()
+        {
+            g.recover(velocity.with_y(0.));
+        }
+    }
+
     /// Start or interrupt a full-body action on the next tick. Its final
-    /// sample automatically leads back into matching without a reset.
+    /// sample automatically leads back into locomotion without a reset.
     pub fn play(&mut self, action: &MotionTake) -> Result<(), MotionError> {
         self.play_from(action, 0)
     }
@@ -319,24 +353,32 @@ impl CharacterAnimator {
             return Err(MotionError::InvalidInput);
         }
         let first = self.observed.is_none();
+        let mut generated = root;
         let sample = if let Some(playback) = &mut self.action {
             self.cursor = Cursor::default();
             playback.advance(first)
         } else {
-            self.cursor.advance(
-                &self.db,
-                &mut self.decoded,
-                root,
-                trajectory,
-                (!first).then_some(&self.feedback),
-                self.feet.support(),
-            )?
+            match &mut self.locomotion {
+                Locomotion::Generated(g) => {
+                    generated = g.steer(root, trajectory, hooks);
+                    g.advance(root, trajectory, first)?
+                }
+                Locomotion::Matched(db) => self.cursor.advance(
+                    db,
+                    &mut self.decoded,
+                    root,
+                    trajectory,
+                    (!first).then_some(&self.feedback),
+                    self.feet.support(),
+                )?,
+            }
         };
         self.blend.advance(&sample, first);
         let hip = self.blend.hip();
         self.binding
             .write_pose(&mut self.pose, rig, hip, self.blend.rotations());
         let proposed = match sample.source {
+            MotionSource::Generated => generated,
             _ if first => root,
             MotionSource::Locomotion(_) => {
                 self.steering.advance(root, trajectory.next, sample.delta)
@@ -379,6 +421,19 @@ impl CharacterAnimator {
         if step.root != proposed || matches!(step.source, MotionSource::Action { .. }) {
             self.steering.velocity = (step.root.pos - root.pos).with_y(0.) / DT;
             self.steering.turn = signed_angle(step.root.yaw - root.yaw) / DT;
+            if let Locomotion::Generated(g) = &mut self.locomotion {
+                // A floor-height correction alone must not perturb planar steering.
+                let action = matches!(step.source, MotionSource::Action { .. });
+                if action {
+                    g.resume(step.contacts);
+                }
+                if action
+                    || (step.root.pos - proposed.pos).with_y(0.) != Vec3::ZERO
+                    || step.root.yaw != proposed.yaw
+                {
+                    g.resolved(self.steering.velocity, self.steering.turn);
+                }
+            }
         }
         Ok(step)
     }
