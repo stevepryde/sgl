@@ -2333,7 +2333,7 @@ May 18, 1994
 
 last revision: June 20, 1996
 
---- sgl-tech motion_compare ab71397, Kaze locomotion c6321fa, offline motion compiler 398b2a0 and generated biped motion 2373218 (Steve Pryde)
+--- sgl-tech motion_compare ab71397, Kaze locomotion c6321fa, offline motion compiler 398b2a0 generated biped motion 2373218 and player layers b3267c7 (Steve Pryde)
 Sources:
 crates/sgl-3d/src/content/animation/motion/LICENSE-sgl-tech.txt
 

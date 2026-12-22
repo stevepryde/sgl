@@ -1,6 +1,6 @@
 //! Pre-contact layers adapted from sgl-tech 2373218 (Steve Pryde, MIT).
 use super::super::{IkWorkspace, Pose, Quat, Rig, TwoBoneIk, Vec3};
-use super::{Body, Gesture, ease};
+use super::{Body, Gesture, Hand, ease};
 
 impl Body {
     pub fn shift_hips(&self, ik: &mut IkWorkspace, rig: &Rig, pose: &mut Pose, shift: Vec3) {
@@ -65,7 +65,7 @@ impl Body {
         }
     }
 
-    /// Distribute the gesture through the torso and left arm. The caller
+    /// Distribute the gesture through the torso and selected arm. The caller
     /// may constrain the shoulder-relative destination against equipment.
     /// Returns the requested reach in metres after applying that constraint.
     pub fn reach(
@@ -73,6 +73,7 @@ impl Body {
         ik: &mut IkWorkspace,
         rig: &Rig,
         pose: &mut Pose,
+        hand: Hand,
         g: Gesture,
         limit: impl FnOnce(&Pose, &mut IkWorkspace, Vec3, Vec3) -> Vec3,
     ) -> f32 {
@@ -90,11 +91,14 @@ impl Body {
             let q = &mut pose.nodes[self.joints[i]].rotation;
             *q = (Quat::from_scaled_axis(turn * (w * part)) * *q).normalize();
         }
+        let a = hand.arm();
+        let sign = hand.sign();
         let lift = ease(-0.21, 0.31, g.hand.y);
-        let collar = &mut pose.nodes[self.joints[6]].rotation;
+        let collar = &mut pose.nodes[self.joints[a - 1]].rotation;
         *collar =
-            Quat::from_scaled_axis(Vec3::new(0., -0.36 * g.hand.z, 0.26 * lift) * w) * *collar;
-        let mut arm = TwoBoneIk::new(self.joints[7], self.joints[8], self.joints[9]);
+            Quat::from_scaled_axis(Vec3::new(0., -sign * 0.36 * g.hand.z, sign * 0.26 * lift) * w)
+                * *collar;
+        let mut arm = TwoBoneIk::new(self.joints[a], self.joints[a + 1], self.joints[a + 2]);
         arm.max_reach = 0.96;
         let shoulder = pose
             .node_global(rig, arm.root, ik)
@@ -106,7 +110,7 @@ impl Body {
         // generated elbow. The pole cannot flip at extension.
         let reach = limit(pose, ik, shoulder, g.hand);
         let axis = reach.normalize_or(Vec3::Z);
-        let neutral = Quat::from_rotation_arc(Vec3::Z, axis) * Vec3::new(0.7, -0.72, 0.);
+        let neutral = Quat::from_rotation_arc(Vec3::Z, axis) * Vec3::new(0.7 * sign, -0.72, 0.);
         let bias = g.elbow - axis * axis.dot(g.elbow);
         let pole = neutral + bias.clamp_length_max(0.19) * 3.7;
         let original = [arm.root, arm.mid].map(|n| pose.nodes[n].rotation);

@@ -45,7 +45,7 @@ def pack(directory, optional):
     cfg = record["recipe"]
     target = sources[cfg["target"]]
     info = profile(cfg, verified(target, "path"))
-    info.update(slots=[], details=0)
+    info.update(slots=[])
     sections = []
     reports = []
     for name, report_name, key in (
@@ -79,12 +79,13 @@ def pack(directory, optional):
         if name == "actions":
             if any(v != record["outputs"][k] for k, v in report["inputs"].items()):
                 raise ValueError("Action training inputs differ from credited takes")
+            if "banks" not in report:
+                raise ValueError("Retrain actions for the named SGBP v2 library")
             info["slots"] = report["slots"]
-            info["details"] = report["details"]
         sections.append(data)
         reports.append(report_name + ".json")
     header = json.dumps(info, separators=(",", ":"), allow_nan=False).encode()
-    blob = b"SGBP\x01" + b"".join(
+    blob = b"SGBP\x02" + b"".join(
         struct.pack("<I", len(x)) + x for x in [header, *sections]
     )
     (directory / "biped.sgbp").write_bytes(blob)

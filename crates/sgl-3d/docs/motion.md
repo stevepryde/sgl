@@ -9,6 +9,70 @@ on native or WebAssembly.
 For a new rig, follow the [character recipe](character-recipe.md) to
 measure the feet, prepare motion, train in-betweens and test recovery.
 
+## Player and NPC controls
+
+Use the [training recipe](character-recipe.md#generate-motion-instead-of-searching)
+and [runnable example](../../../examples/sgl-3d/examples/generated_biped.rs).
+Keep one loaded model per compatible rig and one controller per actor.
+
+```rust
+let model = biped::Model::from_bytes(package)?;
+let mut player = biped::Controller::new(&model, &rig, spawn)?;
+// Once per 60 Hz tick. Trigger buttons on press.
+player.move_towards(direction, speed);
+player.set_crouch(held);
+if jump_pressed { player.jump()?; }
+if punch_pressed { player.perform("punch")?; }
+let step = player.tick(&rig, &terrain)?;
+let pose = player.pose();
+```
+
+Directions are world XZ, speed is m/s. Use `face(Some(yaw))` to strafe and
+`face(None)` to turn with travel. `pivot()` requests a half-turn. `steps(n)`
+plans a series, released at double support on changed input. The newest tap
+wins. A tap stays buffered for 280 ms, or 1.25 s when leaving a step sequence.
+A named move with an exit can yield once past it and grounded. A jump can
+yield during supported recovery. The controller uses actual resolved
+momentum. Call `reset(spawn)` after teleporting and resend held inputs.
+Use `busy()` for queued or playing moves and `step.source` for impact events.
+Planning allocates on entry. Ordinary warmed gait ticks reuse scratch.
+
+Implement `biped::Terrain` for ground height, walkable footprints, path height
+and collision-constrained travel in `guide`. Use `()` on a flat test floor.
+Gait and steps use path height. Named actions retain XYZ travel through
+`guide`, so resolve their height there for uneven ground.
+Use `perform_at(name, Some(root))` for a world target inside a trained warp
+window. The game owns collision sweeps, speed limits, equipment and combat rules.
+Keep two completed roots and poses to interpolate for rendering.
+
+### Character layers and held equipment
+
+- `set_layers(NaturalLayers { .. })` controls shoulder counter-swing, arm
+  smoothing, balance, gaze and stair anticipation. All start enabled.
+  `set_idle(&rig, Some(clip_index))?` adds breathing and posture changes from
+  the character's idle relative to its first frame. Omit for a rig without one.
+- Feed `set_gesture(Some(planner.sample(goals, seed, phase)))` each tick
+  while reaching. Clear with `None`. Standstill shifts wait for both feet.
+- Call `equip(Some(Equipment::new(hand, wrist_from_item, below, radius)))`
+  on equip and `equip(None)` on removal. Mount the mesh on the same wrist.
+  Supply the item's rest rotation relative to that wrist, +Y along the shaft,
+  length below the wrist and radius in metres. Set `pitch` for an angled
+  carry, `clearance` for wider clothes, `inset` for a recessed grip and
+  `support` for an optional second grip offset from the wrist in item axes.
+  The solve respects arm reach, follows the torso and angles the lower end
+  clear of the leg. If a second grip cannot be reached safely, the primary
+  hand keeps the item and `Carry::solve` returns `false`. The solver uses
+  a shaft and leg segments as collision proxies. Check the actual mesh
+  including free-hand overlap, blade tips and interpolated poses.
+- For custom inputs, special casts or cameras use the components directly.
+  `ActionBuffer`, `Crouch` and `Handoff::finish` handle controls and exits.
+  Apply `NaturalMotion` and `IdleOffset` before grounding, use `StairClearance`
+  on floor probes, then stabilize the head and call `Carry::solve` after
+  contact and before springs. Reset histories on cuts. Select grip and
+  detail samples by `MotionSource::Action.frame`, including warm starts.
+  A masked action can use `actions.sample(name,phase,context)?` and
+  `sample.apply_details(&mut overlay)` without replacing a full-body plan.
+
 ## Generated locomotion
 
 Prepare a [biped package](character-recipe.md#generate-motion-instead-of-searching)
@@ -31,7 +95,7 @@ or `body.reach` in `layers`, before support solving. A gesture provides
 shoulder-relative targets for both hands. The game can use the right
 target with `hands` or to control an attached prop.
 
-Get independent optional planners from `model.footwork()`, `model.actions()`
+Get independent optional planners from `model.footwork()`, `model.actions(&rig)?`
 and `model.gestures()`. Plan a take at action entry and pass it to
 `play`. Plan construction allocates. Gait refills reuse per-actor memory.
 After a landing call `recover_gait` with the resolved planar velocity, or

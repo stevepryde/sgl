@@ -570,7 +570,7 @@ state machines and selection of clip layers are the game's. `BoneMask`
 scales blend and additive weights per node with an independent morph weight
 (zero for subtree masks).
 
-**Character motion (D-254, D-256, D-257, D-258, D-259).** Option E is the CPU character motion path
+**Character motion (D-254, D-256, D-257, D-258, D-259, D-260).** Option E is the CPU character motion path
 in content/animation. It uses the same Pose, IK and secondary motion as
 clip playback and adds no stage, renderer state or GPU contract. A game
 supplies one desired next world root and three future ground positions
@@ -774,6 +774,24 @@ A game may plan full-body steps, pivots and flight on its terrain, layer
 posture and reach, or decode an action into an ordinary take. The game
 selects actions, interruptions, equipment, targets and timing. Keep
 training, source rights, inputs and derived assets outside the crate.
+
+A caller can delegate ordinary handoffs to a per-actor biped controller.
+Consume movement, crouch and edge-triggered requests at 60 Hz. Buffer one
+recent request, honor protected frames, release a jump on supported landing,
+and resume from actual travel. Resolve terrain through the caller. Use one
+animator tick. Clear queued intent, motion and layer histories on teleport.
+Allow custom control loops to reuse the buffer, exit, posture and carry solves.
+Apply idle offsets, swing, balance and reach before leg grounding. Anticipate
+stairs on the free foot. Stabilize head motion in the body frame and solve
+held items after contact, respecting handedness, socket orientation and
+clearance against the moving leg. Equipment and rig geometry come from the
+caller. The game still owns input mapping, action selection and collisions.
+
+SGBP v2 keeps one ordered list of unique action names. Group these into
+independent decoders with up to three actions each, evaluate only the selected
+one. Store timing, optional root paths, grip convention and supervised detail
+channels with their action. Never apply unsupervised channels. Retain per-source
+provenance and training records. Rebuild v1 packages offline.
 
 An action can specify one `MotionWarpWindow` with start < end < sample count.
 Reject windowed takes when baking. For start < frame ≤ end, ask

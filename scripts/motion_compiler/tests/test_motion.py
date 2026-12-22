@@ -241,3 +241,26 @@ Frame Time: 0.00833333
     )
     np.testing.assert_allclose(hip[:, 2], [0.02, 0.04])
     np.testing.assert_allclose(rot[:, 0], yaw(np.deg2rad([15, 30])), atol=1e-7)
+
+
+def test_forward_decoder_cannot_represent_sideways_or_reverse_travel():
+    from train_actions import forward_only
+
+    root = np.zeros((121, 4))
+    root[:, 2] = np.linspace(0, 1, 121)
+    root[:, 3] = np.pi / 2  # Walking along world Z now requires local X.
+    assert not forward_only(root)
+    root[:, 3] = 0
+    root[:, 2] = np.linspace(0, -0.1, 121)
+    assert not forward_only(root)
+
+
+def test_details_must_supervise_the_right_action():
+    from train_actions import train
+
+    slots = [
+        dict(name="speak", frames=2, morphs=[["face", "mouth"]]),
+        dict(name="rest", frames=2),
+    ]
+    with pytest.raises(ValueError, match="speak"):
+        train([range(2), range(2)], slots, None, [None, lambda x: x[:, :1]])

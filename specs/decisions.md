@@ -1669,3 +1669,11 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   steering without a resident search database. Keep matching for captured takes.
   Compile joint roles and shoe geometry offline. Reuse D-256 transitions and
   contact solving across refills and actions. Keep game decisions in the caller.
+
+- **D-260 — Share biped controls and group actions by three (2026-12-22).**
+  Extract the timing and pose adjustments of sgl-tech b3267c7 (MIT) into
+  content/animation. Games can use the 60 Hz controller or compose its
+  parts around their own cues. Keep the trained decoder shape and divide
+  larger move sets into banks to bound active inference work. Trade extra
+  resident weights for preserved performance on the first bank. No new
+  rendering pass, history, platform feature or frame allocator.

@@ -22,13 +22,54 @@ shared by both feet or one triple per side, plus two half-widths in metres.
 `biped.stance` optionally specifies the two relaxed ball anchors in the
 local ground plane. The input character must use metre units.
 
-`pack_biped.py` writes SGBP, version byte 1, then seven sections with u32
+`pack_biped.py` writes SGBP, version byte 2, then seven sections with u32
 little-endian byte lengths. They contain the UTF-8 rig and action profile,
 gait, SGTN transition, refiner, gesture, footwork and action weights.
 Omitted optional sections have length zero. Retain the trainer reports
 listed at packaging, `ATTRIBUTION.txt` and `provenance.json`. Each
 trainer records its source transformations and evaluation. The Rust
 runtime needs only the resulting package and compatible rig.
+
+## Named actions
+
+Train named moves from compiled SGMTs with `train_actions.py OUT punch roll strike recover`
+or use `train_actions.py OUT --library actions.json` with a game-owned array.
+Keep the recipe outside OUT, which receives a training report named `actions.json`.
+For example, with the biped fixture:
+
+```json
+[
+  {"name":"punch"},
+  {"name":"evade","take":"roll","exit":60,"travel_end":52},
+  {"name":"strike","grip":{"mode":"relative","keys":[[0,0,0,0,0],[12,1,0.7,0.17,0.08],[25,0,0,0,0]]}},
+  {"name":"recover"}
+]
+```
+
+- `name` must be unique. `take` defaults to that name. `exit` and `travel_end`
+  are zero-based ticks for early handoff and end of travel. Flight intervals
+  and warp windows follow the compiled take. The trainer keeps a root curve
+  for turns, sideways, vertical or backward motion. Ordinary forward travel
+  uses learned speed. Root curves follow the source at authored times.
+- Each grip key supplies tick, weight, pitch in radians, reach and height
+  in shoulder-relative metres. `relative` blends pitch and offsets height.
+  `absolute` blends height and adds an unwrapped pitch contribution to the
+  weighted-down carry, allowing a complete flip.
+- For a target GLB with extra animated channels add e.g.
+  `"details":{"clip":"Spell","bones":["Index1"],"morphs":[["Face","Smile"]]}`.
+  Use named parented bones outside the 22 body roles and named morphs.
+  The trainer samples local rotations and linear or stepped weights from the
+  verified target at 60 Hz and fits each action only to its own channels.
+  For custom timing, use `train(takes, slots, example, details)`. Return
+  features and body targets from `example(index,take,context)`. Give each
+  supervised slot a callback from selected feature rows to XYZW and morph
+  targets in declaration order, with `None` for unsupervised slots.
+- SGBP v2 packs consecutive groups of three into independent KZA1 networks
+  in the final section. Each starts with a little-endian u32 byte length.
+  Each bank has three local inputs for action identity and at most 4096
+  additional detail values, concatenated in slot order. Keep sources and
+  reports for every bank. To migrate v1 retrain actions and rerun the packer.
+  Existing gait, gesture, footwork and transition weights can be reused.
 
 ## Compile captured takes
 

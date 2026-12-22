@@ -45,13 +45,13 @@ The last argument is shoe **half-width** in metres.
 Continue from the compiled example above. The game chooses the requested
 movements. The networks synthesize each stride, predict support, generate
 whole steps and decode the requested action. Training and retargeting
-stay offline. The generated actor loads a GLB and one SGBP v1 file.
+stay offline. The generated actor loads a GLB and one SGBP v2 file.
 
 ```sh
 uv run --with numpy --with scipy python "$tools/controllers.py" "$out"
 uv run --with numpy --with scipy python "$tools/footwork.py" "$out" --fetch
 uv run --with numpy --with scipy python "$tools/gestures.py" "$out"
-uv run --with numpy --with scipy python "$tools/train_actions.py" "$out" punch
+uv run --with numpy --with scipy python "$tools/train_actions.py" "$out" punch roll strike recover
 uv run --with numpy --with scipy python "$tools/pack_biped.py" "$out" --include footwork gestures actions
 cargo run --locked --release -p sgl-3d-examples --example generated_biped -- \
   target/mocap/ual1/Unreal-Godot/UAL1_Standard.glb "$out/biped.sgbp"
@@ -59,7 +59,7 @@ cargo run --locked --release -p sgl-3d-examples --example generated_biped -- \
 
 The [unarmed example](../../../examples/sgl-3d/examples/generated_biped.rs)
 crouches while moving, jumps into a run, attacks, pivots and recovers.
-[Use the same tick](motion.md#generated-locomotion) for a player or NPC.
+[Use the same controller](motion.md#player-and-npc-controls) for a player or NPC.
 Share the loaded model across clothing variants with the same skeleton.
 Retrain for changed bone lengths, rest frames or action sets. Binding checks
 the names, hierarchy and global rest transforms. The supported topology
@@ -67,14 +67,12 @@ has 22 directly linked motion roles. Additional leaf nodes are fine.
 
 The gait and transition network are required. Omit an optional trainer
 and its `--include` entry together. Add `refine` for the matching path's
-upper-body denoiser. Provide up to three forward action names in training
-order. The default action trainer learns from the corresponding SGMTs,
-including their recovery. An optional `exit` suggests a handoff frame and
-`travel_end` stops root translation after a chosen frame. The warp interval
-only controls corrections to the authored path. Supply a custom example function to
-`train_actions.train` for more involved timing, grips and extra channels.
-The optional details callback appends outputs and returns their count.
-Keep gameplay decisions and equipment mapping in the game.
+upper-body denoiser. Give the trainer any number of unique
+action names. Each names a compiled SGMT. Group related moves together.
+The fourth action starts another small network. Runtime inference selects
+one network per action. For custom names, release windows, signed root
+travel, equipment, fingers or expressions see [named actions](../../../scripts/motion_compiler/README.md#named-actions).
+Keep gameplay decisions and equipment geometry in the game.
 
 The footwork trainer uses the [pinned 100STYLE inputs](../../../scripts/motion_compiler/footwork_sources.json).
 Pass `--fetch` only to download missing files, with the same attribution and
@@ -122,11 +120,12 @@ used for compilation and training. Give each rig its own output directory.
    [MotionFoot](motion.md#bind-once) takes the original shoe-space offsets,
    that rotation, half-width and a clearance margin. The example assumes
    straight, symmetric shoes. Supply the measured shoe orientation for
-   turned-out feet. The compiler currently shares one set of ankle-local
-   probes across both sides.
+   turned-out feet. The generated recipe accepts separate left and right probes.
+   Omit both `sole` and `biped.half_width` to measure footwear automatically.
 5. **Rebuild the set.** Retain accurate credits for every input and update
    the descriptions of changes. Compile and train again for this binding.
-   Load the corresponding rig, SGMM, [SGMT actions](../../../scripts/motion_compiler/sgmt.rs)
+   For generated play, run the trainers and packer above and bind the GLB and SGBP.
+   For search, load the corresponding rig, SGMM, [SGMT actions](../../../scripts/motion_compiler/sgmt.rs)
    and SGTN weights together. Adapt action filenames and the exit decision
    to the performance. An equal joint count cannot detect swapped columns.
 

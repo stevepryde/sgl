@@ -8,11 +8,19 @@ use super::{
 use serde::Deserialize;
 use std::sync::Arc;
 mod action;
+mod carry;
+mod control;
+mod controller;
+pub use carry::{Carry, CarryInput, Equipment, Hand};
+pub use control::{ActionBuffer, Crouch, Handoff};
+pub use controller::{Controller, NaturalLayers};
 mod gait;
+mod natural;
+pub use natural::{IdleOffset, NaturalMotion, StairClearance};
 mod gesture;
 mod posture;
 mod steps;
-pub use action::{ActionSample, Actions, Grip};
+pub use action::{ActionSample, Actions, Grip, GripMode};
 pub(super) use gait::Generator;
 pub use gait::Refiner;
 pub use gesture::{Gesture, Noise, Planner};
@@ -36,7 +44,6 @@ struct Profile {
     width: [f32; 2],
     home: [[f32; 3]; 2],
     slots: Vec<action::Slot>,
-    details: usize,
 }
 
 /// Immutable weights. No database, original takes, filesystem or GPU required.
@@ -102,7 +109,7 @@ impl Model {
     /// Decode a versioned, length-delimited SGBP asset. Optional models use empty sections.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut bytes = bytes
-            .strip_prefix(b"SGBP\x01")
+            .strip_prefix(b"SGBP\x02")
             .ok_or(MotionError::InvalidTake)?;
         let profile: Profile =
             serde_json::from_slice(section(&mut bytes)?).map_err(|_| MotionError::InvalidRig)?;
@@ -120,6 +127,9 @@ impl Model {
         let actions = (!a.is_empty())
             .then(|| Actions::load(a, &profile))
             .transpose()?;
+        if actions.is_none() && !profile.slots.is_empty() {
+            return Err(MotionError::InvalidTake);
+        }
         if !bytes.is_empty() {
             return Err(MotionError::InvalidTake);
         }
@@ -242,8 +252,13 @@ impl Model {
     pub fn gestures(&self) -> Option<Planner> {
         self.gestures.clone()
     }
-    pub fn actions(&self) -> Option<Actions> {
-        self.actions.clone()
+    /// Bind named detail channels to the target mesh once per actor.
+    pub fn actions(&self, rig: &Rig) -> Result<Option<Actions>> {
+        let mut actions = self.actions.clone();
+        if let Some(a) = &mut actions {
+            a.bind(rig)?;
+        }
+        Ok(actions)
     }
     pub fn footwork(&self) -> Option<Footwork> {
         self.steps.clone()
