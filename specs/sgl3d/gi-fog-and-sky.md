@@ -295,9 +295,14 @@ when placement, visibility, structure, lights (including the local-light enable)
 decals and light grid are unchanged.
 
 Inject current emission and diffuse direct illumination before shadows
-using structural visibility, including directional caster rules. Share one
-bounded visibility budget across sky and light rays per face, treating
-exhaustion as occlusion. Low averages four 45° hemisphere rays for sky.
+using structural visibility, including directional caster rules. Bias each
+visibility walk by one cell along the emitting face normal (and keep
+one-cell clearance across coarser handovers) so grazing rays clear the
+emitting surface, and test only axes crossed before reaching a local light
+so lights mounted near a ceiling or wall do not self-occlude in their own
+slice. Share one bounded visibility budget across sky and light rays per
+face, treating exhaustion as occlusion. Low averages four 45° hemisphere
+rays for sky.
 Medium and High first filter structural opacity in the pending output.
 Apply sky only to the fraction escaping the same diffuse cones used for
 propagation, then overwrite that temporary field with the second bounce.
@@ -320,9 +325,9 @@ Combine opposed signed faces in proportion to occupied projected area.
 Use maximum directional opacity so an empty orthogonal face cannot dilute
 a sheet. Composite premultiplied surface taps at geometric distances, one
 integer mip per step, fading to the next cascade in the common two-cell
-ring. Skip repeated sub-cell taps in coarse grids. Test overlapping depth
-layers along the dominant geometric normal before admitting a farther
-sample. Keep Godot ed1daf0's hemisphere quadrature and geometric normal bias.
+ring. Skip repeated sub-cell taps in coarse grids. Keep Godot ed1daf0's
+hemisphere quadrature and geometric normal bias without snapped
+near-layer overrides that create step discontinuities on flat walls.
 Blend a single macro-skipping sky walk along the dominant specular direction
 with diffuse escape by roughness for partial coverage, weighting by
 `4v(1−v)` for ray visibility `v`. Empty sky returns one and a sealed room

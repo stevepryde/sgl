@@ -455,3 +455,160 @@ fn light_grid_sky_occlusion_gates_voxel_gi_sky_and_sun_while_keeping_emission() 
         "opening LightGrid sky must restore voxel sun/sky lighting: {floor_face:?}"
     );
 }
+
+#[test]
+fn narrow_covered_trench_wall_has_no_snapped_dark_blotch() {
+    let Some(mut r) = Room::new() else { return };
+    r.unit_sky();
+    // Narrow 2 m trench (x = -1..1, y = 0..3, z = -4..4) with an overhead slab
+    // over z = -1..2 so oblique cones from the left wall graze nearby dark faces.
+    r.plane(
+        3,
+        Vec3::new(0., -0.5, 0.),
+        Vec3::new(4., 1., 8.),
+        [0.7; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    r.plane(
+        1,
+        Vec3::new(-1.5, 1.5, 0.),
+        Vec3::new(1., 3., 8.),
+        [0.7; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    r.plane(
+        0,
+        Vec3::new(1.5, 1.5, 0.),
+        Vec3::new(1., 3., 8.),
+        [0.7; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    r.plane(
+        2,
+        Vec3::new(0., 3.5, 0.5),
+        Vec3::new(4., 1., 3.),
+        [0.4; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    // Look straight at the flat left wall (x = -1) from inside the trench.
+    r.input.camera = camera(
+        Vec3::new(0.2, 1.4, -0.2),
+        Vec3::new(-1.2, 0., 0.4).normalize(),
+        Vec3::Y,
+    );
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        let bytes = t::read(
+            &r.d,
+            &r.q,
+            r.renderer.dynamic_gi_light().unwrap().texture(),
+            16,
+        );
+        let pixel = |x: usize, y: usize| -> f32 {
+            let v: [f32; 4] = bytemuck::pod_read_unaligned(&bytes[16 * (y * 16 + x)..][..16]);
+            v[0]
+        };
+        let mut max_step = 0f32;
+        let mut min_val = f32::MAX;
+        let mut max_val = 0f32;
+        for y in 4..12 {
+            for x in 4..12 {
+                let c = pixel(x, y);
+                min_val = min_val.min(c);
+                max_val = max_val.max(c);
+                max_step = max_step
+                    .max((c - pixel(x + 1, y)).abs())
+                    .max((c - pixel(x, y + 1)).abs());
+            }
+        }
+        assert!(
+            min_val > 0.02 && max_step < 0.06 && max_step <= max_val * 0.35,
+            "{quality:?} discontinuous dark blotch on flat trench wall: min={min_val:.3} max={max_val:.3} max_step={max_step:.3}"
+        );
+    }
+}
+
+#[test]
+fn grazing_shadowed_sun_and_ceiling_mounted_local_light_do_not_self_occlude() {
+    let Some(mut r) = Room::new() else { return };
+    r.floor();
+    // Low-angle shadowed sun (20 deg elevation, well below 45 deg) must light
+    // the flat floor without self-shadowing on adjacent floor voxels.
+    let elev = 20_f32.to_radians();
+    r.input.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::new(-elev.cos(), -elev.sin(), 0.),
+        illuminance: 10.,
+        shadow: Some(Default::default()),
+        ..Default::default()
+    });
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        let floor_face = r.face(Vec3::new(0., 0.05, 0.), 2, true);
+        let expected = 10. * elev.sin() / std::f32::consts::PI;
+        assert!(
+            (floor_face[0] - expected).abs() < 0.05,
+            "{quality:?} grazing shadowed sun self-occluded: got {floor_face:?}, expected ~{expected}"
+        );
+    }
+    r.input.directional_lights[0] = None;
+
+    // Ceiling slab at y = 2.0 (bottom face -Y) with a shadowed point light 8 cm
+    // below it (inside the ceiling's voxel cell) and 2.5 m laterally away from
+    // the sampled floor point (~37 deg elevation, testing both grazing floor
+    // clearance and destination-cell clearance).
+    r.plane(
+        2,
+        Vec3::new(0., 2.5, 0.),
+        Vec3::new(6., 1., 6.),
+        [1.; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    let lamp = r
+        .scene
+        .add_light(
+            &r.d,
+            &r.q,
+            crate::Light {
+                position: Vec3::new(2.5, 1.92, 0.),
+                intensity: 120.,
+                range: 12.,
+                casts_shadow: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        let floor_face = r.face(Vec3::new(0., 0.05, 0.), 2, true);
+        assert!(
+            floor_face[0] > 0.25 && floor_face[3] == 1.,
+            "{quality:?} ceiling-mounted shadowed lamp self-occluded: {floor_face:?}"
+        );
+    }
+    // An intervening wall strictly between the floor sample and the lamp must
+    // still cast a shadow.
+    r.plane(
+        0,
+        Vec3::new(1.75, 1.0, 0.),
+        Vec3::new(1., 2.0, 6.),
+        [1.; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    r.settings.dynamic_gi = Gi::High;
+    r.frame();
+    let shadowed_floor = r.face(Vec3::new(0., 0.05, 0.), 2, true);
+    assert!(
+        shadowed_floor[0] < 0.01,
+        "intervening wall failed to shadow local light in voxel GI: {shadowed_floor:?}"
+    );
+    r.scene.remove_light(lamp).unwrap();
+}

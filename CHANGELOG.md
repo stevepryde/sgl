@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` voxel GI direct-lighting visibility walks now bias one cell along the emitting face normal (and across cascade handovers) and test only axes crossed before reaching a local light, fixing grazing self-shadowing and ceiling/wall-mounted lamp self-occlusion. No game-code changes are needed.
+
+- `sgl-3d` voxel GI removes the snapped near-layer `voxel_axial` override that caused discontinuous dark blotches and sub-pixel flicker on flat walls and floors in narrow interiors. No game-code changes are needed.
+
 - `sgl-3d` voxel GI direct lighting and receiver escaped sky now gate sky and directional sun against `LightGrid` sky visibility (matching `D-211`). No game-code changes are needed.
 
 - `sgl-3d` DDGI → automatic voxel GI (default `Off`), with brick/cell `DynamicGiReport` and [voxel pass `GpuTiming` groups](crates/sgl-3d/README.md) including `GI occupied faces` and `GI deferred resolve`. Procedural diffuse sky now updates immediately even with GI `Off`. Remove `DynamicGiVolume` and `set_dynamic_gi_volumes`, replace `Ultra` with `High` or opt into `Preset`, and update diagnostics readers.

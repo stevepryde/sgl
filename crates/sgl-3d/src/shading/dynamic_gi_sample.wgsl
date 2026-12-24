@@ -34,7 +34,7 @@ fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f
 // footprint along the geometric normal, allowing half a cell for the
 // receiver, so broad cones cannot reach around the back of a wall.
 struct VoxelTap { value:vec4<f32>, share:f32 }
-fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec3<f32>,d:vec3<f32>,travel:f32,geometry:vec3<f32>,bias:f32,level:u32)->VoxelTap{
+fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec3<f32>,d:vec3<f32>,travel:f32,geometry:vec3<f32>,level:u32)->VoxelTap{
  let grid=g.cascades[c];
  // Sub-cell steps would repeatedly composite the first coarse texel
  // and amplify changes as an object crosses its boundary.
@@ -46,45 +46,7 @@ fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec
  if share==0. { return VoxelTap(vec4(0.),0.); }
  let side=grid.cell*f32(g.n);
  let value=voxel_level(atlas,linear,c,(centre-grid.origin)/side,d,level,(q-grid.origin)/side);
- // Check the near half of the footprint along the receiver's strongest
- // axis at the cone ray's midpoint (0.5 * travel). Filtering through depth
- // can give a solid sheet fractional opacity, even though it spans the
- // entire transverse footprint; evaluating at the midpoint avoids sampling
- // ceilings overhead behind oblique cones in covered galleries.
- let n=abs(geometry);
- let axis=select(select(2u,1u,n.y>=n.z),0u,n.x>=max(n.y,n.z));
- if d[axis]*geometry[axis]<=0. { return VoxelTap(share*value,share); }
- let facing=sign(d[axis]);
- let start=(p[axis]-travel*d[axis]-grid.origin[axis])/pitch;
- var probe=p-.5*travel*d;
- probe[axis]=q[axis]-facing*.5*pitch;
- let dims=vec3<f32>(textureDimensions(atlas,level));
- let z=dims.z;
- var texel=clamp((probe-grid.origin)/pitch,vec3(.5),vec3(z-.5));
- texel[axis]=floor(texel[axis])+.5;
- let offset=z*vec3(f32(2u*axis+u32(facing>0.)),f32(c),0.);
- // The normal bias advances this axis by exactly one receiver cell.
- // A double-sided receiver on a cell boundary occupies both neighbours.
- let clear=facing*(texel[axis]-start)+bias/pitch>.5+1e-5;
- var cover=select(vec4(0.),textureSampleLevel(atlas,linear,(texel+offset)/dims,f32(level)),clear);
- // If the overlap spans at most one base cell, include both layers
- // straddling its edge in depth order before widening the cone.
- if level<2u {
-  texel[axis]=clamp(texel[axis]+facing,.5,z-.5);
-  cover=voxel_over(cover,textureSampleLevel(atlas,linear,(texel+offset)/dims,f32(level)));
- }
- // Enforce opaque near-half coverage when blocking open sky or brighter
- // light behind it; never inflate a finite bright emitter's premultiplied
- // radiance or perturb a uniform white furnace where the near layer already
- // matches the tap's radiance.
- let v_rad=value.rgb/max(1e-20,value.a);
- let c_rad=cover.rgb/max(.5,cover.a);
- let v_peak=max(v_rad.x,max(v_rad.y,v_rad.z));
- let c_peak=max(c_rad.x,max(c_rad.y,c_rad.z));
- let dark_blocker=select(1.,1.-smoothstep(.8,.98,c_peak/max(1e-6,v_peak)),value.a>1e-4 && c_peak>1e-4);
- let weight=smoothstep(.5,.95,cover.a)*dark_blocker;
- let occluded=vec4(min(v_rad,c_rad),1.);
- return VoxelTap(share*mix(value,occluded,weight),share);
+ return VoxelTap(share*value,share);
 }
 
 fn voxel_radius(g:VoxelGiUniform,p:vec3<f32>)->f32 {
@@ -96,7 +58,7 @@ fn voxel_share(g:VoxelGiUniform,r:f32,cell:f32)->f32 {
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
  return 1.-smoothstep(end-2.,end,r/cell);
 }
-fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,diameter:f32,travel:f32,geometry:vec3<f32>,bias:f32)->vec4<f32> {
+fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,diameter:f32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
  // Pick the first grid with room for this footprint. The next grid
  // is only needed across the two-cell coverage transition.
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
@@ -106,9 +68,9 @@ fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32
  let extent=max(r/end,base*f32(1u<<min(mip,VOXEL_LAST_MIP+g.count-1u))*.25);
  let c=min(g.count-1u,u32(extent>base)+u32(extent>2.*base)+u32(extent>4.*base));
  let level=min(VOXEL_LAST_MIP,max(c,mip)-c);
- let a=voxel_axial(atlas,linear,g,c,p,d,travel,geometry,bias,level);
+ let a=voxel_axial(atlas,linear,g,c,p,d,travel,geometry,level);
  if a.share>=1. || c+1u>=g.count { return a.value; }
- let b=voxel_axial(atlas,linear,g,c+1u,p,d,travel,geometry,bias,max(level,1u)-1u);
+ let b=voxel_axial(atlas,linear,g,c+1u,p,d,travel,geometry,max(level,1u)-1u);
  return a.value+(1.-a.share)*b.value;
 }
 fn voxel_pitch(g:VoxelGiUniform,p:vec3<f32>)->f32 {
@@ -128,7 +90,7 @@ fn voxel_pitch(g:VoxelGiUniform,p:vec3<f32>)->f32 {
 // Leave unvisited space transparent at the work limit.
 const VOXEL_STEPS=8u;
 const VOXEL_CONES=6u;
-fn voxel_march(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,start:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,bias:f32)->vec4<f32>{
+fn voxel_march(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,start:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>)->vec4<f32>{
  let width=g.cascades[g.count-1u].cell*f32(1u<<VOXEL_LAST_MIP);
  var dist=g.cascades[0].cell;
  var value=vec4(0.);
@@ -136,7 +98,7 @@ fn voxel_march(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,start:vec3<
   if i>=g.steps || value.a>=1. { break; }
   let diameter=min(width,dist);
   let p=start+d*dist;
-  let tap=voxel_sample(atlas,linear,g,p,d,diameter,dist,geometry,bias);
+  let tap=voxel_sample(atlas,linear,g,p,d,diameter,dist,geometry);
   value=voxel_over(value,tap);
   dist+=diameter;
  }
@@ -176,7 +138,7 @@ fn voxel_diffuse(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f3
    dir=VOXEL_FOUR[i];
    weight=5.;
   }
-  light+=weight*voxel_march(atlas,linear,g,start,normalize(basis*dir),geometry,cell);
+  light+=weight*voxel_march(atlas,linear,g,start,normalize(basis*dir),geometry);
  }
  return light/20.;
 }

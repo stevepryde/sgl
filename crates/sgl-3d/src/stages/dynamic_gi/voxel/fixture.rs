@@ -373,7 +373,7 @@ impl Fixture {
   if q.p.w>=0. {
    results[id.x]=voxel_level(atlas,linear,u32(q.n.w),q.p.xyz,q.n.xyz,u32(q.p.w),q.p.xyz);
   } else if q.p.w== -2. {
-   results[id.x]=voxel_sample(atlas,linear,g,q.p.xyz,q.n.xyz,q.n.w,1e6,vec3(0.),0.);
+   results[id.x]=voxel_sample(atlas,linear,g,q.p.xyz,q.n.xyz,q.n.w,1e6,vec3(0.));
   } else {
    let sky=specular_dominant_sky_direction(q.n.xyz,q.n.xyz,q.n.xyz,q.v.xyz,q.v.w,0.,0.,vec4(0.));
    let light=voxel_diffuse(atlas,linear,g,q.p.xyz,q.n.xyz,q.n.xyz);

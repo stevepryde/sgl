@@ -1,5 +1,8 @@
-// Structural visibility. Start at the centre of the emitting cell and
-// cross its exit before sampling. Local segments stop at the light.
+// Structural visibility. Bias the walk one cell along the emitting face's
+// geometric normal (and maintain one-cell clearance on coarser handovers) so
+// grazing rays never self-shadow on adjacent voxels of the same surface.
+// Local segments stop before testing the light's own destination cell so
+// ceiling- or wall-mounted lights never self-occlude on their backing surface.
 @group(1) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
 @group(1) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
 @group(1) @binding(3) var structural:texture_3d<f32>;
@@ -11,12 +14,13 @@ const SKY_RAYS=4u;
 // Reserve full-length walks for sky and every sun, plus sixteen
 // diagonal local segments. Shorter segments share the remaining steps.
 const DIRECT_VISIBILITY_BUDGET:u32=VISITS*(SKY_RAYS+FRAME_DIRECTIONAL_LIGHTS+16u);
-fn structural_visibility(cascade:u32,p:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
+fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
  let g=frame.dynamic_gi;
  var c=cascade;
  let step=vec3<i32>(sign(d));
  let inv=1./max(abs(d),vec3(1e-20));
- var pos=p;
+ let origin=receiver+geometry*g.cascades[cascade].cell;
+ var pos=origin;
  var distance=0.;
  var visible=1.;
  var q=vec3(0);
@@ -27,6 +31,8 @@ fn structural_visibility(cascade:u32,p:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,
   *budget-=1u;
   let grid=g.cascades[c];
   if enter {
+   let lift=max(0.,grid.cell-dot(pos-receiver,geometry));
+   pos+=geometry*lift;
    let at=(pos-grid.origin)/grid.cell;
    q=vec3<i32>(select(floor(at),ceil(at)-1.,d<vec3(0.)));
    let edge=q+max(step,vec3(0));
@@ -36,27 +42,25 @@ fn structural_visibility(cascade:u32,p:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,
   if any(q<vec3(0)) || any(q>=vec3(i32(g.n))) {
    c++;
    if c>=g.count { return visible; }
-   pos=p+d*distance;
+   pos=origin+d*distance;
    enter=true;
    continue;
   }
-  // A handover may enter the emitter’s own coarser voxel.
-  if any(q!=vec3<i32>(floor((p-grid.origin)/grid.cell))) {
-   let surface=surfaces[voxel_index(g,c,vec3<u32>(q))];
-   var opacity=0.;
-   const AXES=3u;
-   for(var j=0u;j<AXES;j++){
-    if step[j]==0 { continue; }
-    let face=2u*j;
-    var alpha=max(surface.albedo_opacity[face],surface.albedo_opacity[face+1u])>>24u;
-    if sun { alpha=(surface.caster[face/4u]>>((face%4u)*8u))&255u; }
-    opacity=max(opacity,f32(alpha)/255.);
-   }
-   visible*=1.-opacity;
-   if visible<=0. { return 0.; }
+  let step_end=min(next.x,min(next.y,next.z));
+  if step_end>=limit { return visible; }
+  let surface=surfaces[voxel_index(g,c,vec3<u32>(q))];
+  var opacity=0.;
+  const AXES=3u;
+  for(var j=0u;j<AXES;j++){
+   if step[j]==0 || next[j]>=limit { continue; }
+   let face=2u*j;
+   var alpha=max(surface.albedo_opacity[face],surface.albedo_opacity[face+1u])>>24u;
+   if sun { alpha=(surface.caster[face/4u]>>((face%4u)*8u))&255u; }
+   opacity=max(opacity,f32(alpha)/255.);
   }
-  distance=min(next.x,min(next.y,next.z));
-  if distance>=limit { return visible; }
+  visible*=1.-opacity;
+  if visible<=0. { return 0.; }
+  distance=step_end;
   let cross_axis=next<=vec3(distance);
   q+=select(vec3(0),step,cross_axis);
   next+=select(vec3(0.),inv*grid.cell,cross_axis);
@@ -73,7 +77,7 @@ fn sky_escape(c:u32,p:vec3<f32>,m:VoxelMaterial,budget:ptr<function,u32>)->f32 {
  let basis=voxel_basis(m.normal);
  var sum=0.;
  for(var i=0u;i<SKY_RAYS;i++){
-  sum+=structural_visibility(c,p,normalize(basis*VOXEL_FOUR[i]),1e30,false,budget);
+  sum+=structural_visibility(c,p,m.geometry,normalize(basis*VOXEL_FOUR[i]),1e30,false,budget);
  }
  return .25*sum;
 }
@@ -106,10 +110,10 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
    if l.illuminance<=0. { continue; }
    let d=normalize(l.direction_to_light);
    let cosine=dot(d,normal);
-   if cosine<=0. {continue;}
+   if cosine<=0. || dot(d,material.geometry)<=0. {continue;}
    var v=sun_gate;
    if (l.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
-    v*=shadow_opacity_visibility(structural_visibility(c,p,d,1e30,true,&budget),l.shadow_opacity);
+    v*=shadow_opacity_visibility(structural_visibility(c,p,material.geometry,d,1e30,true,&budget),l.shadow_opacity);
    }
    light+=l.color*(l.illuminance*INV_PI*cosine*v);
   }
@@ -125,8 +129,15 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
    let form=rect_light_form(delta,l.half_width,light_rect_half_height(l));
    factor=ltc_horizon_clip(form,dot(normal,form));
   }
+  if factor<=0. || (!reach.rect && dot(delta,material.geometry)<=0.) { continue; }
   if (l.flags&LIGHT_CASTS_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
-   factor*=shadow_opacity_visibility(structural_visibility(c,p,reach.direction,length(delta),false,&budget),l.shadow_opacity);
+   let start=p+material.geometry*grid.cell;
+   let clearance=max(0.,grid.cell-dot(delta,material.geometry));
+   let to_light=(l.position+material.geometry*clearance)-start;
+   let seg_len=length(to_light);
+   if seg_len>1e-5 {
+    factor*=shadow_opacity_visibility(structural_visibility(c,p,material.geometry,to_light/seg_len,seg_len,false,&budget),l.shadow_opacity);
+   }
   }
   light+=factor*l.color*reach.attenuation*light_cookie(l,p,material.dx,material.dy);
  }
