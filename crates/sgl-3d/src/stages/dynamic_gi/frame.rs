@@ -143,6 +143,14 @@ pub(super) fn local_edits(
             return;
         }
     }
+    // A visibility ray can leave the back of a transmitting surface.
+    // Clip back points against the expanded reach, then bound front hits.
+    let offset = if journal.geometry_since(revision) {
+        transmission_offset(scene)
+    } else {
+        0.
+    };
+    let expand = |bounds| crate::scene::static_edits::grown(bounds, offset);
     // Extrude each moving blocker in the direction the sun shines.
     // Only the segment crossing this cascade's reach contributes.
     for sun in suns.iter().filter(|sun| {
@@ -153,10 +161,10 @@ pub(super) fn local_edits(
         for edit in edits.clone().filter(|e| e.geometry) {
             if let Some(shadow) = shadow_bounds(
                 edit.bounds,
-                [origin - reach, end + reach],
+                expand([origin - reach, end + reach]),
                 travel,
                 sun.disc_radius,
-            ) && !push(shadow, false)
+            ) && !push(expand(shadow), false)
             {
                 overflow(volume, bounds);
                 return;
@@ -164,7 +172,6 @@ pub(super) fn local_edits(
         }
     }
     // A door can change a shadow well beyond its own swept bounds.
-    // Append a local light only once even when it sees several movers.
     if journal.geometry_since(revision) {
         for source in sources.bounds(scene) {
             for edit in edits.clone().filter(|e| e.geometry) {
@@ -179,20 +186,21 @@ pub(super) fn local_edits(
         }
         for (_, light) in scene.lights.on().filter(|(_, l)| l.casts_shadow) {
             let area = crate::scene::gi_edits::light_bounds(light);
-            if (area[0] - reach).cmpgt(end).any() || (area[1] + reach).cmplt(origin).any() {
+            let clip = [area[0].max(origin - reach), area[1].min(end + reach)];
+            if clip[0].cmpgt(clip[1]).any() {
                 continue;
             }
-            let affected = edits.clone().any(|edit| {
-                edit.geometry
-                    && light
-                        .position
-                        .clamp(edit.bounds[0], edit.bounds[1])
-                        .distance_squared(light.position)
-                        <= light.range * light.range
-            });
-            if affected && !push(area, false) {
-                overflow(volume, bounds);
-                return;
+            let source = light_source(light);
+            for edit in edits.clone().filter(|e| e.geometry) {
+                // The source can extend outside the attenuation range.
+                if let Some(shadow) = area_shadow(edit.bounds, source, expand(clip)) {
+                    // Attenuation and probe reach still apply at the front hit.
+                    let [lo, hi] = expand(shadow);
+                    if !push([lo.max(clip[0]), hi.min(clip[1])], false) {
+                        overflow(volume, bounds);
+                        return;
+                    }
+                }
             }
         }
     }
@@ -202,14 +210,59 @@ pub(super) fn local_edits(
     }
 }
 
+/// Thickness maps can only attenuate the authored factor. Match
+/// transmission_world_thickness in vertex.wgsl for each contributing pose.
+fn transmission_offset(scene: &Scene) -> f32 {
+    if !scene.materials.counts.holds_diffuse_transmission() {
+        return 0.;
+    }
+    let mut offset = 0.0_f32;
+    for (_, material) in scene.materials.slots.iter() {
+        let m = &material.values;
+        if m.diffuse_transmission == 0. || m.thickness == 0. {
+            continue;
+        }
+        for &model in material.users.keys() {
+            for instance in scene.instances.gi_placements(model) {
+                let pose = instance.state.pose;
+                let scale = pose.x_axis.truncate().length()
+                    + pose.y_axis.truncate().length()
+                    + pose.z_axis.truncate().length();
+                offset = offset.max(m.thickness * scale / 3.);
+            }
+        }
+    }
+    offset
+}
+
+fn light_source(light: &crate::Light) -> [Vec3; 2] {
+    let extent = match light.shape {
+        crate::LightShape::Point { radius } | crate::LightShape::Spot { radius, .. } => {
+            Vec3::splat(radius)
+        }
+        crate::LightShape::Rect { .. } => {
+            let record = crate::shading::lights::LightRecord::new(light, [0.; 4]);
+            let width = Vec3::from_array(record.half_width);
+            let height =
+                width.cross(Vec3::from_array(record.direction)).normalize() * record.half_height;
+            width.abs() + height.abs()
+        }
+    };
+    crate::scene::static_edits::outward(
+        light.position.as_dvec3() - extent.as_dvec3(),
+        light.position.as_dvec3() + extent.as_dvec3(),
+    )
+}
+
 /// At distance factor t beyond a blocker b seen from emitter e, the
 /// shadow is at b + t (b - e). Intersect the six half spaces with t>=0
 /// before taking the swept bounds, including a penumbra for the whole source.
 fn area_shadow([lo, hi]: [Vec3; 2], [a, b]: [Vec3; 2], [min, max]: [Vec3; 2]) -> Option<[Vec3; 2]> {
+    let [lo, hi, a, b, min, max] = [lo, hi, a, b, min, max].map(|v| v.as_dvec3());
     let low = lo - b;
     let high = hi - a;
-    let mut near = 0.0_f32;
-    let mut far = f32::INFINITY;
+    let mut near = 0.0_f64;
+    let mut far = f64::INFINITY;
     for axis in 0..3 {
         for (speed, limit) in [
             (low[axis], max[axis] - lo[axis]),
@@ -228,9 +281,16 @@ fn area_shadow([lo, hi]: [Vec3; 2], [a, b]: [Vec3; 2], [min, max]: [Vec3; 2]) ->
         return None;
     }
     // With no exit plane, every expanding direction reaches the boundary.
-    let lower = Vec3::select(low.cmplt(Vec3::ZERO), low * far, low * near);
-    let upper = Vec3::select(high.cmpgt(Vec3::ZERO), high * far, high * near);
-    Some([(lo + lower).max(min), (hi + upper).min(max)])
+    let mut lower = lo;
+    let mut upper = hi;
+    for axis in 0..3 {
+        lower[axis] += low[axis] * if low[axis] < 0. { far } else { near };
+        upper[axis] += high[axis] * if high[axis] > 0. { far } else { near };
+    }
+    Some(crate::scene::static_edits::outward(
+        lower.max(min),
+        upper.min(max),
+    ))
 }
 
 /// Translate the blocker along an infinite ray and intersect the
@@ -288,4 +348,201 @@ pub(super) fn frustum(clip_from_world: Mat4) -> [[f32; 4]; 6] {
             [0., 0., 0., 1.]
         }
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{Light, LightShape, test_support};
+
+    // Run the actual edit journal and read the radiance windows passed
+    // to allocation. The blocker sits midway along a known light segment.
+    fn windows(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        shape: LightShape,
+        source: Vec3,
+        receiver: Vec3,
+        range: f32,
+    ) -> Vec<BoundsUniform> {
+        let mut scene = Scene::new(device, queue);
+        scene
+            .add_light(
+                device,
+                queue,
+                Light {
+                    shape,
+                    range,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        shadow_windows(
+            &mut scene,
+            (source + receiver) * 0.5,
+            Vec3::splat(-10.),
+            [201; 3],
+        )
+    }
+
+    fn shadow_windows(
+        scene: &mut Scene,
+        mid: Vec3,
+        origin: Vec3,
+        probes: [u32; 3],
+    ) -> Vec<BoundsUniform> {
+        let revision = scene.gi_edits.revision();
+        scene.gi_edits.record([mid - 0.01, mid + 0.01], true);
+        let mut volume = super::super::buffers::VolumeUniform {
+            origin: origin.to_array(),
+            spacing: [0.1; 3],
+            probes,
+            max_distance: 0.15,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let mut bounds = Vec::new();
+        local_edits(
+            scene,
+            &Default::default(),
+            &[],
+            revision,
+            &mut volume,
+            &mut bounds,
+        );
+        bounds.retain(|b| b.kind == 1);
+        bounds
+    }
+    fn covers(bounds: &[BoundsUniform], p: Vec3) -> bool {
+        bounds.iter().any(|b| {
+            p.cmpge(Vec3::from_array(b.min)).all() && p.cmple(Vec3::from_array(b.max)).all()
+        })
+    }
+
+    #[test]
+    fn ddgi_local_shadow_bounds_cover_occluded_receivers() {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let receiver = Vec3::Z * 8.;
+        for (shape, source) in [
+            (LightShape::Point { radius: 0. }, Vec3::ZERO),
+            (
+                LightShape::Spot {
+                    direction: Vec3::Z,
+                    inner_angle: 0.1,
+                    outer_angle: 0.5,
+                    radius: 2.,
+                },
+                Vec3::X * 1.9,
+            ),
+            (
+                LightShape::Rect {
+                    direction: Vec3::Z * 2.,
+                    width_axis: Vec3::X * 0.1 + Vec3::Z,
+                    width: 4.,
+                    height: 6.,
+                },
+                Vec3::new(1.9, 2.9, 0.),
+            ),
+            // Roll a long thin strip 45 degrees around its normal.
+            (
+                LightShape::Rect {
+                    direction: Vec3::Z,
+                    width_axis: Vec3::new(1., 1., 0.).normalize(),
+                    width: 8.,
+                    height: 0.2,
+                },
+                Vec3::new(2.8, 2.8, 0.),
+            ),
+        ] {
+            let bounds = windows((&device, &queue), shape, source, receiver, 10.);
+            assert!(covers(&bounds, receiver), "{shape:?}: {bounds:?}");
+        }
+    }
+
+    #[test]
+    fn ddgi_shadow_covers_front_hit_of_thick_receiver() {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let mut scene = Scene::new(&device, &queue);
+        scene
+            .add_light(
+                &device,
+                &queue,
+                Light {
+                    shape: LightShape::Point { radius: 0. },
+                    range: 10.,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let front = Vec3::Z * 8.;
+        let normal = Vec3::new(0.8, 0., 0.6);
+        let blocker = Vec3::new(-0.4, 0., 3.7);
+        // The blocker is halfway to the back point (-0.8, 0, 7.4).
+        // Keep that point outside the cascade, with the front just inside.
+        let mut cube = test_support::cube();
+        cube.materials[0].diffuse_transmission = 1.;
+        cube.materials[0].thickness = 1.;
+        let ids = scene.add_asset(&device, &queue, cube).unwrap();
+        let mut state = crate::InstanceState::new(ids.model);
+        state.pose = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_arc(Vec3::Z, normal),
+            front - normal * 0.5,
+        );
+        scene
+            .add_instance(&device, &queue, state, crate::Mobility::Static)
+            .unwrap();
+        let windows = shadow_windows(&mut scene, blocker, front, [2; 3]);
+        assert!(covers(&windows, front), "{windows:?}");
+        let wide = shadow_windows(&mut scene, blocker, Vec3::splat(-12.), [241; 3]);
+        assert!(!covers(&wide, Vec3::new(-1.2, 0., 11.)), "{wide:?}");
+        // The entire cascade is beyond the light's range.
+        assert!(shadow_windows(&mut scene, blocker, Vec3::Z * 12., [2; 3]).is_empty());
+    }
+
+    #[test]
+    fn ddgi_local_shadow_bounds_leave_unrelated_cells_alone() {
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let bounds = windows(
+            (&device, &queue),
+            LightShape::Point { radius: 0.1 },
+            Vec3::ZERO,
+            Vec3::Z * 8.,
+            10.,
+        );
+        assert!(covers(&bounds, Vec3::Z * 8.));
+        for p in [Vec3::X * 5., Vec3::NEG_Z * 6., Vec3::Z * 2.] {
+            assert!(!covers(&bounds, p), "{p}: {bounds:?}");
+        }
+    }
+
+    #[test]
+    fn ddgi_shadow_projection_handles_parallel_and_oversized_sources() {
+        let clip = [Vec3::splat(-2.), Vec3::splat(2.)];
+        let flat = [Vec3::ZERO, Vec3::X];
+        assert!(area_shadow([Vec3::Z * 3.; 2], [Vec3::ZERO; 2], clip).is_none());
+        let [lo, hi] = area_shadow(flat, flat, clip).unwrap();
+        assert_eq!([lo, hi], [-2. * Vec3::X, 2. * Vec3::X]);
+        let Some((device, queue)) = test_support::device() else {
+            return;
+        };
+        let receiver = Vec3::Z;
+        for shape in [
+            LightShape::Point { radius: 8. },
+            LightShape::Rect {
+                direction: Vec3::Z,
+                width_axis: Vec3::X,
+                width: 16.,
+                height: 1.,
+            },
+        ] {
+            let bounds = windows((&device, &queue), shape, 7. * Vec3::X, receiver, 2.);
+            assert!(covers(&bounds, receiver), "{shape:?}: {bounds:?}");
+        }
+    }
 }

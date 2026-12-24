@@ -328,7 +328,12 @@ scrolled probes start with no history. The estimator drives scheduling.
 Depth and sky visibility accelerate only after a potential change to occlusion.
 Other scene edits, including material and irradiance writes, conservatively
 count as potential occluder changes.
-For moving rigid instances record the union of the old and new ray-visible
+Only static and `Mobility::MovingStructure` geometry participates in probe
+classification, visibility, bounce and emission. Ordinary moving receivers
+can request nearby samples while active, but never wake a paused volume.
+A model replacement or material edit wakes probes only if a capture-visible
+contributor uses that model or material.
+For rigid moving structures record the union of the old and new ray-visible
 bounds, including appearance and disappearance. Track changes to a decal
 or per-instance material in its affected bounds as radiance changes unless
 the instance's ray coverage changes. Translate pending bounds with the
@@ -338,8 +343,12 @@ journal holds the last 256 events, with independent submitted cursors per
 renderer. Continued cascades retain the cursor through changes to the stack.
 Its overflow conservatively wakes all probes. Near a moving
 blocker accelerate geometry response within the depth ray reach and
-radiance response over intersecting shadow-casting lights' ranges and
-the portion of the cascade downstream of a directional shadow caster.
+radiance response inside the shadow of each local light and downstream
+of a directional caster. Project the full source through the blocker,
+including point and spot radii and oriented rectangle extents that extend
+past attenuation range. For local and directional shadows include the
+offset from the back of a diffuse-transmitting surface to its front hit
+before clipping to light range and cascade reach.
 For each registered area source, intersect the cone from its bounds
 through the moving blocker with the cascade's reach. Changes to the set
 of sources itself affect radiance even beyond these bounds.
@@ -647,10 +656,10 @@ nothing and its probes hold their light while what that light follows
 holds still. The volume follows changes to scene content visible to probe
 rays, local lights and frame lighting. Specular probe changes, including live
 cube publication, do not count because diffuse probe hits skip specular.
-Transient effects and unchanged values do not count either. Deforming instances' structural changes and adopted hardware ray-geometry
+Transient effects and unchanged values do not count either. Deforming structures' edits and adopted hardware ray-geometry
 updates count only on the hardware path, whose rays see them; a deferred
 pose change wakes convergence when its BLAS update is adopted. The other inputs are the frame's data but for the camera's cascades and
-the clock (whose phase counts when a ray-visible material record moves,
+the clock (whose phase counts when a probe-visible material record moves,
 including a blended surface with a ray alpha cutoff), the
 environment bound, the quality, whether the probe hits' light list takes
 the scene's lights (a diagnostic setting) and the placement. Improved on

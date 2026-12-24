@@ -416,7 +416,7 @@ fn multiscale_mean_estimator(sample:vec3<f32>,noise:vec3<f32>,data:ptr<function,
  // energy and use measured uncertainty to control response instead.
  let support=smoothstep(1.2,2.,length(sample)/max(observed_error,1./16777216.));
  let y=sample;
- let dark=count>=4. && length(sample)+3.*observed_error<=length(mean);
+ let dark=count>=4. && length(sample)+3.*observed_error<length(mean);
  // A maintenance turn carries less information than a full grant.
  let mass=min(1.,count/32.);
  if seed {

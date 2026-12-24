@@ -79,7 +79,7 @@ impl Scene {
             .as_ref()
             .map_or(model.bounds, |p| p.bounds);
         let pose = instance.state.pose;
-        if instance.state.capture_visible {
+        if instance.gi_visible() {
             self.gi_edits
                 .mover(posed_bounds(before, pose), posed_bounds(bounds, pose));
         }
@@ -143,7 +143,7 @@ impl Scene {
         {
             self.ray_instances.rebuild_statics();
         }
-        if instance.state.capture_visible {
+        if instance.gi_visible() {
             self.gi_edits.mover(
                 posed_bounds(p.bounds, pose),
                 posed_bounds(model.bounds, pose),

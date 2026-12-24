@@ -2,8 +2,7 @@
 //! of how many materials or views sample it. The image word is the only
 //! field changed in the ray record. Raster keeps its original group.
 use super::{Scene, SceneError, ray_class::RayClass, static_edits::posed_bounds};
-use crate::content::identity::Identity;
-use crate::{MaterialId, Mobility, ShaderResourceId, settings::WorldSpaceReflections};
+use crate::{MaterialId, ShaderResourceId, settings::WorldSpaceReflections};
 use std::ops::Range;
 
 pub(crate) mod bake;
@@ -407,17 +406,11 @@ impl Scene {
             let meshes = self.models.get(model).unwrap();
             for &id in self.instances.of_model(model) {
                 let i = self.instances.get(id).unwrap();
-                let portable = i.portable_ray_candidate() && meshes.ray.bvh_root != 0;
-                if (!portable
-                    && !self
-                        .acceleration
-                        .as_ref()
-                        .is_some_and(|t| t.holds(id.index())))
-                    || !i.ray_visible(&m.values)
-                {
+                if !self.ray_reachable(id, meshes, i) || !i.ray_visible(&m.values) {
                     continue;
                 }
                 let contributes = gi
+                    && i.gi_visible()
                     && m.values.emits_into_gi
                     && i.material_override.unwrap_or_default().emits_into_gi;
                 for (index, mesh) in meshes.meshes.iter().enumerate() {
@@ -426,7 +419,7 @@ impl Scene {
                     }
                     wanted.gi |= contributes;
                     wanted.moving |=
-                        reflections != WorldSpaceReflections::Off && i.mobility == Mobility::Moving;
+                        reflections != WorldSpaceReflections::Off && i.mobility.is_moving();
                     wanted.all |= reflections == WorldSpaceReflections::All;
                     if contributes && mark {
                         let bounds = i.mesh_bounds(meshes, index).unwrap_or(meshes.bounds);

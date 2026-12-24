@@ -1677,3 +1677,9 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   larger move sets into banks to bound active inference work. Trade extra
   resident weights for preserved performance on the first bank. No new
   rendering pass, history, platform feature or frame allocator.
+
+- **D-261 — Separate moving receivers from structural diffuse transport (2026-12-24).**
+  Characters receive dynamic GI without disturbing probe history. Doors and
+  other moving blockers opt into transport with `Mobility::MovingStructure`.
+  Use purpose masks on existing ray structures and project local shadows
+  to limit edit response. Keep one moving population for draws and scheduling.

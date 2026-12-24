@@ -241,7 +241,7 @@ fn ddgi_trace_ray(id:u32)->DdgiRay {
  var skips=0u;
  var plan:ProbeHitShaded;
  for (var step=0u;step<DDGI_MOST_COPLANAR_SKIPS+2u;step++) {
-  let raw=scene_trace(trace_ray,SCENE_KINDS_ALL,any_hit,vec2(0u),sides,false);
+  let raw=scene_trace(trace_ray,SCENE_KIND_DDGI,any_hit,vec2(0u),sides,false);
   if primary {
    if raw.intersection.x==0u {
     if !fixed && !directed {

@@ -40,6 +40,7 @@ sgl-webgpu = "0.22.0"
 
 Path (`{ path = "../sgl/crates/sgl-core" }`) and Git (`{ git = "https://github.com/stevepryde/sgl.git", rev = "<sha>" }`) dependencies work the same way. There is no umbrella crate or install step; Bun and Playwright are SGL repo tools, not game dependencies.
 
+- **SGL3D mobility.** `Mobility::Moving` only receives dynamic GI. Use `Mobility::MovingStructure` for doors and moving emitters that change indirect light.
 - **Browser `wgpu::Instance`:** call `sgl_webgpu::instance(&desc)` on `wasm32` where native calls `wgpu::Instance::default()`.
 - **Shared math:** `sgl_core::math`, `sgl_2d`, `sgl_physics`, and `sgl_3d::glam` all re-export the same workspace `glam` types—pass vectors and matrices directly across crates.
 - **Headless servers:** use `sgl-core`, `sgl-physics`, `sgl-net`, and `sgl-audio` (`--no-default-features` or `AudioEngine::headless()`) with zero GPU or windowing dependencies.

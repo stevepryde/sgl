@@ -454,7 +454,6 @@ impl Scene {
         if self.models.get(id)?.in_use(true) || self.scatter.iter().any(|(_, b)| b.model == id) {
             return Err(SceneError::ModelInUse);
         }
-        self.edited();
         if model.deformation.is_some() && self.instances.static_poses(id).next().is_some() {
             return Err(SceneError::DeformingModel);
         }
@@ -506,6 +505,9 @@ impl Scene {
         });
         self.refresh_scene_group(device);
         let (built, posed) = posed?;
+        if self.instances.gi_placements(id).next().is_some() {
+            self.edited();
+        }
         if built.meshes.iter().all(|mesh| mesh.count == 0) {
             for instance in self.instances.showing(id) {
                 self.footprint_departure(instance);

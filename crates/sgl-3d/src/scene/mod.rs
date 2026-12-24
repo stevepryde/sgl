@@ -321,7 +321,7 @@ impl Scene {
         self.edits = self.edits.wrapping_add(1);
     }
 
-    /// Records an edit of a capture-visible deforming instance
+    /// Records an edit of a GI-contributing deforming instance
     /// (`deformation_edits`).
     pub(crate) fn deformation_edited(&mut self) {
         self.deformation_edits = self.deformation_edits.wrapping_add(1);
@@ -637,7 +637,7 @@ impl Scene {
         }
     }
 
-    /// Revision of hardware-traced deformed ray geometry, advancing when an
+    /// Revision of DDGI-visible deformed ray geometry, advancing when an
     /// admitted deformed BLAS builds or hardware deformed membership changes.
     pub(crate) fn deformed_ray_revision(&self) -> u64 {
         self.acceleration

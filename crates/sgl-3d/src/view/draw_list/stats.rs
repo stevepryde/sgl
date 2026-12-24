@@ -37,7 +37,7 @@ impl GeometryStats {
     pub(super) fn add(&mut self, mobility: Mobility, range: &Range<u32>, instances: u64) {
         let total = match mobility {
             Mobility::Static => &mut self.static_instances,
-            Mobility::Moving => &mut self.moving_instances,
+            Mobility::Moving | Mobility::MovingStructure => &mut self.moving_instances,
         };
         total.0 += 1;
         total.1 += u64::from((range.end - range.start) / 3) * instances;

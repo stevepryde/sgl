@@ -29,6 +29,7 @@ pub(crate) fn shadow_origin_margin(position: Vec3, range: f32) -> f32 {
 pub(crate) struct Reach {
     ray_views: Vec<crate::view::culling::Frustum>,
     ray_lights: Vec<(Vec3, f32)>,
+    gi: bool,
     portable_traces: bool,
     portable_unbounded: bool,
     hardware_requested: bool,
@@ -36,7 +37,16 @@ pub(crate) struct Reach {
     sun: bool,
 }
 impl Reach {
-    fn reaches(&self, bounds: [Vec3; 2], caster: bool, hardware: bool) -> bool {
+    fn reaches(
+        &self,
+        bounds: [Vec3; 2],
+        caster: bool,
+        hardware: bool,
+        mobility: crate::Mobility,
+    ) -> bool {
+        if self.gi && mobility.contributes_to_gi() {
+            return true;
+        }
         if hardware {
             self.hardware_unbounded
                 || (self.sun && caster)
@@ -74,6 +84,7 @@ impl Reach {
     ) {
         self.ray_views.clear();
         self.ray_lights.clear();
+        self.gi = false;
         self.portable_traces = false;
         self.portable_unbounded = false;
         self.hardware_requested = false;
@@ -89,9 +100,9 @@ impl Reach {
                 let gi = effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some();
                 let world = effective.world_space != WorldSpaceReflections::Off;
                 self.portable_traces |= gi || world;
-                let portable_unbounded = gi
-                    || (effective.world_space == WorldSpaceReflections::All
-                        && effective.screen_space.is_none());
+                self.gi |= gi;
+                let portable_unbounded = effective.world_space == WorldSpaceReflections::All
+                    && effective.screen_space.is_none();
                 let hardware_direct = hw_req
                     && !effective.receivers
                     && effective.world_space == WorldSpaceReflections::All;
@@ -150,7 +161,7 @@ impl Reach {
             primary.visibility_mask,
             primary.elapsed_seconds,
             traced,
-            |bounds, caster| self.reaches(bounds, caster, hardware),
+            |bounds, caster, mobility| self.reaches(bounds, caster, hardware, mobility),
         );
     }
 
@@ -159,8 +170,8 @@ impl Reach {
         if !self.hardware_requested {
             return;
         }
-        scene.narrow_displacements(self.portable_traces, |bounds, caster| {
-            self.reaches(bounds, caster, false)
+        scene.narrow_displacements(self.portable_traces, |bounds, caster, mobility| {
+            self.reaches(bounds, caster, false, mobility)
         });
     }
 }

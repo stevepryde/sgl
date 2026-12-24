@@ -11,8 +11,8 @@ pub struct InstanceState {
     pub pose: Mat4,
     /// The main camera draws it.
     pub visible: bool,
-    /// The other views show it: every light's shadow views, rays and, for a
-    /// static instance, probe captures.
+    /// Eligible for shadows, reflections and probe captures. Mobility
+    /// determines whether dynamic diffuse GI rays also see it.
     pub capture_visible: bool,
 }
 
@@ -35,9 +35,36 @@ impl InstanceState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mobility {
     /// Expected to stay as it was added. Probe captures include it and
-    /// it writes no motion.
+    /// it writes no motion. Participates in dynamic diffuse GI.
     Static,
-    /// Expected to be posed every frame. Writes motion from its pose in
-    /// the last submitted frame.
+    /// Writes motion, casts direct shadows and appears in reflections.
+    /// Receives dynamic diffuse GI without blocking or emitting into it.
     Moving,
+    /// Moves like `Moving`, but changes diffuse transport like static geometry.
+    /// Use for doors, shutters, moving walls and moving indirect emitters.
+    MovingStructure,
+}
+
+impl Mobility {
+    pub(crate) fn is_moving(self) -> bool {
+        match self {
+            Self::Static => false,
+            Self::Moving | Self::MovingStructure => true,
+        }
+    }
+
+    pub(crate) fn contributes_to_gi(self) -> bool {
+        match self {
+            Self::Static | Self::MovingStructure => true,
+            Self::Moving => false,
+        }
+    }
+
+    pub(crate) fn draw_kind(self) -> Self {
+        if self.is_moving() {
+            Self::Moving
+        } else {
+            Self::Static
+        }
+    }
 }

@@ -175,7 +175,7 @@ fn place(
         model,
         asset,
         pose,
-        moving: mobility == Mobility::Moving,
+        moving: mobility.is_moving(),
         joint,
     }
 }
@@ -469,7 +469,7 @@ fn trace_frame(
     batches: &[Batch<'_>],
 ) -> Vec<Vec<[u32; 8]>> {
     scene.begin_frame(device, queue);
-    scene.prepare_displacements(device, queue, 0, 0., true, |_, _| true);
+    scene.prepare_displacements(device, queue, 0, 0., true, |_, _, _| true);
     if let Some(form) = form {
         scene
             .prepare_acceleration_structures(device, queue, eye, form)
@@ -1489,7 +1489,7 @@ fn submitted_tlas_tracks_only_admitted_inputs() {
         placed[0].id = scene
             .add_instance(&device, &queue, state, mobility)
             .unwrap();
-        placed[0].moving = mobility == Mobility::Moving;
+        placed[0].moving = mobility.is_moving();
         assert_eq!(trace(&mut scene, &placed, 0.).tlas_builds, 1);
     }
 
@@ -2228,4 +2228,140 @@ fn displaced_shader_reset_and_invalid_outputs_hardware() {
             displaced_inputs(&device, &queue, Some(form));
         }
     }
+}
+
+// Each column has an ordinary mover in front. Behind it are the casting
+// and non-casting halves of one structure, a static wall, a wholly
+// non-casting structure, then empty sky.
+fn ddgi_columns(sides: u32, expected: [f32; 5]) {
+    let run = |device: &wgpu::Device, queue: &wgpu::Queue, form| {
+        let gpu = (device, queue);
+        let mut scene = Scene::new(device, queue);
+        let panel = |x, z, material| solid(Vec3::new(x, 0., z), 0.9, Vec3::Z, material);
+        let foreground = place(
+            gpu,
+            &mut scene,
+            asset(
+                vec![solid(Vec3::new(2., 0., 3.), 5., Vec3::Z, 0)],
+                vec![opaque()],
+            ),
+            Mat4::IDENTITY,
+            Mobility::Moving,
+            None,
+        );
+        // More than one leaf of overlapping foreground instances forces
+        // a branch on every ray, even with a one-entry TLAS.
+        for i in 1..=super::bvh::LEAF_PRIMITIVES {
+            scene
+                .add_instance(
+                    device,
+                    queue,
+                    InstanceState {
+                        pose: Mat4::from_translation(Vec3::NEG_Z * (i as f32 * 0.1)),
+                        ..InstanceState::new(foreground.model)
+                    },
+                    Mobility::Moving,
+                )
+                .unwrap();
+        }
+        let mixed = place(
+            gpu,
+            &mut scene,
+            asset(
+                vec![panel(0., 2., 0), panel(1., 2., 1)],
+                vec![opaque(), uncast(false)],
+            ),
+            Mat4::IDENTITY,
+            Mobility::MovingStructure,
+            None,
+        );
+        place(
+            gpu,
+            &mut scene,
+            asset(vec![panel(2., 1., 0)], vec![opaque()]),
+            Mat4::IDENTITY,
+            Mobility::Static,
+            None,
+        );
+        let noncaster = place(
+            gpu,
+            &mut scene,
+            asset(vec![panel(3., 2., 0)], vec![uncast(false)]),
+            Mat4::IDENTITY,
+            Mobility::MovingStructure,
+            None,
+        );
+        let rays = [0., 1., 2., 3., 4.].map(|x| [x, 0.1, 4., 0., 0., 0., -1., 6.]);
+        let batches = [
+            Function::Nearest,
+            Function::MovingNearest,
+            Function::Ddgi,
+            Function::DdgiOverflow,
+        ]
+        .map(|function| Batch {
+            function,
+            sides,
+            receiver: [0; 2],
+            rays: &rays,
+        });
+        let hits = trace_frame(
+            gpu,
+            &mut scene,
+            (
+                &Query::with_path(device, form),
+                &mut Deform::new(device),
+                form,
+            ),
+            Vec3::new(0.5, 0., 2.),
+            if form.is_none() {
+                &batches
+            } else {
+                &batches[..3]
+            },
+        );
+        if let Some(acceleration) = scene.acceleration_structures() {
+            assert!(acceleration.holds(mixed.id.index()));
+            assert_eq!(
+                acceleration.holds(noncaster.id.index()),
+                device.limits().max_tlas_instance_count > 1
+            );
+        }
+        for (batch, distances) in hits.iter().zip([[1.; 5], [1.; 5], expected, expected]) {
+            for (hit, distance) in batch.iter().zip(distances) {
+                if distance == 0. {
+                    assert_eq!(hit[0], 0, "{form:?} {hit:?}");
+                } else {
+                    assert!(
+                        hit[0] != 0 && (f32::from_bits(hit[4]) - distance).abs() < 1e-4,
+                        "{form:?} {hit:?}, expected {distance}"
+                    );
+                }
+            }
+        }
+    };
+    if let Some((device, queue)) = test_support::device() {
+        run(&device, &queue, None);
+    }
+    for limited in [false, true] {
+        if let Some((device, queue)) = test_support::ray_tracing_device(|mut limits| {
+            if limited {
+                limits.max_tlas_instance_count = 1;
+            }
+            limits
+        }) {
+            for form in forms(&device) {
+                run(&device, &queue, Some(form));
+            }
+        }
+    }
+}
+
+#[test]
+fn ddgi_rays_skip_ordinary_movers_but_other_rays_hit_them() {
+    ddgi_columns(BOTH, [2., 2., 3., 2., 0.]);
+}
+
+#[test]
+fn ddgi_directional_visibility_respects_structure_and_material() {
+    ddgi_columns(DIRECTIONAL_BOTH, [2., 0., 3., 0., 0.]);
 }

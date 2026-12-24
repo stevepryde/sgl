@@ -888,10 +888,7 @@ fn a_moving_receiver_held_still_in_open_space_does_not_flash() {
         .add_instance(
             &gpu.device,
             &gpu.queue,
-            InstanceState {
-                capture_visible: false,
-                ..InstanceState::new(model)
-            },
+            InstanceState::new(model),
             Mobility::Moving,
         )
         .unwrap();
@@ -1035,7 +1032,7 @@ fn rolling_panel(gpu: &Gpu, hardware: bool) {
             open.pose = sgl_3d::glam::Mat4::from_translation(10. * Vec3::X);
             let id = rig
                 .scene
-                .add_instance(&gpu.device, &gpu.queue, open, Mobility::Moving)
+                .add_instance(&gpu.device, &gpu.queue, open, Mobility::MovingStructure)
                 .unwrap();
             Some((id, open))
         };
@@ -1379,7 +1376,7 @@ fn panel_integral(gpu: &Gpu, hardware: bool) {
         Mat4::from_translation(Vec3::new(6., 0., 2.)) * Mat4::from_scale(Vec3::new(-2., 2., 2.));
     let moving = rig
         .scene
-        .add_instance(&gpu.device, &gpu.queue, copy, Mobility::Moving)
+        .add_instance(&gpu.device, &gpu.queue, copy, Mobility::MovingStructure)
         .unwrap();
     rig.scene
         .set_instance_material_override(

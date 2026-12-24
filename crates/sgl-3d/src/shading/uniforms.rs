@@ -51,6 +51,7 @@ pub(crate) const OBJECT_NO_GI_EMISSION: u32 = 128;
 /// `Object::flags`: its previous pose mirrors, classified by the same CPU
 /// determinant check (`object_mirrored`) as its current pose (D-180).
 pub(crate) const OBJECT_PREVIOUS_MIRRORED: u32 = 256;
+pub(crate) const OBJECT_DDGI: u32 = 1 << 9;
 
 /// `OBJECT_MIRRORED` where `pose` mirrors, else 0: the one test of a pose's
 /// mirroring that its object record and its pipeline variant share.

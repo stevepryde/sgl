@@ -28,7 +28,7 @@ rest vertices before the BLAS build. Bound each portable triangle once by
 its rest box plus the declared displacement in all directions. Update its
 inline origin and edges on the GPU from the same positions as hardware.
 This trades looser traversal boxes for no bottom-up quantization or readback.
-Keep rest attributes and triangle identities. Journal active motion for GI.
+Keep rest attributes and triangle identities. Journal active motion for GI only on probe-visible placements.
 
 Use the existing per-instance fast-build BLAS cache, without pose deferral
 or snapshot copies. Only portable coverage requires a private EqualCounts
@@ -41,8 +41,9 @@ Retire dependent TLAS bindings with the structure. Keep the common
 allocator's high-water storage.
 
 GI uses the selected emitter bounds and the union of rest and displaced
-receiver bounds. Journal geometry changes on entry to and recovery from
-resource fallback so settled probes resume tracing.
+receiver bounds. Only static and moving structural instances request
+displacement for GI or report fallback and recovery to settled probes.
+Direct shadows and reflections request displacement for both moving kinds.
 
 ## Hardware ray tracing
 
@@ -381,7 +382,11 @@ the admitted set can build alone.
 and re-traces through whole non-casters. Each instance carries its
 mobility bit (static 1, moving 2). If any eligible mesh's material casts
 directional shadows, it also carries the corresponding directional bit
-(static 4, moving 8). A query selects just one pair because any overlap
+(static 4, moving 8). Static and moving structural instances also carry
+the DDGI bit (16) and, for directional casters, its shifted bit (64).
+DDGI selects only 16 or 64. Its portable walk visits both roots and skips
+leaves without `OBJECT_DDGI` before model traversal, including overflow.
+Other queries select just one mobility pair because any overlap
 admits an instance. Only `SCENE_SIDES_DIRECTIONAL_BOTH` shifts the requested
 kinds left by two, for both query forms and every retry. The portable walk
 always takes the original kinds.

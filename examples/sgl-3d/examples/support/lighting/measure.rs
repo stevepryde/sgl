@@ -12,9 +12,9 @@ pub struct Sample {
     /// Red relative to the unobstructed panel at each interior wall point.
     pub wall_mean: f32,
     pub wall_deviation: f32,
-    /// Normalized red in three strips above the box's entire shadow.
+    /// Normalized red in three strips across the upper wall.
     pub upper_wall: Vec3,
-    /// The corresponding lower strips, minus the visible panel fraction.
+    /// The corresponding lower strips, relative to the unobstructed panel.
     pub lower_error: Vec3,
     pub outside: usize,
     pub surfaces: usize,
@@ -74,10 +74,6 @@ impl Stage<'_> {
         let mut upper_counts = Vec3::ZERO;
         let mut lower = Vec3::ZERO;
         let mut lower_counts = Vec3::ZERO;
-        let blocker = self
-            .prop
-            .filter(|_| (OPEN..CLOSE).contains(&frame))
-            .map(|id| self.scene.instance(id).unwrap().pose.w_axis.truncate());
         let word = |source: &[u8], offset| {
             u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap())
         };
@@ -123,18 +119,13 @@ impl Stage<'_> {
                     && world.z.abs() < 1.5
                 {
                     let value = f64::from(color.x) / open_wall_red(world);
-                    // From y >= 0 even a ray to the panel bottom (y = -1)
-                    // reaches the far side of the box by y = -0.44. Its
-                    // top is at -0.7. A moving shadow cannot explain
-                    // changes here. Keep strips separate to catch patches.
+                    // Keep strips separate to catch local patches.
                     let strip = usize::from(world.z >= -0.5) + usize::from(world.z >= 0.5);
                     if world.y >= 0. {
                         upper[strip] += value as f32;
                         upper_counts[strip] += 1.;
                     }
-                    // Measure response everywhere. For spatial variation
-                    // subtract the physical shadow as well as panel falloff.
-                    let error = value - blocker.map_or(1., |center| visible_share(world, center));
+                    let error = value - 1.;
                     if world.y < 0. {
                         lower[strip] += error as f32;
                         lower_counts[strip] += 1.;
@@ -186,49 +177,6 @@ impl Stage<'_> {
             receiver_mean: receiver_total / receiver_pixels as f32,
         })
     }
-}
-
-// Fraction of direct panel irradiance visible around the moving box.
-// Clip each segment to its x slab, then intersect the remaining segment
-// with y and z. Parallel surfaces give a cos²/r² weight proportional to
-// 1/r⁴. Each midpoint represents a 12.5 cm by 20 cm patch of the panel.
-fn visible_share(point: Vec3, center: Vec3) -> f64 {
-    let lo = (center - PROP_SIZE * 0.5).as_dvec3();
-    let hi = (center + PROP_SIZE * 0.5).as_dvec3();
-    let p = point.as_dvec3();
-    let near = (p.x - hi.x) / 5.;
-    let far = (p.x - lo.x) / 5.;
-    if p.y + (-1. - p.y) * far > hi.y {
-        return 1.;
-    }
-    let mut total = 0.;
-    let mut visible = 0.;
-    for i in 0..16 {
-        let dy = (i as f64 + 0.5) / 8. - 1. - p.y;
-        for j in 0..16 {
-            let dz = (j as f64 + 0.5) / 5. - 1.6 - p.z;
-            let weight = 1. / (25. + dy * dy + dz * dz).powi(2);
-            total += weight;
-            let mut enter = near;
-            let mut exit = far;
-            for (origin, delta, min, max) in [(p.y, dy, lo.y, hi.y), (p.z, dz, lo.z, hi.z)] {
-                if delta == 0. {
-                    if origin < min || origin > max {
-                        exit = -1.;
-                    }
-                } else {
-                    let a = (min - origin) / delta;
-                    let b = (max - origin) / delta;
-                    enter = enter.max(a.min(b));
-                    exit = exit.min(a.max(b));
-                }
-            }
-            if enter > exit {
-                visible += weight;
-            }
-        }
-    }
-    visible / total
 }
 
 // Differential surface to parallel rectangle form factor. Integrate
@@ -361,10 +309,10 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
                 for frame in MOVING_BOX.skip(1) {
                     let current = at(frame);
                     let delta = current.upper_wall - previous.upper_wall;
-                    let shadow = current.lower_error - previous.lower_error;
-                    if delta.abs().max_element() > 0.05 || shadow.abs().max_element() > 0.1 {
+                    let lower = current.lower_error - previous.lower_error;
+                    if delta.abs().max_element() > 0.05 || lower.abs().max_element() > 0.1 {
                         return fail(&format!(
-                            "wall flash at frame {frame}: upper {delta:?}, lower error {shadow:?}"
+                            "wall flash at frame {frame}: upper {delta:?}, lower error {lower:?}"
                         ));
                     }
                     squares += delta * delta;

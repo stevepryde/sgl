@@ -34,15 +34,20 @@ use blas::{BlasBuild, Blases, ResolvedDeformed};
 /// Mobility bits, selected as the portable path selects its instance BVHs.
 pub(crate) const MASK_STATIC: u8 = 1;
 pub(crate) const MASK_MOVING: u8 = 2;
+pub(crate) const MASK_DDGI: u8 = 0x10;
 
 /// Wicked's purpose masks (2ff1d9e, wiRenderer.h 38–40), preserving
 /// mobility within each purpose. Any overlap admits an instance, so
-/// directional rays select only the second pair (scene_hardware_trace).
+/// directional rays select only the shifted bits (scene_hardware_trace).
 fn instance_mask(mobility: Mobility, directional_caster: bool) -> u8 {
-    let kind = match mobility {
-        Mobility::Static => MASK_STATIC,
-        Mobility::Moving => MASK_MOVING,
+    let mut kind = if mobility.is_moving() {
+        MASK_MOVING
+    } else {
+        MASK_STATIC
     };
+    if mobility.contributes_to_gi() {
+        kind |= MASK_DDGI;
+    }
     if directional_caster {
         kind | (kind << 2)
     } else {
@@ -164,7 +169,7 @@ pub(crate) struct AccelerationStructures {
     held_statics: usize,
     /// Changes only when the set of static entries in the TLAS changes.
     static_coverage_revision: u64,
-    /// Committed and prepared revisions of hardware-traced deforming geometry
+    /// Committed and prepared revisions of DDGI-visible deforming geometry
     /// (changes when an admitted deformed BLAS builds or membership changes).
     deformed_ray_revision: u64,
     prepared_deformed_ray_revision: u64,
@@ -418,7 +423,7 @@ impl AccelerationStructures {
                     deformation: Some(item.effective_revision),
                 },
                 pose: instance.state.pose,
-                mask: instance_mask(Mobility::Moving, model.ray_directional_caster),
+                mask: instance_mask(instance.mobility, model.ray_directional_caster),
                 masked: model.ray_class == RayClass::Masked,
                 deformed_rebuilt: item.rebuilt,
             });
@@ -477,7 +482,7 @@ impl AccelerationStructures {
         }
         let mut any_deformed_rebuilt = false;
         for entry in &held[..kept] {
-            if entry.source.deformation.is_some() {
+            if entry.source.deformation.is_some() && entry.mask & MASK_DDGI != 0 {
                 self.frame_deformed_ids.push(entry.source.id);
                 any_deformed_rebuilt |= entry.deformed_rebuilt;
             }

@@ -2056,7 +2056,7 @@ fn floor_scene(
         capture_visible: true,
     };
     let instance = scene
-        .add_instance(device, queue, state, Mobility::Moving)
+        .add_instance(device, queue, state, Mobility::MovingStructure)
         .unwrap();
     // Probes at y = -2, 0, 2 and 4.
     scene
@@ -2322,9 +2322,29 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
         (Vec3::new(1.51, -2.5, 0.1), Vec3::X),
     ];
     let paused = irradiance(&device, &queue, &renderer, &queries);
+    // A receiver sharing the structural blocker's model must leave the
+    // same volume paused when it crosses the lit floor.
+    let receiver = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState::new(state.model),
+            Mobility::Moving,
+        )
+        .unwrap();
     for eye in [Vec3::new(2., 1., 3.), Vec3::new(-3., 0., -1.)] {
         input.camera.eye = eye;
         input.camera.view = Mat4::from_translation(-eye);
+        scene
+            .set_instance(
+                &queue,
+                receiver,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::new(eye.x, -2.5, 0.)),
+                    ..state
+                },
+            )
+            .unwrap();
         render(
             &device,
             &queue,
@@ -2336,14 +2356,14 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
         );
         assert!(
             renderer.test_dynamic_gi().test_paused(&device, &queue, 0),
-            "a camera that moves"
+            "a camera and receiver that move"
         );
         assert_eq!(
             renderer
                 .test_dynamic_gi()
                 .test_traced_rays(&device, &queue, 0),
             0,
-            "a camera that moves"
+            "a camera and receiver that move"
         );
     }
     assert_eq!(irradiance(&device, &queue, &renderer, &queries), paused);
@@ -2353,7 +2373,7 @@ fn a_converged_volume_traces_nothing_until_what_its_light_follows_changes() {
             brighter.intensity *= 4.;
             scene.set_light(&queue, lamp, brighter).unwrap();
         }),
-        ("an instance moved", &|scene, _| {
+        ("a moving structure changed pose", &|scene, _| {
             let moved = InstanceState {
                 pose: Mat4::from_translation(Vec3::new(-1., -2.5, 0.5)),
                 ..state
@@ -2457,7 +2477,7 @@ fn a_deformation_wakes_a_converged_volume_while_the_hardware_path_traces() {
                     visible: true,
                     capture_visible: true,
                 },
-                Mobility::Moving,
+                Mobility::MovingStructure,
             )
             .unwrap();
         let settings = Settings {
@@ -2537,7 +2557,7 @@ fn a_deformation_wakes_a_converged_volume_while_the_hardware_path_traces() {
                         visible: true,
                         capture_visible: true,
                     },
-                    Mobility::Moving,
+                    Mobility::MovingStructure,
                 )
                 .unwrap();
             assert!(
@@ -4986,7 +5006,7 @@ fn opening_a_door_restores_sky_light_before_the_shadow_can_pop() {
     let mut state = InstanceState::new(model);
     state.pose = Mat4::from_translation(Vec3::Y) * Mat4::from_scale(Vec3::splat(2.));
     let door = scene
-        .add_instance(&device, &queue, state, Mobility::Moving)
+        .add_instance(&device, &queue, state, Mobility::MovingStructure)
         .unwrap();
     let settings = settings(DynamicGiQuality::High);
     let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
@@ -5082,7 +5102,7 @@ fn distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone() {
             ..InstanceState::new(model)
         };
         let prop = scene
-            .add_instance(&device, &queue, state, Mobility::Moving)
+            .add_instance(&device, &queue, state, Mobility::MovingStructure)
             .unwrap();
         scene
             .set_dynamic_gi_volumes(
@@ -5237,7 +5257,7 @@ fn a_retained_cascade_rechecks_a_door_that_moved_before_a_rebase() {
         ..InstanceState::new(model)
     };
     let id = scene
-        .add_instance(&device, &queue, door, Mobility::Moving)
+        .add_instance(&device, &queue, door, Mobility::MovingStructure)
         .unwrap();
     let mut coarse = DynamicGiVolume {
         origin: Vec3::splat(-0.5),
@@ -5323,7 +5343,7 @@ fn a_distant_shutter_exposes_half_the_sky_without_a_long_tail() {
         ..InstanceState::new(model)
     };
     let id = scene
-        .add_instance(&device, &queue, shutter, Mobility::Moving)
+        .add_instance(&device, &queue, shutter, Mobility::MovingStructure)
         .unwrap();
     add_cube(
         &device,
@@ -5522,13 +5542,18 @@ fn displaced_emitter_shadow_and_moving_receiver_follow_the_raised_panel() {
         )
         .unwrap();
     let id = scene
-        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Moving)
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState::new(model),
+            Mobility::MovingStructure,
+        )
         .unwrap();
     let sources = emitters::Cache::default().sources(&scene, !0);
     scene
         .set_instance_ray_positions(id, Some(points.map(|[x, _, z]| [x, 10., z]).into()))
         .unwrap();
-    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
+    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _, _| true);
     scene.finish_displacements(&device, &queue, false);
     let mut moving = frame::MovingBounds::default();
     let placement = DynamicGiVolume {
@@ -5605,6 +5630,464 @@ fn displaced_recovery_wakes_settled_probes() {
         crate::RayDisplacement::Active
     );
     assert!(!renderer.test_dynamic_gi().test_paused(&device, &queue, 0));
+    assert!(
+        renderer
+            .test_dynamic_gi()
+            .test_traced_rays(&device, &queue, 0)
+            > 0
+    );
+}
+
+#[test]
+fn ddgi_ordinary_motion_preserves_a_settled_volume() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut scene, input, (_, mut state)) = floor_scene(&device, &queue);
+    let other = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    assert!(
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            400
+        )
+        .is_some()
+    );
+    let atlas = |renderer: &TestRenderer| {
+        test_support::read(
+            &device,
+            &queue,
+            renderer.test_dynamic_gi().probes().texture(),
+            8,
+        )
+    };
+    let before = atlas(&renderer);
+    let mut check = |scene: &mut Scene, edit: &str| {
+        render(&device, &queue, &mut renderer, scene, &input, &settings, 1);
+        let gi = renderer.test_dynamic_gi();
+        assert!(gi.test_paused(&device, &queue, 0), "{edit}");
+        assert_eq!(gi.test_traced_rays(&device, &queue, 0), 0, "{edit}");
+        assert!(
+            atlas(&renderer) == before,
+            "probe texture changed on {edit}"
+        );
+    };
+    state.pose = Mat4::IDENTITY;
+    let id = scene
+        .add_instance(&device, &queue, state, Mobility::Moving)
+        .unwrap();
+    check(&mut scene, "add");
+    state.pose = Mat4::from_translation(Vec3::X);
+    scene.set_instance(&queue, id, state).unwrap();
+    check(&mut scene, "move");
+    scene
+        .set_instance_material_override(
+            &queue,
+            id,
+            Some(crate::MaterialOverride {
+                emissive: [2.; 3],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    check(&mut scene, "override");
+    for visible in [false, true] {
+        state.capture_visible = visible;
+        scene.set_instance(&queue, id, state).unwrap();
+        check(&mut scene, "capture visibility");
+    }
+    state.model = other;
+    scene.set_instance(&queue, id, state).unwrap();
+    check(&mut scene, "swap");
+    scene.remove_instance(id).unwrap();
+    check(&mut scene, "remove");
+}
+
+#[test]
+fn ddgi_shared_edits_follow_capture_visible_contributors() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mut scene = Scene::new(&device, &queue);
+    let input = input(8. * Vec3::Z);
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let ids = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap();
+    let material = ids.materials[0];
+    let state = InstanceState::new(ids.model);
+    scene
+        .add_instance(&device, &queue, state, Mobility::Moving)
+        .unwrap();
+    let structure = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                capture_visible: false,
+                ..state
+            },
+            Mobility::MovingStructure,
+        )
+        .unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    for contributes in [false, true] {
+        if contributes {
+            scene.set_instance(&queue, structure, state).unwrap();
+        }
+        for edit_model in [false, true] {
+            assert!(
+                render_until_paused(gpu, &mut renderer, &mut scene, &input, &settings, 400)
+                    .is_some()
+            );
+            if edit_model {
+                let mut mesh = test_support::cube().meshes.remove(0);
+                for vertex in &mut mesh.vertices {
+                    vertex.position[0] *= if contributes { 2. } else { 0.5 };
+                }
+                let replacement = crate::PreparedModel::new(vec![crate::ModelMesh {
+                    vertices: mesh.vertices,
+                    indices: mesh.indices,
+                    material,
+                    deformation: mesh.deformation,
+                }])
+                .unwrap();
+                scene
+                    .set_model(&device, &queue, ids.model, replacement)
+                    .unwrap();
+            } else {
+                let mut values = scene.material(material).unwrap();
+                values.emission = if contributes { [0.; 3] } else { [1.; 3] };
+                scene.set_material(&queue, material, values).unwrap();
+            }
+            render(
+                &device,
+                &queue,
+                &mut renderer,
+                &mut scene,
+                &input,
+                &settings,
+                1,
+            );
+            let gi = renderer.test_dynamic_gi();
+            let rays = gi.test_traced_rays(&device, &queue, 0);
+            assert_eq!(
+                rays > 0,
+                contributes,
+                "edit_model={edit_model}, rays={rays}"
+            );
+            assert_eq!(
+                gi.test_paused(&device, &queue, 0),
+                !contributes,
+                "edit_model={edit_model}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ddgi_moving_receiver_samples_a_paused_volume() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let input = input(8. * Vec3::Z);
+    // A distant luminous enclosure leaves the probe cells empty. Without
+    // DDGI the receiver has no lighting at all, including environment fill.
+    add_cube(
+        &device,
+        &queue,
+        &mut scene,
+        Mat4::from_scale(Vec3::splat(20.)),
+        Mobility::Static,
+        |m| {
+            m.unlit = true;
+            m.base = [0.5, 0.5, 0.5, 1.];
+        },
+    );
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let mut cube = test_support::cube();
+    cube.materials[0].base = [0., 1., 0., 1.];
+    cube.materials[0].metallic = 0.;
+    cube.materials[0].roughness = 1.;
+    let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+    let output = crate::view::targets::target(&device, "moving receiver", SIZE, gbuffer::COLOR);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    assert!(
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            400
+        )
+        .is_some()
+    );
+    let id = scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Moving)
+        .unwrap();
+    for x in [-1., 0., 1.] {
+        let pose = Mat4::from_translation(Vec3::X * x);
+        scene
+            .set_instance(
+                &queue,
+                id,
+                InstanceState {
+                    pose,
+                    ..InstanceState::new(model)
+                },
+            )
+            .unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(&mut scene);
+
+        let front = Vec3::new(x, 0., 0.5);
+        let ndc = (input.camera.projection * input.camera.view).project_point3(front);
+        let column = ((ndc.x + 1.) * 0.5 * SIZE[0] as f32) as u32;
+        let at = ((SIZE[1] / 2) * SIZE[0] + column) as usize * 8;
+        let bytes = test_support::read(&device, &queue, output.texture(), 8);
+        let red = test_support::half(&bytes[at..]);
+        let green = test_support::half(&bytes[at + 2..]);
+        assert!(green > 0.2 && green > 2. * red, "x={x}: {red}, {green}");
+        let fixed = irradiance_seen(
+            &device,
+            &queue,
+            &renderer,
+            &along(&[(front, Vec3::Z)]),
+            Receiver::Static,
+        );
+        assert_eq!(fixed[0][3], 0., "expected dormant probes: {fixed:?}");
+        assert!(renderer.test_dynamic_gi().test_paused(&device, &queue, 0));
+        let sample = irradiance(
+            &device,
+            &queue,
+            &renderer,
+            &[(Vec3::new(x, 0.501, 0.), Vec3::Y)],
+        )[0];
+        assert!(
+            close(sample[0], 0.5, 0.005) && sample[3] == 1.,
+            "{sample:?}"
+        );
+        assert_eq!(
+            renderer
+                .test_dynamic_gi()
+                .test_traced_rays(&device, &queue, 0),
+            0
+        );
+    }
+}
+
+#[test]
+fn ddgi_ordinary_deformation_does_not_wake_probes() {
+    use crate::content::identity::Identity;
+    let Some((device, queue)) = test_support::ray_tracing_device(|l| l) else {
+        return;
+    };
+    let (mut scene, input, _) = floor_scene(&device, &queue);
+    let mut cube = test_support::cube();
+    cube.meshes[0].deformation.influences = vec![
+        crate::deformation::Influence {
+            joints: [0; 4],
+            weights: [1., 0., 0., 0.]
+        };
+        cube.meshes[0].vertices.len()
+    ];
+    let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+    let settings = Settings {
+        hardware_ray_tracing: true,
+        ..settings(DynamicGiQuality::High)
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    assert!(
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            400
+        )
+        .is_some()
+    );
+    let id = scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Moving)
+        .unwrap();
+    for y in [0., 0.3, -0.2] {
+        scene
+            .set_instance_deformation(&queue, id, &[Mat4::from_translation(Vec3::Y * y)], &[])
+            .unwrap();
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            1,
+        );
+        assert!(scene.acceleration_structures().unwrap().holds(id.index()));
+        assert_eq!(
+            renderer
+                .test_dynamic_gi()
+                .test_traced_rays(&device, &queue, 0),
+            0
+        );
+    }
+}
+
+#[test]
+fn ddgi_ordinary_emission_does_not_light_the_room() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    add_room(&device, &queue, &mut scene);
+    let mut panel = test_support::cube();
+    // Keep only the -Z face, towards the centre of the room.
+    panel.meshes[0].indices = panel.meshes[0].indices[24..30].to_vec();
+    panel.materials[0].emissive = [8.; 3];
+    let model = scene.add_asset(&device, &queue, panel).unwrap().model;
+    let state = InstanceState {
+        pose: Mat4::from_translation(Vec3::Z * 3.) * Mat4::from_scale(Vec3::new(4., 4., 1.)),
+        ..InstanceState::new(model)
+    };
+    scene.set_dynamic_gi_volumes(&device, &[VOLUME]).unwrap();
+    let input = input(4. * Vec3::Z);
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    for mobility in [Mobility::Moving, Mobility::MovingStructure] {
+        let id = scene
+            .add_instance(&device, &queue, state, mobility)
+            .unwrap();
+        render(
+            &device,
+            &queue,
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            16,
+        );
+        let sample = irradiance(&device, &queue, &renderer, &[(Vec3::ZERO, Vec3::Z)])[0];
+        assert!(
+            sample[3] > 0.9
+                && if mobility == Mobility::Moving {
+                    sample[0] == 0.
+                } else {
+                    sample[0] > 0.1
+                },
+            "{mobility:?}: {sample:?}"
+        );
+        scene.remove_instance(id).unwrap();
+    }
+}
+
+#[test]
+fn ddgi_ordinary_animated_records_do_not_advance_lighting() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let (mut scene, mut input, _) = floor_scene(&device, &queue);
+    let mut cube = test_support::cube();
+    cube.images
+        .push(crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([128, 128, 255, 255]),
+        )));
+    cube.materials[0].normal_texture = Some(crate::asset::MaterialTexture::new(0));
+    cube.materials[0].normal_layers = Some(
+        [crate::NormalLayer {
+            velocity: [0.05, 0.],
+            scale: 1.,
+            strength: 1.,
+        }; 2],
+    );
+    let model = scene.add_asset(&device, &queue, cube).unwrap().model;
+    scene
+        .add_instance(&device, &queue, InstanceState::new(model), Mobility::Moving)
+        .unwrap();
+    let settings = settings(DynamicGiQuality::High);
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    assert!(
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            400
+        )
+        .is_some()
+    );
+    input.elapsed_seconds = 1.;
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
+    assert_eq!(
+        renderer
+            .test_dynamic_gi()
+            .test_traced_rays(&device, &queue, 0),
+        0
+    );
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState::new(model),
+            Mobility::MovingStructure,
+        )
+        .unwrap();
+    assert!(
+        render_until_paused(
+            (&device, &queue),
+            &mut renderer,
+            &mut scene,
+            &input,
+            &settings,
+            400
+        )
+        .is_some()
+    );
+    input.elapsed_seconds = 2.;
+    render(
+        &device,
+        &queue,
+        &mut renderer,
+        &mut scene,
+        &input,
+        &settings,
+        1,
+    );
     assert!(
         renderer
             .test_dynamic_gi()

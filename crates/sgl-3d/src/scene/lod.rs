@@ -100,7 +100,6 @@ impl Scene {
             )?;
         }
         self.scatter_model_edit(model);
-        self.edited();
         self.outlines.invalidate();
         let previous = std::mem::take(&mut self.models.get_mut(model)?.meshes[mesh].lods);
         self.models

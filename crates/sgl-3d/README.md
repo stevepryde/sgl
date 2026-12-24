@@ -29,6 +29,8 @@ Pin `sgl-3d` to the same version/Git revision as all other SGL crates and match 
 
 ## Retained scene and frame lifecycle
 
+`Mobility::Moving` only receives dynamic GI. Use `Mobility::MovingStructure` for doors and moving emitters that change indirect light.
+
 Hold a `Scene` (retained content), `Renderer` (shared pipelines, dynamic GI, frame boundary), one `View` per camera output, and `settings::Settings`:
 
 1. **Device:** request `graphics_device::device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled())` (adds limits, FSR, texture compression; add `TIMESTAMP_QUERY` for `GpuTiming`, or `ExperimentalFeatures::enabled()` for opt-in HWRT). On `wasm32`, build the `wgpu::Instance` via `sgl_webgpu::instance`.

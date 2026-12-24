@@ -135,7 +135,7 @@ impl DrawList {
                         (position, range),
                         reach,
                     ),
-                    Mobility::Moving => {
+                    Mobility::Moving | Mobility::MovingStructure => {
                         if moving_caster_reaches(
                             scene.caster_bounds(instance, model),
                             instance.state.pose,
@@ -321,7 +321,7 @@ impl DrawList {
                     variant,
                     material: material_id,
                     geometry: Geometry::of(index, instance, drawn_model, drawn_index),
-                    mobility: instance.mobility,
+                    mobility: instance.mobility.draw_kind(),
                 },
                 ranges: start..self.ranges.len(),
                 instance: draw_instance(
@@ -400,7 +400,7 @@ impl DrawList {
                         model: instance.state.model,
                         mesh: mesh_index,
                     },
-                    mobility: instance.mobility,
+                    mobility: instance.mobility.draw_kind(),
                 },
                 ranges: start..self.ranges.len(),
                 instance: draw_instance(index, model.ray.mesh_word(mesh_index), instance, mesh),
@@ -428,7 +428,7 @@ impl DrawList {
                     variant: population.variant(material, instance, mirrored),
                     material: mesh.material,
                     geometry: Geometry::of(index, instance, instance.state.model, mesh_index),
-                    mobility: instance.mobility,
+                    mobility: instance.mobility.draw_kind(),
                 },
                 ranges: start..self.ranges.len(),
                 instance: draw_instance(index, model.ray.mesh_word(mesh_index), instance, mesh),

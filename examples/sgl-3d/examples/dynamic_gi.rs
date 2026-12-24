@@ -13,7 +13,7 @@
 //! the dynamic GI stage's GPU time in each frame, as its probes start and
 //! settle, and each pass's median and 95th percentile over the second half
 //! of the frames, where the device has timestamp queries; `--still` parks
-//! the boxes, so the room's light settles and the volume pauses once it has,
+//! the boxes. They only receive GI, so the volume can pause even in motion,
 //! and `--edit N` moves the lamp at frame N, which starts it again.
 //! `--counters` observes the stage (`Diagnostics::dynamic_gi`), waiting for
 //! each frame so none is skipped, and prints each frame's probes, the

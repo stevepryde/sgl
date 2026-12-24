@@ -39,6 +39,9 @@ pub(crate) enum Function {
     /// nodes its walks visited, which only an observing dispatch counts
     /// (`Query::observing`).
     NearestVisits = 6,
+    Ddgi = 7,
+    /// Start the portable moving walk with no free stack entries.
+    DdgiOverflow = 8,
 }
 
 /// The tests' standalone dispatch over one path.

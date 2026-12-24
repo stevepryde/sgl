@@ -68,7 +68,7 @@ fn gather(scene: &Scene, mask: u32) -> Emitters {
     // A triangle or quad fixture fits twice in even the smallest
     // four-ray area batch. Keep complex emitters on ordinary rays.
     for (id, instance) in scene.instances.slots.iter() {
-        if !instance.state.capture_visible || instance.deformation.is_some() || instance.fades() {
+        if !instance.gi_visible() || instance.deformation.is_some() || instance.fades() {
             continue;
         }
         let model = scene.drawn_model(instance.state.model);

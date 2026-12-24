@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Mobility::Moving` now only receives dynamic GI. Use `Mobility::MovingStructure` for moving blockers and emitters.
+
 - `sgl-3d` `biped` — SGBP v1 positional actions → v2 named libraries, `Controller`, natural layers and equipment. Retrain actions and repack, use `model.actions(&rig)?` and action names, and pass the reaching `Hand` to `Body::reach`.
 
 - `sgl-3d` `CharacterAnimator` — search only → search or generated biped gait. Handle `MotionSource::Generated` in exhaustive matches. Recompile biped recipes and omit `--legs` when training their transitions.

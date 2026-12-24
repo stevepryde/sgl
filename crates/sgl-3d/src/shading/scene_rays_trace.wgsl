@@ -4,6 +4,7 @@
 // to the directional caster bits.
 const SCENE_KIND_STATIC:u32=1u;
 const SCENE_KIND_MOVING:u32=2u;
+const SCENE_KIND_DDGI:u32=16u;
 const SCENE_KINDS_ALL:u32=SCENE_KIND_STATIC|SCENE_KIND_MOVING;
 
 // Only observed entry points consume this invocation's counters. The

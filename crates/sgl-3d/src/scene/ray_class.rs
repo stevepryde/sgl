@@ -17,6 +17,42 @@ impl super::instances::Instance {
     }
 }
 
+impl super::Scene {
+    /// A placement reachable by portable rays or admitted to this frame's TLAS.
+    pub(super) fn ray_reachable(
+        &self,
+        id: crate::InstanceId,
+        model: &Model,
+        instance: &super::instances::Instance,
+    ) -> bool {
+        use crate::content::identity::Identity;
+        (instance.portable_ray_candidate() && model.ray.bvh_root != 0)
+            || self
+                .acceleration
+                .as_ref()
+                .is_some_and(|t| t.holds(id.index()))
+    }
+
+    pub(crate) fn animated_gi_records(&self) -> bool {
+        self.materials.counts.holds_moving_records()
+            && self.materials.slots.iter().any(|(material, m)| {
+                m.record_moves()
+                    && m.enabled(Some(self.rays.visibility_mask))
+                    && m.users.keys().any(|&model| {
+                        let meshes = self.drawn_model(model);
+                        meshes.meshes.iter().any(|mesh| {
+                            mesh.material == material && mesh.ray_class != RayClass::None
+                        }) && self.instances.of_model(model).iter().any(|&id| {
+                            let i = self.instances.get(id).unwrap();
+                            i.gi_visible()
+                                && i.ray_visible(&m.values)
+                                && self.ray_reachable(id, meshes, i)
+                        })
+                    })
+            })
+    }
+}
+
 /// What rays see of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RayClass {

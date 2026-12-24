@@ -1393,3 +1393,34 @@ fn a_new_probe_becomes_ready_only_after_its_fixed_classification() {
         open.value(3, 21, 3)
     );
 }
+
+// An unchanged batch must not supply the first of the two observations
+// needed for blackout. A single subsequent miss must preserve some light.
+#[test]
+fn ddgi_equal_observations_do_not_confirm_blackout() {
+    let Some((device, queue)) = test_support::device() else {
+        return;
+    };
+    let blends = Blends::new(&device);
+    let mut state = State {
+        blended: true,
+        confirmed: 4,
+        fixed_rest: 7,
+        ..State::fresh()
+    };
+    let mut variance = estimate(1., 256., 8.).repeat(36);
+    let mut depths = vec![half2(1., 1.); 16 * 16];
+    for (index, light) in [1., 0., 0.].into_iter().enumerate() {
+        let rays = [ray([0., 0., 1.], 0.5, light, false); 32];
+        let turn = blends.turn_with_history(&device, &queue, &rays, 32, &depths, &variance, state);
+        let wall = turn.value(3, 21, 0);
+        if index < 2 {
+            assert!(wall > 0.5, "turn {index}: {wall}");
+        } else {
+            assert!(wall < 0.2, "two losses left {wall}");
+        }
+        variance = turn.variance;
+        depths = turn.depths;
+        state = turn.state;
+    }
+}

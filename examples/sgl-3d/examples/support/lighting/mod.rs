@@ -261,7 +261,7 @@ impl<'a> Stage<'a> {
                 barrier = Some(builder.barrier(
                     thickness,
                     if route == Route::Door {
-                        Mobility::Moving
+                        Mobility::MovingStructure
                     } else {
                         Mobility::Static
                     },

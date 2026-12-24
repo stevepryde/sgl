@@ -156,8 +156,8 @@ A scatter batch keeps its model alive and prevents replacement until removal.
 
 ### Instance
 
-A model placed in the world: an `InstanceState` , and whether it is static or moving, chosen
-when it is added; an instance of a deforming model also has its deformation, its joint
+A placed model has an `InstanceState` and a `Mobility` chosen when added.
+An instance of a deforming model also has its deformation, its joint
 matrices and morph weights. It may have a material override (`MaterialOverride`: a tint, an
 alpha, added emission and permission to emit into GI for the materials its model draws with), its own alone ([Scene
 records](shared-contracts.md)), and an 8-bit HDR effect mask (`Scene::set_instance_effect_mask`,
@@ -175,7 +175,7 @@ positions in the original vertex order. Identical positions are a no-op.
 None, removal or model replacement releases the registration. This does
 not change raster positions, motion, shader inputs or emission. The game
 updates its vertex shader and displacement bound as usual. Those inputs
-continue to invalidate local shadow maps. Changed ray bounds notify GI.
+continue to invalidate local shadow maps. Only changes to probe-visible ray bounds notify GI.
 
 Alternatively, `Scene::use_material_ray_displacement` selects that mesh's
 resource-free material vertex shader and its positive displacement bound.
@@ -523,8 +523,10 @@ model, the pose, `visible` (the main camera draws it) and `capture_visible`
 (the other views show it in shadows, ray hits and live probe refreshes.
 Static instances also appear in baked specular probes). `add_instance` and `set_instance` take it
 and reading an instance returns it; the scene's motion history is private. An
-instance is static or moving, and nothing else distinguishes one piece of
-placed geometry from another:
+instance has one fixed mobility (D-261). Static and `MovingStructure`
+placements contribute to dynamic diffuse GI when eligible for probe rays.
+`Moving` placements only receive it. Both moving variants share draw batches,
+motion, direct shadows, reflections and live captures.
 
 - A **static** instance is expected to stay as it was added. Static shadow
   layers cache it and it writes no motion. Changing it in any way is a static edit.

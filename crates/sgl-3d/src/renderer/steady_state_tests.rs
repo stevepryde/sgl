@@ -1487,7 +1487,7 @@ fn displaced_rays_reuse_geometry_and_scratch() {
             scene
                 .set_instance_ray_positions(id, Some(positions.clone()))
                 .unwrap();
-            scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
+            scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _, _| true);
             scene.finish_displacements(&device, &queue, false);
             scene.update_rays(&queue, !0, false);
             queue.submit([]);
@@ -1532,7 +1532,7 @@ fn displaced_rays_reuse_hardware_build_storage() {
             .set_instance_ray_positions(id, Some(poses[i % 2].clone()))
             .unwrap();
         let attempt = scene.begin_frame(&device, &queue);
-        scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
+        scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _, _| true);
         let start = crate::counters::snapshot();
         let mut allocations = test_support::allocations(|| {
             scene
@@ -2258,7 +2258,7 @@ fn ray_producers_reuse_warm_geometry_and_groups() {
         let attempt = scene.begin_frame(&device, &queue);
         let mut refresh = false;
         let allocations = test_support::allocations(|| {
-            scene.prepare_displacements(&device, &queue, !0, time, active, |_, _| true);
+            scene.prepare_displacements(&device, &queue, !0, time, active, |_, _, _| true);
             if active {
                 scene.finish_displacements(&device, &queue, false);
             }

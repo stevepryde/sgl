@@ -578,7 +578,8 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   plus a²/n, starting at 1/n, with gain a and effective count n.
 - **Loss.** Two successive observations of at least four effective rays
   whose upper three-sigma limits fall below history confirm a possible
-  loss. Weigh this evidence by the strongest of edit confidence, historic
+  loss. Equality never counts (`ddgi_equal_observations_do_not_confirm_blackout`).
+  Weigh this evidence by the strongest of edit confidence, historic
   signal strength and sampling density above the maintenance grant. A
   dense batch of 12 effective rays (the expected cosine support of 32
   uniform sphere rays) can thus establish a blackout even
@@ -668,7 +669,9 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   During a geometry edit in its reach, an inactive probe checks the complete
   fixed set in a single turn and discards partial counts from earlier poses.
   Inactivation removes the probe immediately. A newly eligible probe enters at the readiness
-  G-5 gives it. A dormant probe may still light moving surfaces.
+  G-5 gives it. Ordinary moving receivers do not affect classification.
+  A dormant probe may still light moving surfaces, even while paused
+  (`ddgi_moving_receiver_samples_a_paused_volume`).
 - **Raised by.** Geometry about the probe.
 - **Stays triggered while.** A probe whose backface share sits near 0.25 can change class once per cycle.
 - **Source.** RTXGI `ProbeClassificationCS.hlsl` (practice only), modified. Code:
@@ -706,16 +709,27 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   distant edit before finishing the window. Distant edits preserve an
   active window's sums and invalidate its comparison baseline. Require
   a fresh full comparison window after these rechecks before pausing.
-- **Raised by.** A ray-visible content edit, including a moving instance's pose.
+- **Raised by.** A probe-visible edit, including a moving structure's pose.
+  Ignore ordinary moving receivers, their emission, deformation and animated records.
+  Edits to a model or material used only by such receivers or hidden from
+  captures leave the volume paused.
   Publishing or moving a specular probe leaves diffuse hits unchanged. Under a procedural sky,
   the frame capturing level zero (X-5), including the cycle a change of the camera's
   height starts, whose own backdrop values in the frame data (`Inputs::of` zeroes them) the window
   ignores.
-- **Stays triggered while.** Local traffic keeps affected cascades awake. Distant activity can cause ordinary rechecks, without dropping history.
+- **Stays triggered while.** Local structural edits keep affected cascades awake. Distant activity can cause ordinary rechecks, without dropping history.
 - **Source.** RTXGI sample's pause (practice only), modified. Code: `src/stages/dynamic_gi/inputs.rs`
   (`Inputs::advance`), `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_paused`),
   `src/stages/dynamic_gi/update.wgsl` (`settle`).
-- **Guard.** `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
+- **Guard.** `ddgi_ordinary_motion_preserves_a_settled_volume`,
+  `ddgi_shared_edits_follow_capture_visible_contributors`,
+  `ddgi_moving_receiver_samples_a_paused_volume`,
+  `ddgi_ordinary_deformation_does_not_wake_probes`,
+  `ddgi_ordinary_animated_records_do_not_advance_lighting`,
+  `ddgi_ordinary_emission_does_not_light_the_room`,
+  `ddgi_rays_skip_ordinary_movers_but_other_rays_hit_them`,
+  `ddgi_directional_visibility_respects_structure_and_material`,
+  `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
   `distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone`,
   `a_render_origin_move_translates_the_volume_and_keeps_its_probes`,
   `distant_dormant_probes_find_a_new_floor_before_pausing`,
@@ -759,24 +773,34 @@ travelling, and a spacing computed with rounding noise (G-2) restarts a volume e
   still blocked after a complete classification can retire the geometry
   edit early. Global changes retain eight submitted frames of response.
   Frame lighting and local light changes affect radiance only. A moving
-  rigid instance affects geometry in its swept bounds plus the probe's
-  depth and classification reach. Also update radiance throughout the
-  ranges of shadowed lights intersecting the sweep and along the
-  directional shadow. A lamp or decal affects its old and new bounds.
+  rigid structure affects geometry in its swept bounds plus the probe's
+  depth and classification reach. Also update radiance within the projected shadow of the sweep
+  clipped to each local light and cascade reach and along the
+  directional shadow. For local and directional lights include front hits
+  within the maximum world-space diffuse transmission thickness of a
+  shadowed back point, even when that point lies outside the clip.
+  A lamp or decal affects its old and new bounds.
   Runtime grid writes raise only local `light_turns` in the written box plus
   its sampling footprint. A grid scroll affects only departing and entering
   slabs. Replacement or a change of filtering affects the old and new bounds.
   None of these changes starts a geometry or global lighting edit window.
   Local overrides update radiance and also geometry if coverage changes.
-  Structural changes, shared material writes and traced deformation retain
-  the volume-wide geometry response. A quality change, a scroll or a
-  specular probe refresh alone starts neither edit window.
+  Model replacements and transport material writes retain the volume-wide
+  geometry response only for models with a capture-visible static or moving
+  structure placement. Traced structural deformation also retains it.
+  A quality change, a scroll or a specular probe refresh alone starts
+  neither edit window.
 - **Raised by.** Distance and the ray budget.
 - **Stays triggered while.** Not a rejection: far probes answer a lighting change later.
 - **Source.** Wicked Engine surfel GI ray budget and periods, modified (Wicked reserves rays by
   atomics in dispatch order). Code: `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_period`,
   `ddgi_turn`, `ddgi_shortened_period`, `claim`).
-- **Guard.** `active_probes_use_their_turns_in_a_mostly_dormant_volume`,
+- **Guard.** `ddgi_shared_edits_follow_capture_visible_contributors`,
+  `ddgi_shadow_covers_front_hit_of_thick_receiver`,
+  `ddgi_local_shadow_bounds_cover_occluded_receivers`,
+  `ddgi_local_shadow_bounds_leave_unrelated_cells_alone`,
+  `ddgi_shadow_projection_handles_parallel_and_oversized_sources`,
+  `active_probes_use_their_turns_in_a_mostly_dormant_volume`,
   `light_ray_prefixes_survive_scroll_and_different_grants`,
   `requests_past_the_budget_lengthen_every_period_and_starve_none`,
   `two_runs_trace_the_same_probes_where_their_requests_pass_the_budget`

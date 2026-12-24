@@ -2209,6 +2209,11 @@ fn rust_constants_match_wgsl_twins() {
         ),
         Constant::new(
             "geometry",
+            "OBJECT_DDGI",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_DDGI),
+        ),
+        Constant::new(
+            "geometry",
             "OBJECT_PREVIOUS_MIRRORED",
             naga::Literal::U32(crate::shading::uniforms::OBJECT_PREVIOUS_MIRRORED),
         ),

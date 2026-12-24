@@ -247,7 +247,7 @@ impl RayInstances {
                     self.statics_built = None;
                 }
             }
-            Mobility::Moving => {
+            Mobility::Moving | Mobility::MovingStructure => {
                 self.moving.reserve(device, queue, rays, instances)?;
             }
         }

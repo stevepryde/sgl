@@ -23,7 +23,7 @@ fn portable_rays_skip_deforming_emitters() {
             &device,
             &queue,
             InstanceState::new(ids.model),
-            Mobility::Moving,
+            crate::Mobility::MovingStructure,
         )
         .unwrap();
     let (field, _) = test_support::emission_field(&device, [17, 9], &mut scene);

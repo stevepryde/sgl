@@ -231,7 +231,7 @@ impl Scene {
         mask: u32,
         time: f64,
         traced: bool,
-        reaches: impl Fn([Vec3; 2], bool) -> bool,
+        reaches: impl Fn([Vec3; 2], bool, Mobility) -> bool,
     ) {
         if self.instances.displaced.is_empty() || (!traced && !self.instances.displacement_live) {
             return;
@@ -276,6 +276,7 @@ impl Scene {
                 && reaches(
                     posed_bounds(bounds, instance.state.pose),
                     model.ray_directional_caster,
+                    instance.mobility,
                 ) {
                 if let Source::Material { shader, inputs, .. } = &mut p.source {
                     let current = Inputs {
@@ -291,7 +292,9 @@ impl Scene {
                     if inputs.as_ref() != Some(&current) || p.dirty {
                         *inputs = Some(current);
                         p.revision = next_generation();
-                        if p.previous == RayDisplacement::Active {
+                        if instance.mobility.contributes_to_gi()
+                            && p.previous == RayDisplacement::Active
+                        {
                             self.gi_edits
                                 .record(posed_bounds(p.bounds, instance.state.pose), true);
                         }
@@ -352,7 +355,7 @@ impl Scene {
     pub(crate) fn narrow_displacements(
         &mut self,
         portable_traces: bool,
-        reaches: impl Fn([Vec3; 2], bool) -> bool,
+        reaches: impl Fn([Vec3; 2], bool, Mobility) -> bool,
     ) {
         if self.instances.displaced.is_empty() {
             return;
@@ -378,6 +381,7 @@ impl Scene {
                 || !reaches(
                     posed_bounds(bounds, instance.state.pose),
                     model.ray_directional_caster,
+                    instance.mobility,
                 )
             {
                 if !portable_traces {
@@ -576,7 +580,10 @@ impl Scene {
                 if instance.mobility == Mobility::Static && !held {
                     self.ray_instances.rebuild_statics();
                 }
-                if p.previous == RayDisplacement::Active || p.selection == RayDisplacement::Active {
+                if instance.mobility.contributes_to_gi()
+                    && (p.previous == RayDisplacement::Active
+                        || p.selection == RayDisplacement::Active)
+                {
                     self.gi_edits.record(
                         posed_bounds(instance.ray_edit_bounds(model.bounds), instance.state.pose),
                         true,

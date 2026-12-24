@@ -764,7 +764,9 @@ impl Game {
                 self.measured.inserted += 1;
                 match mobility {
                     Mobility::Static => resident.terrain = Some((model, instance)),
-                    Mobility::Moving => resident.water = Some((model, instance)),
+                    Mobility::Moving | Mobility::MovingStructure => {
+                        resident.water = Some((model, instance))
+                    }
                 }
             }
             if resident.terrain.is_some() {
@@ -866,7 +868,7 @@ impl Game {
         let resident = self.resident.get_mut(&chunk).unwrap();
         let held = match mobility {
             Mobility::Static => &mut resident.terrain,
-            Mobility::Moving => &mut resident.water,
+            Mobility::Moving | Mobility::MovingStructure => &mut resident.water,
         };
         let ops = &mut self.measured.operations;
         match held {

@@ -162,7 +162,11 @@ impl Scene {
             self.outlines.invalidate();
             self.footprint_ink(id, &users);
         }
-        if old.transport_changed(&values) {
+        if old.transport_changed(&values)
+            && users
+                .iter()
+                .any(|&model| self.instances.gi_placements(model).next().is_some())
+        {
             self.edited();
         }
         let shader = |values: &SurfaceMaterial| values.shader.map(|shader| shader.shader);

@@ -325,7 +325,7 @@ fn what_the_device_cannot_hold_is_left_out_and_counted() {
     assert_eq!(
         kept,
         [
-            (index(near), super::MASK_STATIC),
+            (index(near), super::MASK_STATIC | super::MASK_DDGI),
             (index(middle), super::MASK_MOVING)
         ]
     );
@@ -1046,7 +1046,7 @@ fn replacing_displaced_model_with_skinned_releases_obsolete_blas_on_skip() {
         .set_instance_ray_positions(id, Some(positions))
         .unwrap();
     let attempt = scene.begin_frame(&device, &queue);
-    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
+    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _, _| true);
     scene
         .prepare_acceleration_structures(&device, &queue, Vec3::Z * 3., RayQueryForm::Baseline)
         .unwrap();

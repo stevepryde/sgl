@@ -144,7 +144,7 @@ impl Casters {
     fn holds(self, mobility: Mobility) -> bool {
         match self {
             Self::Static => mobility == Mobility::Static,
-            Self::Moving => mobility == Mobility::Moving,
+            Self::Moving => mobility.is_moving(),
             Self::All => true,
         }
     }

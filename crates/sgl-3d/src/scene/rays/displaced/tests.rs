@@ -68,7 +68,7 @@ fn failed_bvh_reservation_releases_source_for_later_registration() {
     // 42 aligned source words fit the quad (42) or triangle (35), while
     // 12 BVH words fit only the triangle (12) and reject the quad (23).
     scene.rays.cap_displaced_storage(42, 12);
-    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _| true);
+    scene.prepare_displacements(&device, &queue, !0, 0., true, |_, _, _| true);
     scene.finish_displacements(&device, &queue, false);
     assert_eq!(
         scene.ray_displacement(quad).unwrap(),
