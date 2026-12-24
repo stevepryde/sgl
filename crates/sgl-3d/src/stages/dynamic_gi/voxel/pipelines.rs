@@ -59,6 +59,7 @@ pub(crate) static PROPAGATE: Module = Module {
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const CULL_ENTRY: &str = "cull_sections";
 pub(crate) const BUILD: &str = "voxelize";
+pub(crate) const BUILD_LARGE: &str = "voxelize_large";
 pub(crate) const RESOLVE_ENTRY: &str = "resolve";
 pub(crate) const PUBLISH: &str = "publish";
 pub(crate) const REDUCE: &str = "reduce";
@@ -66,6 +67,9 @@ pub(crate) const REDUCE: &str = "reduce";
 pub(crate) struct Pipelines {
     pub direct_inputs: CachedGroup,
     pub gather_inputs: CachedGroup,
+    pub reset_section: wgpu::ComputePipeline,
+    pub prepare_tri: wgpu::ComputePipeline,
+    pub prepare_large: wgpu::ComputePipeline,
     pub reset: wgpu::ComputePipeline,
     pub direct: wgpu::ComputePipeline,
     pub propagate: wgpu::ComputePipeline,
@@ -73,8 +77,10 @@ pub(crate) struct Pipelines {
     pub gather: wgpu::BindGroupLayout,
     pub cull_layout: wgpu::BindGroupLayout,
     pub cull: wgpu::ComputePipeline,
+    pub dispatch_layout: wgpu::BindGroupLayout,
     pub lists: wgpu::BindGroupLayout,
     pub build: wgpu::ComputePipeline,
+    pub build_large: wgpu::ComputePipeline,
     pub resolve: wgpu::ComputePipeline,
     pub scan: wgpu::BindGroupLayout,
     pub compact: wgpu::ComputePipeline,
@@ -140,10 +146,11 @@ impl Pipelines {
                 storage(2, false),
                 storage(4, true),
                 storage(6, false),
+                storage(7, false),
             ],
         );
         // Group 1 has three compute-visible storage bindings. Each
-        // scene pass adds just four, leaving resolve independent.
+        // scene pass adds at most five, fitting WebGPU's 8-storage floor.
         let scene = shading::bind::scene(device);
         let maps = shading::bind::ray_maps::layout(device);
         let cull_layout = layout(
@@ -153,7 +160,17 @@ impl Pipelines {
                 buffer(1, Buffer::Storage { read_only: true }, true),
                 storage(4, true),
                 storage(6, false),
+            ],
+        );
+        let dispatch_layout = layout(
+            "voxel dispatch",
+            &[
+                uniform,
+                buffer(1, Buffer::Storage { read_only: true }, true),
+                storage(3, false),
+                storage(6, false),
                 storage(7, false),
+                storage(9, false),
             ],
         );
         let lists = layout(
@@ -163,10 +180,8 @@ impl Pipelines {
                 buffer(1, Buffer::Storage { read_only: true }, true),
                 storage(2, false),
                 storage(3, false),
-                storage(8, false),
                 storage(5, false),
-                storage(6, false),
-                storage(7, false),
+                storage(8, false),
             ],
         );
         let scan = layout(
@@ -219,7 +234,7 @@ impl Pipelines {
             };
             let count = match entry_point {
                 CULL_ENTRY | "direct" | "propagate" => 2,
-                BUILD => 2 + usize::from(maps.is_some()),
+                BUILD | BUILD_LARGE => 2 + usize::from(maps.is_some()),
                 _ => 1,
             };
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -233,7 +248,7 @@ impl Pipelines {
                 module,
                 entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: if matches!(entry_point, BUILD) {
+                    constants: if matches!(entry_point, BUILD | BUILD_LARGE) {
                         &[("ray_hdr_enabled", 1.)]
                     } else {
                         &[]
@@ -248,8 +263,12 @@ impl Pipelines {
         let kernels = Creation::array([
             pipeline(CULL_ENTRY, &cull_layout, &module(&CULL)),
             pipeline(BUILD, &structure, &voxelize),
+            pipeline(BUILD_LARGE, &structure, &voxelize),
             pipeline(RESOLVE_ENTRY, &lists, &resolve_module),
-            pipeline("reset_jobs", &lists, &resolve_module),
+            pipeline("reset_section_jobs", &dispatch_layout, &resolve_module),
+            pipeline("prepare_tri_dispatch", &dispatch_layout, &resolve_module),
+            pipeline("prepare_large_dispatch", &dispatch_layout, &resolve_module),
+            pipeline("reset_jobs", &dispatch_layout, &resolve_module),
             pipeline("compact", &scan, &filter),
             pipeline("clear_faces", &base, &filter),
             pipeline(PUBLISH, &base, &filter),
@@ -262,7 +281,11 @@ impl Pipelines {
             let [
                 cull,
                 build,
+                build_large,
                 resolve,
+                reset_section,
+                prepare_tri,
+                prepare_large,
                 reset,
                 compact,
                 clear,
@@ -273,6 +296,9 @@ impl Pipelines {
                 propagate,
             ] = all;
             Self {
+                reset_section,
+                prepare_tri,
+                prepare_large,
                 reset,
                 direct_inputs: CachedGroup::new(direct_inputs),
                 gather_inputs: CachedGroup::new(gather_inputs),
@@ -283,8 +309,10 @@ impl Pipelines {
                 gather,
                 cull_layout,
                 cull,
+                dispatch_layout,
                 lists,
                 build,
+                build_large,
                 resolve,
                 scan,
                 compact,

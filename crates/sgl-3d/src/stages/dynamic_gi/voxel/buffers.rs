@@ -6,11 +6,12 @@ use crate::shading::dynamic_gi::*;
 use bytemuck::{Pod, Zeroable};
 use wgpu::{BindingResource, BufferUsages as U, TextureUsages as T};
 
-const BATCH: u32 = 16; // 256-byte aligned dynamic storage offsets.
+const BATCH: u32 = 64; // 256-byte aligned dynamic storage offsets (1024 B).
 pub(crate) const CULL_WIDTH: u32 = 64;
 pub(crate) const MIP_WIDTH: u32 = 4;
 pub(crate) const SUM_WORDS: u32 = 20;
 const WINDOW: u64 = (BATCH as usize * size_of::<DirtyBrick>()) as u64;
+const LARGE_JOB_CAPACITY: u64 = 65536;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -43,17 +44,23 @@ impl SectionRef {
     }
 }
 
-/// First three words are GPU-generated WebGPU dispatch arguments.
+/// Two 16-byte aligned GPU-generated WebGPU dispatch records: triangle chunks
+/// at byte offset 0 and large-triangle 8x8 workgroups at byte offset 16.
 #[repr(C)]
-pub(crate) struct VoxelDispatch {
-    pub x: u32,
-    pub y: u32,
-    pub z: u32,
+pub(crate) struct VoxelDispatches {
+    pub tri_x: u32,
+    pub tri_y: u32,
+    pub tri_z: u32,
+    pub pad0: u32,
+    pub large_x: u32,
+    pub large_y: u32,
+    pub large_z: u32,
+    pub pad1: u32,
 }
 
-// At most 16 * 32768 pairs (4 MiB plus header), dispatched in nine
-// WebGPU rows or fewer. Only section inputs are retained per batch.
-const SECTION_BATCH: usize = 32768;
+// At most 2 * 64 * 8192 chunk jobs (8 MiB plus header). Only section
+// inputs are retained per batch.
+pub(crate) const SECTION_BATCH: usize = 8192;
 struct SectionBatch {
     sections: wgpu::Buffer,
     structure: wgpu::BindGroup,
@@ -65,6 +72,7 @@ pub(crate) struct Buffers {
     pub uniform: wgpu::Buffer,
     dirty: wgpu::Buffer,
     dispatch: wgpu::Buffer,
+    dispatch_group: wgpu::BindGroup,
     lists: wgpu::BindGroup,
     batches: Vec<SectionBatch>,
     pub surfaces: wgpu::Buffer,
@@ -102,12 +110,17 @@ impl Buffers {
 
         let dispatch = buffer(
             "voxel intersection dispatch",
-            size_of::<VoxelDispatch>() as u64,
+            size_of::<VoxelDispatches>() as u64,
             U::STORAGE | U::INDIRECT,
         );
         let jobs = buffer(
             "voxel section intersections",
-            8 + 8 * u64::from(BATCH) * section_capacity.clamp(1, SECTION_BATCH) as u64,
+            8 + 16 * u64::from(BATCH) * section_capacity.clamp(1, SECTION_BATCH) as u64,
+            U::STORAGE,
+        );
+        let large_jobs = buffer(
+            "voxel large triangles",
+            8 + 8 * LARGE_JOB_CAPACITY,
             U::STORAGE,
         );
         let scratch = buffer(
@@ -172,6 +185,7 @@ impl Buffers {
                         entry(2, scratch.as_entire_binding()),
                         entry(4, sections.as_entire_binding()),
                         entry(6, jobs.as_entire_binding()),
+                        entry(7, large_jobs.as_entire_binding()),
                     ],
                 );
                 let cull = group(
@@ -182,7 +196,6 @@ impl Buffers {
                         window(),
                         entry(4, sections.as_entire_binding()),
                         entry(6, jobs.as_entire_binding()),
-                        entry(7, dispatch.as_entire_binding()),
                     ],
                 );
                 SectionBatch {
@@ -192,6 +205,18 @@ impl Buffers {
                 }
             })
             .collect();
+        let dispatch_group = group(
+            "voxel dispatch",
+            &p.dispatch_layout,
+            &[
+                entry(0, uniform.as_entire_binding()),
+                window(),
+                entry(3, counts.as_entire_binding()),
+                entry(6, jobs.as_entire_binding()),
+                entry(7, large_jobs.as_entire_binding()),
+                entry(9, dispatch.as_entire_binding()),
+            ],
+        );
         let lists = group(
             "voxel resolve",
             &p.lists,
@@ -199,11 +224,9 @@ impl Buffers {
                 entry(0, uniform.as_entire_binding()),
                 window(),
                 entry(2, scratch.as_entire_binding()),
-                entry(5, surfaces.as_entire_binding()),
                 entry(3, counts.as_entire_binding()),
+                entry(5, surfaces.as_entire_binding()),
                 entry(8, occupied.as_entire_binding()),
-                entry(6, jobs.as_entire_binding()),
-                entry(7, dispatch.as_entire_binding()),
             ],
         );
         let indirect = buffer(
@@ -318,6 +341,7 @@ impl Buffers {
             uniform,
             dirty,
             dispatch,
+            dispatch_group,
             lists,
             batches,
             surfaces,
@@ -366,8 +390,8 @@ impl Buffers {
             let window = [batch * WINDOW as u32];
             for (index, start) in (0..sections).step_by(SECTION_BATCH).enumerate() {
                 if index != 0 {
-                    pass.set_pipeline(&p.reset);
-                    pass.set_bind_group(0, &self.lists, &window);
+                    pass.set_pipeline(&p.reset_section);
+                    pass.set_bind_group(0, &self.dispatch_group, &window);
                     pass.dispatch_workgroups(1, 1, 1);
                 }
                 let inputs = &self.batches[index];
@@ -376,16 +400,29 @@ impl Buffers {
                 pass.set_bind_group(1, scene, &[]);
                 let count = (sections - start).min(SECTION_BATCH) as u32;
                 pass.dispatch_workgroups(count.div_ceil(CULL_WIDTH), bricks, 1);
+                pass.set_pipeline(&p.prepare_tri);
+                pass.set_bind_group(0, &self.dispatch_group, &window);
+                pass.dispatch_workgroups(1, 1, 1);
                 pass.set_bind_group(0, &inputs.structure, &window);
                 pass.set_pipeline(&p.build);
                 if let Some(maps) = maps {
                     pass.set_bind_group(2, maps, &[]);
                 }
                 pass.dispatch_workgroups_indirect(&self.dispatch, 0);
+                pass.set_pipeline(&p.prepare_large);
+                pass.set_bind_group(0, &self.dispatch_group, &window);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_bind_group(0, &inputs.structure, &window);
+                pass.set_pipeline(&p.build_large);
+                if let Some(maps) = maps {
+                    pass.set_bind_group(2, maps, &[]);
+                }
+                pass.dispatch_workgroups_indirect(&self.dispatch, 16);
             }
-            pass.set_bind_group(0, &self.lists, &window);
+            pass.set_bind_group(0, &self.dispatch_group, &window);
             pass.set_pipeline(&p.reset);
             pass.dispatch_workgroups(1, bricks, 1);
+            pass.set_bind_group(0, &self.lists, &window);
             pass.set_pipeline(&p.resolve);
             pass.dispatch_workgroups(BRICK, bricks, 1);
         }

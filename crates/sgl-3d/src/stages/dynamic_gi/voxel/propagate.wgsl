@@ -19,6 +19,10 @@ fn propagate(@builtin(global_invocation_id) lane:vec3<u32>){
  let albedo=unpack4x8unorm(s.albedo_opacity[f]).rgb;
  let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
  let m=voxel_material(p,f,grid.cell,albedo,lit);
+ if !any(m.rho>vec3(0.)) {
+  textureStore(output_mip,id,value);
+  return;
+ }
  let reflected=voxel_diffuse(direct_light,linear_sampler,g,p,m.normal,m.geometry);
  textureStore(output_mip,id,vec4(min(vec3(65504.),value.rgb+value.a*m.rho*reflected.rgb),value.a));
 }

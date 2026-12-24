@@ -826,10 +826,16 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         (crate::stages::sky::map::MAP.name, vec!["map_axes"]),
         (voxel::CULL.name, vec![voxel::CULL_ENTRY]),
-        (voxel::VOXELIZE.name, vec![voxel::BUILD]),
+        (voxel::VOXELIZE.name, vec![voxel::BUILD, voxel::BUILD_LARGE]),
         (
             voxel::RESOLVE.name,
-            vec![voxel::RESOLVE_ENTRY, "reset_jobs"],
+            vec![
+                voxel::RESOLVE_ENTRY,
+                "reset_section_jobs",
+                "prepare_tri_dispatch",
+                "prepare_large_dispatch",
+                "reset_jobs",
+            ],
         ),
         (voxel::DIRECT.name, vec!["direct"]),
         (voxel::PROPAGATE.name, vec!["propagate"]),
@@ -1218,9 +1224,9 @@ fn rust_mirrors_match_wgsl_layouts() {
         ),
         mirror!(
             "voxelize",
-            "VoxelDispatch",
-            voxel_buffers::VoxelDispatch,
-            [x, y, z]
+            "VoxelDispatches",
+            voxel_buffers::VoxelDispatches,
+            [tri_x, tri_y, tri_z, pad0, large_x, large_y, large_z, pad1]
         ),
         mirror!(
             "voxelize",

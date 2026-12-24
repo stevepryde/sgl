@@ -17,15 +17,20 @@ fn scratch_base(b:u32,q:vec3<u32>)->u32 {
 }
 const AREA_UNITS=65535.;
 
-// One slot for every possible section/brick intersection in this batch.
+// One slot for every possible 64-triangle section chunk and brick in this batch.
 // Flatten the rows of the indirect dispatch at WebGPU's default limit.
 const VOXEL_ROWS=65535u;
+const VOXEL_TRI_GROUP=64u;
+const LARGE_JOB_CAPACITY=65536u;
 struct SectionRef { object:u32, mesh:u32, section:u32, displaced:u32 }
 struct SectionList { count:u32, items:array<SectionRef> }
 // Allow roundoff in transformed cell bounds and projected edge products.
 const VOXEL_EPS=16.*1.192092896e-7;
 struct BrickJobs { count:atomic<u32>, pairs:array<vec2<u32>> }
-struct VoxelDispatch { x:atomic<u32>, y:atomic<u32>, z:atomic<u32> }
+struct VoxelDispatches {
+ tri_x:u32, tri_y:u32, tri_z:u32, pad0:u32,
+ large_x:u32, large_y:u32, large_z:u32, pad1:u32,
+}
 @group(0) @binding(4) var<storage,read> sections:SectionList;
 @group(0) @binding(6) var<storage,read_write> jobs:BrickJobs;
-@group(0) @binding(7) var<storage,read_write> dispatch:VoxelDispatch;
+@group(0) @binding(7) var<storage,read_write> large_jobs:BrickJobs;

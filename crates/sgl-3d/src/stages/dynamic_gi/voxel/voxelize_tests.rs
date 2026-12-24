@@ -402,3 +402,34 @@ fn a_subcell_sheet_blocks_only_the_emission_behind_it() {
         );
     }
 }
+
+#[test]
+fn large_and_chunked_section_triangles_match_double_precision_clipping() {
+    let Some(f) = fixture(unit()) else { return };
+    // First 65 small triangles push the large brick-spanning triangle into
+    // the second 64-triangle section chunk and onto the 8x8 large-triangle path.
+    let mut tris = Vec::with_capacity(66);
+    for i in 0..65 {
+        let y = 0.2 + (i as f32) * 0.002;
+        tris.push(triangle(
+            [12.5, y, 0.2],
+            [12.5, y + 0.001, 0.2],
+            [12.5, y, 0.201],
+        ));
+    }
+    let big = triangle([0.5, 0.25, 0.25], [0.5, 7.75, 0.25], [0.5, 0.25, 7.75]);
+    tris.push(big);
+    let cells = brick(&f, &tris);
+    for z in 0..8 {
+        for y in 0..8 {
+            for x in 0..8 {
+                let p = DVec3::new(x as f64, y as f64, z as f64);
+                let hit = cells[x + 32 * (y + 32 * z)]
+                    .albedo_opacity
+                    .iter()
+                    .any(|a| a >> 24 != 0);
+                assert_eq!(hit, !clip(big, p).is_empty(), "{p:?}");
+            }
+        }
+    }
+}

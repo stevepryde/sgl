@@ -16,15 +16,20 @@ const SKY_RAYS=4u;
 const DIRECT_VISIBILITY_BUDGET:u32=VISITS*(SKY_RAYS+FRAME_DIRECTIONAL_LIGHTS+16u);
 fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
  let g=frame.dynamic_gi;
+ let n=i32(g.n);
+ let use_macro=g.count>3u;
  var c=cascade;
  let step=vec3<i32>(sign(d));
  let inv=1./max(abs(d),vec3(1e-20));
  let origin=receiver+geometry*g.cascades[cascade].cell;
  var pos=origin;
+ var origin_dist=0.;
  var distance=0.;
  var visible=1.;
  var q=vec3(0);
- var next=vec3(0.);
+ var at=vec3(0.);
+ var stride=vec3(0.);
+ var checked_block=vec3(-1);
  var enter=true;
  for(var i=0u;i<VISITS;i++){
   if *budget==0u { return 0.; }
@@ -33,21 +38,48 @@ fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec
   if enter {
    let lift=max(0.,grid.cell-dot(pos-receiver,geometry));
    pos+=geometry*lift;
-   let at=(pos-grid.origin)/grid.cell;
+   at=(pos-grid.origin)/grid.cell;
    q=vec3<i32>(select(floor(at),ceil(at)-1.,d<vec3(0.)));
-   let edge=q+max(step,vec3(0));
-   next=select(vec3(1e30),vec3(distance)+abs(vec3<f32>(edge)-at)*inv*grid.cell,step!=vec3(0));
+   stride=select(vec3(1e30),inv*grid.cell,step!=vec3(0));
+   origin_dist=distance;
+   checked_block=vec3(-1);
    enter=false;
   }
-  if any(q<vec3(0)) || any(q>=vec3(i32(g.n))) {
+  if any(q<vec3(0)) || any(q>=vec3(n)) {
    c++;
    if c>=g.count { return visible; }
    pos=origin+d*distance;
    enter=true;
    continue;
   }
+  let edge=q+max(step,vec3(0));
+  let next=select(vec3(1e30),vec3(origin_dist)+abs(vec3<f32>(edge)-at)*stride,step!=vec3(0));
   let step_end=min(next.x,min(next.y,next.z));
   if step_end>=limit { return visible; }
+  if use_macro {
+   let block=(q+vec3(0,n*i32(c),0))>>vec3(2u);
+   if any(checked_block!=block) {
+    checked_block=block;
+    let bits=u32(textureLoad(structural,block>>vec3(2u),i32(VOXEL_LAST_MIP+1u)).a);
+    let low=vec3<u32>(block>>vec3(1u))&vec3(1u);
+    let bit=low.x+2u*low.y+4u*low.z;
+    if (bits&(1u<<bit))==0u {
+     let b=vec3(origin_dist)+abs(vec3<f32>(edge+step)-at)*stride;
+     let h=vec3(origin_dist)+abs(vec3<f32>(edge+2*step)-at)*stride;
+     let last=vec3(origin_dist)+abs(vec3<f32>(edge+3*step)-at)*stride;
+     let lane=q&vec3(3);
+     let left=select(lane,vec3(3)-lane,step>vec3(0));
+     let exit=select(select(next,b,left>vec3(0)),select(h,last,left>vec3(2)),left>vec3(1));
+     let travel=select(vec3(1e30),exit,step!=vec3(0));
+     distance=min(travel.x,min(travel.y,travel.z));
+     if distance>=limit { return visible; }
+     let t=vec3(distance);
+     let count=vec3<i32>(next<=t)+vec3<i32>(b<=t)+vec3<i32>(h<=t)+vec3<i32>(last<=t);
+     q+=step*count;
+     continue;
+    }
+   }
+  }
   let surface=surfaces[voxel_index(g,c,vec3<u32>(q))];
   var opacity=0.;
   const AXES=3u;
@@ -63,7 +95,6 @@ fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec
   distance=step_end;
   let cross_axis=next<=vec3(distance);
   q+=select(vec3(0),step,cross_axis);
-  next+=select(vec3(0.),inv*grid.cell,cross_axis);
  }
  return 0.;
 }
@@ -92,9 +123,14 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
  let grid=g.cascades[c];
  let s=surfaces[voxel_index(g,c,cell)];
  let a=unpack4x8unorm(s.albedo_opacity[f]);
+ let emission=voxel_hdr(s.emission[f]);
  let p=grid.origin+(vec3<f32>(cell)+.5)*grid.cell;
  let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
  let material=voxel_material(p,f,grid.cell,a.rgb,lit);
+ if !any(material.rho>vec3(0.)) {
+  textureStore(output_mip,id,vec4(min(vec3(65504.),emission*a.a),a.a));
+  return;
+ }
  let list=material.list;
  let normal=material.normal;
  let field=grid_sample(p,material.geometry);
@@ -141,6 +177,6 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
   }
   light+=factor*l.color*reach.attenuation*light_cookie(l,p,material.dx,material.dy);
  }
- let result=voxel_hdr(s.emission[f])+light*material.rho;
+ let result=emission+light*material.rho;
  textureStore(output_mip,id,vec4(min(vec3(65504.),result*a.a),a.a));
 }

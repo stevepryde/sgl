@@ -147,7 +147,8 @@ impl DynamicGi {
         let clean = same_tier && self.field.as_ref().is_some_and(|f| !f.uncommitted);
         self.planner.plan(scene, &next, old.filter(|_| clean));
         if !self.planner.dirty.is_empty() {
-            self.planner.sections(scene, &next.placement.uniform);
+            self.planner
+                .sections(scene, &next.placement.uniform, next.mask);
         }
         let needed = if self.planner.dirty.is_empty() {
             0
@@ -159,6 +160,7 @@ impl DynamicGi {
             .as_ref()
             .is_none_or(|f| f.tier != tier || f.capacity < needed);
         if fresh {
+            let capacity = needed.max(voxel::buffers::SECTION_BATCH);
             let retained = self.field.as_ref().filter(|_| same_tier).map(|f| {
                 (
                     f.buffers.surfaces.clone(),
@@ -169,9 +171,9 @@ impl DynamicGi {
             self.field = Some(Field {
                 generation: crate::scene::next_generation(),
                 tier,
-                capacity: needed,
+                capacity,
                 uncommitted: true,
-                buffers: Buffers::new(device, p, grid, needed, retained),
+                buffers: Buffers::new(device, p, grid, capacity, retained),
             });
         }
         if !compiler.planning() && !self.planner.dirty.is_empty() {
@@ -255,7 +257,7 @@ impl DynamicGi {
             if second {
                 let pass = passes.group("GI structural opacity");
                 b.opacity(pass, p, i.output);
-                b.filter(pass, p, i.output, false);
+                b.filter(pass, p, i.output, true);
             }
             use crate::shading::bind::group0::*;
             use wgpu::BindingResource::{Sampler, TextureView};

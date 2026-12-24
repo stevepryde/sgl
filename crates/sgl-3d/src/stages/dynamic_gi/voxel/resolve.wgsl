@@ -3,6 +3,7 @@
 @group(0) @binding(5) var<storage,read_write> surfaces:array<VoxelSurface>;
 @group(0) @binding(3) var<storage,read_write> counts:array<atomic<u32>>;
 @group(0) @binding(8) var<storage,read_write> occupied:array<u32>;
+@group(0) @binding(9) var<storage,read_write> dispatches:VoxelDispatches;
 fn take(i:u32)->f32 {
  let lo=atomicExchange(&sums[i],0u);
  let hi=atomicExchange(&sums[i+1u],0u);
@@ -13,13 +14,49 @@ fn coverage(w:f32)->f32 {
 }
 fn clear_jobs(){
  atomicStore(&jobs.count,0u);
- atomicStore(&dispatch.x,0u);
- atomicStore(&dispatch.y,0u);
- atomicStore(&dispatch.z,0u);
+ atomicStore(&large_jobs.count,0u);
+ dispatches.tri_x=0u;
+ dispatches.tri_y=0u;
+ dispatches.tri_z=0u;
+ dispatches.large_x=0u;
+ dispatches.large_y=0u;
+ dispatches.large_z=0u;
 }
-// Reset intersection dispatch between section batches and before
-// resolve. The low 12 bits count up to 512 × 6 faces per brick.
-// The upper bits count occupied cells for diagnostics.
+// Reset job counters between section batches without clearing brick counts.
+@compute @workgroup_size(1)
+fn reset_section_jobs(){
+ clear_jobs();
+}
+// Build the 2D-flattened indirect dispatch for triangle-parallel chunks.
+@compute @workgroup_size(1)
+fn prepare_tri_dispatch(){
+ let count=atomicLoad(&jobs.count);
+ if count==0u {
+  dispatches.tri_x=0u;
+  dispatches.tri_y=0u;
+  dispatches.tri_z=0u;
+ }else{
+  dispatches.tri_x=min(count,VOXEL_ROWS);
+  dispatches.tri_y=(count+VOXEL_ROWS-1u)/VOXEL_ROWS;
+  dispatches.tri_z=1u;
+ }
+}
+// Build the 2D-flattened indirect dispatch for large-triangle 8x8 workgroups.
+@compute @workgroup_size(1)
+fn prepare_large_dispatch(){
+ let count=min(atomicLoad(&large_jobs.count),LARGE_JOB_CAPACITY);
+ if count==0u {
+  dispatches.large_x=0u;
+  dispatches.large_y=0u;
+  dispatches.large_z=0u;
+ }else{
+  dispatches.large_x=min(count,VOXEL_ROWS);
+  dispatches.large_y=(count+VOXEL_ROWS-1u)/VOXEL_ROWS;
+  dispatches.large_z=1u;
+ }
+}
+// Reset intersection dispatch before resolve. The low 12 bits count up
+// to 512 x 6 faces per brick. The upper bits count occupied cells.
 @compute @workgroup_size(1)
 fn reset_jobs(@builtin(workgroup_id) id:vec3<u32>){
  if id.y==0u { clear_jobs(); }

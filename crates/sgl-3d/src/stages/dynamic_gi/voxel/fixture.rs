@@ -300,7 +300,7 @@ impl Fixture {
             b.compact(pass, p);
             b.clear(pass, p, 0);
             b.opacity(pass, p, 1);
-            b.filter(pass, p, 1, false);
+            b.filter(pass, p, 1, true);
             pass.set_pipeline(&p.direct);
             pass.set_bind_group(0, direct, &[]);
             pass.set_bind_group(1, b.atlases[1].direct.as_ref().unwrap(), &[]);
