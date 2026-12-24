@@ -982,16 +982,12 @@ fn read_rgba32f(
 }
 
 // Regression for #1049: a thin elevated road deck suspended above a dark ground
-// plane and straddled by a 4x2x4 m DDGI lattice (probes below the deck at y=0
-// and above at y=2) under a bright sky environment. Below-deck probes see the
-// dark deck underside straight up and open distance sideways past the 5 m deck
-// edges (high depth variance), which previously gave them ~41% weight and
-// darkened the road's reflected sky in visible patches across Off, Moving and
-// All. Oracle: equivalence against the same deck with DynamicGiQuality::Off
+// plane must see the open sky even with dark structure just below it.
+// Compare against the same deck with DynamicGiQuality::Off
 // (unoccluded sky reflection) and direct DynamicGiLight sky_visibility > 0.92
 // uniformly across the deck.
 #[test]
-fn an_elevated_road_above_below_deck_probes_reflects_a_uniform_open_sky() {
+fn an_elevated_road_above_dark_ground_reflects_a_uniform_open_sky() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -1021,16 +1017,6 @@ fn an_elevated_road_above_below_deck_probes_reflects_a_uniform_open_sky() {
     let model = ids.model;
     scene
         .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
-        .unwrap();
-    scene
-        .set_dynamic_gi_volumes(
-            &device,
-            &[sgl_3d::DynamicGiVolume {
-                origin: Vec3::new(-4., 0., -20.),
-                spacing: Vec3::new(4., 2., 4.),
-                probes: [3, 2, 7],
-            }],
-        )
         .unwrap();
 
     let eye = Vec3::new(0., 2.2, 3.0);
@@ -1209,8 +1195,8 @@ fn an_elevated_road_above_below_deck_probes_reflects_a_uniform_open_sky() {
     );
 }
 
-// Regression for #1049: inside a covered tunnel with DDGI probes both inside
-// and outside the roof and walls, sky-specular darkening must be preserved
+// Regression for #1049: inside a covered tunnel with the roof and walls
+// inside voxel coverage, sky-specular darkening must be preserved
 // deep inside the tunnel (where reflected rays strike the dark ceiling) across
 // Off, Moving and All, while under All reflected rays from the tunnel floor
 // that aim out through the open portal escape the scene and resolve the bright
@@ -1265,19 +1251,6 @@ fn a_covered_tunnel_darkens_sky_specular_while_all_resolves_its_open_portal() {
     let model = ids.model;
     scene
         .add_instance(&device, &queue, InstanceState::new(model), Mobility::Static)
-        .unwrap();
-    // Probes below the floor (y=-1.0), inside the tunnel (x=0, y=1.2, z=-24..8),
-    // and outside the roof, walls and portal (x=±4, y=3.4, z=-32), keeping the
-    // y=0 floor strictly inside the volume (share = 1).
-    scene
-        .set_dynamic_gi_volumes(
-            &device,
-            &[sgl_3d::DynamicGiVolume {
-                origin: Vec3::new(-4., -1.0, -32.),
-                spacing: Vec3::new(4., 2.2, 8.),
-                probes: [3, 3, 6],
-            }],
-        )
         .unwrap();
 
     let deep_eye = Vec3::new(0., 1.2, 6.0);

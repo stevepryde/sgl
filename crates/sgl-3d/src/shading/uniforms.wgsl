@@ -104,10 +104,9 @@ struct Frame {
  grid_origin:vec3<f32>,
  grid_step:f32,
  grid_cell_size:vec3<f32>,
- // With FRAME_DYNAMIC_GI, the scene's dynamic GI cascades (dynamic_gi.wgsl),
- // finest first, and how many of them the frame holds.
- dynamic_gi_cascades:array<DdgiCascade,DDGI_MAX_CASCADES>,
- dynamic_gi_cascade_count:u32,
+ dynamic_gi:VoxelGiUniform,
+ diffuse_sky:array<vec4<f32>,6>,
+ gi_padding:u32,
  // With FRAME_AMBIENT_FLOOR, residual share (0..=1) retained at and beyond
  // ambient_floor_far.
  ambient_floor_far_scale:f32,
@@ -146,7 +145,6 @@ const FRAME_BACKDROP_COLOR:u32=8u;
 const FRAME_HARDWARE_SHADOW_FILTER:u32=32u;
 // The dynamic GI cascades light the frame: the scene holds one at least and
 // Settings::dynamic_gi runs them, and group 0 binds their probes.
-const FRAME_DYNAMIC_GI:u32=64u;
 // The backdrop is the procedural sky (FrameEnvironment::Sky): the sky-view
 // table, which unlit group 0's backdrop_map holds, and the lights' discs.
 const FRAME_BACKDROP_SKY:u32=256u;
@@ -196,4 +194,4 @@ const OBJECT_OVERRIDE_BLENDED:u32=32u;
 const OBJECT_MIRRORED:u32=64u;
 const OBJECT_NO_GI_EMISSION:u32=128u;
 const OBJECT_PREVIOUS_MIRRORED:u32=256u;
-const OBJECT_DDGI:u32=512u;
+const OBJECT_GI_STRUCTURAL:u32=512u;

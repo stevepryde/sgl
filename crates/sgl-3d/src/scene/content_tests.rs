@@ -440,7 +440,7 @@ fn directional_casters_respect_enabled_groups_and_explicit_policy() {
 
 // The directional caster pipeline draws both sides of single- and double-sided
 // casters alike (so single-sided shells and inward-facing ceilings block
-// sunlight as DDGI and ray-traced directional shadows do), and stores the
+// sunlight as voxel GI and ray-traced directional shadows do), and stores the
 // authored plane depth without raster bias: a sloped plane exposes slope bias;
 // reversed winding and single or double sides expose culling errors, for a
 // static and a moving instance, with the device's unclipped depth and with its

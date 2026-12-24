@@ -141,7 +141,7 @@ pub struct DirectionalLight {
     /// The angle the light's disc spans in the sky, in radians: the sun's,
     /// about 0.00925 (0.53°), is the default. Its specular highlights spread
     /// over the disc's reflection, so the sun on water shows a disc, and
-    /// ray-traced shadows' and the dynamic GI volume's visibility rays each
+    /// ray-traced shadow rays each
     /// leave toward the light in a direction within the disc, so the shadow
     /// softens with the distance from its caster; 0 is a point's highlight
     /// and a hard shadow. Clamped to 0..=π/2 (NaN as 0).
@@ -248,7 +248,7 @@ pub struct HemisphereLight {
 /// `HemisphereLight`'s irradiance scale, weighted by `saturate(1 - sky_visibility)`
 /// and attenuated smoothly from `1` at and within `near_distance` down to
 /// `far_scale` at and beyond `far_distance`. Applied solely in camera views
-/// (excluded from DDGI probe ray hits and static reflection probe captures).
+/// (excluded from voxel lighting and static reflection probe captures).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AmbientFloor {
     /// Linear RGB for upward-facing surfaces (`N.y = +1`), nonnegative.

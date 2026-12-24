@@ -29,12 +29,12 @@ Pin `sgl-3d` to the same version/Git revision as all other SGL crates and match 
 
 ## Retained scene and frame lifecycle
 
-`Mobility::Moving` only receives dynamic GI. Use `Mobility::MovingStructure` for doors and moving emitters that change indirect light.
+Dynamic GI defaults to `Off`. Procedural diffuse sky updates immediately at every tier, including `Off`. Set `Settings::dynamic_gi` to `Preset` or an explicit [quality](docs/settings.md) for automatic camera-following voxel GI. `Mobility::Moving` only receives dynamic GI. Use `Mobility::MovingStructure` for doors and moving emitters that change indirect light.
 
 Hold a `Scene` (retained content), `Renderer` (shared pipelines, dynamic GI, frame boundary), one `View` per camera output, and `settings::Settings`:
 
 1. **Device:** request `graphics_device::device_descriptor(&adapter, wgpu::ExperimentalFeatures::disabled())` (adds limits, FSR, texture compression; add `TIMESTAMP_QUERY` for `GpuTiming`, or `ExperimentalFeatures::enabled()` for opt-in HWRT). On `wasm32`, build the `wgpu::Instance` via `sgl_webgpu::instance`.
-2. **Content:** populate `Scene::new(&device, &queue)` (or `Scene::with_options(&device, &queue, SceneOptions { ray_data: RayData::Disabled })` if no GI/WSR/HWRT is needed) via `asset::load*`, `PreparedModel::new`, `add_*`/`set_*`/`remove_*`. Optional: install `LightGrid` (`Scene::set_light_grid` / `write_light_cells`) or 1–4 `DynamicGiVolume`s (`Scene::set_dynamic_gi_volumes`, finest first; use `DynamicGiVolume::covering` and pass unsnapped camera origins).
+2. **Content:** populate `Scene::new(&device, &queue)` (or `Scene::with_options(&device, &queue, SceneOptions { ray_data: RayData::Disabled })` if no GI/WSR/HWRT is needed) via `asset::load*`, `PreparedModel::new`, `add_*`/`set_*`/`remove_*`. Optional: install `LightGrid` (`Scene::set_light_grid` / `write_light_cells`).
 3. **Compile ahead:** call `Renderer::compile(&device, &queue, &mut scene, &mut views)` during loading screens and run `CompileJob`s on worker threads (native) or per frame (browser async) until `compilation.ready()` ([Compiling ahead](docs/README.md#compiling-ahead)). Note: FSR3 creates its own pipelines on the calling thread in `View::new`/`resize` and its first dispatch.
 4. **Render & commit:** update moving/deforming instances (`set_instance`, `set_instance_deformation`) → `View::resize` per view → one `Renderer::render` with all `ViewFrame`s (primary view first; in-world render textures and planar reflectors auto-order) → optional `sgl-2d` HUD → `queue.submit` → `Renderer::finish_frame(&mut scene)`.
 
@@ -222,7 +222,7 @@ ktx transcode --target astc --zstd 19 master.ktx2 base.astc.ktx2 # mobile / non-
 
 ## Hardware ray tracing
 
-Opt-in (`Settings::hardware_ray_tracing = false` by default). Request `graphics_device::ray_tracing_features(&adapter)` with `wgpu::ExperimentalFeatures::enabled()` on supported native adapters to accelerate world-space reflections, dynamic GI, and opt-in `Settings::ray_traced_shadows` (directional + up to 15 local lights via AMD FidelityFX shadow denoiser) on hardware BLAS/TLAS (including skinned/morphed instances with budgeted BLAS updates, and masked models on Metal). Without it, software 4-wide QBVH traces rays and shadow maps handle shadows. Query `Renderer::{ray_tracing_in_effect, ray_tracing_error, ray_traced_shadows_in_effect}`.
+Opt-in (`Settings::hardware_ray_tracing = false` by default). Request `graphics_device::ray_tracing_features(&adapter)` with `wgpu::ExperimentalFeatures::enabled()` on supported native adapters to accelerate world-space reflections and opt-in `Settings::ray_traced_shadows` (directional + up to 15 local lights via AMD FidelityFX shadow denoiser) on hardware BLAS/TLAS (including skinned/morphed instances with budgeted BLAS updates, and masked models on Metal). Without it, software 4-wide QBVH traces rays and shadow maps handle shadows. Query `Renderer::{ray_tracing_in_effect, ray_tracing_error, ray_traced_shadows_in_effect}`.
 
 - With native non-uniform binding arrays, ray hits share raster texture views (even on software traversal).
 - With HWRT + SSR + `WorldSpaceReflections::All` and no blended reflection receivers, opaque reflections trace directly beyond 1 km (excluding `capture_visible = false`); otherwise SSR runs first and world rays fill misses up to 1 km ([Reflections](docs/features.md#reflections)).
@@ -241,7 +241,7 @@ Pass `Some(&timing)` (`timing::GpuTiming::new(&device, &queue)` with `TIMESTAMP_
 
 - **Prepare, water & sky:** `mip chains`, `ocean`, `water field`, `water shore`, `particle simulation`, `deform`, `cull`; `sky transmittance`, `sky multiscattering`, `sky view`, `aerial perspective`, `sky environment`
 - **Ray inputs:** `ray emission bake`, `ray emission mips`, `ray material vertices`, `ray displaced triangles`
-- **GI, shadows & probes:** `dynamic GI allocation`, `dynamic GI rays`, `dynamic GI blend`; `directional shadow cascade 0..3`, `local shadow layers`, `local shadows`; `probe refresh shadows`, `probe refresh faces`, `probe refresh filter`
+- **GI, shadows & probes:** `GI voxelization and resolve`, `GI occupied faces`, `GI structural opacity`, `GI direct lighting`, `GI directional filtering`, `GI second bounce`, `GI deferred resolve` (reconstruction and unsupported pixels run in `reflection source completion`); `directional shadow cascade 0..3`, `local shadow layers`, `local shadows`; `probe refresh shadows`, `probe refresh faces`, `probe refresh filter`
 - **Opaque, RT/contact shadows & fog:** `depth prepass`, `light culling` / `light culling before geometry`, `water caustics`, `opaque geometry + lighting` (or `geometry` + `opaque lighting`), `depth pyramid`, `cull late`, `depth prepass late` (`geometry late`), `ambient occlusion`; `ray-traced shadow rays`, `ray-traced shadow tile classification`, `ray-traced shadow filter`, `ray-traced shadow upsample`; `contact shadows`; `fog injection`, `fog filter`, `fog integration`
 - **Reflections & transparent:** `planar reflection`, `planar receiver filter`, `probe culling`, `reflection source completion`, Crystal `SSR` groups, Velvet `Godot SSR` groups, `world reflection classify`, `world reflection rays`, `world reflection denoise`, `reflection composition`; `waterline`, `receivers`, `volume layers`, `transmission copy`, `sprites`, `particle culling`, `transparent`, `temporal composition`, `heat distortion`
 - **Offline capture:** `capture accumulate`, `capture resolve`

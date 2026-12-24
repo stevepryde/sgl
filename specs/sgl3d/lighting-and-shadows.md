@@ -23,8 +23,8 @@ list also takes Wronski's cone test; a rectangle is left out where the
 box lies behind its face. A tile whose lists do not fit takes every
 candidate for both ([D-183](../decisions.md)). Captures and ray hits use a
 culled list: a capture every light that is on, ray hits the lights that
-reach the camera's view, as Wicked Engine's do, and the dynamic GI probe
-rays' hits a world-space grid over the box about the volumes' extents
+reach the camera's view, as Wicked Engine's do, and voxel lighting a
+world-space grid over the clipmap bounds
 (`Clusters::grid`, at most 2,048 cubic cells): each cell lists the lights
 whose range reaches it and the decals whose box overlaps it, and a point
 outside the cells takes one more cluster of all that reach the box
@@ -120,7 +120,7 @@ by caster culling, rasterization and every receiver. Inner cascades, soft
 filtering, planar reflections and probe captures retain their existing fit. Every cascade map size is a power of two, so the texel size, a
 whole-metre diameter over it, is exact. Each cascade is a view with its own draw list in one layer of a depth array,
 drawing both sides of every caster (`Cull::None` on `DirectionalShadow`,
-`PairedShadow`, and `CaptureShadow`, matching DDGI and ray-traced directional
+`PairedShadow`, and `CaptureShadow`, matching voxel directional visibility and ray-traced directional
 shadows, while `LocalShadow` retains camera culling). A cascade's
 casters are culled without its near plane and drawn with unclipped depth
 (emulated where the device lacks `DEPTH_CLIP_CONTROL`), so a caster
@@ -245,8 +245,8 @@ caster's front faces from the light, so a ray from the receiver meets
 that caster's back) and
 Wicked's `RAY_FLAG_CULL_FRONT_FACING_TRIANGLES` (227), applied by the
 shared predicate as every side policy is. The directional light's rays
-take `SCENE_SIDES_DIRECTIONAL_BOTH`, matching the two-sided cascades and DDGI's
-directional visibility rays: both sides of every triangle occlude, while passing every
+take `SCENE_SIDES_DIRECTIONAL_BOTH`, matching the two-sided cascades and voxel
+directional visibility: both sides of every triangle occlude, while passing every
 triangle of a material that casts no directional shadow
 (`asset::Material::casts_directional_shadow` off), since the cascades'
 lists draw none of its meshes and the rays replace the cascades on the
@@ -274,8 +274,7 @@ radius (`LightShape::Point` and `Spot` gain `radius`, metres; Wicked's
 through its centre that faces the receiver, where Wicked's point lies on
 the half of the light's sphere facing away and its ray runs up to the
 radius behind the centre, through whatever stands there (D-114), a point on
-a rectangle's face as the dynamic GI visibility ray draws it (which from
-now on draws its end on a point's or spot's radius too, S3D-5), and
+a rectangle's face, and
 within `DirectionalLight::angular_diameter` (radians; the sun's 0.53°,
 SGL3D's own where Wicked spreads a directional light by the same
 `radius` in direction units) about a directional light's direction, one
@@ -285,14 +284,11 @@ owner judges here too (RD-5); a radius of 0 is a hard shadow. Both fields
 are content a light carries, which rays read and which also size its
 specular highlights ([Surface shading](shared-contracts.md)). A ray toward a point or
 spot light or a rectangle ends its `TMin` short of the point it draws
-(`light_visibility_ray`, which the dynamic GI visibility ray shares with
-its own 0.001), where Wicked's ends at it (146, 178, 205): a point on a
+(`light_visibility_ray`), where Wicked's ends at it (146, 178, 205): a point on a
 rectangle's face lies on that light's fixture where a game draws one,
 as a ceiling bar's underside carries its light, and a ray closed at the
 point meets the fixture at its very end, rounding deciding: on an Apple
-M5 a fixture shadowed about a quarter of the floor under its own light,
-and left the probes 15–25 % of that light on the portable path and
-79–82 % in hardware (#228). Wicked
+M5 a fixture shadowed about a quarter of the floor under its own light (#228). Wicked
 keeps a light's fixture off its rays by an object flag
 (`IsCastingShadow`, the TLAS instance's shadow mask, `wiScene.cpp`);
 SGL3D's rays toward a local light have no caster flag, so the ray ends

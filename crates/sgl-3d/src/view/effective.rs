@@ -244,13 +244,11 @@ pub(crate) struct Effective {
     /// the fog's integration composes it into the frame's one fog volume,
     /// whether or not the fog runs.
     pub aerial_perspective: bool,
-    /// The most rays a probe of the dynamic GI volume traces, while it
-    /// runs: the scene holds a volume and `Settings::dynamic_gi` is not Off.
-    pub dynamic_gi: Option<u32>,
+    /// Resolved voxel grid tier, absent when GI is disabled.
+    pub dynamic_gi: Option<crate::settings::RenderPreset>,
     /// The camera's opaque lighting leaves the dynamic GI cascades' light to
     /// reflection source completion, which samples them once a pixel
-    /// (`stages::reflections::source`): dynamic GI runs (`dynamic_gi`), the
-    /// scene holds a volume and `DisabledLayers::deferred_gi` is clear.
+    /// (`stages::reflections::source`): dynamic GI runs (`dynamic_gi`), and `DisabledLayers::deferred_gi` is clear.
     pub deferred_gi: bool,
     /// The transparent stage draws the volume layers where the camera's
     /// blended list holds a material whose shader reads its volume path:

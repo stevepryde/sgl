@@ -328,7 +328,7 @@ impl PipelineKey {
 
     /// The faces its pipeline culls: none in directional shadow passes
     /// (`DirectionalShadow`, `PairedShadow`, `CaptureShadow`), so single-sided
-    /// shells block sunlight as DDGI and ray-traced directional shadows do
+    /// shells block sunlight as voxel GI and ray-traced directional shadows do
     /// (Godot b13043816a's `CULL_VARIANT_DOUBLE_SIDED` / Wicked Engine
     /// 4323a33c's `RSTYPE_SHADOW_DOUBLESIDED`); its variant's, which are the
     /// back of a single-sided material at the batch's pose (`Cull::of`), in

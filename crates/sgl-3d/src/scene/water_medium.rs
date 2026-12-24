@@ -126,7 +126,6 @@ impl Scene {
         if self.water_medium != medium {
             self.water_medium = medium;
             self.water_open_edges = open_edges;
-            self.edited();
         }
         Ok(())
     }

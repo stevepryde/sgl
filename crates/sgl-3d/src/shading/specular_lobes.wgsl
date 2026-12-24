@@ -61,7 +61,7 @@ fn specular_lobes(normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,f0:vec3<
 // lobe gathers sky visibility (xyz) and its alpha roughness (w): the lobe's
 // reflection direction bent toward its normal by alpha roughness, clamped to
 // the geometric tangent plane's horizon so grazing normal-mapped reflections
-// never dip into below-plane ground texels of a DDGI probe (#1049).
+// keep grazing rays above the receiver plane.
 fn specular_dominant_sky_direction(normal:vec3<f32>,coat_normal:vec3<f32>,geometry_normal:vec3<f32>,view:vec3<f32>,roughness:f32,coat:f32,coat_roughness:f32,anisotropy:vec4<f32>)->vec4<f32> {
  let coated=coat>0. && dot(coat_normal,coat_normal)>1e-12;
  let lobe_normal=select(normal,coat_normal,coated);

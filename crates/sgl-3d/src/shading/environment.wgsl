@@ -12,6 +12,9 @@ fn sample_environment(direction:vec3<f32>,roughness:f32)->vec3<f32> {
  return pmrem_sample(environment_map,environment_sampler,d,roughness)*frame.diffuse_environment_intensity;
 }
 fn diffuse_environment(normal:vec3<f32>)->vec3<f32> {
+ // Procedural axes arrive with w=1 when the sky table is current.
+ // Prepared maps keep sampling their full diffuse PMREM outside GI.
+ if frame.diffuse_sky[0].w!=0. { return projected_sky(normal); }
  return sample_environment(normal,1.);
 }
 // The frame's ambient along `normal` as irradiance / PI: the environment's
@@ -43,4 +46,15 @@ fn frame_ambient_floor(position:vec3<f32>,eye:vec3<f32>,normal:vec3<f32>,sky_vis
   reach=mix(1.,frame.ambient_floor_far_scale,smoothstep(frame.ambient_floor_near,frame.ambient_floor_far,d));
  }
  return pbr_hemisphere(normal,frame.ambient_floor_sky,frame.ambient_floor_ground,occluded*reach);
+}
+
+// Six cosine-weighted axes. Static maps already supply a diffuse PMREM.
+// A missing environment binds black. Hemisphere fill is irradiance.
+fn projected_sky(n:vec3<f32>)->vec3<f32>{
+ let w=n*n;
+ let faces=vec3(0u,2u,4u)+select(vec3(0u),vec3(1u),n<vec3(0.));
+ return (w.x*frame.diffuse_sky[faces.x].rgb+w.y*frame.diffuse_sky[faces.y].rgb+w.z*frame.diffuse_sky[faces.z].rgb)*frame.diffuse_environment_intensity;
+}
+fn gi_ambient(n:vec3<f32>,scale:f32)->vec3<f32>{
+ return scale*projected_sky(n)+pbr_hemisphere(n,frame.hemisphere_sky_color,frame.hemisphere_ground_color,frame.hemisphere_intensity)/3.14159265359;
 }

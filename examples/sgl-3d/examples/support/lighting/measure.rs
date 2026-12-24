@@ -16,7 +16,6 @@ pub struct Sample {
     pub upper_wall: Vec3,
     /// The corresponding lower strips, relative to the unobstructed panel.
     pub lower_error: Vec3,
-    pub outside: usize,
     pub surfaces: usize,
 }
 
@@ -59,7 +58,6 @@ impl Stage<'_> {
         let receiver = diagnostics::source_id(self.receiver);
         let mut sum = Vec3::ZERO;
         let mut count = 0;
-        let mut outside = 0;
         let mut surfaces = 0;
         let mut least_visibility = 1f32;
         let mut mirror_red = 0.;
@@ -96,7 +94,6 @@ impl Stage<'_> {
             let xy = sgl_3d::glam::Vec2::new((index % width) as f32, (index / width) as f32) + 0.5;
             let world = inverse.project_point3(((xy * 2. / size - 1.) * sign).extend(depth));
             surfaces += 1;
-            outside += usize::from(self.scene.dynamic_gi_coverage(world).is_none());
             let id = word(&ids, index * 8);
             if Some(id) == mirror {
                 mirror_red += color.x;
@@ -104,7 +101,7 @@ impl Stage<'_> {
             }
             if id == receiver {
                 // This entire wall faces the new emitter. A neutral tile
-                // away from the centre exposes an unseeded patch of probes.
+                // away from the centre exposes missing indirect light.
                 if self.route == Route::Streaming
                     && ((frame == 0 && color.x <= color.z)
                         || (frame == CLOSE && color.z <= color.x))
@@ -152,13 +149,10 @@ impl Stage<'_> {
                 && upper_counts.min(lower_counts).min_element() == 0.)
             || !exposure.is_finite()
             || exposure <= 0.
-            || self.scene.dynamic_gi_coverage(self.point).is_none()
         {
             return Err(format!(
-                "{:?} frame {frame} receiver {:?} at {focus:?}, {count} pixels, exposure {exposure}, coverage {:?}",
-                self.route,
-                self.point,
-                self.scene.dynamic_gi_coverage(self.point)
+                "{:?} frame {frame} receiver {:?} at {focus:?}, {count} pixels, exposure {exposure}",
+                self.route, self.point,
             ));
         }
         let n = f64::max(wall_samples, 1.);
@@ -172,7 +166,6 @@ impl Stage<'_> {
             exposure,
             mirror_red: mirror_red / mirror_count.max(1) as f32,
             least_visibility,
-            outside,
             surfaces,
             receiver_mean: receiver_total / receiver_pixels as f32,
         })
@@ -388,9 +381,6 @@ pub fn validate(route: Route, samples: &[Sample]) -> Result<(), String> {
                 }
             }
         }
-    }
-    if route != Route::Tunnel && samples.iter().any(|s| s.outside > 0) {
-        return fail("visible geometry outside the installed grid");
     }
     if !samples
         .iter()

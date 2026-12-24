@@ -1,5 +1,7 @@
 Godot Engine, https://github.com/godotengine/godot
 Revision ed1daf0bf001b61586d9930840f2f1394092c079 (4.7.2-stable), LICENSE.txt.
+SGL3D adapts the cone quadrature and march from servers/rendering/renderer_rd/
+shaders/environment/gi.glsl and voxel_gi.glsl in shading/dynamic_gi_sample.wgsl.
 SGL3D ports the local medium and additive source from
 servers/rendering/renderer_rd/shaders/environment/volumetric_fog.glsl,
 volumetric_fog_process.glsl and scene/resources/3d/fog_material.cpp

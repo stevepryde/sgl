@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut samples = vec![];
         let mut frames = Vec::<FrameTime>::new();
-        let mut probes = vec![];
+        let mut gi_reports = vec![];
         let mut issues = vec![];
         let mut previous = None;
         for frame in 0..FRAMES {
@@ -131,21 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 samples.push(pollster::block_on(stage.measure(frame))?);
             }
             for report in renderer.take_dynamic_gi_reports(&device) {
-                let exhausted = report.primary.hardware_exhausted
-                    + report.primary.walk_exhausted
-                    + report.visibility.hardware_exhausted
-                    + report.visibility.walk_exhausted;
-                if exhausted > 0 {
-                    issues.push(format!(
-                        "frame {} exhausted {} ray queries",
-                        report.frame, exhausted
-                    ));
-                }
-                probes.push(json!({
-                    "frame": report.frame, "cascade": report.cascade, "rays": report.rays,
-                    "traced": report.traced_probes, "unblended": report.unblended_probes,
-                    "skipped": report.skipped, "scrolled": report.scrolled, "paused": report.paused
-                }));
+                gi_reports.push(json!({"frame":report.frame,"rebuilt":report.rebuilt_bricks,"occupied":report.occupied_cells,"lit":report.lit_cells,"propagated":report.propagated_cells}));
             }
         }
         if let Some(writer) = writer {
@@ -199,19 +185,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 issues.push(error);
             }
             if config.diagnostics.dynamic_gi {
-                if probes.is_empty() {
-                    issues.push("no software ray counters returned".to_string());
+                if gi_reports.is_empty() {
+                    issues.push("no GI counters returned".to_string());
                 }
-                report["probes"] = json!(probes);
+                report["gi"] = json!(gi_reports);
             }
-            report["samples"] = json!(samples.iter().map(|s| json!({
-                "frame": s.frame, "rgb": s.rgb.to_array(), "exposure": s.exposure,
-                "wall_mean": s.wall_mean, "wall_deviation": s.wall_deviation,
-                "upper_wall": s.upper_wall.to_array(),
-                "lower_error": s.lower_error.to_array(),
-                "mirror_red": s.mirror_red, "receiver_mean": s.receiver_mean,
-                "min_visibility": s.least_visibility, "outside": s.outside, "surfaces": s.surfaces,
-            })).collect::<Vec<_>>());
+            report["samples"] = json!(
+                samples
+                    .iter()
+                    .map(|s| json!({
+                        "frame": s.frame, "rgb": s.rgb.to_array(), "exposure": s.exposure,
+                        "wall_mean": s.wall_mean, "wall_deviation": s.wall_deviation,
+                        "upper_wall": s.upper_wall.to_array(),
+                        "lower_error": s.lower_error.to_array(),
+                        "mirror_red": s.mirror_red, "receiver_mean": s.receiver_mean,
+                        "min_visibility": s.least_visibility, "surfaces": s.surfaces,
+                    }))
+                    .collect::<Vec<_>>()
+            );
             if matches!(route, Route::Door | Route::Demolition) {
                 report["reference_open"] = json!(reference(4.2).to_array());
             }

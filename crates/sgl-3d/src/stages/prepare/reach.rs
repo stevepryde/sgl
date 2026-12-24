@@ -73,18 +73,18 @@ impl Reach {
     }
 
     /// A hybrid ray starts anywhere in a receiver frustum. Direct rays and
-    /// visibility to a sun (including from a GI hit) have no finite bound.
+    /// visibility to a sun have no finite bound.
     pub fn displacements<'a>(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
         scene: &mut Scene,
         primary: &FrameInput,
-        traced: bool,
+        (traced, gi): (bool, bool),
         views: impl Iterator<Item = (Effective, &'a FrameInput, [u32; 2])>,
     ) {
+        self.gi = gi;
         self.ray_views.clear();
         self.ray_lights.clear();
-        self.gi = false;
         self.portable_traces = false;
         self.portable_unbounded = false;
         self.hardware_requested = false;
@@ -97,10 +97,8 @@ impl Reach {
                 }
                 let hw_req = matches!(effective.hardware_ray_tracing, HardwareRayTracing::On(_));
                 self.hardware_requested |= hw_req;
-                let gi = effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some();
                 let world = effective.world_space != WorldSpaceReflections::Off;
-                self.portable_traces |= gi || world;
-                self.gi |= gi;
+                self.portable_traces |= world;
                 let portable_unbounded = effective.world_space == WorldSpaceReflections::All
                     && effective.screen_space.is_none();
                 let hardware_direct = hw_req
@@ -160,7 +158,7 @@ impl Reach {
             gpu.1,
             primary.visibility_mask,
             primary.elapsed_seconds,
-            traced,
+            traced || gi,
             |bounds, caster, mobility| self.reaches(bounds, caster, hardware, mobility),
         );
     }
@@ -170,9 +168,10 @@ impl Reach {
         if !self.hardware_requested {
             return;
         }
-        scene.narrow_displacements(self.portable_traces, |bounds, caster, mobility| {
-            self.reaches(bounds, caster, false, mobility)
-        });
+        scene.narrow_displacements(
+            self.portable_traces || self.gi,
+            |bounds, caster, mobility| self.reaches(bounds, caster, false, mobility),
+        );
     }
 }
 

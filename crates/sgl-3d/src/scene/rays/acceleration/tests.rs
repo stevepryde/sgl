@@ -325,7 +325,7 @@ fn what_the_device_cannot_hold_is_left_out_and_counted() {
     assert_eq!(
         kept,
         [
-            (index(near), super::MASK_STATIC | super::MASK_DDGI),
+            (index(near), super::MASK_STATIC),
             (index(middle), super::MASK_MOVING)
         ]
     );

@@ -121,7 +121,7 @@ fn a_coat_dims_emission_by_its_fresnel() {
  let origin=vec3<f32>({:?},{:?},{:?});let direction=vec3<f32>({:?},{:?},{:?});
  let raw=scene_trace_nearest(SceneRay(vec4(origin,0.),vec4(direction,10.)),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,origin,direction);
- output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.),select(0.,1.,hit.hit));
+ output[0]=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,0.),select(0.,1.,hit.hit));
 }}
 "#,
             start.x, start.y, start.z, -backward.x, -backward.y, -backward.z

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` DDGI → automatic voxel GI (default `Off`), with brick/cell `DynamicGiReport` and [voxel pass `GpuTiming` groups](crates/sgl-3d/README.md) including `GI occupied faces` and `GI deferred resolve`. Procedural diffuse sky now updates immediately even with GI `Off`. Remove `DynamicGiVolume` and `set_dynamic_gi_volumes`, replace `Ultra` with `High` or opt into `Preset`, and update diagnostics readers.
+
 - `sgl-3d` `GpuTiming` (`light culling before geometry`) — two-pass opaque frames previously ran the preliminary sky-depth cull whenever the scene held any decal → now skips it when no decal reaches the camera's frustum. No game-code changes are needed.
 
 - `sgl-3d` `Mobility::Moving` now only receives dynamic GI. Use `Mobility::MovingStructure` for moving blockers and emitters.

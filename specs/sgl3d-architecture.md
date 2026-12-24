@@ -12,8 +12,7 @@ Games use three objects.
 
 - **`Scene`** is retained content: geometry, materials, shaders, textures, instances,
   lights, decals, environments, planar reflectors, baked and live specular probes,
-  the optional runtime `LightGrid`
-  and the dynamic GI volumes' placements, with stable identities
+  and the optional runtime `LightGrid`, with stable identities
   ([Scene content](#scene-content)). It holds the CPU state and the GPU buffers
   that mirror it, and nothing that depends on a camera, an output size or a
   quality setting, except for ocean storage and ray resource residency.
@@ -25,7 +24,7 @@ Games use three objects.
   builds ([Hardware ray tracing](#designs-that-span-stages)).
 -  **`Renderer`** is what every view of a scene shares: the geometry pipelines and the bind
   group layouts, the mip chain stage, the deform stage, the dynamic GI stage with its
-  probes, the probe prefilter's programs, the device's ray-query form, and the frame
+  camera-following voxel clipmaps, the probe prefilter's programs, the device's ray-query form, and the frame
   boundary. It reads the `Scene` and does not change its content; the mip chains it builds
   come from decoded images and reported HDR emission writes ([Material mip
   chains](#designs-that-span-stages)).

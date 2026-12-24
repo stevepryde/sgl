@@ -6,7 +6,7 @@
 //! frustum, and sizes the tiles' lists for them. Probe captures and
 //! world-space ray hits take one cluster holding culled lists, as Wicked
 //! Engine's ray hits loop over the frame's culled lights
-//! (`rtreflectionCS.hlsl`). Dynamic GI probe rays' hits take a world-space
+//! (`rtreflectionCS.hlsl`). Structural voxel faces take a world-space
 //! grid of cubic cells over the cascades' box (`Clusters::grid`), as
 //! Godot's SDFGI bins the lights its probes' rays take into a world-space
 //! grid about its cascades (`sdfgi_preprocess.glsl`'s light process; practice
@@ -100,7 +100,7 @@ pub(crate) fn tile_count(screen: [u32; 2]) -> [u32; 2] {
     screen.map(|side| side.max(1).div_ceil(CLUSTER_TILE_SIZE))
 }
 
-/// The most cells of the dynamic GI probe rays' grid (`Clusters::grid`),
+/// The most cells of the voxel field's grid (`Clusters::grid`),
 /// 16 × 8 × 16 over a box twice as wide as it is high, besides the one for a
 /// hit outside it.
 pub(crate) const VOLUME_GRID_CELLS: u64 = 2048;

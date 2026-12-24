@@ -1,23 +1,20 @@
-//! Local changes that can affect the light seen by probes. Each renderer
+//! Structural changes to voxelized surfaces. Each renderer
 //! consumes the journal from its own last submitted scene revision, so a
 //! different view, skipped frame or failed submission cannot eat an edit.
-use crate::Light;
 use glam::Vec3;
 use std::collections::VecDeque;
 
-/// Match the number of moving receivers the GI allocator can service.
+/// Overflow causes a rebuild from current geometry.
 pub(crate) const MAX_EDITS: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) struct GiEdit {
     pub bounds: [Vec3; 2],
-    pub geometry: bool,
 }
 
 pub(crate) struct GiEdits {
     entries: VecDeque<GiEdit>,
     revision: u64,
-    last_geometry: u64,
 }
 
 impl Default for GiEdits {
@@ -25,7 +22,6 @@ impl Default for GiEdits {
         Self {
             entries: VecDeque::with_capacity(MAX_EDITS),
             revision: 0,
-            last_geometry: 0,
         }
     }
 }
@@ -33,10 +29,6 @@ impl Default for GiEdits {
 impl GiEdits {
     pub fn revision(&self) -> u64 {
         self.revision
-    }
-
-    pub fn geometry_since(&self, revision: u64) -> bool {
-        self.last_geometry > revision
     }
 
     /// None means a renderer fell behind. Revalidate the whole volume.
@@ -62,32 +54,18 @@ impl GiEdits {
         }
     }
 
-    pub fn decal(&mut self, decal: &crate::Decal) {
-        let half = glam::Mat3::from_quat(decal.rotation.normalize()).abs() * (decal.size * 0.5);
-        self.record([decal.position - half, decal.position + half], false);
-    }
-
-    pub fn record(&mut self, bounds: [Vec3; 2], geometry: bool) {
+    pub fn record(&mut self, bounds: [Vec3; 2]) {
         if self.entries.len() == MAX_EDITS {
             self.entries.pop_front();
         }
-        self.entries.push_back(GiEdit { bounds, geometry });
+        self.entries.push_back(GiEdit { bounds });
         self.revision += 1;
-        if geometry {
-            self.last_geometry = self.revision;
-        }
     }
 
     pub fn mover(&mut self, before: [Vec3; 2], after: [Vec3; 2]) {
-        self.record([before[0].min(after[0]), before[1].max(after[1])], true);
+        self.record(before);
+        if before != after {
+            self.record(after);
+        }
     }
-
-    pub fn light(&mut self, light: &Light) {
-        self.record(light_bounds(light), false);
-    }
-}
-
-pub(crate) fn light_bounds(light: &Light) -> [Vec3; 2] {
-    let extent = Vec3::splat(light.range);
-    [light.position - extent, light.position + extent]
 }

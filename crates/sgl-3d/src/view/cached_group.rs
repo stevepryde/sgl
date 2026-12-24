@@ -44,6 +44,18 @@ impl Bound {
         }
     }
 
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::View(a), Self::View(b)) => a == b,
+            (Self::Sampler(a), Self::Sampler(b)) => a == b,
+            (Self::Buffer(a, ao, asize), Self::Buffer(b, bo, bsize)) => {
+                a == b && ao == bo && asize == bsize
+            }
+            (Self::Structure, Self::Structure) => true,
+            _ => false,
+        }
+    }
+
     fn binds(&self, resource: &wgpu::BindingResource<'_>) -> bool {
         match (self, resource) {
             (Self::View(bound), wgpu::BindingResource::TextureView(view)) => bound == *view,
@@ -106,6 +118,33 @@ impl<K, V> Alternating<K, V> {
         &self.kept[0].as_ref().expect("found or made above").1
     }
 
+    /// Like `get`, but retains the alternate value across idle uses only while
+    /// `keep_alternate(active_key, alternate_key)` holds; otherwise drops it
+    /// immediately.
+    pub fn get_retaining(
+        &mut self,
+        made_from: impl Fn(&K) -> bool,
+        make: impl FnOnce() -> (K, V),
+        keep_alternate: impl Fn(&K, &K) -> bool,
+    ) -> &V {
+        let holds = |kept: &Option<(K, V)>| kept.as_ref().is_some_and(|(key, _)| made_from(key));
+        if !holds(&self.kept[0]) {
+            self.kept.swap(0, 1);
+            if !holds(&self.kept[0]) {
+                self.kept[0] = Some(make());
+            }
+        }
+        self.uses = 0;
+        let active = &self.kept[0].as_ref().expect("found or made above").0;
+        if self.kept[1]
+            .as_ref()
+            .is_some_and(|(other, _)| !keep_alternate(active, other))
+        {
+            self.kept[1] = None;
+        }
+        &self.kept[0].as_ref().expect("found or made above").1
+    }
+
     /// The values it keeps, the one used last first.
     pub fn kept(&self) -> impl Iterator<Item = &V> {
         self.kept.iter().flatten().map(|(_, value)| value)
@@ -117,9 +156,55 @@ impl<K, V> Alternating<K, V> {
     }
 }
 
-/// What a group binds: each binding and, for the acceleration structures
-/// among them, their generation.
-type BoundEntries = (Vec<(u32, Bound)>, Option<u64>);
+/// What a group binds: each binding, its acceleration-structure generation,
+/// and the generation of any alternating resource retained across idle frames.
+struct BoundEntries {
+    entries: Vec<(u32, Bound)>,
+    structures: Option<u64>,
+    alternating: Option<u64>,
+}
+
+fn entries_match<'a>(
+    bound: &[(u32, Bound)],
+    entries: impl Iterator<Item = (u32, wgpu::BindingResource<'a>)>,
+) -> bool {
+    let mut bound = bound.iter();
+    entries.into_iter().all(|(binding, resource)| {
+        bound.next().is_some_and(|(bound_binding, bound)| {
+            *bound_binding == binding && bound.binds(&resource)
+        })
+    }) && bound.next().is_none()
+}
+
+fn make_group<'a>(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    entries: impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone,
+    structures: Option<u64>,
+    alternating: Option<u64>,
+) -> (BoundEntries, wgpu::BindGroup) {
+    let bound = entries
+        .clone()
+        .map(|(binding, resource)| (binding, Bound::new(&resource, structures.is_some())))
+        .collect();
+    let entries: Vec<_> = entries
+        .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+        .collect();
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    });
+    (
+        BoundEntries {
+            entries: bound,
+            structures,
+            alternating,
+        },
+        group,
+    )
+}
 
 /// A bind group of `layout`, made only when an entry binds a resource that
 /// neither it nor the one it alternates with does: a reallocated target or
@@ -164,6 +249,45 @@ impl CachedGroup {
         self.get_from(device, label, entries.iter().cloned(), None)
     }
 
+    /// The group binding `entries`, retaining its alternate group across idle
+    /// frames only while both groups belong to the same live `generation`
+    /// (`Some`) and differ solely at `alternating_binding` (for example, a
+    /// ping-ponging dynamic GI atlas across stationary frames, AR-14). Any
+    /// change to another binding or to `generation` releases the stale
+    /// alternate immediately.
+    pub fn get_for_alternating<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        entries: impl Iterator<Item = (u32, wgpu::BindingResource<'a>)> + Clone,
+        alternating_binding: u32,
+        generation: Option<u64>,
+    ) -> &wgpu::BindGroup {
+        let layout = &self.layout;
+        self.groups.get_retaining(
+            |bound| {
+                bound.structures.is_none()
+                    && bound.alternating == generation
+                    && entries_match(&bound.entries, entries.clone())
+            },
+            || make_group(device, layout, label, entries.clone(), None, generation),
+            |active, other| {
+                generation.is_some()
+                    && active.structures == other.structures
+                    && active.alternating == generation
+                    && other.alternating == generation
+                    && active.entries.len() == other.entries.len()
+                    && active
+                        .entries
+                        .iter()
+                        .zip(&other.entries)
+                        .all(|((ab, av), (bb, bv))| {
+                            ab == bb && (*ab == alternating_binding || av.same(bv))
+                        })
+            },
+        )
+    }
+
     /// The group binding the entries `entries` yields, in order, whose
     /// acceleration structures, which wgpu gives no identity a binding can
     /// keep, are those of generation `structures`: their owner's count of
@@ -181,34 +305,12 @@ impl CachedGroup {
     ) -> &wgpu::BindGroup {
         let layout = &self.layout;
         self.groups.get(
-            |(bound, generation)| {
-                let mut bound = bound.iter();
-                *generation == structures
-                    && entries.clone().all(|(binding, resource)| {
-                        bound.next().is_some_and(|(bound_binding, bound)| {
-                            *bound_binding == binding && bound.binds(&resource)
-                        })
-                    })
-                    && bound.next().is_none()
+            |bound| {
+                bound.structures == structures
+                    && bound.alternating.is_none()
+                    && entries_match(&bound.entries, entries.clone())
             },
-            || {
-                let bound = entries
-                    .clone()
-                    .map(|(binding, resource)| {
-                        (binding, Bound::new(&resource, structures.is_some()))
-                    })
-                    .collect();
-                let entries: Vec<_> = entries
-                    .clone()
-                    .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
-                    .collect();
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout,
-                    entries: &entries,
-                });
-                ((bound, structures), group)
-            },
+            || make_group(device, layout, label, entries.clone(), structures, None),
         )
     }
 }
@@ -251,5 +353,42 @@ mod tests {
         assert_eq!(values.kept().count(), 1, "an idle value is still held");
         values.forget();
         assert_eq!(values.kept().count(), 0);
+    }
+
+    #[test]
+    fn alternating_get_retaining_keeps_only_matching_alternate() {
+        // Key is (atlas_parity, grid_id, generation).
+        let mut values = Alternating::<(u32, u32, Option<u64>), u32>::default();
+        let mut made = 0;
+        let mut get = |values: &mut Alternating<(u32, u32, Option<u64>), u32>,
+                       key: (u32, u32, Option<u64>)| {
+            values.get_retaining(
+                |bound| *bound == key,
+                || {
+                    made += 1;
+                    (key, made)
+                },
+                |active, other| active.2.is_some() && active.2 == other.2 && active.1 == other.1,
+            );
+            made
+        };
+        assert_eq!(get(&mut values, (0, 1, Some(1))), 1);
+        assert_eq!(get(&mut values, (1, 1, Some(1))), 2);
+        // Stationary across more than IDLE_USES keeps the alternate parity.
+        for _ in 0..(IDLE_USES + 5) {
+            assert_eq!(get(&mut values, (1, 1, Some(1))), 2);
+        }
+        assert_eq!(values.kept().count(), 2);
+        // Resuming motion reuses the alternate parity without recreating.
+        assert_eq!(get(&mut values, (0, 1, Some(1))), 2);
+        // Replacing a non-alternating input (e.g. LightGrid) drops the stale
+        // alternate immediately even on stationary frames.
+        assert_eq!(get(&mut values, (0, 2, Some(1))), 3);
+        assert_eq!(values.kept().count(), 1);
+        // Re-populate both parities, then disable (generation = None).
+        assert_eq!(get(&mut values, (1, 2, Some(1))), 4);
+        assert_eq!(values.kept().count(), 2);
+        assert_eq!(get(&mut values, (0, 2, None)), 5);
+        assert_eq!(values.kept().count(), 1);
     }
 }

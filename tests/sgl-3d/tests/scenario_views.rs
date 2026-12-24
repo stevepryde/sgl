@@ -20,8 +20,8 @@ use sgl_3d::diagnostics::{self, BuildStep, DiagnosticTarget};
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::{self, Antialiasing, Settings};
 use sgl_3d::{
-    DirectionalLight, DirectionalShadow, DynamicGiVolume, Fog, HemisphereLight, InstanceId,
-    InstanceState, Light, MaterialShader, ShaderSource, SurfaceMaterial,
+    DirectionalLight, DirectionalShadow, Fog, HemisphereLight, InstanceId, InstanceState, Light,
+    MaterialShader, ShaderSource, SurfaceMaterial,
 };
 
 /// Where `image` and `oracle` first differ, texel by texel over every
@@ -519,7 +519,21 @@ fn lit(corners: [Vec3; 4], normal: Vec3, base: f32, metallic: f32, roughness: f3
 fn light_the_stage(rig: &mut Rig) -> InstanceId {
     let floor =
         [(-4., -0.5), (4., -0.5), (4., -9.), (-4., -9.)].map(|(x, z)| Vec3::new(x, -0.6, z));
-    rig.add_model(lit(floor, Vec3::Y, 0.6, 1., 0.12), Pose::at(Vec3::ZERO));
+    // The floor contributes structural cells. The moving card only receives GI.
+    let Gpu { device, queue } = &rig.gpu;
+    let model = rig
+        .scene
+        .add_asset(device, queue, lit(floor, Vec3::Y, 0.6, 1., 0.12))
+        .unwrap()
+        .model;
+    rig.scene
+        .add_instance(
+            device,
+            queue,
+            InstanceState::new(model),
+            sgl_3d::Mobility::Static,
+        )
+        .unwrap();
     let wall = [(-4., -0.6), (4., -0.6), (4., 2.5), (-4., 2.5)]
         .map(|(x, y)| Vec3::new(x, y, -DEPTH - 0.5));
     rig.add_model(lit(wall, Vec3::Z, 0.5, 0., 0.7), Pose::at(Vec3::ZERO));
@@ -555,20 +569,6 @@ fn place_lit_card(rig: &mut Rig, id: InstanceId, frame: u32) {
     rig.scene
         .set_instance(&rig.gpu.queue, id, state)
         .expect("the lit card's pose");
-}
-
-/// A dynamic GI volume of 18 probes over the lit stage.
-fn add_volume(rig: &mut Rig) {
-    rig.scene
-        .set_dynamic_gi_volumes(
-            &rig.gpu.device,
-            &[DynamicGiVolume {
-                origin: Vec3::new(-3., -0.4, -7.),
-                spacing: Vec3::splat(3.),
-                probes: [3, 2, 3],
-            }],
-        )
-        .expect("a dynamic GI volume");
 }
 
 /// A feature guard 7 runs on the secondary view.
@@ -635,7 +635,6 @@ fn secondary_composites(gpu: &Gpu, feature: Feature, with_a: bool) -> Vec<Image>
     };
     let card = light_the_stage(&mut rig);
     if gi {
-        add_volume(&mut rig);
         for view in &mut rig.views {
             Feature::DynamicGi.on(&mut view.settings);
         }
@@ -665,7 +664,7 @@ fn secondary_composites(gpu: &Gpu, feature: Feature, with_a: bool) -> Vec<Image>
 /// D-57 (guard 7). Plausible defects: a feature's state or targets shared
 /// between views, or written by the primary view's frame where a secondary
 /// reads it (a reflection or occlusion history, the fog's froxels, the
-/// world rays' completion, the dynamic GI probes bound by one view only, or
+/// world rays' completion, the voxel field bound by one view only, or
 /// updated more than once a frame). The fixture: a lit stage, view B with
 /// `feature` on listed after a view A that pans. The oracle is equivalence:
 /// every frame's `Composite` of B equals, texel for texel, B rendered alone.
@@ -714,8 +713,9 @@ fn shared_work(gpu: &Gpu, two: bool, frames: u32, hardware: bool) -> Shared {
     }
     let card = light_the_stage(&mut rig);
     let morphing = add_morph(&mut rig);
-    add_volume(&mut rig);
     for view in &mut rig.views {
+        // Only world reflections require an acceleration structure.
+        Feature::WorldRays.on(&mut view.settings);
         view.settings.dynamic_gi = settings::DynamicGiQuality::Low;
         view.settings.hardware_ray_tracing = hardware;
         view.settings.diagnostics.dynamic_gi = true;
@@ -749,15 +749,14 @@ fn shared_work(gpu: &Gpu, two: bool, frames: u32, hardware: bool) -> Shared {
 /// D-57 (guard 5). Plausible defect: the scene's frame work runs per view
 /// rather than once a frame. Both views have the same settings, so this
 /// does not judge work only a secondary view asks for (guard 5b does). The
-/// fixture: the lit stage with a dynamic GI volume
+/// fixture: the lit stage with voxel GI and world reflections
 /// and a morphing card, three frames seen by two views and by one, on the
 /// portable ray path and, where the device has ray queries, the hardware
 /// one. The oracles are the contract's: the moving instance BVH is built
 /// once a frame on the portable path, and the TLAS on the hardware one; the
 /// deform pass writes as many deformations as the single-view run's; and
-/// the dynamic GI stage reports one frame per frame, tracing as many rays
-/// as in the single-view run (reported on the portable path alone,
-/// `Diagnostics::dynamic_gi`).
+/// the dynamic GI stage reports one frame per frame, lighting as many cells
+/// as in the single-view run.
 #[test]
 fn shared_work_runs_once_a_frame() {
     let Some(gpu) = ray_gpu() else { return };
@@ -789,14 +788,18 @@ fn shared_work_runs_once_a_frame() {
             two.reports.len()
         )
     });
-    let rays = |shared: &Shared| -> Vec<u32> { shared.reports.iter().map(|r| r.rays).collect() };
-    failures.check(rays(&two) == rays(&one), || {
-        format!(
-            "dynamic GI traced {:?} rays a frame with two views, {:?} with one",
-            rays(&two),
-            rays(&one)
-        )
-    });
+    let lit =
+        |shared: &Shared| -> Vec<u32> { shared.reports.iter().map(|r| r.lit_cells).collect() };
+    failures.check(
+        lit(&two) == lit(&one) && two.reports.iter().all(|r| r.lit_cells > 0),
+        || {
+            format!(
+                "dynamic GI lit {:?} cells a frame with two views, {:?} with one",
+                lit(&two),
+                lit(&one)
+            )
+        },
+    );
     let [one, two] = [false, true].map(|two| shared_work(&gpu, two, frames, true));
     if two.ray_queries {
         eprintln!(

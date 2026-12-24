@@ -41,7 +41,7 @@ const inputs = new Map([
 // matched browser capture (#845); what was tried and left out is beside it.
 const showcaseQuality: Record<string, unknown> = {
   ambient_occlusion: 'Ultra', // finer occlusion under chairs and planters
-  dynamic_gi: 'Ultra',
+  dynamic_gi: 'High',
   shadow_quality: 'High',
   soft_shadows: 'On',
   anisotropic_filtering: 'X16',
@@ -87,7 +87,7 @@ async function capture(
   const settingsPath = `${image}.settings.json`;
   await Bun.write(settingsPath, JSON.stringify(settings));
   const args = ['bun', 'scripts/tasks.ts', 'measure-browser', '--fixture', input.fixture,
-    '--asset-dir', input.assets, '--view', input.view, '--size', size, '--warmup', '720',
+    '--asset-dir', input.assets, '--view', input.view, '--size', size, '--warmup', '60',
     '--frames', '60', '--settings', settingsPath, '--capture', image, '--output', report];
   if (builtRenderer) args.push('--skip-build');
   const log = Bun.file(`${image}.log`);

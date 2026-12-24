@@ -6,7 +6,11 @@ Part of [SGL3D architecture](../sgl3d-architecture.md#designs-that-span-stages).
 
 The forward pass computes direct light and records ambient light separately.
 Where [dynamic GI](gi-fog-and-sky.md#dynamic-diffuse-gi) is deferred, it records
-the surface response for source completion to light instead. Completion adds
+the surface response for source completion. The view gathers voxel radiance, opacity and directional sky
+visibility for one opaque receiver per 2×2 block. Completion reconstructs
+radiance and opacity with bilateral weights and reuses sky visibility only
+for compatible directions and roughness. Evaluate unsupported samples
+directly. Apply environment scale, grid and ambient floor per pixel. Completion adds
 environment specular and reflections from the G-buffer. It applies ambient
 occlusion to the ambient light (environment diffuse, hemisphere fill,
 the runtime light grid, dynamic GI and the ambient floor), weighting its diffuse share by the
@@ -837,8 +841,7 @@ layers. An opaque object inside a volume, seen from inside it, has no
 blended face of the volume in front of it, so nothing absorbs over its
 path. For a water basin, use the [waterline](#waterline) instead.
 Other media seen from inside still require a game effect. What does not see the shader:
-rays (world-space reflections, dynamic GI, ray-traced shadows
-and the hardware path's BLASes) see rest positions unless the instance
+voxelization and rays (world-space reflections and ray-traced shadows) see rest positions unless the instance
 supplies [displaced ray positions](rays-and-culling.md#displaced-ray-positions).
 In either case hits use the authored shading frame and the plain
 record, as no reference engine's rays evaluate a material's functions,
@@ -849,11 +852,11 @@ refresh when its shader inputs (including `Frame::primary_sun` for
 sun-reading masked casters) change.
 
 A material may supply [ray emission](scene-content.md#ray-emission).
-World reflection and dynamic GI hits use the same submitted radiance,
+World reflection hits and GI voxelization use the same submitted radiance,
 subject to the existing GI exclusion. It replaces the authored factor and
 map before instance additions. Removing it restores authored emission and
 invalidates affected lighting. Use the emission binding's coordinates and
-wrap, with linear filtering within and between cone-selected levels. This
+wrap, with linear filtering within and between levels selected by the ray cone or voxel footprint. This
 does not change raster shading, ray intersection, shadows or screen traces.
 
 ## Micro-detail and wetness
@@ -1142,8 +1145,8 @@ the browser, so the tier is chosen when the device is.
 **The tier table.** Each tiered binding's tier is declared once, beside
 its number in `shading::bind`; the layout builder and the group builder
 both filter by it, so a layout and the groups bound to it never
-disagree. Lit group 0 always binds the dynamic GI atlas and `linear_sampler`,
-using a stand-in when there are no probes. Group 2's map bindings are one table beside
+disagree. Lit group 0 always binds the directional voxel texture and `linear_sampler`,
+using a stand-in when GI is inactive. Group 2's map bindings are one table beside
 group 2's layout: each binding's number, whether it is sampled as sRGB
 colour, and its tier. The anisotropy map's binding (8), the transmission
 and thickness maps' (9–10) and the clearcoat, clearcoat roughness,
@@ -1216,8 +1219,9 @@ constants apply, so a binding under any branch must be in the layout,
 and the tier is a choice of composition, not a constant. Each tiered
 group declares its `Basic` bindings in its bind module and the additional
 `Extended` ones separately. Each program takes one provider per tiered
-group. All surfaces sample dynamic GI through `dynamic_gi_sample.wgsl`
-with the same group 0 bindings from `bind_lit.wgsl`. `material_maps_extended.wgsl`
+group. All surfaces sample dynamic GI through `dynamic_gi_sample.wgsl`.
+Inline shading uses group 0 from `bind_lit.wgsl`. The deferred pass and
+completion bind the same field in group 1 of `source_gi.wgsl`. `material_maps_extended.wgsl`
 samples the Extended maps and `material_maps_basic.wgsl` returns white,
 the texel an absent map reads. `transmission_extended.wgsl` reads the
 transmission copy where the draw's group holds it

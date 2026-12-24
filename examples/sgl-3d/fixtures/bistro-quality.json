@@ -201,24 +201,7 @@
     1080
   ],
   "source_metadata": "asset-stats.json",
-  "warmup_frames": 720,
-  "dynamic_gi_volume": {
-    "origin": [
-      -18,
-      -1,
-      -16
-    ],
-    "spacing": [
-      3,
-      3,
-      3
-    ],
-    "probes": [
-      18,
-      8,
-      18
-    ]
-  },
+  "warmup_frames": 60,
   "compressed_images": "compressed-images.json",
   "ray_data": "enabled",
   "profile": "Authored desktop quality example: sunlit courtyard, bounded practical lights, full geometry. Not a universal game default or phone preset.",
@@ -2136,6 +2119,6 @@
     },
     "point_light_shadows": "Unshadowed short-range approximation because opaque emissive enclosures self-occlude lights placed inside. Can leak through nearby surfaces; directional shadows and AO remain enabled.",
     "tone_mapping_note": "Existing ACES filmic option selected after matched AgX, Khronos neutral, and ACES captures at unchanged exposure; no custom color grading.",
-    "gi_coverage": "2592 probes, origin[-18,-1,-16], 3m spacing, [18,8,18] probes, bounds[-18,-1,-16] to[33,20,35]. Covers the main courtyard and visible right facades; not the full asset. Earlier 840-probe volume ended at z10, leaving right facades at z19-27 on unoccluded sky fallback."
+    "gi_coverage": "Automatic Low voxel clipmaps follow the primary camera."
   }
 }

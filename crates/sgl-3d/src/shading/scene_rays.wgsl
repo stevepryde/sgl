@@ -726,3 +726,18 @@ fn scene_texture_size(image_word:u32)->vec2<u32> {
  }
  return scene_image_size(image_word);
 }
+
+// HDR images supply absolute radiance, ordinary images modulate the factor.
+fn ray_mapped_emission(material:SceneMaterial,texel:vec3<f32>)->vec3<f32> {
+ let image=material.textures[SCENE_TEXTURE_EMISSION];
+ if ray_hdr_enabled && image!=0u && scene_source[image+SCENE_IMAGE_FORMAT]==SCENE_IMAGE_HDR {
+  return texel;
+ }
+ return material.values.emission*texel;
+}
+
+// A light may represent the emission of one fixture while another
+// instance of that same model supplies its own. Both still block rays.
+fn ray_emits_into_gi(material_flags:u32,instance_flags:u32)->bool {
+ return (material_flags&MATERIAL_EMITS_INTO_GI)!=0u && (instance_flags&OBJECT_NO_GI_EMISSION)==0u;
+}

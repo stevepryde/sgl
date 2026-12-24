@@ -44,8 +44,6 @@ mod occlusion_tests;
 pub(crate) mod particles;
 pub(crate) mod planar_coverage;
 pub(crate) mod pmrem_filter;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod probe_hit_light_tests;
 pub(crate) mod tiers;
 pub(crate) use tiers::{material_provider, occlusion_specular_provider, transmission_provider};
 // Wired into the ray source and its readers with #135's prepared models.
@@ -62,7 +60,7 @@ mod scene_ray_valid_tests;
 mod scene_rays;
 pub(crate) use scene_rays::SCENE_RAY_COSTS;
 #[cfg(feature = "diagnostics")]
-pub(crate) use scene_rays::{SCENE_RAY_REDUCE, SCREEN_RAY_REDUCE};
+pub(crate) use scene_rays::SCREEN_RAY_REDUCE;
 pub(crate) mod shader;
 pub(crate) mod sky;
 pub(crate) mod sky_layer;
@@ -404,16 +402,13 @@ pub(crate) static ENVIRONMENT: Module = Module {
     source: sgl_post_fx::embed_wgsl!("environment.wgsl"),
     deps: &[&PROBE_SAMPLING, &PBR],
 };
-/// The dynamic GI cascades' probes: each cascade as the frame holds it,
-/// where each probe lies and where its maps and data are in the probe
-/// texture.
 pub(crate) static DYNAMIC_GI: Module = Module {
     name: "dynamic_gi",
     source: sgl_post_fx::embed_wgsl!("dynamic_gi.wgsl"),
     deps: &[],
 };
 /// A volume's share of a receiver by where it lies on its lattice, and the
-/// light the dynamic GI volume gives the receiver.
+/// light the voxel field gives the receiver.
 pub(crate) static VOLUME_SHARE: Module = Module {
     name: "volume_share",
     source: sgl_post_fx::embed_wgsl!("volume_share.wgsl"),
@@ -426,8 +421,13 @@ pub(crate) static LIGHT_GRID: Module = Module {
     deps: &[&VOLUME_SHARE, &ENVIRONMENT],
 };
 /// The dynamic GI cascades' irradiance at a receiver. Reads `frame`,
-/// `dynamic_gi_probes` and `linear_sampler`.
+/// `dynamic_gi_atlas` and `linear_sampler`.
 pub(crate) static DYNAMIC_GI_SAMPLE: Module = Module {
+    name: "dynamic_gi_receiver",
+    source: sgl_post_fx::embed_wgsl!("dynamic_gi_receiver.wgsl"),
+    deps: &[&VOXEL_CONES, &VOLUME_SHARE, &ENVIRONMENT],
+};
+pub(crate) static VOXEL_CONES: Module = Module {
     name: "dynamic_gi_sample",
     source: sgl_post_fx::embed_wgsl!("dynamic_gi_sample.wgsl"),
     deps: &[&DYNAMIC_GI, &VOLUME_SHARE],
@@ -678,6 +678,12 @@ pub(crate) static MATERIAL_SHADER: Module = Module {
 };
 /// The G-buffer's targets: their encode and decode functions. Its traced
 /// lobe is the one `SPECULAR_LOBES` selects.
+pub(crate) static BILATERAL: Module = Module {
+    name: "bilateral",
+    source: sgl_post_fx::embed_wgsl!("bilateral.wgsl"),
+    deps: &[],
+};
+
 pub(crate) static GBUFFER: Module = Module {
     name: "gbuffer",
     source: sgl_post_fx::embed_wgsl!("gbuffer.wgsl"),

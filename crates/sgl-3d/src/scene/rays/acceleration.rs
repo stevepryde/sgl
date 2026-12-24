@@ -34,20 +34,16 @@ use blas::{BlasBuild, Blases, ResolvedDeformed};
 /// Mobility bits, selected as the portable path selects its instance BVHs.
 pub(crate) const MASK_STATIC: u8 = 1;
 pub(crate) const MASK_MOVING: u8 = 2;
-pub(crate) const MASK_DDGI: u8 = 0x10;
 
 /// Wicked's purpose masks (2ff1d9e, wiRenderer.h 38–40), preserving
 /// mobility within each purpose. Any overlap admits an instance, so
 /// directional rays select only the shifted bits (scene_hardware_trace).
 fn instance_mask(mobility: Mobility, directional_caster: bool) -> u8 {
-    let mut kind = if mobility.is_moving() {
+    let kind = if mobility.is_moving() {
         MASK_MOVING
     } else {
         MASK_STATIC
     };
-    if mobility.contributes_to_gi() {
-        kind |= MASK_DDGI;
-    }
     if directional_caster {
         kind | (kind << 2)
     } else {
@@ -169,12 +165,6 @@ pub(crate) struct AccelerationStructures {
     held_statics: usize,
     /// Changes only when the set of static entries in the TLAS changes.
     static_coverage_revision: u64,
-    /// Committed and prepared revisions of DDGI-visible deforming geometry
-    /// (changes when an admitted deformed BLAS builds or membership changes).
-    deformed_ray_revision: u64,
-    prepared_deformed_ray_revision: u64,
-    committed_deformed_ids: Vec<InstanceId>,
-    frame_deformed_ids: Vec<InstanceId>,
     /// True between `prepare` and `finish_frame`/`skip_frame` for a hardware-traced frame.
     frame_traced: bool,
     has_displaced: bool,
@@ -253,10 +243,6 @@ impl AccelerationStructures {
             spare_masks: Vec::new(),
             held_statics: 0,
             static_coverage_revision: crate::scene::next_generation(),
-            deformed_ray_revision: crate::scene::next_generation(),
-            prepared_deformed_ray_revision: 0,
-            committed_deformed_ids: Vec::new(),
-            frame_deformed_ids: Vec::new(),
             frame_traced: false,
             has_displaced: false,
             frame: None,
@@ -407,7 +393,6 @@ impl AccelerationStructures {
             &mut resolved_deformed,
         );
         resolved_deformed.sort_unstable_by_key(|item| item.id.index());
-        self.frame_deformed_ids.clear();
         for item in resolved_deformed.drain(..) {
             entries.set_deformed_snapshot(
                 item.id.index(),
@@ -480,22 +465,6 @@ impl AccelerationStructures {
             stats.left_out += 1;
             stats.portable += u32::from(entry.source.deformation.is_none());
         }
-        let mut any_deformed_rebuilt = false;
-        for entry in &held[..kept] {
-            if entry.source.deformation.is_some() && entry.mask & MASK_DDGI != 0 {
-                self.frame_deformed_ids.push(entry.source.id);
-                any_deformed_rebuilt |= entry.deformed_rebuilt;
-            }
-        }
-        self.frame_deformed_ids
-            .sort_unstable_by_key(|id| id.index());
-        let deformed_changed =
-            any_deformed_rebuilt || self.frame_deformed_ids != self.committed_deformed_ids;
-        self.prepared_deformed_ray_revision = if deformed_changed {
-            self.deformed_ray_revision.wrapping_add(1)
-        } else {
-            self.deformed_ray_revision
-        };
         self.coverage = RayCoverage {
             portable: stats.portable != 0,
             masked_in_tlas: held[..kept].iter().any(|entry| entry.masked),
@@ -553,7 +522,6 @@ impl AccelerationStructures {
             self.blases.release_displaced();
         }
         self.frame_traced = false;
-        self.prepared_deformed_ray_revision = self.deformed_ray_revision;
         self.blases.cancel_deformed_frame();
         if let Some(mut frame) = self.frame.take() {
             for build in frame.builds.drain(..) {
@@ -725,11 +693,6 @@ impl AccelerationStructures {
                 self.blases.commit(builds.drain(..));
                 self.tlas_committed = true;
                 self.spare_builds = builds;
-                self.deformed_ray_revision = self.prepared_deformed_ray_revision;
-                std::mem::swap(
-                    &mut self.committed_deformed_ids,
-                    &mut self.frame_deformed_ids,
-                );
                 if traced {
                     self.blases.finish_traced_frame();
                 }
@@ -739,24 +702,10 @@ impl AccelerationStructures {
                     self.blases.abandon(build);
                 }
                 self.spare_builds = builds;
-                self.prepared_deformed_ray_revision = self.deformed_ray_revision;
                 self.blases.cancel_deformed_frame();
             }
         } else if traced {
-            self.deformed_ray_revision = self.prepared_deformed_ray_revision;
-            std::mem::swap(
-                &mut self.committed_deformed_ids,
-                &mut self.frame_deformed_ids,
-            );
             self.blases.finish_traced_frame();
-        }
-    }
-
-    pub fn deformed_ray_revision(&self) -> u64 {
-        if self.frame_traced {
-            self.prepared_deformed_ray_revision
-        } else {
-            self.deformed_ray_revision
         }
     }
 

@@ -403,7 +403,7 @@ fn a_box_behind_a_sized_light_does_not_shadow_it() {
 
 // A single-sided horizontal quad facing -Y (inward, away from both the sun and
 // a point light above it) over a floor. Directional ray-traced shadows use
-// `SCENE_SIDES_DIRECTIONAL_BOTH` to match the two-sided cascades and DDGI, so
+// `SCENE_SIDES_DIRECTIONAL_BOTH` to match the two-sided cascades and voxel GI, so
 // the sun is blocked; local-light ray-traced shadows retain `SCENE_SIDES_SHADOW`
 // to match the single-sided local shadow atlas, so the point light is not
 // blocked by a single-sided face turned away from it.

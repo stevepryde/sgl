@@ -137,7 +137,7 @@ impl Renderer {
             scene.applied_sky_layer(input),
         );
         sky.encode_planned((queue, &mut encoder), None);
-        let sky = sky.views().map(|views| views.map(Clone::clone));
+        let sky = sky.capture_sky();
         // Each face renders at the capture size and is averaged into the
         // cube in its own submission, so no command buffer holds the GPU for
         // the whole capture.
@@ -244,7 +244,7 @@ impl Renderer {
         (input, settings): (&FrameInput, &Settings),
         (center, capture): (Vec3, Capture<'_>),
         views: &mut CaptureViews,
-        (target, sky): (&CaptureFace, Option<[wgpu::TextureView; 2]>),
+        (target, sky): (&CaptureFace, Option<([wgpu::TextureView; 2], wgpu::Buffer)>),
         (faces, timing): (std::ops::Range<u32>, Option<&crate::timing::GpuTiming>),
         encoder: &mut wgpu::CommandEncoder,
         mut face_done: impl FnMut(&mut wgpu::CommandEncoder, u32),
@@ -263,14 +263,14 @@ impl Renderer {
         }
         scene.prepare_capture_inputs();
         let local_lights = !settings.diagnostics_in_effect().disable.local_lights;
-        // The cascades the committed probes light, and those probes: what
+        // The committed GI placement and atlas, what
         // the last submitted frame left, never a fresher frame's abandoned
-        // ones, while dynamic GI is in effect.
+        // updates, while dynamic GI is in effect.
         let dynamic_gi = self
             .shared
             .dynamic_gi
             .lights(scene)
-            .filter(|_| self.dynamic_gi_in_effect(settings, scene).rays().is_some());
+            .filter(|_| self.dynamic_gi_in_effect(settings, scene).tier().is_some());
         let primary_sun = self.shared.prepare.capture(
             device,
             queue,
@@ -289,6 +289,21 @@ impl Renderer {
             &dynamic_gi.map_or(Default::default(), |(cascades, _)| cascades),
             views,
         );
+        if dynamic_gi.is_some() {
+            self.shared
+                .dynamic_gi
+                .copy_committed_sky(encoder, &views.frame);
+        } else if matches!(input.environment, crate::FrameEnvironment::Sky(_))
+            && let Some((_, axes)) = &sky
+        {
+            encoder.copy_buffer_to_buffer(
+                axes,
+                0,
+                &views.frame,
+                std::mem::offset_of!(crate::shading::uniforms::FrameUniform, diffuse_sky) as u64,
+                96,
+            );
+        }
         let frame = crate::stages::shadows::local::ShadowFrame {
             eye: input.camera.eye,
             mask: input.visibility_mask,
@@ -366,11 +381,12 @@ impl Renderer {
         let environment = crate::view::bindings::EnvironmentViews::resolve(
             &scene.environments,
             &input.environment,
-            sky.as_ref().map(|[sky_view, atlas]| [sky_view, atlas]),
+            sky.as_ref().map(|([sky_view, atlas], _)| [sky_view, atlas]),
         );
         // Surfaces here sample the installed probes (surface.wgsl).
+        let generation = dynamic_gi.and_then(|_| self.shared.dynamic_gi.committed_generation());
         let dynamic_gi =
-            dynamic_gi.map_or_else(|| self.shared.dynamic_gi.stand_in(), |(_, probes)| probes);
+            dynamic_gi.map_or_else(|| self.shared.dynamic_gi.stand_in(), |(_, atlas)| atlas);
         for face in &views.faces {
             let buffers = [views.face_view(*face), &views.frame];
             // A live refresh keeps each face's groups across its calls; a
@@ -390,7 +406,7 @@ impl Renderer {
                     buffers,
                     views.clusters.buffer(),
                     shadows.bindings(&view.shadows.local),
-                    dynamic_gi,
+                    (dynamic_gi, generation),
                 ),
                 Shadows::Bake(local) => [
                     view.bindings.lit_group(

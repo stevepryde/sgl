@@ -48,12 +48,11 @@ pub(crate) mod trace_paths;
 
 use crate::FrameInput;
 use crate::content::lighting::{Backdrop, DirectionalLight, DirectionalShadow, FrameEnvironment};
-use crate::scene::dynamic_gi::ProbePlacement;
+
 use crate::shading::uniforms::{
     DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_AMBIENT_FLOOR, FRAME_BACKDROP_COLOR,
-    FRAME_BACKDROP_SKY, FRAME_DYNAMIC_GI, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER,
-    FRAME_SOFT_SHADOW_FILTER, FrameUniform, PrimarySunUniform, ShadowCascadeUniform,
-    VIEW_PROBE_CAPTURE, ViewUniform,
+    FRAME_BACKDROP_SKY, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER, FRAME_SOFT_SHADOW_FILTER,
+    FrameUniform, PrimarySunUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -367,7 +366,7 @@ fn primary_sun(directional_lights: &[DirectionalLightUniform; 2]) -> PrimarySunU
 /// `shadow`. The `fog` argument describes the layout of
 /// the frame's fog volume while it has one (its fog or its sky's aerial
 /// perspective ran), from which draws then fog, and
-/// `dynamic_gi` the dynamic GI cascades whose probes group 0 binds, which
+/// `dynamic_gi` the dynamic GI cascades whose atlas group 0 binds, which
 /// then light the frame, none where they do not. Its directional lights are as they reach `eye`
 /// (`directional_light`).
 pub(crate) fn frame_uniform(
@@ -376,7 +375,7 @@ pub(crate) fn frame_uniform(
     shadow: &FrameShadow,
     fog: Option<crate::shading::fog::FogLayout>,
     grid: Option<crate::LightGrid>,
-    dynamic_gi: &crate::content::dynamic_gi::Cascades<ProbePlacement>,
+    dynamic_gi: &crate::shading::dynamic_gi::VoxelGiUniform,
 ) -> FrameUniform {
     let cascades = shadow.cascades.as_slice();
     let directional_lights = std::array::from_fn(|index| {
@@ -468,7 +467,6 @@ pub(crate) fn frame_uniform(
                 shadow.filter == ShadowFilter::Hardware,
                 FRAME_HARDWARE_SHADOW_FILTER,
             )
-            | flag(dynamic_gi[0].is_some(), FRAME_DYNAMIC_GI)
             | flag(floor.active, FRAME_AMBIENT_FLOOR),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
@@ -478,12 +476,9 @@ pub(crate) fn frame_uniform(
         grid_step: grid.map_or(0., |g| g.step),
         grid_cell_size: grid.map_or([0.; 3], |g| g.cell_size.to_array()),
         grid_padding: 0,
-        dynamic_gi_cascades: dynamic_gi.map(|placement| {
-            placement.map_or(bytemuck::Zeroable::zeroed(), |placement| {
-                placement.uniform()
-            })
-        }),
-        dynamic_gi_cascade_count: dynamic_gi.iter().flatten().count() as u32,
+        dynamic_gi: *dynamic_gi,
+        diffuse_sky: [[0.; 4]; 6],
+        gi_padding: 0,
         ambient_floor_far_scale: floor.far_scale,
         // A frame without history evaluates its motion at its own time.
         previous_elapsed_seconds: input.elapsed_seconds as f32,
@@ -710,7 +705,7 @@ pub(crate) enum CascadeWork {
 /// The views of one frame and what each sees, built once per frame by the
 /// prepare stage and read by every later stage: the camera and its
 /// clusters, the light and decal lists of world-space ray hits and of the
-/// dynamic GI probe rays' hits, the directional shadow's cascades and the
+/// voxel faces, the directional shadow's cascades and the
 /// draw instances of every CPU-built list the frame draws.
 pub(crate) struct FrameViews {
     pub camera: ViewSlot,
@@ -727,7 +722,7 @@ pub(crate) struct FrameViews {
     pub clusters: clusters::Clusters,
     /// The scene lights and decals world-space ray hits shade with.
     pub ray_lists: clusters::Clusters,
-    /// The scene lights and decals the dynamic GI probe rays' hits shade
+    /// The scene lights and decals the voxel faces shade
     /// with.
     pub volume_lists: clusters::Clusters,
     /// Each directional shadow cascade, nearest first; the frame uses the
@@ -776,7 +771,7 @@ impl FrameViews {
             footprints: Default::default(),
             clusters: clusters::Clusters::new(device, "camera clusters"),
             ray_lists: clusters::Clusters::new(device, "ray hit lights and decals"),
-            volume_lists: clusters::Clusters::new(device, "dynamic GI probe hit lights and decals"),
+            volume_lists: clusters::Clusters::new(device, "voxel lights and decals"),
             cascades: std::array::from_fn(|_| ViewSlot::new(device, "directional shadow cascade")),
             cascade_count: 0,
             cascade_work: [CascadeWork::Unused; MAX_SHADOW_CASCADES],

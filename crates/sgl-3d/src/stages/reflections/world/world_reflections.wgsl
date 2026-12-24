@@ -81,7 +81,7 @@ fn world_trace_ray(tracing:vec2<u32>,pixel:vec2<i32>)->WorldRay {
    direction=normalize(reflect(direction,face));
   }
  }
- // Like DDGI, direct queries must reach distant geometry. Keep real hit
+ // Direct queries must reach distant geometry. Keep real hit
  // distances in R32Float for virtual depth, and world.range for sky alone.
  let limit=select(world.range,WORLD_FLT_MAX,world.direct!=0u);
  let ray=SceneRay(vec4(origin,.01),vec4(direction,limit));
@@ -121,7 +121,7 @@ fn world_trace_ray(tracing:vec2<u32>,pixel:vec2<i32>)->WorldRay {
  }
  let hit=scene_decode_hit(raw,origin,direction);
  let spread=world_reflection_spread(receiver.roughness);
- output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,vec3(0.),spread),1.);
+ output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,spread),1.);
  output.length=hit.distance;
  return output;
 }

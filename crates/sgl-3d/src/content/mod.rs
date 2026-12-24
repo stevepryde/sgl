@@ -2,7 +2,7 @@
 //! meshes, materials and images (glTF), rigs, the sampling and blending
 //! of their animation clips and the secondary motion of their chains, the
 //! identities a scene issues for them, instance states, lights, decals, environments,
-//! specular probes, dynamic GI volumes, mesh alternatives, material shaders,
+//! specular probes, mesh alternatives, material shaders,
 //! render textures' sizes, selections' outlines and transient geometry;
 //! and the frame's lights and authored look it describes in `FrameInput`.
 //! Plain data and its validation; nothing here touches the GPU.
@@ -11,7 +11,6 @@ pub mod asset;
 pub mod baked_specular_probe;
 pub(crate) mod decal;
 pub mod deformation;
-pub(crate) mod dynamic_gi;
 pub mod environment;
 pub mod geometry;
 mod gltf;

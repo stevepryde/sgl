@@ -198,7 +198,7 @@ impl Renderer {
         if draws {
             // A procedural sky is the view's, as its last frame computed
             // it for its camera: the refresh computes none.
-            let sky = view.sky.views().map(|views| views.map(Clone::clone));
+            let sky = view.sky.capture_sky();
             self.encode_capture(
                 (device, queue),
                 scene,
@@ -277,7 +277,7 @@ impl Renderer {
                 .resolve(settings.preset)
                 .atlas_size(),
         );
-        let sky = view.sky.views().map(|views| views.map(Clone::clone));
+        let sky = view.sky.capture_sky();
         for probe in probes {
             self.encode_capture(
                 (device, queue),

@@ -30,7 +30,7 @@ pub(crate) mod group0 {
     pub(crate) const BASIN: u32 = 31;
     pub(crate) const WATER_SPAN: u32 = 32;
     pub(crate) const LIGHT_GRID: u32 = 30;
-    pub(crate) const DYNAMIC_GI_PROBES: u32 = 29;
+    pub(crate) const DYNAMIC_GI_ATLAS: u32 = 29;
 }
 
 /// Group 1's bindings, as bind_scene.wgsl and scene_rays.wgsl declare them.
@@ -307,11 +307,7 @@ fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
                 count: None,
             },
             texture(LIGHT_GRID, filterable, wgpu::TextureViewDimension::D3),
-            texture(
-                DYNAMIC_GI_PROBES,
-                filterable,
-                wgpu::TextureViewDimension::D2Array,
-            ),
+            texture(DYNAMIC_GI_ATLAS, filterable, wgpu::TextureViewDimension::D3),
         ])
         .map(|mut entry| {
             entry.visibility |= wgpu::ShaderStages::COMPUTE;
@@ -338,6 +334,18 @@ fn fog() -> [wgpu::BindGroupLayoutEntry; 2] {
             count: None,
         },
     ]
+}
+
+/// World-space voxel producers never read camera, shadow or environment textures.
+pub(crate) fn voxel_inputs(device: &wgpu::Device, direct: bool) -> wgpu::BindGroupLayout {
+    let mut inputs = entries();
+    inputs.retain(|e| {
+        matches!(
+            e.binding,
+            FRAME | CLUSTERS | DECALS | DECAL_ATLAS | DECAL_SAMPLER | LINEAR_SAMPLER
+        ) || (direct && matches!(e.binding, LIGHTS | LOOKUP_TABLES | ENVIRONMENT_SAMPLER))
+    });
+    layout(device, "voxel lighting inputs", &inputs)
 }
 
 /// Both tiers bind the same lit resources.

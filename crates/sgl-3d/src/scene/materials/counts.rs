@@ -9,7 +9,6 @@ pub(crate) struct Counts {
     /// Raster receivers and moving surfaces are independent of ray motion.
     receivers: usize,
     moving: usize,
-    moving_records: usize,
     films: usize,
     toon: usize,
     outlines: usize,
@@ -35,11 +34,6 @@ impl Counts {
     /// a render texture.
     pub fn holds_moving_surfaces(&self) -> bool {
         self.moving > 0
-    }
-
-    /// Whether a ray-visible record moves, including opted-in blends.
-    pub fn holds_moving_records(&self) -> bool {
-        self.moving_records > 0
     }
 
     pub fn holds_outlines(&self) -> bool {
@@ -133,9 +127,6 @@ impl Counts {
         }
         if values.transmissive() {
             add(&mut self.transmissive);
-        }
-        if record_moves && (!values.blended() || values.blend_ray_mask().is_some()) {
-            add(&mut self.moving_records);
         }
         if values.blended() {
             if values.receives_screen_space_reflections() {

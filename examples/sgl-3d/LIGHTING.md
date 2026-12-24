@@ -33,14 +33,6 @@ Measurement code: [`examples/support/lighting/measure.rs`](examples/support/ligh
 
 Additional controls test all 4 XeGTAO levels and post-TAA stability across odd-sized resize and camera cut.
 
-## Recommended game GI placement
+## Enabling voxel GI
 
-Install finest cascade first with fixed extents/spacing and unsnapped render-space centres:
-
-```rust,ignore
-let fine = DynamicGiVolume::covering(center, Vec3::new(2., 1.5, 2.), 0.5).unwrap();
-let coarse = DynamicGiVolume::covering(center, Vec3::new(6., 3., 6.), 1.).unwrap();
-scene.set_dynamic_gi_volumes(device, &[fine, coarse])?;
-```
-
-Check `scene.dynamic_gi_coverage(point)`, mark teleports with `camera_cut`, and keep direct light or fill available on first frame after a cut.
+Set the primary view's `Settings::dynamic_gi` to `Low`, `Medium`, `High` or `Preset` with scene ray data enabled. Clipmaps follow its camera automatically. Moving blockers and emitters need `Mobility::MovingStructure`. Lighting updates on the first frame, including after a teleport. Set `camera_cut` for temporal effects.

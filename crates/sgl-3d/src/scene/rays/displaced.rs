@@ -296,7 +296,7 @@ impl Scene {
                             && p.previous == RayDisplacement::Active
                         {
                             self.gi_edits
-                                .record(posed_bounds(p.bounds, instance.state.pose), true);
+                                .record(posed_bounds(p.bounds, instance.state.pose));
                         }
                     }
                 }
@@ -556,8 +556,8 @@ impl Scene {
     }
 
     // Only final transitions count. Retrying a refused request every frame
-    // must not keep a converged GI volume awake.
-    fn publish_displacements(&mut self, hardware: bool) {
+    // must not dirty unchanged structural bricks.
+    pub(crate) fn publish_displacements(&mut self, hardware: bool) {
         for &id in &self.instances.displaced {
             let instance = self.instances.slots.get(id).unwrap();
             let p = instance.displaced.as_ref().unwrap();
@@ -584,10 +584,10 @@ impl Scene {
                     && (p.previous == RayDisplacement::Active
                         || p.selection == RayDisplacement::Active)
                 {
-                    self.gi_edits.record(
-                        posed_bounds(instance.ray_edit_bounds(model.bounds), instance.state.pose),
-                        true,
-                    );
+                    self.gi_edits.record(posed_bounds(
+                        instance.ray_edit_bounds(model.bounds),
+                        instance.state.pose,
+                    ));
                 }
             }
         }

@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 /// Which view of a frame is rendered. The primary view, the first listed,
 /// runs the frame's scene work in its stage order: the deform pass, the
 /// acceleration-structure builds and the dynamic GI update. Every view
-/// binds the dynamic GI probes it left.
+/// binds the published GI atlas.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
     Primary,
@@ -139,7 +139,6 @@ pub(super) struct Begun {
     pub(super) effective: Effective,
     pub(super) values: FrameValues,
     pub(super) slot_lights: SlotLights,
-    pub(super) environment_revision: u64,
 }
 
 /// A view's head, after the frame's scene work, with its begun history and
@@ -148,7 +147,7 @@ pub(super) struct Begun {
 /// phase, the sky's tables, and dynamic GI in the primary view. The primary
 /// view's runs before any view draws, so every view of the frame, whatever
 /// the order they render in, sees the deformed geometry, the acceleration
-/// structures and the probes of this frame.
+/// structures and the GI atlas of this frame.
 pub(super) fn begin_view(
     shared: &mut Shared,
     view: &mut View,
@@ -229,6 +228,9 @@ pub(super) fn begin_view(
             .end()
             .max(u32::from(!scene.scatter.is_empty())),
     );
+    if update_gi {
+        dynamic_gi.prepare(device, scene, &effective, input, compiler);
+    }
     let values = Prepare::run_view(
         device,
         queue,
@@ -240,6 +242,7 @@ pub(super) fn begin_view(
         sizes.render,
         views,
         &bindings.frame,
+        dynamic_gi.uniform(),
     );
     let mut history = history;
     camera_history.set_primary_sun(&mut history, values.frame.primary_sun);
@@ -282,7 +285,7 @@ pub(super) fn begin_view(
     };
     let gbuffer = super::effective::gbuffer_targets(scene, effective.source_id);
     effective.fused = effective.fused && pipelines.fused_fits(gbuffer);
-    if targets.fit(device, gbuffer) {
+    if targets.fit(device, gbuffer, effective.deferred_gi) {
         reflections.forget_inputs();
         if let Some(post_fx) = post_fx.as_mut() {
             post_fx.forget_inputs();
@@ -364,9 +367,7 @@ pub(super) fn begin_view(
         (effective.fog, effective.aerial_perspective),
         sizes.render,
     );
-    if update_gi {
-        dynamic_gi.prepare(device, scene, &effective);
-    }
+
     let effective = narrowed;
     // The sky stage's tables, made on its first sky frame and dropped on a
     // frame without one, which the environment's resolver binds.
@@ -393,9 +394,8 @@ pub(super) fn begin_view(
         views,
         shadows.maps(),
         fog.volume(),
-        dynamic_gi.probes(),
+        (dynamic_gi.atlas(), dynamic_gi.generation()),
     );
-    let environment_revision = sky.environment_revision();
     let mut ctx = FrameContext {
         #[cfg(feature = "diagnostics")]
         ray_frames: &mut shared.ray_frames,
@@ -415,7 +415,6 @@ pub(super) fn begin_view(
         pipelines,
         compiler,
         history,
-        environment_revision,
         hardware_rays: hardware,
     };
     // Prepare's GPU steps, before any pass draws scene geometry or traces:
@@ -430,7 +429,7 @@ pub(super) fn begin_view(
     // First after prepare: the sky's tables, which everything that lights or
     // draws the environment reads.
     sky.encode(&mut ctx);
-    // Then dynamic GI: every pass that shades reads the probes.
+    // Then dynamic GI: every pass that shades can read the atlas.
     if update_gi {
         dynamic_gi.encode(&mut ctx);
     }
@@ -439,6 +438,5 @@ pub(super) fn begin_view(
         effective,
         values,
         slot_lights,
-        environment_revision,
     }
 }

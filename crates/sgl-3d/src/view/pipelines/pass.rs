@@ -5,13 +5,14 @@ use crate::shading::gbuffer;
 /// What a geometry pass writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GeometryPass {
-    OutlineFused(gbuffer::GBufferTargets),
+    OutlineFused(gbuffer::GBufferTargets, bool),
     OutlineStable {
         coated: bool,
         anisotropy: bool,
     },
     OutlineAnisotropy,
     OutlineColor {
+        deferred_gi: bool,
         source_id: bool,
     },
     /// Lit colour with depth: probe captures and standalone camera draws.
@@ -121,7 +122,7 @@ impl GeometryPass {
     pub fn outline(self) -> bool {
         matches!(
             self,
-            Self::OutlineFused(_)
+            Self::OutlineFused(..)
                 | Self::OutlineStable { .. }
                 | Self::OutlineAnisotropy
                 | Self::OutlineColor { .. }
@@ -136,7 +137,7 @@ impl GeometryPass {
 
     /// Whether the pass draws a directional light's shadow cascades (camera
     /// or probe capture), which keep unclipped depth and draw both sides of
-    /// every caster so single-sided shells block sunlight as DDGI and
+    /// every caster so single-sided shells block sunlight as voxel GI and
     /// ray-traced directional shadows do.
     pub(super) fn directional_caster(self) -> bool {
         matches!(
@@ -208,7 +209,7 @@ pub(crate) fn depth(pass: GeometryPass) -> (bool, wgpu::CompareFunction) {
         | GeometryPass::VolumeEntry
         | GeometryPass::VolumeExit
         | GeometryPass::VolumeSecondExit => (true, Greater),
-        GeometryPass::OutlineFused(_)
+        GeometryPass::OutlineFused(..)
         | GeometryPass::OutlineStable { .. }
         | GeometryPass::GBuffer { .. }
         | GeometryPass::Depth => (true, GreaterEqual),
@@ -249,19 +250,32 @@ pub(crate) fn targets(
             targets
         }
         OutlineAnisotropy | GBufferAnisotropy => vec![Some(gbuffer::ANISOTROPY)],
-        OutlineColor { source_id } | Lighting { source_id, .. } => vec![
+        OutlineColor {
+            source_id,
+            deferred_gi,
+        }
+        | Lighting {
+            source_id,
+            deferred_gi,
+            ..
+        } => vec![
             Some(gbuffer::COLOR),
-            Some(ambient),
+            Some(gbuffer::response_format(ambient, deferred_gi)),
             Some(gbuffer::MOTION),
             source_id.then_some(gbuffer::SOURCE_ID),
         ],
-        OutlineFused(targets) | Fused { targets, .. } => vec![
+        OutlineFused(targets, deferred_gi)
+        | Fused {
+            targets,
+            deferred_gi,
+            ..
+        } => vec![
             Some(gbuffer::NORMAL),
             Some(gbuffer::material_format(targets.coated)),
             Some(gbuffer::MOTION),
             Some(gbuffer::F0),
             Some(gbuffer::COLOR),
-            Some(ambient),
+            Some(gbuffer::response_format(ambient, deferred_gi)),
             targets.source_id.then_some(gbuffer::SOURCE_ID),
             targets.anisotropy.then_some(gbuffer::ANISOTROPY),
         ],
@@ -417,7 +431,7 @@ pub(super) fn entries(
         GBuffer {
             anisotropy: false, ..
         } => (SOURCE_VS_ENTRY, Some(STABLE_LEGACY_FS_ENTRY)),
-        OutlineFused(_) => ("ink_vs", Some("ink_fused_fs")),
+        OutlineFused(..) => ("ink_vs", Some("ink_fused_fs")),
         OutlineStable {
             anisotropy: true, ..
         } => ("ink_vs", Some("ink_stable_fs")),

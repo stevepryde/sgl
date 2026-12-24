@@ -23,9 +23,6 @@ impl Scene {
         let ids = self
             .materials
             .add(device, queue, &mut self.rays, materials, images);
-        if ids.is_ok() {
-            self.edited();
-        }
         // A failure after the source grew still leaves it grown.
         self.refresh_scene_group(device);
         ids
@@ -162,12 +159,23 @@ impl Scene {
             self.outlines.invalidate();
             self.footprint_ink(id, &users);
         }
-        if old.transport_changed(&values)
-            && users
-                .iter()
-                .any(|&model| self.instances.gi_placements(model).next().is_some())
-        {
-            self.edited();
+        if old.transport_changed(&values) {
+            for &model in &users {
+                let owner = self.models.get(model)?;
+                for i in self.instances.gi_placements(model) {
+                    for (index, mesh) in owner.meshes.iter().enumerate() {
+                        if mesh.material == id
+                            && let Some(bounds) = i.mesh_bounds(owner, index)
+                        {
+                            self.gi_edits
+                                .record(crate::scene::static_edits::posed_bounds(
+                                    i.ray_edit_bounds(bounds),
+                                    i.state.pose,
+                                ));
+                        }
+                    }
+                }
+            }
         }
         let shader = |values: &SurfaceMaterial| values.shader.map(|shader| shader.shader);
         if shader(&old) != shader(&values) {
@@ -219,7 +227,6 @@ impl Scene {
 
     /// Removes a material no model's mesh uses.
     pub fn remove_material(&mut self, id: MaterialId) -> Result<(), SceneError> {
-        self.edited();
         let values = self.materials.get(id)?.values;
         if self
             .caustics

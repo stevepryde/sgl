@@ -2,9 +2,9 @@
 use serde_json::{Value, json};
 use sgl_3d::{
     Backdrop, BakedSpecularProbe, Camera, Decal, DecalId, DecalImageId, DirectionalLight,
-    DirectionalShadow, DynamicGiVolume, EnvironmentLight, Exposure, Fog, FogVolume, FrameInput,
-    Light, LightCookie, LightId, LightShape, LocalExposure, Scene, Sky, SpecularProbeBox,
-    SpecularProbeRadiance, SpecularProbeTexels, asset,
+    DirectionalShadow, EnvironmentLight, Exposure, Fog, FogVolume, FrameInput, Light, LightCookie,
+    LightId, LightShape, LocalExposure, Scene, Sky, SpecularProbeBox, SpecularProbeRadiance,
+    SpecularProbeTexels, asset,
     glam::{Mat4, Quat, Vec3, camera},
     settings::{
         AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, DynamicGiQuality,
@@ -116,35 +116,6 @@ pub fn resolve_settings(
         settings.antialiasing = aa;
     }
     Ok(settings)
-}
-
-/// The run's dynamic GI volume: none with `--no-gi`, else the `--gi-volume`
-/// file, else the recipe's (placed for its own scene), else, without a
-/// recipe, the `--max-quality` bundle's volume for the default asset.
-pub fn resolve_gi_volume(
-    recipe: Option<&Value>,
-    gi_volume_file: Option<&Value>,
-    max_quality: bool,
-    no_gi: bool,
-) -> Result<Option<DynamicGiVolume>, String> {
-    if no_gi {
-        return Ok(None);
-    }
-    if let Some(volume) = gi_volume_file {
-        return volume_from_json(volume).map(Some);
-    }
-    match recipe
-        .and_then(|r| r.get("dynamic_gi_volume"))
-        .filter(|v| !v.is_null())
-    {
-        Some(volume) => volume_from_json(volume).map(Some),
-        None if max_quality && recipe.is_some() => Err(
-            "--max-quality turns on dynamic GI, but this recipe has no dynamic_gi_volume; \
-             give --gi-volume FILE or --no-gi"
-                .into(),
-        ),
-        None => Ok(max_quality.then(gi_volume)),
-    }
 }
 
 pub fn compressed_format(manifest: &Value) -> Result<asset::CompressedFormat, String> {
@@ -927,19 +898,6 @@ pub fn rect_light() -> Light {
     }
 }
 
-/// Explicit authored volume input, shared by the native CLI and browser descriptor.
-pub fn volume_from_json(value: &Value) -> Result<DynamicGiVolume, String> {
-    Ok(DynamicGiVolume {
-        origin: Vec3::from_array(
-            serde_json::from_value(value["origin"].clone()).map_err(|e| e.to_string())?,
-        ),
-        spacing: Vec3::from_array(
-            serde_json::from_value(value["spacing"].clone()).map_err(|e| e.to_string())?,
-        ),
-        probes: serde_json::from_value(value["probes"].clone()).map_err(|e| e.to_string())?,
-    })
-}
-
 /// One explicitly authored outdoor local-reflection prototype, not an automatic bake.
 pub fn probe_from_json(value: &Value, rgba16: &[u8]) -> Result<BakedSpecularProbe, String> {
     let (face_size, expected_bytes) = probe_shape(value)?;
@@ -1040,14 +998,6 @@ pub fn probe_shape(value: &Value) -> Result<(u32, usize), String> {
         .map(|level| ((face_size >> level).pow(2) * 6 * 8) as usize)
         .sum();
     Ok((face_size, bytes))
-}
-
-pub fn gi_volume() -> DynamicGiVolume {
-    DynamicGiVolume {
-        origin: Vec3::new(-22., -1., -18.),
-        spacing: Vec3::splat(2.),
-        probes: [19, 8, 17],
-    }
 }
 
 pub fn frame(
@@ -1540,36 +1490,6 @@ mod tests {
                 assert!(frame.camera.view.is_finite());
                 assert!(frame.camera.projection.is_finite());
             }
-            if let Some(volume) = recipe.get("dynamic_gi_volume") {
-                volume_from_json(volume).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn sponza_sunlit_recipes_cover_the_source_building_not_just_the_courtyard() {
-        // Independent geometry bounds from the pinned Intel base + curtains
-        // export, including the far wood door at x=19.37..19.62 and roof at
-        // y=18.76. Covered receivers must not sit in the volume's sky-fallback
-        // fade merely because the visible courtyard itself fits the lattice.
-        let source_min = Vec3::new(-16.2456, -1.1311, -9.4021);
-        let source_max = Vec3::new(20.0013, 18.7572, 14.3639);
-        for source in [
-            include_str!("../../fixtures/sponza-sunlit.json"),
-            include_str!("../../fixtures/sponza-lamps.json"),
-        ] {
-            let recipe: Value = serde_json::from_str(source).unwrap();
-            let volume = volume_from_json(&recipe["dynamic_gi_volume"]).unwrap();
-            let end = volume.origin
-                + volume.spacing * Vec3::from_array(volume.probes.map(|n| (n - 1) as f32));
-            assert!(
-                volume.origin.cmple(source_min).all(),
-                "first probe must enclose source minimum"
-            );
-            assert!(
-                end.cmpge(source_max).all(),
-                "last probe must enclose source maximum"
-            );
         }
     }
 
@@ -1672,17 +1592,6 @@ mod tests {
         // Fields the bundle does not name stay the recipe's, not the
         // example default's (atmosphere off).
         assert!(resolved.atmosphere);
-        // The recipe's volume, placed for its scene, wins over the bundle's.
-        let volume = resolve_gi_volume(Some(&recipe), None, true, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            volume.origin,
-            volume_from_json(&recipe["dynamic_gi_volume"])
-                .unwrap()
-                .origin
-        );
-        assert_ne!(volume.origin, gi_volume().origin);
         // Later flags still apply over the bundle.
         let resolved =
             resolve_settings(Some(&recipe), None, true, true, Some(Antialiasing::Taa)).unwrap();
@@ -1696,16 +1605,6 @@ mod tests {
         let lean: Value =
             serde_json::from_str(include_str!("../../fixtures/bistro-lean.json")).unwrap();
         assert!(resolve_settings(Some(&lean), None, true, false, None).is_err());
-        assert!(resolve_gi_volume(Some(&lean), None, true, false).is_err());
-        assert_eq!(resolve_gi_volume(Some(&lean), None, true, true), Ok(None));
-        // Without a recipe the bundle brings its own volume.
-        assert_eq!(
-            resolve_gi_volume(None, None, true, false)
-                .unwrap()
-                .unwrap()
-                .origin,
-            gi_volume().origin
-        );
     }
 
     #[test]

@@ -35,7 +35,6 @@ macro_rules! context {
             pipelines: &mut $renderer.renderer.shared.pipelines,
             compiler: &$renderer.renderer.shared.compiler,
             history: $frame.history,
-            environment_revision: $renderer.view.sky.environment_revision(),
             hardware_rays: crate::view::frame::HardwareRays::of(
                 &$frame.effective,
                 $scene,
@@ -251,7 +250,7 @@ impl TestRenderer {
         );
         let gbuffer = super::effective::gbuffer_targets(scene, effective.source_id);
         effective.fused = effective.fused && shared.pipelines.fused_fits(gbuffer);
-        if view.targets.fit(device, gbuffer) {
+        if view.targets.fit(device, gbuffer, effective.deferred_gi) {
             view.reflections.forget_inputs();
             if let Some(post_fx) = view.post_fx.as_mut() {
                 post_fx.forget_inputs();
@@ -287,6 +286,9 @@ impl TestRenderer {
                 .end()
                 .max(u32::from(!scene.scatter.is_empty())),
         );
+        shared
+            .dynamic_gi
+            .prepare(device, scene, &effective, &input, &shared.compiler);
         let values = crate::stages::prepare::Prepare::run_view(
             device,
             queue,
@@ -298,6 +300,7 @@ impl TestRenderer {
             view.sizes.render,
             &mut view.views,
             &view.bindings.frame,
+            shared.dynamic_gi.uniform(),
         );
         view.history
             .set_primary_sun(&mut history, values.frame.primary_sun);
@@ -350,10 +353,7 @@ impl TestRenderer {
             (effective.fog, effective.aerial_perspective),
             view.sizes.render,
         );
-        self.renderer
-            .shared
-            .dynamic_gi
-            .prepare(device, scene, &effective);
+
         let Self { renderer, view } = self;
         let shared = &renderer.shared;
         let effective = narrowed;
@@ -379,7 +379,7 @@ impl TestRenderer {
             &view.views,
             view.shadows.maps(),
             view.fog.volume(),
-            shared.dynamic_gi.probes(),
+            (shared.dynamic_gi.atlas(), shared.dynamic_gi.generation()),
         );
         let frame = TestFrame {
             effective,

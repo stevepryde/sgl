@@ -7,7 +7,7 @@ All rendering settings (`settings::Settings`, [`src/settings.rs`](../src/setting
 
 ## Presets
 
-`Settings::preset` (`RenderPreset`: `Low`, `Medium`, `High` default) resolves any field set to `Preset` without overwriting the saved value; explicit choices always win. `ambient_occlusion` and `screen_space_reflections` default to `Off` and offer `Preset` so a game can opt in once and scale with tier switches. Fields without `Preset` must be set explicitly by game presets.
+`Settings::preset` (`RenderPreset`: `Low`, `Medium`, `High` default) resolves any field set to `Preset` without overwriting the saved value; explicit choices always win. `ambient_occlusion`, `screen_space_reflections` and `dynamic_gi` default to `Off` and offer `Preset` so a game can opt in once and scale with tier switches. Fields without `Preset` must be set explicitly by game presets.
 
 ## Settings
 
@@ -39,7 +39,7 @@ All rendering settings (`settings::Settings`, [`src/settings.rs`](../src/setting
 | Fog quality | `fog_quality` | `Preset`, `Low`, `High` | `Low` / `Low` / `High` | 64 depth slices × 64 (Low) or 128 (High) lateral froxels; perspective only. |
 | Fog fields | `fog_fields` | `true`, `false` | — | Enables 3D textured `FogField` boxes while atmosphere runs. |
 | Fog filter | `fog_filter` | `true`, `false` | — | Spatial blur across froxel slices before integration. |
-| Dynamic GI | `dynamic_gi` | `Preset`, `Off`, `Low`, `High`, `Ultra` | `Low` / `Low` / `High` | Scene-wide; both tiers with ray data. Max rays/probe & frame budget: Low 128 / 16k, High 256 / 32k, Ultra 512 / 64k. |
+| Dynamic GI | `dynamic_gi` | `Off`, `Preset`, `Low`, `Medium`, `High` | `Low` / `Medium` / `High` | Both tiers with ray data. Low uses 3 × 32³ cells. Medium (4 × 32³) and High (4 × 48³) add a same-frame second bounce. |
 | Volume paths | `volume_paths` | `true`, `false` | — | Enables `scene_volume_path` depth-layer passes on `Extended` tier (`VOLUME_NONE` when off or `Basic`). |
 | Heat shimmer | `heat_distortion` | `false`, `true` | — | Enables `Scene::update_heat_distortion` screen distortion. |
 | Depth of field | `depth_of_field` | `Off`, `Low`, `Medium`, `High` | — | Half-res gather rings: 2 / 3 / 4 (24 / 48 / 80 samples); perspective only. |

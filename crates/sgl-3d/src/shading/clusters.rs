@@ -52,7 +52,7 @@ pub(crate) const CLUSTER_HEADER_WORDS: usize = 3;
 /// holds a view (servers/rendering/rendering_server.cpp, revision
 /// ed1daf0bf001b61586d9930840f2f1394092c079; its default is 512). A single
 /// cluster lists a probe capture's every light and decal in the scene and a
-/// ray hit's every one reaching the view, and a dynamic GI probe ray's hit
+/// ray hit's every one reaching the view, and a voxel face
 /// outside the cascades' box every one reaching it, so this is a scene's
 /// limit there; a camera's candidates, every light and decal its frustum
 /// may hold, number no more, and so neither does a tile's list.

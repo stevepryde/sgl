@@ -34,7 +34,7 @@ settings SGL3D has today.
    to WebGPU's: 16 sampled textures, eight storage buffers and four storage
    textures per shader stage among them): compute shaders, indirect
    dispatch and draw (`DownlevelFlags::INDIRECT_EXECUTION`, which the
-   dynamic GI volume's dispatches and the GPU draw lists use), storage
+   voxel GI dispatches and the GPU draw lists use), storage
    buffers in vertex and fragment stages and cube-array textures. That
    rules out WebGPU's compatibility mode, which lacks those storage buffers
    and cube arrays, and wgpu's GL and GLES backend: WebGL2 lacks compute,
@@ -563,15 +563,14 @@ current capabilities and limits.
   frame ([#833](https://github.com/stevepryde/sgl/issues/833))
   ([Sky](sgl3d-architecture.md#designs-that-span-stages)).
 - **Dynamic diffuse GI (11,
-  [#21](https://github.com/stevepryde/sgl/issues/21)):** a game-placed volume of
-  probes lights static and moving surfaces with bounce light
-  ([dynamic GI](../crates/sgl-3d/docs/features.md#lighting-and-shadows)), scrolled
-  with the player by whole spacings.
+  [#21](https://github.com/stevepryde/sgl/issues/21)):** camera-following [voxel clipmaps](sgl3d/gi-fog-and-sky.md#dynamic-diffuse-gi)
+  light static and moving surfaces in the current frame. Opt into
+  `DynamicGiQuality::Preset` or an explicit quality level (default `Off`).
 - **Hardware ray-traced reflections and shadows (13,
   [#23](https://github.com/stevepryde/sgl/issues/23)):** behind the opt-in
   `Settings::hardware_ray_tracing` (off by default, [D-28](decisions.md)),
   on a device with ray queries, the scene builds its acceleration
-  structures and world-space reflections' and the dynamic GI volume's rays
+  structures and world-space reflection rays
   trace them; elsewhere they traverse the software BVHs. World-space
   reflections reach static content too where the game chooses
   `WorldSpaceReflections::All`. Metal runs the candidate form, in which

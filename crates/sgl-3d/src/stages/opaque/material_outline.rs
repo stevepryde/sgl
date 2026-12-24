@@ -47,7 +47,7 @@ pub(crate) fn encode(ctx: &mut FrameContext<'_>) {
     };
     if fused {
         draw(
-            OutlineFused(layout),
+            OutlineFused(layout, ctx.effective.deferred_gi),
             &mut [
                 attachment(&t.normal),
                 attachment(&t.material),
@@ -79,6 +79,7 @@ pub(crate) fn encode(ctx: &mut FrameContext<'_>) {
         }
         draw(
             OutlineColor {
+                deferred_gi: ctx.effective.deferred_gi,
                 source_id: layout.source_id,
             },
             &mut [

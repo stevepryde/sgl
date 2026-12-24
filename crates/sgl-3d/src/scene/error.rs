@@ -175,9 +175,6 @@ pub enum SceneError {
     /// A render origin (`Scene::move_origin`) is not finite, or would carry
     /// a position the scene holds past `f32`'s range.
     InvalidOrigin,
-    /// A dynamic GI volume's origin or spacing is not finite, its spacing
-    /// not positive, or it has fewer than two probes along an axis.
-    InvalidDynamicGiVolume,
     /// Invalid placement, cell dimensions, counts or plateau strength.
     InvalidLightGrid,
     /// Invalid box, number of cells or light values.
@@ -364,9 +361,6 @@ impl std::fmt::Display for SceneError {
             Self::InvalidLightGrid => "invalid light grid placement or step",
             Self::InvalidLightRegion => "invalid light region extent or cell data",
             Self::LightRegionOutside => "light region does not fit the installed grid",
-            Self::InvalidDynamicGiVolume => {
-                "a dynamic GI volume needs a finite origin, a finite positive spacing and at least two probes along each axis"
-            }
             Self::UnknownShaderResource => "the shader resource is not in this scene",
             Self::ShaderResourceInUse => "a shader, effect, particle pool, fog field or submitted vertex field still needs the resource",
             Self::ShaderResourceAlias => "reuse the existing handle for this GPU allocation",

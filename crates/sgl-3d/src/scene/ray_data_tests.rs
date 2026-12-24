@@ -3,8 +3,8 @@ use crate::asset::{Asset, CompressedFormat, CompressedImage, CpuMesh, Image, Ver
 use crate::deformation::{Influence, MeshDeformation};
 use crate::settings::{Antialiasing, DynamicGiQuality, Settings};
 use crate::{
-    Camera, DynamicGiVolume, FrameInput, InstanceState, Mobility, PreparedModel,
-    PreparedModelOptions, RayData, Scene, SceneError, SceneOptions, TestRenderer, test_support,
+    Camera, FrameInput, InstanceState, Mobility, PreparedModel, PreparedModelOptions, RayData,
+    Scene, SceneError, SceneOptions, TestRenderer, test_support,
 };
 use glam::{Mat4, Vec3};
 
@@ -31,7 +31,7 @@ fn prepared_mode_mismatch_preserves_content_and_resources() {
         let (ids, instance) =
             test_support::add_static(&device, &queue, &mut scene, test_support::cube());
         let before = scene.diagnostic_resources();
-        let edits = scene.edits;
+        let edits = scene.gi_edits.revision();
         let model_geometry = scene.drawn_model(ids.model).geometry;
         let counters = crate::counters::snapshot();
         assert!(matches!(
@@ -43,7 +43,7 @@ fn prepared_mode_mismatch_preserves_content_and_resources() {
             Err(SceneError::RayDataMismatch)
         ));
         assert_eq!(scene.diagnostic_resources(), before);
-        assert_eq!(scene.edits, edits);
+        assert_eq!(scene.gi_edits.revision(), edits);
         assert_eq!(scene.drawn_model(ids.model).geometry, model_geometry);
         assert_eq!(scene.instance(instance).unwrap().model, ids.model);
         assert_eq!(scene.models.slots.iter().count(), 1);
@@ -223,12 +223,12 @@ fn missing_compressed_companions_are_refused_before_retained_mutation() {
         });
         let mut enabled = scene(&device, &queue, RayData::Enabled);
         let before = enabled.diagnostic_resources();
-        let edits = enabled.edits;
+        let edits = enabled.gi_edits.revision();
         assert!(matches!(
             enabled.add_decal_image(image.clone()),
             Err(SceneError::MissingDecodedImage)
         ));
-        assert_eq!(enabled.edits, edits);
+        assert_eq!(enabled.gi_edits.revision(), edits);
         if !device
             .features()
             .contains(crate::graphics_device::compressed_image_feature(format))
@@ -252,7 +252,7 @@ fn missing_compressed_companions_are_refused_before_retained_mutation() {
             Err(SceneError::MissingDecodedImage)
         ));
         assert_eq!(enabled.diagnostic_resources(), before);
-        assert_eq!(enabled.edits, edits);
+        assert_eq!(enabled.gi_edits.revision(), edits);
         assert_eq!(enabled.materials.slots.iter().count(), 0);
         let delta = crate::counters::snapshot().since(&counters);
         assert_eq!(delta.buffers_created, 0);
@@ -375,16 +375,6 @@ fn both_modes_preserve_masked_deformed_raster_and_shadow_depth() {
                     instance,
                     &[Mat4::from_translation(Vec3::Z * -0.2)],
                     &[],
-                )
-                .unwrap();
-            scene
-                .set_dynamic_gi_volumes(
-                    &device,
-                    &[DynamicGiVolume {
-                        origin: Vec3::splat(-1.),
-                        spacing: Vec3::splat(2.),
-                        probes: [2; 3],
-                    }],
                 )
                 .unwrap();
             scene

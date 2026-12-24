@@ -322,7 +322,7 @@ pub struct SurfaceMaterial {
     pub outline: Option<crate::MaterialOutline>,
     /// Whether global illumination gathers the light the material gives off
     /// itself (its emission, and an unlit material's whole colour): today
-    /// the dynamic GI volume's probe rays. Set it false on a fixture that a
+    /// dynamic indirect lighting. Set it false on a fixture that a
     /// scene light stands for, such as a lamp's glowing panel beside its
     /// rectangle light, so its light reaches other surfaces once, through
     /// the light, as Unity's emission "Global Illumination: None" keeps a

@@ -267,12 +267,22 @@ impl SharedTargets {
     /// Fits the optional G-buffer targets (`material` format, `anisotropy`
     /// and `source_id`) to `want`, reallocating only those whose state
     /// changed. Returns whether any target view was replaced.
-    pub fn fit(&mut self, device: &wgpu::Device, want: gbuffer::GBufferTargets) -> bool {
-        if self.layout == want {
+    pub fn fit(
+        &mut self,
+        device: &wgpu::Device,
+        want: gbuffer::GBufferTargets,
+        deferred: bool,
+    ) -> bool {
+        let format = gbuffer::response_format(gbuffer::ambient_format(device), deferred);
+        let replace = self.ambient.texture().format() != format;
+        if self.layout == want && !replace {
             return false;
         }
         let extent = self.depth.texture().size();
         let size = [extent.width, extent.height];
+        if replace {
+            self.ambient = target(device, "jittered ambient light", size, format);
+        }
         if self.layout.coated != want.coated {
             self.material = target(
                 device,

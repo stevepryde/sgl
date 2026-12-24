@@ -339,8 +339,8 @@ impl Scene {
             self.resources = super::next_generation();
         }
         self.decals.repack(layout);
+        self.gi_lighting += 1;
         let id = self.lights.slots.insert(light);
-        self.gi_edits.light(&light);
         self.count_light(&light, true);
         let decals = &self.decals;
         self.lights
@@ -363,15 +363,12 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let old = *self.lights.get(id)?;
         let layout = self.light_layout(&light, Some(id))?;
-        if old != light {
-            if old.position != light.position || old.range != light.range {
-                self.gi_edits.light(&old);
-            }
-            self.gi_edits.light(&light);
-        }
         self.decals.repack(layout);
         self.count_light(&old, false);
         self.count_light(&light, true);
+        if old != light {
+            self.gi_lighting += 1;
+        }
         *self.lights.slots.get_mut(id).unwrap() = light;
         let decals = &self.decals;
         self.lights
@@ -386,7 +383,7 @@ impl Scene {
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownLight)?;
-        self.gi_edits.light(&light);
+        self.gi_lighting += 1;
         self.count_light(&light, false);
         Ok(())
     }

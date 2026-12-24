@@ -556,7 +556,6 @@ fn scene_trace_model(
 // closer than it, or with `any_hit` the first; else `nearest`.
 fn scene_trace_instances(
  root:u32,
- ddgi:bool,
  ray:SceneRay,
  any_hit:bool,
  receiver:vec2<u32>,
@@ -649,9 +648,6 @@ fn scene_trace_instances(
   let leaf_count=min(leaf_records.y,SCENE_BVH_LEAF_PRIMITIVES);
   for(var leaf=0u;leaf<leaf_count;leaf++) {
    let index=scene_instances[leaf_records.x+leaf*SCENE_BVH_INSTANCE_WORDS];
-   if ddgi && (objects[index].flags&OBJECT_DDGI)==0u {
-    continue;
-   }
    let hit=scene_trace_model(index,ray,any_hit,receiver,sides,open_end,maximum,visits,stack);
    if hit.intersection.x==0u {
     continue;
@@ -681,15 +677,14 @@ fn scene_walk(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,o
  var stack:SceneBvhStack;
  var roots=array<u32,2>(0u,0u);
  var count=0u;
- let ddgi=kinds==SCENE_KIND_DDGI;
- if ddgi || (kinds&SCENE_KIND_STATIC)!=0u {
+ if (kinds&SCENE_KIND_STATIC)!=0u {
   let root=scene_source[SCENE_HEADER_STATIC_ROOT];
   if root!=0u {
    roots[count]=root;
    count+=1u;
   }
  }
- if ddgi || (kinds&SCENE_KIND_MOVING)!=0u {
+ if (kinds&SCENE_KIND_MOVING)!=0u {
   let root=scene_source[SCENE_HEADER_MOVING_ROOT];
   if root!=0u {
    roots[count]=root;
@@ -697,7 +692,7 @@ fn scene_walk(ray:SceneRay,kinds:u32,any_hit:bool,receiver:vec2<u32>,sides:u32,o
   }
  }
  for (var kind=0u;kind<count;kind++) {
-  hit=scene_trace_instances(roots[kind],ddgi,ray,any_hit,receiver,sides,open_end,hit,&visits,&stack);
+  hit=scene_trace_instances(roots[kind],ray,any_hit,receiver,sides,open_end,hit,&visits,&stack);
   if scene_bvh_exhausted(visits) {
    scene_observe_walks(visits);
    return miss;

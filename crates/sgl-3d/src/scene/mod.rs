@@ -1,6 +1,6 @@
 //! The scene layer: [`Scene`], the retained content a game adds, edits and
 //! removes (shaders, materials, models, instances, selections, lights,
-//! decals, environments, probes, dynamic GI volumes and transient geometry),
+//! decals, environments, probes and transient geometry),
 //! with the GPU buffers that mirror it and the ray-query structures built
 //! from its geometry. Oceans retain the primary sampling footprint for
 //! motion. Ray emission chains follow the frame's active
@@ -11,7 +11,6 @@ pub(crate) mod caustics;
 mod decal_atlas;
 pub(crate) mod decals;
 pub(crate) mod deformation;
-pub(crate) mod dynamic_gi;
 pub(crate) mod environments;
 pub(crate) mod error;
 pub(crate) mod footprints;
@@ -156,31 +155,17 @@ pub struct Scene {
     scene_layout: wgpu::BindGroupLayout,
     /// The specular probe collection: the baked probes and the live ones.
     probes: Option<probes::UploadedProbes>,
-    /// Linear sampling for GI probes and the runtime light grid.
+    /// Linear sampling for the GI atlas and the runtime light grid.
     pub(crate) gi_sampler: wgpu::Sampler,
     pub(crate) light_grid: Box<light_grid::GridTexture>,
-    /// The dynamic GI volumes' placements, finest first
-    /// (`Scene::set_dynamic_gi_volumes`).
-    pub(crate) dynamic_gi: Box<crate::content::dynamic_gi::Cascades<dynamic_gi::InstalledVolume>>,
     /// This scene among every scene created: a renderer given another scene
     /// restarts its history.
     pub(crate) id: u64,
     /// Changes whenever a resource renderers bind in group 0 is replaced
     /// (lights, decals, the decal atlas, light grid and specular probes).
     pub(crate) resources: u64,
-    /// Changes with every edit to the content the dynamic GI volume's rays
-    /// see and light (`Scene::edited`): each public edit that changes
-    /// something except local lights, grid writes and moving poses (gi_edits), specular
-    /// probes, transient effects and a deforming instance's
-    /// pose and deformation, which the portable path's rays do not see
-    /// (`deformation_edits`). A converged volume pauses while it holds
-    /// still.
-    pub(crate) edits: u64,
+    pub(crate) gi_lighting: u64,
     pub(crate) gi_edits: gi_edits::GiEdits,
-    /// Changes with every edit of a capture-visible deforming instance's
-    /// pose or deformation, which rays see while the hardware path traces
-    /// them, so the dynamic GI volume's pause counts them then.
-    pub(crate) deformation_edits: u64,
     /// Caller-authored glow, heat and mist geometry.
     pub(crate) transient: Box<transient::Transient>,
     /// Device-resident sparks and their pending game step.
@@ -288,17 +273,15 @@ impl Scene {
             probes: None,
             light_grid: Box::new(light_grid::GridTexture::new(device)),
             gi_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("dynamic GI probe atlas"),
+                label: Some("dynamic GI atlas"),
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            dynamic_gi: Box::default(),
             id: next_generation(),
             resources: next_generation(),
-            edits: 0,
+            gi_lighting: 0,
             gi_edits: gi_edits::GiEdits::default(),
-            deformation_edits: 0,
             transient: Box::new(transient::Transient::new(device)),
             particles: Default::default(),
             sprites: Box::default(),
@@ -314,17 +297,6 @@ impl Scene {
     /// This scene's immutable ray-data capability.
     pub fn ray_data(&self) -> RayData {
         self.ray_data
-    }
-
-    /// Records an edit to content the dynamic GI volume sees (`edits`).
-    pub(crate) fn edited(&mut self) {
-        self.edits = self.edits.wrapping_add(1);
-    }
-
-    /// Records an edit of a GI-contributing deforming instance
-    /// (`deformation_edits`).
-    pub(crate) fn deformation_edited(&mut self) {
-        self.deformation_edits = self.deformation_edits.wrapping_add(1);
     }
 
     fn buffers(instances: &instances::Instances, rays: &rays::SceneRays) -> [wgpu::Buffer; 4] {
@@ -635,14 +607,6 @@ impl Scene {
         if let Some(mut acceleration) = self.acceleration.take() {
             acceleration.free_snapshots(&mut self.rays);
         }
-    }
-
-    /// Revision of DDGI-visible deformed ray geometry, advancing when an
-    /// admitted deformed BLAS builds or hardware deformed membership changes.
-    pub(crate) fn deformed_ray_revision(&self) -> u64 {
-        self.acceleration
-            .as_ref()
-            .map_or(0, |acceleration| acceleration.deformed_ray_revision())
     }
 
     /// The hardware path's acceleration structures.

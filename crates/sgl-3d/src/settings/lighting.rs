@@ -73,57 +73,32 @@ impl FogQuality {
     }
 }
 
-/// Dynamic diffuse GI from the scene's volumes of probes
-/// (`Scene::set_dynamic_gi_volumes`), Wicked Engine's DDGI: the most rays
-/// each probe traces a frame. `Preset` selects `Low` on Low and Medium and
-/// `High` on High. A probe whose light has settled traces a few
-/// whatever the tier; one whose light changes traces up to the most, and so
-/// settles faster and with less noise at High, faster still at Ultra. Off
-/// traces none, and surfaces take their indirect diffuse light as without a
-/// volume. Without a volume nothing runs at any tier. At every tier but
-/// Off, each camera pixel of a static opaque surface takes the volumes'
-/// light once, after the G-buffer, at its own point and normal, rather than
-/// at every fragment drawn (D-169).
+/// Deterministic clipmap GI. Preset follows the render tier. Medium and High add a second bounce.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DynamicGiQuality {
-    /// Scales with `Settings::preset`: `Low` on Low and Medium, `High` on High.
     #[default]
-    Preset,
     Off,
-    /// Up to 128 rays a probe.
+    Preset,
     Low,
-    /// Up to 256 rays a probe, Wicked's default.
+    Medium,
     High,
-    /// Up to 512 rays a probe, and twice High's rays a frame: a probe's
-    /// light settles with half the noise of High's for its rays. A lattice
-    /// too large for the device to hold 512 rays a probe takes as many as
-    /// it holds, never fewer than High's.
-    Ultra,
 }
-
 impl DynamicGiQuality {
-    /// The chosen dynamic GI quality (never `Preset`).
     pub fn resolve(self, preset: RenderPreset) -> Self {
-        match self {
-            Self::Preset => match preset {
-                RenderPreset::Low | RenderPreset::Medium => Self::Low,
-                RenderPreset::High => Self::High,
-            },
-            other => other,
+        match (self, preset) {
+            (Self::Preset, RenderPreset::Low) => Self::Low,
+            (Self::Preset, RenderPreset::Medium) => Self::Medium,
+            (Self::Preset, RenderPreset::High) => Self::High,
+            _ => self,
         }
     }
-
-    /// The most rays a probe traces a frame, while it runs. Requires a resolved
-    /// tier (never `Preset`).
-    pub(crate) const fn rays(self) -> Option<u32> {
+    pub(crate) fn tier(self) -> Option<RenderPreset> {
         match self {
             Self::Off => None,
-            Self::Low => Some(128),
-            Self::High => Some(256),
-            Self::Ultra => Some(crate::shading::dynamic_gi::MOST_RAYS),
-            Self::Preset => {
-                panic!("DynamicGiQuality::Preset must be resolved before stage use")
-            }
+            Self::Low => Some(RenderPreset::Low),
+            Self::Medium => Some(RenderPreset::Medium),
+            Self::High => Some(RenderPreset::High),
+            Self::Preset => unreachable!(),
         }
     }
 }

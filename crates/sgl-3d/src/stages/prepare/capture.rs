@@ -130,7 +130,7 @@ impl Prepare {
         (center, content): (Vec3, Casters),
         (faces, culled, hidden): (std::ops::Range<u32>, bool, u32),
         cascade_size: u32,
-        dynamic_gi: &Cascades<ProbePlacement>,
+        dynamic_gi: &crate::shading::dynamic_gi::VoxelGiUniform,
         views: &mut CaptureViews,
     ) -> crate::shading::uniforms::PrimarySunUniform {
         let shadow = FrameShadow::capture(input, center, cascade_size, scene.origin());

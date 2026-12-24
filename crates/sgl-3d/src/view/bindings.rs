@@ -95,9 +95,8 @@ struct SceneGroups {
     resources: u64,
     /// The environment's textures they bind.
     environment: EnvironmentViews,
-    /// The camera's clusters, the ray hits' lists and the volume's probe
-    /// hits' lists they bind.
-    clusters: [wgpu::Buffer; 3],
+    /// The camera's clusters and the ray hits' lists they bind.
+    clusters: [wgpu::Buffer; 2],
     /// The local-light shadow records they bind.
     local_records: wgpu::Buffer,
     /// The shadow maps they bind: the directional cascades, the local-light
@@ -105,7 +104,7 @@ struct SceneGroups {
     shadow_maps: [wgpu::TextureView; 3],
     /// The fog volume they bind.
     fog: wgpu::TextureView,
-    /// The dynamic GI volume's probes or their stand-in.
+    /// The active directional atlas or its stand-in.
     dynamic_gi: wgpu::TextureView,
     /// The camera's lit group, with the installed probes, which its
     /// blended surfaces sample: source completion adds opaque surfaces'
@@ -115,9 +114,6 @@ struct SceneGroups {
     /// the static shadow layers and the installed probes, since they run no
     /// source completion and add probe specular themselves, as captures do.
     ray_hit_lit: wgpu::BindGroup,
-    /// The lit group of the dynamic GI probe rays' hits: as world-space ray
-    /// hits', with the volume's light and decal list.
-    volume_lit: wgpu::BindGroup,
     /// The camera's sky and transient group.
     camera_unlit: wgpu::BindGroup,
 }
@@ -186,20 +182,24 @@ pub(crate) struct FrameBindings {
     /// The fog volume every group 0 binds and its sampler, which the fog
     /// stage writes.
     fog: (wgpu::TextureView, wgpu::Sampler),
-    /// The probe atlas or the stage's neutral stand-in.
+    /// The voxel atlas or the stage's neutral stand-in.
     dynamic_gi: wgpu::TextureView,
     camera_view: wgpu::Buffer,
     cascades: [wgpu::BindGroup; super::cascades::MAX_SHADOW_CASCADES],
     groups: Option<SceneGroups>,
+    alternate: Option<SceneGroups>,
     /// Each live probe refresh face's lit and unlit groups
     /// (`refresh_groups`).
     pub(crate) refresh: Arc<RefreshGroups>,
     refresh_scene: Option<u64>,
+    refresh_resources: u64,
+    refresh_gi: Option<u64>,
+    pub gi_generation: Option<u64>,
 }
 
 impl FrameBindings {
     /// Group 0 for `views` over `layouts`, binding `shadow_maps`, `fog`
-    /// and the `dynamic_gi` probes until a frame refreshes them, with the
+    /// and the `dynamic_gi` atlas until a frame refreshes it, with the
     /// layouts of groups 1 and 3.
     pub fn new(
         device: &wgpu::Device,
@@ -214,7 +214,9 @@ impl FrameBindings {
             device,
             "camera frame",
             bytemuck::bytes_of(&FrameUniform::zeroed()),
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         );
         let shadow_group = |label, view: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -242,7 +244,11 @@ impl FrameBindings {
             camera_view: views.camera.buffer.clone(),
             cascades,
             groups: None,
+            alternate: None,
             refresh_scene: None,
+            refresh_resources: 0,
+            refresh_gi: None,
+            gi_generation: None,
             refresh: Arc::new(Mutex::new(std::array::from_fn(|_| {
                 [
                     CachedGroup::new(layouts.lit.layout.clone()),
@@ -259,11 +265,12 @@ impl FrameBindings {
     pub fn release_shadow_maps(&mut self, shadows: ShadowMaps) {
         self.shadow_maps = shadows;
         self.groups = None;
+        self.alternate = None;
         self.forget_refresh_groups();
     }
 
     /// The same GI atlas used by inline lighting and source completion.
-    pub fn dynamic_gi_probes(&self) -> &wgpu::TextureView {
+    pub fn dynamic_gi_atlas(&self) -> &wgpu::TextureView {
         &self.dynamic_gi
     }
 
@@ -282,10 +289,17 @@ impl FrameBindings {
         views: &FrameViews,
         shadows: ShadowMaps,
         fog: FogVolume<'_>,
-        dynamic_gi: &wgpu::TextureView,
+        (dynamic_gi, generation): (&wgpu::TextureView, Option<u64>),
     ) {
+        if self.gi_generation != generation {
+            self.groups = None;
+            self.alternate = None;
+            self.gi_generation = generation;
+        }
         if self.refresh_scene.is_some_and(|id| {
             id != scene.id
+                || self.refresh_resources != scene.resources
+                || self.refresh_gi != generation
                 || !scene.has_live_probes()
                 || self.shadow_maps.directional != shadows.directional
                 || self.fog.0 != *fog.view
@@ -298,7 +312,6 @@ impl FrameBindings {
         let clusters = [
             views.clusters.buffer().clone(),
             views.ray_lists.buffer().clone(),
-            views.volume_lists.buffer().clone(),
         ];
         let local_records = self.shadow_maps.local_records.clone();
         let maps = &self.shadow_maps;
@@ -307,15 +320,29 @@ impl FrameBindings {
             maps.local_atlas.clone(),
             maps.local_layers.clone(),
         ];
-        if self.groups.as_ref().is_some_and(|groups| {
+        let same_except_gi = |groups: &SceneGroups| {
             groups.resources == scene.resources
                 && groups.environment == environment
                 && groups.clusters == clusters
                 && groups.local_records == local_records
                 && groups.shadow_maps == shadow_maps
                 && groups.fog == self.fog.0
-                && groups.dynamic_gi == self.dynamic_gi
-        }) {
+        };
+        if self.alternate.as_ref().is_some_and(|g| !same_except_gi(g)) {
+            self.alternate = None;
+        }
+        if self
+            .alternate
+            .as_ref()
+            .is_some_and(|g| g.dynamic_gi == self.dynamic_gi)
+        {
+            std::mem::swap(&mut self.groups, &mut self.alternate);
+        }
+        if self
+            .groups
+            .as_ref()
+            .is_some_and(|groups| same_except_gi(groups) && groups.dynamic_gi == self.dynamic_gi)
+        {
             return;
         }
         let probes = scene.specular_probes().unwrap_or(&self.empty_probes);
@@ -339,18 +366,12 @@ impl FrameBindings {
             self.static_local_shadows(&self.shadow_maps.local_records),
             &self.dynamic_gi,
         );
-        let volume_lit = self.lit_group(
-            device,
-            scene,
-            &environment,
-            [&self.camera_view, &self.frame],
-            probes,
-            &clusters[2],
-            self.static_local_shadows(&self.shadow_maps.local_records),
-            &self.dynamic_gi,
-        );
         let camera_unlit =
             self.unlit_group(device, scene, &environment, &self.camera_view, &self.frame);
+        self.alternate = self
+            .groups
+            .take()
+            .filter(|old| same_except_gi(old) && old.dynamic_gi != self.dynamic_gi);
         self.groups = Some(SceneGroups {
             resources: scene.resources,
             environment,
@@ -361,7 +382,6 @@ impl FrameBindings {
             dynamic_gi: self.dynamic_gi.clone(),
             camera_lit,
             ray_hit_lit,
-            volume_lit,
             camera_unlit,
         });
     }
@@ -397,11 +417,12 @@ impl FrameBindings {
                     &self.dynamic_gi,
                 ),
             );
-            group.get_from(
+            group.get_for_alternating(
                 device,
                 "wet surfaces",
                 entries.into_iter().chain(extra),
-                None,
+                group0::DYNAMIC_GI_ATLAS,
+                self.gi_generation,
             )
         } else {
             let entries = unlit_entries(&self.fog, scene, self.environment(), buffers);
@@ -419,11 +440,6 @@ impl FrameBindings {
 
     pub fn ray_hit_lit(&self) -> &wgpu::BindGroup {
         &self.groups().ray_hit_lit
-    }
-
-    /// The lit group of the dynamic GI probe rays' hits.
-    pub fn volume_lit(&self) -> &wgpu::BindGroup {
-        &self.groups().volume_lit
     }
 
     pub fn camera_unlit(&self) -> &wgpu::BindGroup {
@@ -527,8 +543,12 @@ impl FrameBindings {
         buffers: [&wgpu::Buffer; 2],
         clusters: &wgpu::Buffer,
         local: LocalShadows<'_>,
-        dynamic_gi: &wgpu::TextureView,
+        (dynamic_gi, generation): (&wgpu::TextureView, Option<u64>),
     ) -> [wgpu::BindGroup; 2] {
+        if self.refresh_gi != generation {
+            self.forget_refresh_groups();
+            self.refresh_gi = generation;
+        }
         let probes = scene.specular_probes().unwrap_or(&self.empty_probes);
         let lit = lit_entries(
             (&self.shadow_maps, &self.fog),
@@ -537,9 +557,18 @@ impl FrameBindings {
         );
         let unlit = unlit_entries(&self.fog, scene, environment, buffers);
         self.refresh_scene = Some(scene.id);
+        self.refresh_resources = scene.resources;
         let [lit_group, unlit_group] = &mut self.refresh.lock().unwrap()[face];
         [
-            lit_group.get(device, LIT_LABEL, &lit).clone(),
+            lit_group
+                .get_for_alternating(
+                    device,
+                    LIT_LABEL,
+                    lit.into_iter(),
+                    group0::DYNAMIC_GI_ATLAS,
+                    generation,
+                )
+                .clone(),
             unlit_group.get(device, UNLIT_LABEL, &unlit).clone(),
         ]
     }
@@ -549,6 +578,8 @@ impl FrameBindings {
     /// longer (#1007); the next refresh makes them again.
     pub fn forget_refresh_groups(&mut self) {
         self.refresh_scene = None;
+        self.refresh_resources = 0;
+        self.refresh_gi = None;
         for groups in &mut *self.refresh.lock().unwrap() {
             for group in groups {
                 group.forget();
@@ -594,7 +625,7 @@ const LIT_LABEL: &str = "scene lighting and local environment";
 const UNLIT_LABEL: &str = "sky and transient frame";
 
 /// Lit resources in the same order for both tiers, including the
-/// probe atlas or the stand-in when no cascades are active.
+/// voxel atlas or the stand-in when no cascades are active.
 fn lit_entries<'a>(
     (shadow_maps, fog): (&'a ShadowMaps, &'a (wgpu::TextureView, wgpu::Sampler)),
     (scene, environment, [view, frame], probes): (
@@ -630,7 +661,7 @@ fn lit_entries<'a>(
         texture(group0::FOG_VOLUME, &fog.0),
         sampler(group0::FOG_SAMPLER, &fog.1),
         texture(group0::LIGHT_GRID, scene.light_grid.view()),
-        texture(group0::DYNAMIC_GI_PROBES, dynamic_gi),
+        texture(group0::DYNAMIC_GI_ATLAS, dynamic_gi),
     ]
 }
 

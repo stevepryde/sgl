@@ -1,46 +1,7 @@
-//! Dynamic diffuse GI in a lit interior: a room with red and green walls,
-//! lit by the sun through a window and by a lamp under the ceiling, with two
-//! boxes moving through it. A dynamic GI volume of probes fills the room
-//! (`Scene::set_dynamic_gi_volumes`), so the walls bounce coloured light onto
-//! each other and onto the moving boxes, and the corners away from the
-//! window stay dark; `--quality off` renders it with the frame's ambient
-//! alone for comparison.
-//!
-//! Run with `cargo run -p sgl-3d-examples --release --example dynamic_gi --
-//! target/dynamic_gi.png`. Optional `--frames N` (120), `--quality
-//! off|low|high|ultra` (`Settings::dynamic_gi`, High), `--probes X,Y,Z` (8,5,8)
-//! spreading that many probes over the room, and `--timing`, which prints
-//! the dynamic GI stage's GPU time in each frame, as its probes start and
-//! settle, and each pass's median and 95th percentile over the second half
-//! of the frames, where the device has timestamp queries; `--still` parks
-//! the boxes. They only receive GI, so the volume can pause even in motion,
-//! and `--edit N` moves the lamp at frame N, which starts it again.
-//! `--counters` observes the stage (`Diagnostics::dynamic_gi`), waiting for
-//! each frame so none is skipped, and prints each frame's probes, the
-//! stride its periods took, its hardware queries and portable BVH visits.
-//! Time it in a separate run, as observing adds work to the
-//! frame.
-//! `--stripe` adds a moving HDR panel and a reflective floor. Both ray
-//! passes read the panel’s raster input. `--still` leaves the field untouched.
-//! `--scroll` walks the camera along the room with a volume half as long
-//! that follows it, installed each frame with its origin moved by whole
-//! spacings, so it scrolls: the probes that stay keep their light, and those
-//! that enter start afresh. `--cascades` adds a second, finer volume under
-//! the room's: probes half as far apart about the middle of the view, which
-//! light what they surround and hand over to the room's volume at their
-//! edge; with `--scroll` it follows the camera, its origin given as it is
-//! and its probes kept on their lattice by the scene, and `--counters` then
-//! prints each volume's counts. `--hardware-ray-tracing` opts in to hardware ray
-//! tracing: the device is requested with its feature
-//! (`graphics_device::ray_tracing_features`, under wgpu's experimental
-//! token) and `Settings::hardware_ray_tracing` is on, so a device that has
-//! it traces the probes' rays through the scene's acceleration structures;
-//! it prints whether it did (`Renderer::ray_tracing_in_effect`). Printed
-//! numbers are diagnostics, not image QA.
 use sgl_3d::glam::camera;
 use sgl_3d::{
-    Camera, DirectionalLight, DirectionalShadow, DynamicGiVolume, FrameInput, HemisphereLight,
-    InstanceState, Light, LightShape, Mobility, Renderer, Scene, View, ViewFrame, ViewOutput,
+    Camera, DirectionalLight, DirectionalShadow, FrameInput, HemisphereLight, InstanceState, Light,
+    LightShape, Mobility, Renderer, Scene, View, ViewFrame, ViewOutput,
     asset::{Asset, Material},
     environment::{EnvironmentMap, PmremAtlas},
     glam::{Mat4, Vec3},
@@ -57,12 +18,10 @@ struct Options {
     output: PathBuf,
     frames: u32,
     quality: DynamicGiQuality,
-    probes: [u32; 3],
     timing: bool,
     counters: bool,
     still: bool,
     scroll: bool,
-    cascades: bool,
     edit: Option<u32>,
     hardware: bool,
 }
@@ -73,12 +32,10 @@ impl Options {
             output: "target/sgl-3d-dynamic-gi.png".into(),
             frames: 120,
             quality: DynamicGiQuality::High,
-            probes: [8, 5, 8],
             timing: false,
             counters: false,
             still: false,
             scroll: false,
-            cascades: false,
             edit: None,
             hardware: false,
             stripe: false,
@@ -94,33 +51,22 @@ impl Options {
                         Some("off") => DynamicGiQuality::Off,
                         Some("low") => DynamicGiQuality::Low,
                         Some("high") => DynamicGiQuality::High,
-                        Some("ultra") => DynamicGiQuality::Ultra,
-                        _ => return Err("--quality requires off, low, high or ultra".into()),
+                        Some("medium") => DynamicGiQuality::Medium,
+                        _ => return Err("--quality requires off, low, medium or high".into()),
                     }
-                }
-                "--probes" => {
-                    let counts = args.next().ok_or("--probes requires X,Y,Z")?;
-                    let counts: Vec<u32> = counts
-                        .split(',')
-                        .map(str::parse)
-                        .collect::<Result<_, _>>()?;
-                    options.probes = counts
-                        .try_into()
-                        .map_err(|_| "--probes requires three counts")?;
                 }
                 "--timing" => options.timing = true,
                 "--counters" => options.counters = true,
                 "--stripe" => options.stripe = true,
                 "--still" => options.still = true,
                 "--scroll" => options.scroll = true,
-                "--cascades" => options.cascades = true,
                 "--hardware-ray-tracing" => options.hardware = true,
                 "--edit" => {
                     options.edit = Some(args.next().ok_or("--edit requires a frame")?.parse()?)
                 }
                 "--help" | "-h" => {
                     println!(
-                        "dynamic_gi [output.png] [--frames N] [--quality off|low|high|ultra] [--probes X,Y,Z] [--timing] [--counters] [--stripe] [--still] [--scroll] [--cascades] [--edit N] [--hardware-ray-tracing]"
+                        "dynamic_gi [output.png] [--frames N] [--quality off|low|medium|high] [--timing] [--counters] [--stripe] [--still] [--scroll] [--edit N] [--hardware-ray-tracing]"
                     );
                     std::process::exit(0);
                 }
@@ -257,7 +203,7 @@ fn dynamic_gi_ms(frame: &FrameTime) -> Vec<(&'static str, f64)> {
     frame
         .passes
         .iter()
-        .filter(|pass| pass.name.starts_with("dynamic GI"))
+        .filter(|pass| pass.name.starts_with("GI "))
         .map(|pass| (pass.name, pass.ms))
         .collect()
 }
@@ -343,34 +289,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let lamp_id = scene.add_light(&device, &queue, lamp)?;
-    // The outer layer of probes lies inside the walls, floor and ceiling,
-    // halfway through each slab, so the volume covers every surface in the
-    // room with no probe on one (a probe on a surface sees both its sides
-    // at once). A probe inside a slab sees only the slab's backs, so the
-    // receivers in the room weigh it as occluded.
-    let counts = Vec3::from_array(options.probes.map(|n| n as f32));
-    let room = Vec3::new(2. * HALF, HEIGHT, 2. * HALF);
-    let spacing = (room + WALL) / (counts - 1.);
-    let lattice = Vec3::new(-HALF, 0., -HALF) - WALL * 0.5;
-    // With `--scroll`, half the probes along x, on the same lattice, centred
-    // on the camera by whole spacings: the game keeps its volume on one
-    // lattice as it moves it, and the scene scrolls it.
-    let mut probes = options.probes;
-    if options.scroll {
-        probes[0] = probes[0] / 2 + 1;
-    }
-    let volume_at = |eye: Vec3| {
-        let mut origin = lattice;
-        if options.scroll {
-            let first = (eye.x - lattice.x) / spacing.x - (probes[0] - 1) as f32 * 0.5;
-            origin.x += first.round() * spacing.x;
-        }
-        DynamicGiVolume {
-            origin,
-            spacing,
-            probes,
-        }
-    };
     let eye_at = |frame_index: u32| {
         let walk = if options.scroll {
             2.4 * (frame_index as f32 / 60. * 0.5).sin()
@@ -379,24 +297,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         };
         Vec3::new(0.6 + walk, 1.7, 3.6)
     };
-    // With `--cascades`, a finer volume first: eight probes an axis, half as
-    // far apart, about a point two and a half metres ahead of the camera.
-    // Its origin is given as it falls; the scene keeps its probes on their
-    // lattice and scrolls them as it moves.
-    let volumes_at = |eye: Vec3| {
-        let fine = DynamicGiVolume {
-            origin: eye + Vec3::new(0., -0.6, -2.5) - spacing * 0.5 * 3.5,
-            spacing: spacing * 0.5,
-            probes: [8; 3],
-        };
-        let room = volume_at(eye);
-        if options.cascades {
-            vec![fine, room]
-        } else {
-            vec![room]
-        }
-    };
-    scene.set_dynamic_gi_volumes(&device, &volumes_at(eye_at(0)))?;
     let environment = scene.add_environment(&device, &queue, &sky())?;
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("dynamic GI output"),
@@ -487,7 +387,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         if options.scroll {
             let eye = eye_at(frame_index);
             frame.camera = camera_at(eye);
-            scene.set_dynamic_gi_volumes(&device, &volumes_at(eye))?;
         }
         if options.edit == Some(frame_index) {
             let moved = Light {
@@ -566,14 +465,11 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         image::ColorType::Rgba8,
     )?;
     println!(
-        "Rendered {} frames, {}x{}, dynamic GI {:?} with {}x{}x{} probes; {}",
+        "Rendered {} frames, {}x{}, dynamic GI {:?}; {}",
         options.frames,
         size[0],
         size[1],
         options.quality,
-        probes[0],
-        probes[1],
-        probes[2],
         options.output.display()
     );
     if options.hardware {
@@ -590,7 +486,6 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
 
 /// Prints the dynamic GI stage's GPU time in each frame, then the median
 /// and 95th percentile of every pass over the second half of the frames,
-/// once the probes have started.
 fn report(times: &[FrameTime]) {
     let totals: Vec<String> = times
         .iter()
@@ -618,69 +513,11 @@ fn report(times: &[FrameTime]) {
     }
 }
 
-/// Prints each observed frame's probes, rays and BVH node visits, volume by
-/// volume, then each volume's medians over the second half of its frames
-/// and how many of those frames took each stride.
 fn report_counts(reports: &[sgl_3d::diagnostics::DynamicGiReport]) {
-    for r in reports {
-        if r.skipped > 0 {
-            println!("{} observed frames skipped", r.skipped);
-        }
-        println!(
-            "frame {} volume {}: probes {}/{} traced ({} unblended), blended asked {} rays, stride {}, by rays {:?}; rays {} + {} fixed, {} hits; primary {:?}; visibility {:?}; paused {}, converged {}, changes {:?}",
-            r.frame,
-            r.cascade,
-            r.traced_probes,
-            r.probes,
-            r.unblended_probes,
-            r.blended_requests,
-            r.stride,
-            r.probes_by_rays,
-            r.rays,
-            r.fixed_rays,
-            r.hits,
-            r.primary,
-            r.visibility,
-            r.paused,
-            r.converged,
-            r.changes,
-        );
-    }
-    let volumes = reports.iter().map(|r| r.cascade + 1).max().unwrap_or(0);
-    for volume in 0..volumes {
-        let of: Vec<_> = reports.iter().filter(|r| r.cascade == volume).collect();
-        report_medians(volume, &of[of.len() / 2..]);
+    for report in reports {
+        println!("{report:?}");
     }
 }
-
-/// Prints the medians of volume `volume`'s reports `rest`, and how many of
-/// them took each stride.
-fn report_medians(volume: u32, rest: &[&sgl_3d::diagnostics::DynamicGiReport]) {
-    let per_ray = |work: sgl_3d::diagnostics::RayWork| work.visits as f64 / work.rays.max(1) as f64;
-    if rest.is_empty() {
-        return;
-    }
-    let median = |value: &dyn Fn(&sgl_3d::diagnostics::DynamicGiReport) -> f64| {
-        let mut values: Vec<f64> = rest.iter().map(|r| value(r)).collect();
-        median_p95(&mut values).0
-    };
-    println!(
-        "volume {volume}, second half medians: traced probes {:.0}, rays {:.0}, fixed rays {:.0}, visibility rays {:.0}, visits/ray {:.1}, visibility visits/ray {:.1}, node visits {:.0}",
-        median(&|r| f64::from(r.traced_probes)),
-        median(&|r| f64::from(r.rays)),
-        median(&|r| f64::from(r.fixed_rays)),
-        median(&|r| r.visibility.rays as f64),
-        median(&|r| per_ray(r.primary)),
-        median(&|r| per_ray(r.visibility)),
-        median(&|r| (r.primary.visits + r.visibility.visits) as f64),
-    );
-    let mut strides = std::collections::BTreeMap::new();
-    for r in rest {
-        *strides.entry(r.stride).or_insert(0) += 1;
-    }
-    println!("volume {volume}, second half strides (stride: frames): {strides:?}");
-}
-
 fn read_pixels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

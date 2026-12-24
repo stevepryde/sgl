@@ -134,10 +134,6 @@ impl Emission {
             && self.spare.iter().all(|i| i.chain.is_none())
     }
 
-    pub fn gi(&self) -> bool {
-        self.images.iter().any(|i| i.chain.is_some() && i.wanted.gi)
-    }
-
     pub fn reflects(&self, reach: WorldSpaceReflections) -> bool {
         self.images.iter().any(|i| {
             i.chain.is_some()
@@ -176,10 +172,6 @@ impl Emission {
         } else {
             self.changes.push((material, None));
         }
-    }
-
-    pub fn uses(&self, material: MaterialId) -> bool {
-        self.images.iter().any(|i| i.users.contains(&material))
     }
 
     pub(super) fn resources(&self) -> impl Iterator<Item = ShaderResourceId> + '_ {
@@ -338,7 +330,7 @@ impl Scene {
                 self.sync_emission_map(queue, material, Some(start));
             }
         }
-        self.instances.emitter_revision += 1;
+
         Ok(())
     }
 
@@ -406,7 +398,9 @@ impl Scene {
             let meshes = self.models.get(model).unwrap();
             for &id in self.instances.of_model(model) {
                 let i = self.instances.get(id).unwrap();
-                if !self.ray_reachable(id, meshes, i) || !i.ray_visible(&m.values) {
+                if !(self.ray_reachable(id, meshes, i) || gi && i.gi_visible())
+                    || !i.ray_visible(&m.values)
+                {
                     continue;
                 }
                 let contributes = gi
@@ -424,13 +418,7 @@ impl Scene {
                     if contributes && mark {
                         let bounds = i.mesh_bounds(meshes, index).unwrap_or(meshes.bounds);
                         let [min, max] = posed_bounds(i.ray_edit_bounds(bounds), i.state.pose);
-                        // A large luminous panel can fill the hemisphere
-                        // well beyond the probe's stored depth range.
-                        let center = min * 0.5 + max * 0.5;
-                        let radius =
-                            glam::Vec3::splat(crate::shading::dynamic_gi::angular_reach(max - min));
-                        self.gi_edits
-                            .record([center - radius, center + radius], false);
+                        self.gi_edits.record([min, max]);
                     }
                 }
             }

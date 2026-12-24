@@ -315,7 +315,10 @@ fn motion_vertices_disabled_only_for_passes_that_write_no_motion() {
     for (pass, alpha) in [
         (GeometryPass::Depth, Alpha::Mask),
         (GeometryPass::Depth, Alpha::Blend),
-        (GeometryPass::OutlineFused(GBufferTargets::ALL), Alpha::Mask),
+        (
+            GeometryPass::OutlineFused(GBufferTargets::ALL, false),
+            Alpha::Mask,
+        ),
         (
             GeometryPass::OutlineStable {
                 coated: false,
@@ -324,7 +327,13 @@ fn motion_vertices_disabled_only_for_passes_that_write_no_motion() {
             Alpha::Mask,
         ),
         (GeometryPass::OutlineAnisotropy, Alpha::Mask),
-        (GeometryPass::OutlineColor { source_id: false }, Alpha::Mask),
+        (
+            GeometryPass::OutlineColor {
+                source_id: false,
+                deferred_gi: false,
+            },
+            Alpha::Mask,
+        ),
         (GeometryPass::VolumeEntry, Alpha::Blend),
     ] {
         assert_eq!(
@@ -356,12 +365,15 @@ fn motion_vertices_disabled_only_for_passes_that_write_no_motion() {
         },
         GeometryPass::Receivers,
         GeometryPass::WaterReceiver,
-        GeometryPass::OutlineFused(GBufferTargets::ALL),
+        GeometryPass::OutlineFused(GBufferTargets::ALL, false),
         GeometryPass::OutlineStable {
             coated: false,
             anisotropy: false,
         },
-        GeometryPass::OutlineColor { source_id: false },
+        GeometryPass::OutlineColor {
+            source_id: false,
+            deferred_gi: false,
+        },
     ] {
         assert_eq!(
             motion_of(pass, Alpha::Opaque),
@@ -521,9 +533,8 @@ fn lit_constants_specialisations_preserve_shading_and_normals() {
         WorldSpaceReflections,
     };
     use crate::{
-        Camera, DirectionalLight, DynamicGiVolume, FrameEnvironment, FrameInput, InstanceState,
-        Light, LightShape, MaterialShader, Mobility, ShaderSource, TestRenderer, perspective,
-        test_support,
+        Camera, DirectionalLight, FrameEnvironment, FrameInput, InstanceState, Light, LightShape,
+        MaterialShader, Mobility, ShaderSource, TestRenderer, perspective, test_support,
     };
     use glam::Mat4;
 
@@ -621,8 +632,7 @@ fn lit_constants_specialisations_preserve_shading_and_normals() {
             Mobility::Static,
         )
         .unwrap();
-    // Behind-camera emissive green quad facing -Z so dynamic GI probe rays hit
-    // and shade it through `surface_ray.wgsl` and bounce green indirect light
+    // Behind-camera emissive green quad facing -Z bounces green indirect light
     // onto the red wall (unseen by primary raster or SSR).
     let bounce = scene
         .add_asset(
@@ -652,12 +662,6 @@ fn lit_constants_specialisations_preserve_shading_and_normals() {
                 capture_visible: true,
             },
             Mobility::Static,
-        )
-        .unwrap();
-    scene
-        .set_dynamic_gi_volumes(
-            &device,
-            &[DynamicGiVolume::covering(Vec3::new(0., 0., 0.), Vec3::splat(6.), 2.).unwrap()],
         )
         .unwrap();
     let env = scene
@@ -807,7 +811,7 @@ fn lit_constants_specialisations_preserve_shading_and_normals() {
     );
     // With a black environment, the metallic floor's composite radiance comes
     // solely from reflection hits on the warm red wall, and the wall's
-    // composite excess over direct `color` comes solely from dynamic GI rays.
+    // composite excess over direct `color` comes solely from voxel GI.
     let floor_px = (SIZE[1] * 7 / 8 * SIZE[0] + SIZE[0] / 2) as usize;
     assert!(
         spec_composite[floor_px][0] > 0.02
@@ -817,7 +821,7 @@ fn lit_constants_specialisations_preserve_shading_and_normals() {
     );
     assert!(
         spec_composite[center][1] > spec_color[center][1] + 1e-3,
-        "expected deferred dynamic GI rays to bounce green light onto wall under black sky: color={:?} composite={:?}",
+        "expected deferred voxel GI to bounce green light onto wall under black sky: color={:?} composite={:?}",
         spec_color[center],
         spec_composite[center]
     );

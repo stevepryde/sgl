@@ -1,6 +1,6 @@
 //! What every view of a scene shares: the bind group layouts and the
 //! geometry pipeline cache, prepare's scene part, the mip chain stage, the
-//! deform stage, the dynamic GI stage with its probes, the probe
+//! deform stage, the dynamic GI stage with its clipmaps, the probe
 //! prefilter's programs and the device's ray-query form. A
 //! frame's scene work runs once, in its primary view's stage order
 //! (`prepare_view::begin_view`, `Role`).

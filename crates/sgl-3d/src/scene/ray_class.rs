@@ -32,25 +32,6 @@ impl super::Scene {
                 .as_ref()
                 .is_some_and(|t| t.holds(id.index()))
     }
-
-    pub(crate) fn animated_gi_records(&self) -> bool {
-        self.materials.counts.holds_moving_records()
-            && self.materials.slots.iter().any(|(material, m)| {
-                m.record_moves()
-                    && m.enabled(Some(self.rays.visibility_mask))
-                    && m.users.keys().any(|&model| {
-                        let meshes = self.drawn_model(model);
-                        meshes.meshes.iter().any(|mesh| {
-                            mesh.material == material && mesh.ray_class != RayClass::None
-                        }) && self.instances.of_model(model).iter().any(|&id| {
-                            let i = self.instances.get(id).unwrap();
-                            i.gi_visible()
-                                && i.ray_visible(&m.values)
-                                && self.ray_reachable(id, meshes, i)
-                        })
-                    })
-            })
-    }
 }
 
 /// What rays see of a model.

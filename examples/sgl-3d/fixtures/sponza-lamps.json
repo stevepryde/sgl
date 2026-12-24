@@ -14,7 +14,7 @@
     1920,
     1080
   ],
-  "warmup_frames": 720,
+  "warmup_frames": 60,
   "exposure_stops": 2.1,
   "ray_data": "enabled",
   "cameras": [
@@ -157,23 +157,6 @@
     "SKY-PROCESSING.json",
     "THREE-LICENSE.txt"
   ],
-  "dynamic_gi_volume": {
-    "origin": [
-      -18,
-      -2,
-      -11
-    ],
-    "spacing": [
-      2,
-      2,
-      2
-    ],
-    "probes": [
-      21,
-      13,
-      15
-    ]
-  },
   "point_lights": [
     {
       "position": [

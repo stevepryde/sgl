@@ -291,8 +291,8 @@ retires the view's projection. Removing a field evicts its input groups.
    With no step or burst there is no simulation dispatch.
    List the lights and decals whose bounds reach the camera's
    frustum as its tiles' candidates, which the light culling stage culls
-   in Opaque, and cluster those of probe captures, ray hits and the dynamic
-   GI probe rays' grid; deform, in the frame's primary view, in one compute pass before any pass draws scene
+   in Opaque, and cluster those of probe captures, ray hits and voxel
+   injection; deform, in the frame's primary view, in one compute pass before any pass draws scene
    geometry, the instances whose deformation changed since the last
    submitted frame; then, while hardware ray tracing is in effect, the
    primary view copies any admitted deformed BLAS snapshots into ray-instance
@@ -323,15 +323,15 @@ retires the view's projection. Removing a field evicts its input groups.
    Sky prepares the optional layer bindings for sharp atlas capture and
    the opaque backdrop. The backdrop evaluates it at render resolution.
    Probe face draws sample the atlas once without applying the layer again.
-3. **Dynamic GI**: in the frame's primary view, the update of the scene's dynamic GI volumes, while it holds one
-   and the setting runs it: its probes' ray allocation, their rays through
-   the scene's ray source, each hit shaded with one light and one visibility
-   ray, and the blends of their irradiance and depth with probe relocation
-   ([Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages)). Next after prepare and
-   the sky, as Wicked Engine updates DDGI in its scene-update list before any camera
-   pass: its hits take their visibility from rays, so it needs nothing of
-   the shadows, no depth and no camera pass, and everything that shades
-   reads it.
+   Project diffuse sky immediately on sky-view or layer change. Only
+   specular filtering waits for the atlas cycle.
+3. **Dynamic GI** runs once for the primary view after sky and before
+   shadows. Rebuild dirty structural bricks and compact occupied faces. Reuse the
+   committed atlas for unchanged inputs (G-4). Otherwise inject current lighting,
+   publish and filter logical faces, then on Medium and High gather and
+   publish one further bounce. All views read that result. No shadow map,
+   camera depth or previous radiance is needed
+   ([Dynamic diffuse GI](gi-fog-and-sky.md#dynamic-diffuse-gi)).
 4. **Shadows**: the local-light atlas and the directional cascades marked for
    redraw, each while something in the frame reads it
    ([Ray-traced shadows](../sgl3d-architecture.md#designs-that-span-stages)).
@@ -494,8 +494,10 @@ retires the view's projection. Removing a field evicts its input groups.
    blended draws read ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)).
 8. **Reflections**: ambient occlusion of the opaque surfaces' ambient light,
    with, in a view where `Effective::deferred_gi` holds, the dynamic GI
-   light completion samples once for each visible opaque pixel that
-   deferred it ([Dynamic GI](../sgl3d-architecture.md#designs-that-span-stages)), environment and
+   voxel irradiance and directional sky visibility sampled together
+   in a view-owned half-resolution pass before source completion. Choose a
+   deferred pixel per 2×2 block. Reconstruct with four bilateral taps, evaluating
+   unsupported pixels and views narrower or shorter than 16 pixels at full rate ([Dynamic GI](../sgl3d-architecture.md#designs-that-span-stages)), environment and
    probe specular, the coverage mask of the planar
    reflectors the view shows, the screen-space method over the surface,
    which skips opaque pictures and fully covered transmitting receivers,
@@ -963,7 +965,7 @@ capture, a bake's too, and keeps. Each call writes those buffers and makes one a
 it, so a refresh of a warmed probe creates no buffer, texture, layout or
 pipeline: each face's lit and unlit group 0 alone, which bind what may
 change between calls (the view's shadow maps, the environment, the scene's
-probes and lights, the dynamic GI volume). A bake fills views of its own
+probes and lights, the directional voxel texture). A bake fills views of its own
 through the same routine, and so does `Renderer::compile`'s planning
 capture (Shape), which queues the filter's programs and the geometry
 pipeline variants a refresh's faces and cascades draw with as compile
@@ -984,7 +986,7 @@ them, through its `Compiled` slot (the Program compilation contract, AR-13):
 in a frame in place, unless a compile job made them first. No constructor
 creates one: `Renderer::new`, `Scene::new`, `View::new` and `View::resize`
 make no shader module and no pipeline, FSR's context apart (Shape). Dynamic
-GI asks for its update pipelines when the primary view first has probe work;
+GI asks for its update pipelines when the primary view first enables voxel lighting;
 deformation, GPU draw-list culling and local shadow atlas clears and copies
 when they first encode the respective work; effects that depend on scene
 content at their first applicable frame. TAA asks for its resolves with

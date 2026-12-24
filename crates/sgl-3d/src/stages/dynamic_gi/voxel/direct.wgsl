@@ -1,0 +1,130 @@
+// Structural visibility. Start at the centre of the emitting cell and
+// cross its exit before sampling. Local segments stop at the light.
+@group(1) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
+@group(1) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
+@group(1) @binding(3) var structural:texture_3d<f32>;
+
+
+// At most three crossings per cell of the largest side, plus handovers.
+const VISITS=VOXEL_CASCADES*(3u*48u+1u);
+const SKY_RAYS=4u;
+// Reserve full-length walks for sky and every sun, plus sixteen
+// diagonal local segments. Shorter segments share the remaining steps.
+const DIRECT_VISIBILITY_BUDGET:u32=VISITS*(SKY_RAYS+FRAME_DIRECTIONAL_LIGHTS+16u);
+fn structural_visibility(cascade:u32,p:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
+ let g=frame.dynamic_gi;
+ var c=cascade;
+ let step=vec3<i32>(sign(d));
+ let inv=1./max(abs(d),vec3(1e-20));
+ var pos=p;
+ var distance=0.;
+ var visible=1.;
+ var q=vec3(0);
+ var next=vec3(0.);
+ var enter=true;
+ for(var i=0u;i<VISITS;i++){
+  if *budget==0u { return 0.; }
+  *budget-=1u;
+  let grid=g.cascades[c];
+  if enter {
+   let at=(pos-grid.origin)/grid.cell;
+   q=vec3<i32>(select(floor(at),ceil(at)-1.,d<vec3(0.)));
+   let edge=q+max(step,vec3(0));
+   next=select(vec3(1e30),vec3(distance)+abs(vec3<f32>(edge)-at)*inv*grid.cell,step!=vec3(0));
+   enter=false;
+  }
+  if any(q<vec3(0)) || any(q>=vec3(i32(g.n))) {
+   c++;
+   if c>=g.count { return visible; }
+   pos=p+d*distance;
+   enter=true;
+   continue;
+  }
+  // A handover may enter the emitter’s own coarser voxel.
+  if any(q!=vec3<i32>(floor((p-grid.origin)/grid.cell))) {
+   let surface=surfaces[voxel_index(g,c,vec3<u32>(q))];
+   var opacity=0.;
+   const AXES=3u;
+   for(var j=0u;j<AXES;j++){
+    if step[j]==0 { continue; }
+    let face=2u*j;
+    var alpha=max(surface.albedo_opacity[face],surface.albedo_opacity[face+1u])>>24u;
+    if sun { alpha=(surface.caster[face/4u]>>((face%4u)*8u))&255u; }
+    opacity=max(opacity,f32(alpha)/255.);
+   }
+   visible*=1.-opacity;
+   if visible<=0. { return 0.; }
+  }
+  distance=min(next.x,min(next.y,next.z));
+  if distance>=limit { return visible; }
+  let cross_axis=next<=vec3(distance);
+  q+=select(vec3(0),step,cross_axis);
+  next+=select(vec3(0.),inv*grid.cell,cross_axis);
+ }
+ return 0.;
+}
+fn sky_escape(c:u32,p:vec3<f32>,m:VoxelMaterial,budget:ptr<function,u32>)->f32 {
+ let g=frame.dynamic_gi;
+ if g.count>3u {
+  let cost=g.cones*g.steps;
+  *budget-=min(*budget,cost);
+  return 1.-saturate(voxel_diffuse(structural,linear_sampler,g,p,m.normal,m.geometry).a);
+ }
+ let basis=voxel_basis(m.normal);
+ var sum=0.;
+ for(var i=0u;i<SKY_RAYS;i++){
+  sum+=structural_visibility(c,p,normalize(basis*VOXEL_FOUR[i]),1e30,false,budget);
+ }
+ return .25*sum;
+}
+@compute @workgroup_size(GI_FACE_GROUP)
+fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
+ let id=face_position(lane.x);
+ if id.x==0xffffffffu { return; }
+ let g=frame.dynamic_gi;
+ let f=id.x/g.n;
+ let c=id.y/g.n;
+ let cell=id%vec3(g.n);
+ let grid=g.cascades[c];
+ let s=surfaces[voxel_index(g,c,cell)];
+ let a=unpack4x8unorm(s.albedo_opacity[f]);
+ let p=grid.origin+(vec3<f32>(cell)+.5)*grid.cell;
+ let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
+ let material=voxel_material(p,f,grid.cell,a.rgb,lit);
+ let list=material.list;
+ let normal=material.normal;
+ var budget=DIRECT_VISIBILITY_BUDGET;
+ var light=gi_ambient(normal,1.);
+ if any(light>vec3(0.)) { light*=sky_escape(c,p,material,&budget); }
+ const INV_PI=1./3.14159265359;
+ for(var i=0u;i<FRAME_DIRECTIONAL_LIGHTS;i++){
+  let l=frame.directional_lights[i];
+  if l.illuminance<=0. { continue; }
+  let d=normalize(l.direction_to_light);
+  let cosine=dot(d,normal);
+  if cosine<=0. {continue;}
+  var v=1.;
+  if (l.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
+   v=shadow_opacity_visibility(structural_visibility(c,p,d,1e30,true,&budget),l.shadow_opacity);
+  }
+  light+=l.color*(l.illuminance*INV_PI*cosine*v);
+ }
+ for(var i=0u;i<CLUSTER_MOST_ITEMS;i++){
+  if i>=list.lights {break;}
+  let l=lights[cluster_item(list.first+i)];
+  let reach=light_reach(l,p,normal,normal,false,0.);
+  if reach.attenuation<=0. {continue;}
+  let delta=l.position-p;
+  var factor=max(0.,dot(normal,reach.direction))*INV_PI;
+  if reach.rect {
+   let form=rect_light_form(delta,l.half_width,light_rect_half_height(l));
+   factor=ltc_horizon_clip(form,dot(normal,form));
+  }
+  if (l.flags&LIGHT_CASTS_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
+   factor*=shadow_opacity_visibility(structural_visibility(c,p,reach.direction,length(delta),false,&budget),l.shadow_opacity);
+  }
+  light+=factor*l.color*reach.attenuation*light_cookie(l,p,material.dx,material.dy);
+ }
+ let result=voxel_hdr(s.emission[f])+light*material.rho;
+ textureStore(output_mip,id,vec4(min(vec3(65504.),result*a.a),a.a));
+}

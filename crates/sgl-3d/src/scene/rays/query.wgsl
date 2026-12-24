@@ -36,16 +36,6 @@ fn query_visible(visible:bool)->RawSceneHit {
    let hit=scene_trace_nearest(ray,sides);
    query_hits[pixel]=RawSceneHit(hit.intersection,vec4(hit.coords.xyz,f32(scene_ray_work.visits-before)));
   }
-  case 7u: {
-   query_hits[pixel]=scene_trace(ray,SCENE_KIND_DDGI,false,receiver,sides,false);
-  }
-  case 8u: {
-   let nearest=scene_trace(ray,SCENE_KIND_STATIC,false,receiver,sides,false);
-   var stack:SceneBvhStack;
-   stack.top=SCENE_BVH_STACK_SIZE;
-   var visits=0u;
-   query_hits[pixel]=scene_trace_instances(scene_source[SCENE_HEADER_MOVING_ROOT],true,ray,false,receiver,sides,false,nearest,&visits,&stack);
-  }
   default: {
    query_hits[pixel]=scene_trace_nearest(ray,sides);
   }

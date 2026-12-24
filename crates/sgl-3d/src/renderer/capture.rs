@@ -25,8 +25,8 @@ pub struct CaptureSession {
     pace: Pacing,
 }
 
-// Held across WebGPU waits. A submitted sample can already have overwritten
-// committed probe storage, even though the frame metadata is still pending.
+// A submitted sample may have modified the structural torus. Discard it
+// on abandonment while keeping the last published radiance intact.
 struct CaptureAttempt<'a> {
     renderer: &'a mut Renderer,
     submitted: bool,
@@ -114,11 +114,6 @@ impl CaptureSession {
         self.view.fog.test_volumes()[0]
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn test_probes(&self) -> &wgpu::Texture {
-        self.renderer.shared.dynamic_gi.probes().texture()
-    }
-
     /// Edit the private scene between output frames.
     pub fn scene(&mut self) -> &mut Scene {
         &mut self.scene
@@ -132,7 +127,7 @@ impl CaptureSession {
         }
     }
 
-    /// Settle dynamic GI and persistent simulations before recording. Each
+    /// Advance persistent simulations before recording. Each
     /// time in seconds is one complete single-sample frame, in slice order.
     /// The temporary output uses the session format. Empty input does nothing.
     ///

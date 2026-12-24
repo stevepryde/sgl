@@ -38,10 +38,10 @@ mod bench {
     use sgl_3d::timing::{FrameTime, GpuTiming};
     use sgl_3d::{
         AlphaMode, Backdrop, Camera, Decal, DepthOfFieldParameters, DirectionalLight,
-        DirectionalShadow, DynamicGiVolume, Fog, FogVolume, FrameEnvironment, FrameInput,
-        HemisphereLight, InstanceId, InstanceState, Light, LightShape, MaterialShader, Mist,
-        Mobility, ModelMesh, MotionBlurParameters, NormalLayer, PlanarReflector, PreparedModel,
-        Renderer, Scene, ShaderSource, Sky, SurfaceMaterial, View, ViewFrame, ViewOutput,
+        DirectionalShadow, Fog, FogVolume, FrameEnvironment, FrameInput, HemisphereLight,
+        InstanceId, InstanceState, Light, LightShape, MaterialShader, Mist, Mobility, ModelMesh,
+        MotionBlurParameters, NormalLayer, PlanarReflector, PreparedModel, Renderer, Scene,
+        ShaderSource, Sky, SurfaceMaterial, View, ViewFrame, ViewOutput,
     };
     use std::collections::{BTreeMap, VecDeque};
     use std::error::Error;
@@ -1311,7 +1311,7 @@ mod bench {
 
     // -------------------------------------------------------------------------
     // Case 5: dynamic-gi-interior
-    // Two-cascade DDGI (12x6x12 fine + 16x8x16 coarse, DynamicGiQuality::High)
+    // Four camera-following clipmaps at High.
 
     fn run_dynamic_gi_interior(
         ctx: &mut Context,
@@ -1456,25 +1456,6 @@ mod bench {
                 },
             )?;
         }
-
-        // Two-cascade DDGI: 12x6x12 fine + 16x8x16 coarse (finest first).
-        let coarse_probes = [16u32, 8, 16];
-        let coarse_span = Vec3::new(half * 2.0 + wall, height + wall, half * 2.0 + wall);
-        let coarse_spacing = coarse_span / (Vec3::new(15.0, 7.0, 15.0));
-        let coarse = DynamicGiVolume {
-            origin: Vec3::new(-half - wall * 0.5, -wall * 0.5, -half - wall * 0.5),
-            spacing: coarse_spacing,
-            probes: coarse_probes,
-        };
-        let fine_probes = [12u32, 6, 12];
-        let fine_spacing = coarse_spacing * 0.5;
-        let fine_extent = fine_spacing * Vec3::new(11.0, 5.0, 11.0);
-        let fine = DynamicGiVolume {
-            origin: Vec3::new(-fine_extent.x * 0.5, 0.3, -fine_extent.z * 0.5 - 1.0),
-            spacing: fine_spacing,
-            probes: fine_probes,
-        };
-        scene.set_dynamic_gi_volumes(&ctx.device, &[fine, coarse])?;
 
         let settings = Settings {
             preset: RenderPreset::High,

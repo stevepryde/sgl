@@ -355,6 +355,8 @@ fn a_compiled_levels_first_frame_creates_no_program() {
         return;
     };
     let input = Level::input(0.);
+    compiled.settings.dynamic_gi = crate::settings::DynamicGiQuality::High;
+    ordinary.settings.dynamic_gi = compiled.settings.dynamic_gi;
     let jobs = compiled.compile_all(&input);
     assert!(
         jobs > 0,
@@ -362,6 +364,14 @@ fn a_compiled_levels_first_frame_creates_no_program() {
     );
     let before = compiled.programs();
     compiled.render(&input);
+    assert!(
+        compiled
+            .renderer
+            .shared
+            .dynamic_gi
+            .lights(&compiled.scene)
+            .is_some()
+    );
     assert_eq!(compiled.programs(), before);
     let before = ordinary.programs();
     ordinary.render(&input);
@@ -1106,6 +1116,8 @@ fn taa() -> Stages {
         extras: true,
         reaches: &[
             "HDR effect",
+            "ray material vertices",
+            "ray displaced triangles",
             "SSR inputs",
             "ScreenSpaceReflection::ComputeIntersection",
             "TemporalAntiAliasing::ComputeTemporalAccumulation",
@@ -1219,8 +1231,7 @@ fn low() -> Stages {
         reaches: &[
             "aerial perspective",
             "ambient occlusion",
-            "dynamic GI",
-            "dynamic GI rays",
+            "voxel GI",
             "heat distortion",
             "sky",
             "sky layer capture",
@@ -1247,16 +1258,14 @@ fn fsr(antialiasing: crate::settings::Antialiasing) -> Stages {
     }
 }
 
-/// The dynamic GI cascades at `Ultra` over software rays, which the
-/// camera's opaque lighting leaves to the per-pixel resolve; `hardware_rays`
-/// traces them over hardware rays.
+/// The camera leaves voxel GI to the per-pixel resolve.
 fn deferred_gi() -> Stages {
     use crate::settings::*;
     Stages {
-        name: "Ultra dynamic GI and its per-pixel resolve",
+        name: "High voxel GI and its per-pixel resolve",
         gpu: Gpu::Plain,
         settings: Settings {
-            dynamic_gi: DynamicGiQuality::Ultra,
+            dynamic_gi: DynamicGiQuality::High,
             antialiasing: Antialiasing::Off,
             screen_space_reflections: ScreenSpaceReflections::Off,
             world_space_reflections: WorldSpaceReflections::Off,
@@ -1269,23 +1278,21 @@ fn deferred_gi() -> Stages {
         feed: false,
         extras: false,
         reaches: &[
-            "dynamic GI rays",
+            "voxel GI",
             "reflection source completion",
             "ray emission bake",
-            "ray material vertices",
-            "ray displaced triangles",
         ],
     }
 }
 
 fn hardware_rays() -> Stages {
     Stages {
-        name: "hardware ray tracing: shadows, reflections and the GI volume",
+        name: "hardware shadows and reflections with voxel GI",
         gpu: Gpu::RayTracing,
         settings: Settings {
             hardware_ray_tracing: true,
             ray_traced_shadows: true,
-            dynamic_gi: crate::settings::DynamicGiQuality::Ultra,
+            dynamic_gi: crate::settings::DynamicGiQuality::High,
             antialiasing: crate::settings::Antialiasing::Off,
             reflection_method: crate::settings::ReflectionMethod::Velvet,
             motion_blur: crate::settings::MotionBlur::Off,
@@ -1311,13 +1318,14 @@ impl Level {
     /// transmissive surface, a material with a game's shader and a decoded
     /// base map, a deforming instance, a decal, glow, heat and mist, a
     /// masked and a blended sprite batch, a baked specular probe, a live
-    /// one and a dynamic GI volume.
+    /// one and structural surfaces.
     fn rich(stages: &Stages) -> Option<Self> {
         let mut level = Self::on(stages.gpu, test_support::cube())?;
         let (device, queue) = (&level.device, &level.queue);
         let scene = &mut level.scene;
-        if stages.settings.dynamic_gi == crate::settings::DynamicGiQuality::Ultra
-            && !stages.settings.hardware_ray_tracing
+        if stages.extras
+            || (stages.settings.dynamic_gi == crate::settings::DynamicGiQuality::High
+                && !stages.settings.hardware_ray_tracing)
         {
             test_support::ray_producers(device, queue, scene, level.cubes[0]);
         }
@@ -1587,24 +1595,6 @@ impl Level {
                         texels: crate::SpecularProbeTexels::Rgba16Float(vec![0; texels * 4]),
                     },
                 }],
-            )
-            .unwrap();
-        // Two cascades.
-        scene
-            .set_dynamic_gi_volumes(
-                device,
-                &[
-                    crate::DynamicGiVolume {
-                        origin: Vec3::splat(-2.),
-                        spacing: Vec3::ONE,
-                        probes: [5; 3],
-                    },
-                    crate::DynamicGiVolume {
-                        origin: Vec3::splat(-3.),
-                        spacing: Vec3::splat(2.),
-                        probes: [4, 4, 4],
-                    },
-                ],
             )
             .unwrap();
         // A live probe among the cubes, which the guard refreshes after its
@@ -1956,18 +1946,7 @@ fn ray_emission_visibility_swap_fits_one_chain_on_the_first_plan() {
             .set_ray_emission(&level.queue, material, Some(field))
             .unwrap();
     }
-    level
-        .scene
-        .set_dynamic_gi_volumes(
-            &level.device,
-            &[crate::DynamicGiVolume {
-                origin: Vec3::splat(-2.),
-                spacing: Vec3::ONE,
-                probes: [5; 3],
-            }],
-        )
-        .unwrap();
-    level.settings = deferred_gi().settings;
+    level.settings = fewer_passes();
     input.visibility_mask = 0;
     level.compile_all(&input);
     level.creates_nothing("plain trace", |level| level.render(&input));
@@ -1989,7 +1968,7 @@ fn ray_emission_visibility_swap_fits_one_chain_on_the_first_plan() {
     }
 }
 
-// A reflection-only field must leave the already compiled GI trace intact.
+// The voxelizer handles HDR emission without a pipeline variant.
 #[test]
 fn ray_emission_specialises_only_the_trace_that_can_read_it() {
     let Some(mut level) = Level::new() else {
@@ -1999,17 +1978,6 @@ fn ray_emission_specialises_only_the_trace_that_can_read_it() {
     level.settings = deferred_gi().settings;
     level.settings.screen_space_reflections = crate::settings::ScreenSpaceReflections::Full;
     level.settings.world_space_reflections = crate::settings::WorldSpaceReflections::All;
-    level
-        .scene
-        .set_dynamic_gi_volumes(
-            &level.device,
-            &[crate::DynamicGiVolume {
-                origin: Vec3::splat(-2.),
-                spacing: Vec3::ONE,
-                probes: [5; 3],
-            }],
-        )
-        .unwrap();
     let mut values = level.scene.material(level.opaque).unwrap();
     values.emits_into_gi = false;
     level
@@ -2023,8 +1991,7 @@ fn ray_emission_specialises_only_the_trace_that_can_read_it() {
         .set_ray_emission(&level.queue, level.opaque, Some(field))
         .unwrap();
     let jobs = level.compile_in_jobs("reflection only", &input);
-    eprintln!("reflection-only jobs {jobs:?}");
-    assert!(!jobs.iter().any(|job| job == "dynamic GI rays"), "{jobs:?}");
+    assert!(!jobs.iter().any(|job| job == "voxel GI"), "{jobs:?}");
     assert!(
         jobs.iter().any(|job| job == "world-space reflection rays"),
         "{jobs:?}"
@@ -2036,7 +2003,7 @@ fn ray_emission_specialises_only_the_trace_that_can_read_it() {
         .set_material(&level.queue, level.opaque, values)
         .unwrap();
     let jobs = level.compile_in_jobs("both", &input);
-    assert!(jobs.iter().any(|job| job == "dynamic GI rays"), "{jobs:?}");
+    assert!(!jobs.iter().any(|job| job == "voxel GI"), "{jobs:?}");
     level.creates_nothing("both", |level| level.render(&input));
 }
 
@@ -2049,17 +2016,6 @@ fn ray_emission_compiles_only_for_a_consumer_and_releases_its_chain() {
     };
     let input = Level::input(0.);
     let (id, _) = test_support::emission_field(&level.device, [17, 9], &mut level.scene);
-    level
-        .scene
-        .set_dynamic_gi_volumes(
-            &level.device,
-            &[crate::DynamicGiVolume {
-                origin: Vec3::splat(-2.),
-                spacing: Vec3::ONE,
-                probes: [5; 3],
-            }],
-        )
-        .unwrap();
     level.settings = deferred_gi().settings;
     level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Off;
     // Warm both history parities before comparing held groups.
@@ -2075,7 +2031,7 @@ fn ray_emission_compiles_only_for_a_consumer_and_releases_its_chain() {
     level.render(&input);
     assert_eq!(level.held(), held);
     assert_eq!(level.scene.diagnostic_resources().ray_source_live, baseline);
-    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Ultra;
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::High;
     let jobs = level.compile_in_jobs("emitter", &input);
     assert!(jobs.iter().any(|j| j == "ray emission mips"), "{jobs:?}");
     level.creates_nothing("first emitting frame", |level| level.render(&input));
@@ -2088,7 +2044,7 @@ fn ray_emission_compiles_only_for_a_consumer_and_releases_its_chain() {
     level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Off;
     level.render(&input);
     assert_eq!(level.scene.diagnostic_resources().ray_source_live, baseline);
-    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::Ultra;
+    level.settings.dynamic_gi = crate::settings::DynamicGiQuality::High;
     level.creates_nothing("re-enabled emission", |level| level.render(&input));
     assert_eq!(
         level.scene.diagnostic_resources().ray_source_live,
@@ -2112,17 +2068,6 @@ fn observed_ray_passes_match_ordinary_frames() {
         cube.materials[0].roughness = 0.05;
         let mut level = Level::on(Gpu::RayTracing, cube)?;
         level.settings = hardware_rays().settings;
-        level
-            .scene
-            .set_dynamic_gi_volumes(
-                &level.device,
-                &[crate::DynamicGiVolume {
-                    origin: Vec3::splat(-1.2),
-                    spacing: Vec3::splat(0.8),
-                    probes: [4; 3],
-                }],
-            )
-            .unwrap();
         Some(level)
     };
     let (Some(mut plain), Some(mut observed)) = (make(), make()) else {
@@ -2152,17 +2097,11 @@ fn observed_ray_passes_match_ordinary_frames() {
         let actual = observed.creates_nothing("observed ray frame", |level| level.render(&input));
         assert!(actual == expected, "frame {frame} differs");
         let reports = observed.renderer.take_ray_reports(&observed.device);
-        let cascades = observed.renderer.take_dynamic_gi_reports(&observed.device);
-        let ([report], [gi]) = (reports.as_slice(), cascades.as_slice()) else {
-            panic!("{reports:?} {cascades:?}")
+        let [report] = reports.as_slice() else {
+            panic!("{reports:?}")
         };
-        assert_eq!(
-            (report.frame, gi.frame, report.skipped, gi.skipped),
-            (frame, frame, 0, 0)
-        );
+        assert_eq!((report.frame, report.skipped), (frame, 0));
         for work in [
-            gi.primary,
-            gi.visibility,
             report.world_reflections.unwrap(),
             report.traced_shadows.unwrap(),
         ] {
@@ -2171,11 +2110,6 @@ fn observed_ray_passes_match_ordinary_frames() {
                 "{work:?}"
             );
         }
-        assert_eq!(
-            gi.primary.rays,
-            u64::from(gi.rays + gi.fixed_rays),
-            "frame {frame} gi={gi:?}"
-        );
         assert!(plain.renderer.take_ray_reports(&plain.device).is_empty());
         assert!(
             plain

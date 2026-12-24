@@ -105,8 +105,6 @@ struct Fixture {
     /// is given up and taken again.
     blinking: (crate::LightId, crate::Light),
     probe: crate::LiveSpecularProbeId,
-    /// The scene's dynamic GI volumes, the finer first.
-    volumes: [crate::DynamicGiVolume; 2],
     pools: [crate::ParticlePoolId; 2],
     frames: u32,
 }
@@ -167,8 +165,8 @@ impl Fixture {
             // World-space reflections trace where screen-space ones miss.
             screen_space_reflections: settings::ScreenSpaceReflections::Half,
             world_space_reflections: settings::WorldSpaceReflections::All,
-            // Ultra's volumes and the deferred dynamic GI light.
-            dynamic_gi: settings::DynamicGiQuality::Ultra,
+            // Four clipmaps, both bounce passes and deferred GI at 32³.
+            dynamic_gi: settings::DynamicGiQuality::Medium,
             ..Settings::default()
         };
         let renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
@@ -179,19 +177,6 @@ impl Fixture {
         let mut scene = Scene::new(&device, &queue);
         let water = scene.add_water_field(Default::default(), &[]).unwrap();
         let fog_fields = std::array::from_fn(|_| test_support::fog_field(&device, &mut scene));
-        let volumes = [
-            crate::DynamicGiVolume {
-                origin: Vec3::new(-2., 0., -2.),
-                spacing: Vec3::ONE,
-                probes: [5; 3],
-            },
-            crate::DynamicGiVolume {
-                origin: Vec3::new(-3., -1., -3.),
-                spacing: Vec3::splat(2.),
-                probes: [4, 3, 4],
-            },
-        ];
-        scene.set_dynamic_gi_volumes(&device, &volumes).unwrap();
         let place = |scene: &mut Scene, asset, pose, mobility| {
             let model = scene.add_asset(&device, &queue, asset).unwrap().model;
             let state = InstanceState {
@@ -263,7 +248,7 @@ impl Fixture {
             &mut scene,
             test_support::cube(),
             at(Vec3::new(0., 0.5, 0.)) * Mat4::from_scale(Vec3::splat(0.3)),
-            Mobility::Moving,
+            Mobility::MovingStructure,
         );
         scene
             .add_light(
@@ -400,7 +385,6 @@ impl Fixture {
             character,
             blinking,
             probe,
-            volumes,
             pools,
             frames: 0,
         })
@@ -431,7 +415,7 @@ impl Fixture {
     }
 
     /// Renders, submits and finishes a frame, the cube moved between two
-    /// places, the finer dynamic GI volume scrolled a spacing between two
+    /// places with its structural voxels updated
     /// and a face of the probe refreshed, then lets the device free what
     /// nothing holds any more.
     fn frame(&mut self, advance: bool) {
@@ -462,14 +446,6 @@ impl Fixture {
         if self.frames > 1 {
             assert_eq!(allocations, 0, "moving or rebinding a warm fog field");
         }
-        let [fine, coarse] = self.volumes;
-        let scrolled = crate::DynamicGiVolume {
-            origin: fine.origin + Vec3::X * fine.spacing.x * (self.frames % 2) as f32,
-            ..fine
-        };
-        self.scene
-            .set_dynamic_gi_volumes(&self.device, &[scrolled, coarse])
-            .unwrap();
         let (cube, state) = self.cube;
         let lift = Mat4::from_translation(Vec3::Y * 0.1 * (self.frames % 2) as f32);
         self.scene
@@ -573,8 +549,8 @@ fn count(trace: &str, name: &str) -> usize {
 // parity) instead of keeping it while what it binds is unchanged: TAA's
 // resolve, local exposure's build, the transmission copy's source, the
 // local shadow atlas's copies or its places given up and taken again, a
-// deforming instance's deform pass, dynamic GI's two cascades, one scrolling
-// every frame, completion's deferred dynamic GI light, world-space reflections, the
+// deforming instance's deform pass, dynamic GI's alternating atlases,
+// completion's deferred dynamic GI light, world-space reflections, the
 // blended surfaces', mist's, sprites' and heat's draws, or a live probe
 // face's lit and unlit group 0; and a cached group that keeps the old
 // size's targets alive after a resize. The fixture runs all of them at
@@ -599,7 +575,11 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     if fixture.renderer.binding_tier() != BindingTier::Extended {
         eprintln!("the Basic tier draws transmission without its copy");
     }
-    for _ in 0..12 {
+    // FacePerCall draws six faces and filters on the seventh call.
+    // The first face has no committed GI yet. Two cycles plus the
+    // particle pause below let that face see both real atlas slots.
+    let probe_cycle = 6 + 1;
+    for _ in 0..2 * probe_cycle {
         fixture.frame(true);
     }
     assert_eq!(
@@ -632,7 +612,9 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
     fixture.frame(false);
     let held = fixture.held();
     let warm = offset();
-    let steady = 6;
+    // One complete refresh exercises all six faces, filtering, both
+    // frame parities and all four displacement input pairs.
+    let steady = probe_cycle;
     for _ in 0..steady {
         fixture.frame(true);
     }
@@ -707,7 +689,381 @@ fn warmed_frames_create_nothing_and_a_resize_lets_go_of_the_old_targets() {
             "ordinary render recorded {event}"
         );
     }
+    assert!(
+        fixture
+            .renderer
+            .test_dynamic_gi()
+            .lights(&fixture.scene)
+            .is_some()
+    );
     drop(fixture);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// Exercise a moving clipmap independently of the multi-view trace so that
+// disabling GI isolates the resources it owns. A still view cannot detect
+// temporary dirty-brick or section storage allocated on a scroll.
+#[test]
+fn scrolling_voxels_reuse_planning_and_gpu_storage_after_reenable() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-voxel-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let id = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState::new(model),
+            Mobility::MovingStructure,
+        )
+        .unwrap();
+    let mut settings = Settings {
+        antialiasing: settings::Antialiasing::Off,
+        dynamic_gi: settings::DynamicGiQuality::High,
+        ..Default::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output =
+        crate::view::targets::target(&device, "scroll", SIZE, crate::shading::gbuffer::COLOR);
+    let mut input = steady_input();
+    input.environment = crate::FrameEnvironment::Sky(crate::Sky::default());
+    let textures = || {
+        instance
+            .generate_report()
+            .unwrap()
+            .hub_report()
+            .textures
+            .num_allocated
+    };
+    let path = directory.join("trace.ron");
+    let mut active = 0;
+    let mut start = 0;
+    for tick in 0..17 {
+        // A whole brick of motion in both directions, with changed sky
+        // radiance and the cube moving independently of the camera.
+        // After both slots are warm, hold the camera and scene unchanged
+        // for five frames. Resuming must still find the other atlas.
+        let motion = tick.min(10) + u32::from(tick == 16);
+        let x = (motion % 2) as f32 * 2.;
+        let eye = Vec3::new(x, 1.2, 3.);
+        input.camera.eye = eye;
+        input.camera.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        input.directional_lights[0].as_mut().unwrap().illuminance = 1. + x;
+        let mut state = InstanceState::new(model);
+        state.pose = Mat4::from_translation(Vec3::Y * (motion % 3) as f32 * 0.25);
+        if !(11..=15).contains(&tick) {
+            scene.set_instance(&queue, id, state).unwrap();
+        }
+        settings.dynamic_gi = if tick == 4 {
+            settings::DynamicGiQuality::Off
+        } else {
+            settings::DynamicGiQuality::High
+        };
+        // Re-enabling creates new textures. Measure only after both
+        // publication slots have actually been used.
+        if tick == 2 || tick == 9 {
+            start = std::fs::metadata(&path).unwrap().len() as usize;
+        }
+        if tick == 16 {
+            // Measure SGL's planning separately from the wgpu trace and encoder.
+            let shared = &mut renderer.renderer.shared;
+            let effective = super::effective::resolve(
+                &settings,
+                &input,
+                super::effective::SceneContent::of(&scene, &input),
+                shared.device(false, renderer.view.cull.occlusion_supported()),
+            );
+            shared.compiler.plan(|| {
+                let allocations = test_support::allocations(|| {
+                    shared
+                        .dynamic_gi
+                        .prepare(&device, &scene, &effective, &input, &shared.compiler)
+                });
+                assert_eq!(allocations, 0, "warm GI brick and section planning");
+            });
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let finish_allocations = test_support::allocations(|| renderer.finish_frame(&mut scene));
+        if tick >= 11 {
+            assert_eq!(finish_allocations, 0, "finish at {tick}");
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(
+            renderer.test_dynamic_gi().lights(&scene).is_some(),
+            tick != 4
+        );
+        if tick == 4 {
+            assert!(textures() < active, "disabled GI retained the clipmaps");
+        }
+        if tick == 3 || tick == 16 {
+            active = textures();
+            let trace = std::fs::read_to_string(&path).unwrap();
+            for event in [
+                "CreateBindGroup",
+                "CreateBuffer",
+                "CreateTexture",
+                "CreateTextureView",
+            ] {
+                assert_eq!(
+                    count(&trace[start..], event),
+                    0,
+                    "tick {tick} recorded {event}"
+                );
+            }
+        }
+    }
+    drop(renderer);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// Stationary frames must retain both GI atlas parities for wet-surface and
+// live-probe lighting groups (AR-14 on moving -> stationary -> moving), while
+// immediately releasing a removed or replaced LightGrid even on stationary
+// frames when the GI atlas generation is unchanged.
+#[test]
+fn stationary_gi_releases_replaced_light_grid_and_reuses_wet_and_probe_groups_on_resume() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("sgl-gi-alternates-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let Some((instance, device, queue)) = traced_device(&directory) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let cube_model = scene
+        .add_asset(&device, &queue, test_support::cube())
+        .unwrap()
+        .model;
+    let moving = scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::new(0., -0.5, -1.5))
+                    * Mat4::from_scale(Vec3::splat(0.4)),
+                ..InstanceState::new(cube_model)
+            },
+            Mobility::MovingStructure,
+        )
+        .unwrap();
+    let surface = scene
+        .add_asset(
+            &device,
+            &queue,
+            square(
+                8.,
+                Material {
+                    transmission: 1.,
+                    ior: 1.33,
+                    alpha: crate::AlphaMode::Blend {
+                        receives_screen_space_reflections: true,
+                        keeps_specular: true,
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..InstanceState::new(surface.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    let wet_pane = scene.add_asset(&device, &queue, pane()).unwrap();
+    scene
+        .add_instance(
+            &device,
+            &queue,
+            InstanceState {
+                pose: Mat4::from_translation(Vec3::new(0., -0.5, 0.2)),
+                ..InstanceState::new(wet_pane.model)
+            },
+            Mobility::Static,
+        )
+        .unwrap();
+    scene
+        .set_water_medium(Some(crate::WaterMedium {
+            field_origin: None,
+            ocean: None,
+            surface: surface.materials[0],
+            bounds: [Vec3::new(-8., -2., -8.), Vec3::new(8., 0., 8.)],
+            extinction: Vec3::ONE,
+            in_scattering: Vec3::Y,
+            field: None,
+        }))
+        .unwrap();
+    let probe = scene
+        .add_live_specular_probe(
+            &device,
+            &queue,
+            LiveSpecularProbe {
+                center: Vec3::new(0., 0.5, 0.),
+                world_to_local: Mat4::from_translation(-Vec3::new(0., 0.5, 0.)),
+                influence: SpecularProbeBox {
+                    min: Vec3::splat(-3.),
+                    max: Vec3::splat(3.),
+                },
+                blend: Vec3::ZERO,
+                proxy: None,
+                face_size: 64,
+                hidden_groups: 0,
+            },
+        )
+        .unwrap();
+    scene
+        .set_light_grid(
+            &device,
+            &queue,
+            Some(crate::LightGrid {
+                origin: Vec3::splat(-4.),
+                cell_size: Vec3::ONE,
+                cells: [8, 8, 8],
+                step: 0.,
+            }),
+        )
+        .unwrap();
+    let settings = Settings {
+        antialiasing: settings::Antialiasing::Off,
+        dynamic_gi: settings::DynamicGiQuality::Low,
+        screen_space_reflections: settings::ScreenSpaceReflections::Off,
+        ..Default::default()
+    };
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let output = crate::view::targets::target(
+        &device,
+        "gi alternates",
+        SIZE,
+        crate::shading::gbuffer::COLOR,
+    );
+    let mut input = steady_input();
+    input.camera.eye = Vec3::new(0., -0.4, 2.0);
+    input.camera.view =
+        glam::camera::rh::view::look_at_mat4(input.camera.eye, Vec3::new(0., -0.5, 0.), Vec3::Y);
+    let textures = || {
+        instance
+            .generate_report()
+            .unwrap()
+            .hub_report()
+            .textures
+            .num_allocated
+    };
+    let path = directory.join("trace.ron");
+    let mut step = |scene: &mut Scene, motion: Option<u32>| {
+        if let Some(m) = motion {
+            scene
+                .set_instance(
+                    &queue,
+                    moving,
+                    InstanceState {
+                        pose: Mat4::from_translation(Vec3::new((m % 2) as f32 * 0.5, -0.5, -1.5))
+                            * Mat4::from_scale(Vec3::splat(0.4)),
+                        ..InstanceState::new(cube_model)
+                    },
+                )
+                .unwrap();
+        }
+        renderer
+            .renderer
+            .refresh_specular_probe(
+                &device,
+                &queue,
+                scene,
+                &mut renderer.view,
+                &input,
+                &settings,
+                None,
+                probe,
+                ProbeRefreshPace::Whole,
+            )
+            .unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &input,
+            &settings,
+            &output,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        renderer.finish_frame(scene);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    // Warm both live GI atlas slots across deferred GI, wet surfaces and
+    // live probe refresh faces.
+    for m in 0..4 {
+        step(&mut scene, Some(m));
+    }
+    let warm_offset = std::fs::metadata(&path).unwrap().len() as usize;
+    let warm_trace = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        warm_trace.contains("wet surfaces"),
+        "expected wet-surface lit bind group during warmup"
+    );
+    assert!(
+        warm_trace.contains("reflection source deferred dynamic GI"),
+        "expected deferred GI bind group during warmup"
+    );
+    // Hold stationary past IDLE_USES, then resume motion. Every lit and
+    // deferred GI cache must still hold the other live atlas parity.
+    for _ in 0..5 {
+        step(&mut scene, None);
+    }
+    for m in 4..6 {
+        step(&mut scene, Some(m));
+    }
+    let resumed_trace = std::fs::read_to_string(&path).unwrap();
+    for event in [
+        "CreateBindGroup",
+        "CreateBuffer",
+        "CreateTexture",
+        "CreateTextureView",
+    ] {
+        assert_eq!(
+            count(&resumed_trace[warm_offset..], event),
+            0,
+            "moving -> stationary -> moving recorded {event}"
+        );
+    }
+    // Hold stationary, remove the LightGrid (GI atlas generation unchanged),
+    // and verify the old grid texture is released on the next stationary frame.
+    step(&mut scene, None);
+    let with_grid = textures();
+    scene.set_light_grid(&device, &queue, None).unwrap();
+    step(&mut scene, None);
+    let without_grid = textures();
+    assert!(
+        without_grid < with_grid,
+        "removed LightGrid stayed alive on stationary frames ({with_grid} -> {without_grid})"
+    );
+    drop(renderer);
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -751,7 +1107,7 @@ fn warmed_capture_reuses_gpu_objects_and_shader_edits_across_samples() {
                 device,
                 queue,
                 InstanceState::new(ids.model),
-                Mobility::Moving,
+                Mobility::MovingStructure,
             )
             .unwrap()
     });
@@ -763,11 +1119,14 @@ fn warmed_capture_reuses_gpu_objects_and_shader_edits_across_samples() {
         SIZE,
         &Settings {
             preset: settings::RenderPreset::High,
+            dynamic_gi: settings::DynamicGiQuality::High,
             ..Default::default()
         },
     )
     .unwrap();
-    let mut render = |samples: u16, warm: bool| {
+    let mut render = |samples: u16, warm: bool, illuminance: f32| {
+        let mut input = input;
+        input.directional_lights[0].as_mut().unwrap().illuminance = illuminance;
         let request = crate::CaptureRequest::still(1, 0., samples.try_into().unwrap());
         pollster::block_on(capture.capture(request, &output, None, |scene, sample| {
             // Grow the budget after warmup. An edit log that survives each
@@ -787,15 +1146,22 @@ fn warmed_capture_reuses_gpu_objects_and_shader_edits_across_samples() {
         .unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     };
-    render(4, false);
-    render(4, true);
+    // Warm both atlas bindings, then repeat the second exposure with
+    // unchanged lighting. Shader data alone does not alter structure.
+    render(4, false, 2.);
+    render(4, true, 3.);
+    let before_repeat = trace().len();
+    render(4, true, 3.);
     let active = trace();
     for event in CAPTURE_EVENTS {
         assert!(active.contains(event), "wgpu did not record {event}");
     }
-    render(32, true);
+    assert!(!active[before_repeat..].contains("label: Some(\"dynamic GI\")"));
+    render(32, true, 4.);
     let final_trace = trace();
     let warm = &final_trace[active.len()..];
+    // Only sample zero should update lighting, even on a long exposure.
+    assert_eq!(warm.matches("label: Some(\"dynamic GI\")").count(), 1);
     for created in [
         "CreateBindGroup",
         "CreateTexture",
@@ -1636,7 +2002,7 @@ fn displaced_camera_cycle(swap: bool) {
                 (&device, &queue),
                 &mut scene,
                 &input,
-                true,
+                (true, false),
                 std::iter::once((effective, &input, SIZE)),
             );
             scene
@@ -1732,7 +2098,7 @@ fn displaced_hardware_fallback_narrows_direct_reflection_reach() {
         (&device, &queue),
         &mut scene,
         &input,
-        true,
+        (true, false),
         std::iter::once((effective, &input, SIZE)),
     );
     assert_eq!(

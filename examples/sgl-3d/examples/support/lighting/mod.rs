@@ -10,8 +10,8 @@ pub use measure::{checkpoint, instrument, validate};
 
 use geometry::cuboid;
 use sgl_3d::{
-    AutoExposure, Backdrop, Camera, DirectionalLight, DirectionalShadow, DynamicGiVolume,
-    FrameInput, InstanceId, InstanceState, Mobility, Renderer, Scene, View, ViewFrame, ViewOutput,
+    AutoExposure, Backdrop, Camera, DirectionalLight, DirectionalShadow, FrameInput, InstanceId,
+    InstanceState, Mobility, Renderer, Scene, View, ViewFrame, ViewOutput,
     asset::{Asset, Material},
     glam::{Mat4, Vec3, camera},
     settings::{
@@ -100,7 +100,6 @@ pub struct Stage<'a> {
     prop: Option<InstanceId>,
     chunk: Vec<InstanceId>,
     thickness: f32,
-    phase: Vec3,
 }
 
 fn output(device: &wgpu::Device, size: [u32; 2]) -> wgpu::TextureView {
@@ -271,7 +270,7 @@ impl<'a> Stage<'a> {
                         Vec3::ZERO,
                         PROP_SIZE,
                         matte([0.2, 0.55, 0.7]),
-                        Mobility::Moving,
+                        Mobility::MovingStructure,
                     ));
                 }
             }
@@ -407,7 +406,6 @@ impl<'a> Stage<'a> {
             prop,
             chunk,
             thickness,
-            phase: Vec3::ZERO,
         }
     }
 
@@ -422,9 +420,9 @@ impl<'a> Stage<'a> {
     pub fn layout(&mut self, thickness: f32, phase: Vec3) {
         let floor = self.barrier.expect("inter-storey floor");
         let mut state = *self.scene.instance(floor).unwrap();
-        state.pose = Mat4::from_scale(Vec3::new(1., thickness / self.thickness, 1.));
+        state.pose = Mat4::from_translation(phase)
+            * Mat4::from_scale(Vec3::new(1., thickness / self.thickness, 1.));
         self.scene.set_instance(self.queue, floor, state).unwrap();
-        self.phase = phase;
     }
     #[cfg(test)]
     pub fn remove_floor(&mut self) {
@@ -451,8 +449,6 @@ impl<'a> Stage<'a> {
         let travel = ((frame as f32 - OPEN as f32) / ((CLOSE - OPEN) as f32)).clamp(0., 1.);
         let mut eye = Vec3::new(0., 0., 6.5);
         let mut target = Vec3::ZERO;
-        let mut center = self.phase;
-        let mut extent = Vec3::new(2.5, 1.5, 2.);
         let mut cut = frame == 0;
         match self.route {
             Route::Door => {
@@ -482,14 +478,11 @@ impl<'a> Stage<'a> {
             }
             Route::Floors => {
                 eye = Vec3::new(1.2 * (travel - 0.5), 0., 7.5);
-                extent = Vec3::new(2., 2.5, 2.);
             }
             Route::Tunnel => {
                 eye = Vec3::new(0., 1.4, 8. - 10. * travel);
                 target = eye + Vec3::new(0., -1.4, -3.);
                 self.point = target;
-                center = target + Vec3::Y;
-                extent = Vec3::new(2., 1.5, 3.);
             }
             Route::Streaming => {
                 if frame == CLOSE {
@@ -511,17 +504,8 @@ impl<'a> Stage<'a> {
                 eye = Vec3::new(x, 0., 1.8);
                 target = Vec3::new(x, 0., -2.);
                 self.point = target;
-                center = Vec3::X * x;
-                extent = Vec3::new(2., 1.5, 2.);
             }
         }
-        let coarse = DynamicGiVolume::covering(center, extent, 1.).unwrap();
-        let fine = DynamicGiVolume::covering(center, extent * 0.5, 0.5).unwrap();
-        let grids = [fine, coarse];
-        let start = usize::from(matches!(self.route, Route::Door | Route::Demolition));
-        self.scene
-            .set_dynamic_gi_volumes(self.device, &grids[start..])
-            .unwrap();
         let texture = self.output.texture();
         self.input.camera = Camera {
             eye,

@@ -7,7 +7,6 @@ use crate::InstanceId;
 use crate::content::identity::Identity;
 pub use crate::counters::{BuildStep, Counters, StepTime, UploadSite};
 pub use crate::scene::SceneResources;
-pub use crate::stages::dynamic_gi::DynamicGiChanges;
 
 /// What the library counted on this thread since it started. Take two and
 /// `Counters::since` for what a frame or an operation cost.
@@ -107,55 +106,21 @@ pub struct RayReport {
     pub traced_shadows: Option<RayWork>,
 }
 
-/// One cascade's frame of the dynamic GI stage, observed
-/// (`Diagnostics::dynamic_gi`, `Renderer::take_dynamic_gi_reports`): an
-/// observed frame brings one for each of the scene's dynamic GI volumes. A
-/// probe's rays are those its irradiance takes; its fixed rays classify it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One submitted clipmap update. Counts are cells across all cascades.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DynamicGiReport {
-    /// The frame's number: the frames the renderer finished before it.
     pub frame: u64,
-    /// Which of the scene's dynamic GI volumes it reports, the finest
-    /// being 0.
-    pub cascade: u32,
-    /// The observed frames skipped since the last report, while 8 frames'
-    /// readbacks waited to be taken; none where reports are taken each
-    /// frame once its work has completed.
     pub skipped: u32,
-    /// The volume's probes, those that traced rays, and those not yet
-    /// blended.
-    pub probes: u32,
-    pub traced_probes: u32,
-    pub unblended_probes: u32,
-    /// The rays, fixed rays included, the blended probes asked for on
-    /// their turns at their own periods, and the stride the frame
-    /// lengthened every period by so they fit the frame's budget beside the
-    /// probes that start.
-    pub blended_requests: u32,
-    pub stride: u32,
-    /// The probes that traced, by how many rays each traced beside its
-    /// fixed rays: 4, 5–8, 9–16, 17–32, 33–64, 65–128, 129–255 and 256.
-    pub probes_by_rays: [u32; 8],
-    /// The rays and fixed rays traced, and those of them that hit.
-    pub rays: u32,
-    pub fixed_rays: u32,
-    pub hits: u32,
-    /// Primary (including fixed) and direct-light visibility work.
-    pub primary: RayWork,
-    pub visibility: RayWork,
-    /// Whether the volume paused, tracing nothing, every volume having
-    /// converged while what their light follows held still, and whether it
-    /// has converged after the frame.
-    pub paused: bool,
-    pub converged: bool,
-    /// What its light follows that changed since the last frame that ran
-    /// it.
-    pub changes: DynamicGiChanges,
-    /// The whole spacings it scrolled by since that frame.
-    pub scrolled: [i32; 3],
-    /// The moving instances' bounds about which its probes trace as active
-    /// ones.
-    pub moving_bounds: u32,
+    pub quality: crate::settings::DynamicGiQuality,
+    pub cascade_count: u32,
+    pub cell_widths: [f32; 4],
+    pub scrolled_bricks: u32,
+    pub dirty_bricks: u32,
+    pub rebuilt_bricks: u32,
+    pub occupied_cells: u32,
+    pub lit_cells: u32,
+    pub propagated_cells: u32,
+    pub second_bounce: bool,
 }
 
 /// The value `DiagnosticTarget::SourceId`'s R channel holds for `instance`'s

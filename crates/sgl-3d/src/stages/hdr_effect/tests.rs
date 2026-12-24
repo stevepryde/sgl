@@ -869,7 +869,7 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
         &settings,
         &output,
     );
-    let edits_before = scene.edits;
+    let edits_before = scene.gi_edits.revision();
     let footprints_before = scene.footprints.is_empty();
     let before_noop = crate::diagnostics::counters().uploaded_bytes();
     scene.set_instance_effect_mask(opaque_inst, 9).unwrap();
@@ -885,7 +885,8 @@ fn hdr_effect(color:vec3<f32>,ctx:EffectContext,params:EffectParams)->vec3<f32> 
     let before_edit = crate::diagnostics::counters().uploaded_bytes();
     scene.set_instance_effect_mask(opaque_inst, 10).unwrap();
     assert_eq!(
-        scene.edits, edits_before,
+        scene.gi_edits.revision(),
+        edits_before,
         "mask edit must not dirty GI/rays"
     );
     assert_eq!(

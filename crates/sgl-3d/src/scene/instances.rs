@@ -15,7 +15,7 @@ use crate::content::identity::{Identity, InstanceId, ModelId};
 use crate::content::instance::{InstanceState, Mobility};
 use crate::content::material::{AlphaMode, MaterialOverride, SurfaceMaterial};
 use crate::shading::uniforms::{
-    OBJECT_CAPTURE_VISIBLE, OBJECT_DDGI, OBJECT_DEFORMING, OBJECT_HAS_OVERRIDE,
+    OBJECT_CAPTURE_VISIBLE, OBJECT_DEFORMING, OBJECT_GI_STRUCTURAL, OBJECT_HAS_OVERRIDE,
     OBJECT_NO_GI_EMISSION, OBJECT_OVERRIDE_BLENDED, OBJECT_PREVIOUS_MIRRORED, OBJECT_STATIC,
     OBJECT_VISIBLE, ObjectUniform, object_mirrored,
 };
@@ -112,7 +112,7 @@ impl Instance {
     pub fn flags(&self) -> u32 {
         let bit = |on: bool, bit: u32| if on { bit } else { 0 };
         bit(self.mobility == Mobility::Static, OBJECT_STATIC)
-            | bit(self.gi_visible(), OBJECT_DDGI)
+            | bit(self.gi_visible(), OBJECT_GI_STRUCTURAL)
             | bit(self.state.visible, OBJECT_VISIBLE)
             | bit(self.state.capture_visible, OBJECT_CAPTURE_VISIBLE)
             | bit(self.deformation.is_some(), OBJECT_DEFORMING)
@@ -314,9 +314,6 @@ pub(crate) struct Instances {
     pub moving: Vec<InstanceId>,
     pub displaced: Vec<InstanceId>,
     pub displacement_live: bool,
-    /// Changes to the set of rigid area sources. Motion alone leaves
-    /// the indices valid because the shader follows the current pose.
-    pub emitter_revision: u64,
     /// Each model's live instances in index order, so that what walks a
     /// model's instances every frame (`Scene::named_surfaces`) walks only
     /// those.
@@ -347,7 +344,6 @@ impl Instances {
             moving: Vec::new(),
             displaced: Vec::new(),
             displacement_live: false,
-            emitter_revision: 0,
             of_model: std::collections::HashMap::new(),
         }
     }
@@ -703,14 +699,8 @@ impl Scene {
         }
         let shaded = self.shaded_bounds(self.models.get(state.model)?);
         if state.capture_visible && mobility.contributes_to_gi() {
-            self.instances.emitter_revision += 1;
-            if deforms {
-                self.deformation_edited();
-            } else if mobility.is_moving() {
-                self.gi_edits.record(posed_bounds(shaded, state.pose), true);
-            } else {
-                self.edited();
-            }
+            let bounds = deformation.as_ref().map_or(shaded, |d| d.bounds);
+            self.gi_edits.record(posed_bounds(bounds, state.pose));
         }
         let model = self.models.get_mut(state.model)?;
         model.instances += 1;
@@ -813,22 +803,15 @@ impl Scene {
         if mobility.contributes_to_gi()
             && (old.capture_visible != state.capture_visible || (state.capture_visible && placed))
         {
-            if old.capture_visible != state.capture_visible || previous != state.model {
-                self.instances.emitter_revision += 1;
-            }
-            if deforms {
-                self.deformation_edited();
-            } else if mobility.is_moving() {
-                let instance = self.instances.get(id)?;
-                let from = posed_bounds(instance.ray_edit_bounds(before), old.pose);
-                let to = posed_bounds(instance.ray_edit_bounds(after), state.pose);
-                self.gi_edits.mover(
-                    if old.capture_visible { from } else { to },
-                    if state.capture_visible { to } else { from },
-                );
-            } else {
-                self.edited();
-            }
+            let instance = self.instances.get(id)?;
+            let before = instance.deformation.as_ref().map_or(before, |d| d.bounds);
+            let after = instance.deformation.as_ref().map_or(after, |d| d.bounds);
+            let from = posed_bounds(instance.ray_edit_bounds(before), old.pose);
+            let to = posed_bounds(instance.ray_edit_bounds(after), state.pose);
+            self.gi_edits.mover(
+                if old.capture_visible { from } else { to },
+                if state.capture_visible { to } else { from },
+            );
         }
         let instance = self.instances.slots.get_mut(id).unwrap();
         if instance.mobility == Mobility::Static && instance.state != state {
@@ -875,21 +858,16 @@ impl Scene {
             .remove(id)
             .ok_or(SceneError::UnknownInstance)?;
         self.candidates.remove(id.index());
-        let deforms = instance.deformation.is_some();
+        let deformed = instance.deformation.as_ref().map(|d| d.bounds);
         if let Some(deformation) = instance.deformation.take() {
             deformation.free(&mut self.rays);
         }
         let shaded = self.shaded_bounds(self.drawn_model(instance.state.model));
         if instance.gi_visible() {
-            self.instances.emitter_revision += 1;
-            if deforms {
-                self.deformation_edited();
-            } else if instance.mobility.is_moving() {
-                self.gi_edits
-                    .record(posed_bounds(shaded, instance.state.pose), true);
-            } else {
-                self.edited();
-            }
+            self.gi_edits.record(posed_bounds(
+                deformed.unwrap_or(shaded),
+                instance.state.pose,
+            ));
         }
         let model = self
             .models
@@ -983,12 +961,12 @@ impl Scene {
             self.static_edits.record(bounds);
         }
         if seen_by_gi {
-            if instance.deformation.is_some() {
-                self.deformation_edited();
-            } else {
-                self.gi_edits.record(bounds, coverage_changed);
-            }
-            self.instances.emitter_revision += 1;
+            self.gi_edits.record(
+                instance
+                    .deformation
+                    .as_ref()
+                    .map_or(bounds, |d| posed_bounds(d.bounds, instance.state.pose)),
+            );
         }
         self.instances.write(id);
         // Its shading changed where it stands still (M-23).

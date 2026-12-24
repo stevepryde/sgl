@@ -239,7 +239,7 @@ impl CameraFrame {
     }
 }
 
-/// A box, for culling lights by their range as the dynamic GI volume's
+/// A box, for culling lights by their range as the voxel field's
 /// grid culls them against its cells: a sphere reaches it where its centre
 /// lies within its radius of the box's nearest point.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -6,7 +6,7 @@
 // Metal drops occasional threadgroup atomicAdd updates on the first counter
 // word after hardware ray-query passes.
 @group(3) @binding(17) var scene_costs:texture_storage_2d_array<rgba32uint,write>;
-// Maximum workgroup size across all observed ray passes (DDGI 32, traced
+// Maximum workgroup size across all observed ray passes (traced
 // shadows 32, world reflections 64; AR-12).
 const SCENE_COST_LANES:u32=64u;
 var<workgroup> scene_lane_costs:array<SceneRayWork,SCENE_COST_LANES>;

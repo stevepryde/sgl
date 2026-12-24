@@ -4,6 +4,7 @@
 //! every vertex buffer layout supplies what its vertex entry points read.
 use super::compose;
 use super::programs::GeometrySource::Instance;
+use crate::stages::dynamic_gi::voxel::{buffers as voxel_buffers, pipelines as voxel};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 /// A Rust struct mirroring the WGSL struct `wgsl` of program `program`, with
@@ -87,9 +88,14 @@ fn programs() -> Vec<(&'static str, String)> {
         &crate::stages::cull::CULL,
         &crate::stages::cull::scatter::SCATTER,
         &crate::stages::cull::pyramid::PYRAMID,
-        &crate::stages::dynamic_gi::pipelines::ALLOCATE,
-        &crate::stages::dynamic_gi::pipelines::LIST_RAYS,
-        &crate::stages::dynamic_gi::pipelines::UPDATE,
+        &crate::stages::sky::map::MAP,
+        &voxel::CULL,
+        &voxel::VOXELIZE,
+        &voxel::RESOLVE,
+        &voxel::FILTER,
+        &voxel::DIRECT,
+        &voxel::PROPAGATE,
+        &super::VOXEL_CONES,
         &crate::stages::depth_of_field::DEPTH_OF_FIELD,
         &crate::stages::outline::OUTLINE,
         &crate::stages::motion_blur::MOTION_BLUR,
@@ -403,10 +409,6 @@ fn programs() -> Vec<(&'static str, String)> {
             "ray_reduction",
             compose(&[&crate::shading::SCREEN_RAY_REDUCE]),
         ),
-        (
-            "dynamic_gi_observe",
-            compose(&[&crate::stages::dynamic_gi::observe::OBSERVE]),
-        ),
     ]);
     programs
 }
@@ -423,7 +425,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
     use super::FULLSCREEN_VS_ENTRY;
     use crate::shading::programs as view;
     use crate::stages::cull::{self, pyramid};
-    use crate::stages::dynamic_gi::pipelines as gi;
     use crate::stages::opaque::{ambient_occlusion as ao, backdrop};
     use crate::stages::post::{bloom, inputs, local_exposure, smaa, tone_map};
     use crate::stages::reflections::{probe_culling, source, velvet, world};
@@ -692,6 +693,7 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         (
             SOURCE_DEFERRED_GI,
             vec![
+                source::RESOLVE_ENTRY,
                 source::MAIN_ENTRY,
                 FULLSCREEN_VS_ENTRY,
                 source::COMPOSE_SCREEN_SPACE_ENTRY,
@@ -822,25 +824,23 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
                 pyramid::DOWNSAMPLE_DEPTH_NEXT_FOUR_ENTRY,
             ],
         ),
+        (crate::stages::sky::map::MAP.name, vec!["map_axes"]),
+        (voxel::CULL.name, vec![voxel::CULL_ENTRY]),
+        (voxel::VOXELIZE.name, vec![voxel::BUILD]),
         (
-            gi::ALLOCATE.name,
-            vec![
-                gi::RANK_ENTRY,
-                gi::THRESHOLD_ENTRY,
-                gi::CLAIM_SUMS_ENTRY,
-                gi::CLAIM_ENTRY,
-                gi::LIST_ENTRY,
-                gi::PREPARE_TRACE_ENTRY,
-            ],
+            voxel::RESOLVE.name,
+            vec![voxel::RESOLVE_ENTRY, "reset_jobs"],
         ),
-        (gi::LIST_RAYS.name, vec![gi::LIST_RAYS_ENTRY]),
+        (voxel::DIRECT.name, vec!["direct"]),
+        (voxel::PROPAGATE.name, vec!["propagate"]),
         (
-            gi::UPDATE.name,
+            voxel::FILTER.name,
             vec![
-                gi::UPDATE_IRRADIANCE_ENTRY,
-                gi::UPDATE_DEPTH_ENTRY,
-                gi::SETTLE_ENTRY,
-                gi::SCROLL_ENTRY,
+                "compact",
+                "clear_faces",
+                voxel::PUBLISH,
+                voxel::REDUCE,
+                "macro_mask",
             ],
         ),
         (
@@ -907,7 +907,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         let mut names: Vec<_> = points.into_iter().map(|(_, name)| name).collect();
         use crate::stages::{reflections::world, shadows::traced};
         match names[0] {
-            gi::TRACE_ENTRY => names.push(gi::TRACE_OBSERVED_ENTRY),
             world::WORLD_TRACE_ENTRY => names.push(world::OBSERVED_ENTRY),
             traced::TRACE_ENTRY => names.push(traced::OBSERVED_ENTRY),
             _ => {}
@@ -916,11 +915,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
     }
     #[cfg(feature = "diagnostics")]
     {
-        use crate::stages::{dynamic_gi::observe, frame_probe};
+        use crate::stages::frame_probe;
         entries.extend([
             ("frame_probe", vec![frame_probe::MAIN_ENTRY]),
             ("frame_probe_coverage", vec![frame_probe::MAIN_ENTRY]),
-            ("dynamic_gi_observe", vec![observe::OBSERVE_ENTRY]),
             ("ray_reduction", vec!["reduce_rays"]),
         ]);
     }
@@ -936,7 +934,6 @@ fn traced_programs(form: Option<super::RayQueryForm>) -> Vec<Program> {
     // Exercise native descriptor indexing in the SPIR-V and HLSL writers.
     let compose = |roots: &[&'static super::Module]| super::compose_trace(roots, form.is_some());
     let world = &crate::stages::reflections::world::TRACE;
-    let gi = &crate::stages::dynamic_gi::pipelines::TRACE;
     let query = &crate::scene::rays::QUERY;
     let traced_shadows = &crate::stages::shadows::traced::TRACE;
     let label = |portable, baseline, candidates| match form {
@@ -956,15 +953,6 @@ fn traced_programs(form: Option<super::RayQueryForm>) -> Vec<Program> {
                 Compute,
                 crate::stages::reflections::world::WORLD_TRACE_ENTRY,
             )],
-        ),
-        (
-            label(
-                gi.name,
-                "dynamic_gi_trace_hardware",
-                "dynamic_gi_trace_candidates",
-            ),
-            compose(&[gi, root]),
-            vec![(Compute, crate::stages::dynamic_gi::pipelines::TRACE_ENTRY)],
         ),
         (
             label(
@@ -1207,8 +1195,45 @@ fn wgsl_constant(module: &naga::Module, name: &str) -> Option<naga::Literal> {
 // fails here: offsets come from Rust's layout and naga's WGSL layout.
 #[wasm_bindgen_test(unsupported = test)]
 fn rust_mirrors_match_wgsl_layouts() {
+    use super::dynamic_gi::*;
     use super::uniforms::*;
     let mirrors = [
+        mirror!(
+            "voxelize",
+            "VoxelGiUniform",
+            VoxelGiUniform,
+            [eye, n, count, cones, steps, pad, cascades]
+        ),
+        mirror!(
+            "voxelize",
+            "VoxelCascadeUniform",
+            VoxelCascadeUniform,
+            [origin, cell, wrap, pad]
+        ),
+        mirror!(
+            "voxelize",
+            "VoxelSurface",
+            VoxelSurface,
+            [albedo_opacity, emission, caster]
+        ),
+        mirror!(
+            "voxelize",
+            "VoxelDispatch",
+            voxel_buffers::VoxelDispatch,
+            [x, y, z]
+        ),
+        mirror!(
+            "voxelize",
+            "DirtyBrick",
+            voxel_buffers::DirtyBrick,
+            [base, cascade]
+        ),
+        mirror!(
+            "voxelize",
+            "SectionRef",
+            voxel_buffers::SectionRef,
+            [object, mesh, section, displaced]
+        ),
         mirror!(
             "scatter_cull",
             "ScatterParams",
@@ -1311,8 +1336,9 @@ fn rust_mirrors_match_wgsl_layouts() {
                 grid_origin,
                 grid_step,
                 grid_cell_size,
-                dynamic_gi_cascades,
-                dynamic_gi_cascade_count,
+                dynamic_gi,
+                diffuse_sky,
+                gi_padding,
                 ambient_floor_far_scale,
                 previous_elapsed_seconds,
                 previous_animation_phase,
@@ -1508,8 +1534,6 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(super::motion_tiles::mirrors())
     .chain([crate::stages::fog::fields::mirror()])
     .chain(crate::stages::fog::mirrors())
-    .chain(super::dynamic_gi::mirrors())
-    .chain(crate::stages::dynamic_gi::mirrors())
     .chain(crate::stages::fog::volume_froxels::mirrors())
     .chain(super::fog::mirrors())
     .chain(crate::stages::post::bloom::mirrors())
@@ -1590,7 +1614,6 @@ fn rust_mirrors_match_wgsl_layouts() {
         ("FRAME_FOG", FRAME_FOG),
         ("FRAME_BACKDROP_COLOR", FRAME_BACKDROP_COLOR),
         ("FRAME_HARDWARE_SHADOW_FILTER", FRAME_HARDWARE_SHADOW_FILTER),
-        ("FRAME_DYNAMIC_GI", FRAME_DYNAMIC_GI),
         ("FRAME_BACKDROP_SKY", FRAME_BACKDROP_SKY),
         ("FRAME_SOFT_SHADOW_FILTER", FRAME_SOFT_SHADOW_FILTER),
         ("FRAME_AMBIENT_FLOOR", FRAME_AMBIENT_FLOOR),
@@ -1867,7 +1890,7 @@ fn rust_binding_names_match_wgsl_bindings() {
         (0, "fog_volume", group0::FOG_VOLUME),
         (0, "fog_sampler", group0::FOG_SAMPLER),
         (0, "light_grid", group0::LIGHT_GRID),
-        (0, "dynamic_gi_probes", group0::DYNAMIC_GI_PROBES),
+        (0, "dynamic_gi_atlas", group0::DYNAMIC_GI_ATLAS),
         (1, "objects", group1::OBJECTS),
         (1, "scene_source", group1::SCENE_SOURCE),
         (1, "scene_instances", group1::SCENE_INSTANCES),
@@ -2236,8 +2259,8 @@ fn rust_constants_match_wgsl_twins() {
         ),
         Constant::new(
             "geometry",
-            "OBJECT_DDGI",
-            naga::Literal::U32(crate::shading::uniforms::OBJECT_DDGI),
+            "OBJECT_GI_STRUCTURAL",
+            naga::Literal::U32(crate::shading::uniforms::OBJECT_GI_STRUCTURAL),
         ),
         Constant::new(
             "geometry",
@@ -2265,7 +2288,33 @@ fn rust_constants_match_wgsl_twins() {
     .chain(super::clusters::constants())
     .chain(super::samplers::constants())
     .chain(super::map_uvs::constants())
-    .chain(super::dynamic_gi::constants())
+    .chain([
+        Constant::new(
+            "voxelize",
+            "VOXEL_BRICK",
+            naga::Literal::U32(super::dynamic_gi::BRICK),
+        ),
+        Constant::new(
+            "voxel_sections",
+            "VOXEL_CULL_WIDTH",
+            naga::Literal::U32(voxel_buffers::CULL_WIDTH),
+        ),
+        Constant::new(
+            "voxel_filter",
+            "VOXEL_MIP_WIDTH",
+            naga::Literal::U32(voxel_buffers::MIP_WIDTH),
+        ),
+        Constant::new(
+            "voxelize",
+            "VOXEL_SUM_WORDS",
+            naga::Literal::U32(voxel_buffers::SUM_WORDS),
+        ),
+        Constant::new(
+            "dynamic_gi_sample",
+            "VOXEL_LAST_MIP",
+            naga::Literal::U32(super::dynamic_gi::MIPS - 1),
+        ),
+    ])
     .chain(super::vertex::constants())
     .chain(super::culling::constants())
     .chain(super::packed_vertex::constants())
@@ -2273,7 +2322,6 @@ fn rust_constants_match_wgsl_twins() {
     .chain(crate::scene::rays::constants())
     .chain(crate::shading::deformation::constants())
     .chain(crate::scene::probe_grid::constants())
-    .chain(crate::stages::dynamic_gi::constants())
     .chain(crate::stages::reflections::source::constants())
     .chain(crate::stages::reflections::probe_culling::constants())
     .chain(crate::stages::reflections::world::classify::constants())

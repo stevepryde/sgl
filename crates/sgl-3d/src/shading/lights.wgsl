@@ -73,10 +73,10 @@ fn scene_light_sample_at(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_norm
  let radiance=light.color*reach.attenuation*cookie;
  var visibility=select(0.,1.,front);
  var transmitted=select(0.,1.,behind);
- // A probe hit looks up no map: its caller casts a visibility ray. The
+ // The
  // camera's surfaces take a light the ray-traced shadow mask holds from it
  // (camera_shadow_mask, whose provider the program composes).
- if (light.flags&LIGHT_CASTS_SHADOW)!=0u && light.shadow_opacity>SHADOW_OPACITY_CUTOFF && receiver!=SHADOW_RECEIVER_PROBE_HIT && max(radiance.r,max(radiance.g,radiance.b))>LIGHT_SHADOW_LEAST_RADIANCE {
+ if (light.flags&LIGHT_CASTS_SHADOW)!=0u && light.shadow_opacity>SHADOW_OPACITY_CUTOFF && max(radiance.r,max(radiance.g,radiance.b))>LIGHT_SHADOW_LEAST_RADIANCE {
   if front {
    var shadow=SHADOW_MASK_NO_SLOT;
    if receiver==SHADOW_RECEIVER_CAMERA {

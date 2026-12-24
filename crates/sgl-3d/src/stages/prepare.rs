@@ -10,7 +10,7 @@
 //! (`encode_acceleration_structures`), lists the candidate lights and
 //! decals for the camera's tiles (filled by `stages::light_culling`) and
 //! culls them for ray hits and
-//! the dynamic GI volume's probe hits, builds the camera's blended draw list
+//! voxel lighting, builds the camera's blended draw list
 //! (culled, LOD-selected, sorted back to front) on the CPU, and prepares
 //! the GPU-built lists of the camera's opaque and masked surfaces and each
 //! directional shadow cascade, which the cull stage builds after the
@@ -31,10 +31,9 @@
 //! Timing groups: particle simulation.
 pub(crate) mod particles;
 mod reach;
-use crate::content::dynamic_gi::Cascades;
-use crate::scene::dynamic_gi::ProbePlacement;
 use crate::scene::rays::acceleration::RayTracingStats;
 use crate::settings::WorldSpaceReflections;
+use crate::shading::dynamic_gi::VoxelGiUniform;
 use crate::shading::uniforms::{FrameValues, ViewUniform};
 use crate::view::cascades::MAX_SHADOW_CASCADES;
 use crate::view::clusters::{BoxVolume, Clusters, ViewVolume};
@@ -120,15 +119,13 @@ pub(crate) struct Prepare {
 
 impl Prepare {
     /// Whether a frame of `scene` under `effective` reads the ray instances
-    /// and visibility mask: world-space rays, the dynamic GI volume's and
+    /// and visibility mask: world-space rays and
     /// ray-traced shadows do. The entries set and static edits made since
     /// the last traced frame wait for the next, so the frames that skip it
     /// leave it nothing stale.
     pub fn traces(scene: &Scene, effective: &Effective) -> bool {
         scene.ray_data() == crate::RayData::Enabled
-            && (effective.world_space != WorldSpaceReflections::Off
-                || (effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some())
-                || effective.ray_traced_shadows)
+            && (effective.world_space != WorldSpaceReflections::Off || effective.ray_traced_shadows)
     }
 
     /// The frame's scene part, after the scene's frame began
@@ -176,12 +173,19 @@ impl Prepare {
                 self.ray_tracing_error = None;
             }
         }
+        if effective.dynamic_gi.is_some() {
+            scene.rays.set_visibility_mask(queue, input.visibility_mask);
+        }
         if traced {
             if !self.hardware_rays {
                 self.reach.narrow_for_portable(scene);
             }
             scene.finish_displacements(device, queue, self.hardware_rays);
             scene.update_rays(queue, input.visibility_mask, self.hardware_rays);
+        } else if effective.dynamic_gi.is_some() {
+            // Publish selection changes to the structural edit log without
+            // reserving portable leaves or building acceleration structures.
+            scene.publish_displacements(false);
         }
     }
 
@@ -311,6 +315,7 @@ impl Prepare {
         render_size: [u32; 2],
         views: &mut FrameViews,
         frame_buffer: &wgpu::Buffer,
+        cascades: VoxelGiUniform,
     ) -> FrameValues {
         let camera = input.camera;
         let view = views.camera.view.uniform;
@@ -322,10 +327,6 @@ impl Prepare {
             scene.origin(),
             views.reflected.is_none(),
         );
-        let cascades = match effective.dynamic_gi {
-            Some(_) => scene.dynamic_gi_placements(),
-            None => Default::default(),
-        };
         let mut frame = frame_uniform(
             input,
             camera.eye,
@@ -375,15 +376,10 @@ impl Prepare {
                 |decal| volume.reaches_decal(decal),
             );
         }
-        // The probe rays' hits shade with the lights whose range reaches
-        // their cell of a grid over the cascades' extent, the box about them
-        // all, and the decals that overlap it.
-        let extent = cascades
-            .iter()
-            .flatten()
-            .map(|cascade| (cascade.volume.origin, cascade.volume.end()))
-            .reduce(|(min, max), (origin, end)| (min.min(origin), max.max(end)));
-        if let Some((min, max)) = extent {
+        if cascades.count > 0 {
+            let outer = cascades.cascades[cascades.count as usize - 1];
+            let min = Vec3::from_array(outer.origin);
+            let max = min + Vec3::splat(outer.cell * cascades.n as f32);
             views.volume_lists.grid(
                 device,
                 queue,

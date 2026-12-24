@@ -43,13 +43,10 @@ override occlusion_specular_maps_enabled:bool=true;
 override deferred_gi_enabled:bool=false;
 struct Surface {
  position:vec3<f32>,
+ gi_position:vec3<f32>,
  // Unit direction toward the viewer: the camera for a fragment, back along
  // the ray for a hit.
  view:vec3<f32>,
- // A ray's hit's distance from its ray's origin, which the dynamic GI
- // volume's self-shadow bias does not reach past (ddgi_cascade_light). 0
- // for a fragment: its viewer is far.
- viewer:f32,
  // The mapped base normal, which the base lobes follow; the geometry
  // normal: the interpolated vertex normal toward the side shaded, along
  // which a shadow lookup offsets the receiver, never a mapped normal
@@ -118,7 +115,7 @@ struct Surface {
  // transmissive surface, so it is 0 there.
  transmission:f32,
  unlit:bool,
- // Moving receivers also weigh dormant probes in the dynamic GI cascades.
+ // Moving surfaces take their indirect sample inline.
  moving:bool,
  // Its clearcoat samples a clearcoat normal map, replacing the G-buffer's
  // geometry normal slot with the mapped coat normal.
@@ -131,9 +128,7 @@ struct ShadeContext {
  // The shadow receiver the surface is (SHADOW_RECEIVER_*): the frame's
  // camera sees it, which selects its directional shadow cascade by view
  // depth; a probe capture or world-space ray hit, which selects the first
- // cascade that holds it; or a dynamic GI probe ray's hit, which shade_lit
- // shades for its diffuse light alone and lights with no light of its
- // own: its caller adds the one light it draws (surface_ray.wgsl).
+ // cascade that holds it.
  receiver:u32,
  // Whether shade_lit adds the surface's environment specular
  // (probe_environment). The main view does not: source completion adds it
@@ -473,37 +468,6 @@ fn surface_visible_light(surface:Surface,reflectance:SurfaceReflectance,light:Li
  }
  return VisibleLight(lit*light.radiance,band.weight);
 }
-// surface_direct_light for a diffuse-only light (LightSample.specular 0),
-// which lights the base whole: its Lambertian lobe coupled to the specular
-// (surface_diffuse_coupling) and micro-shadowed (surface_diffuse_brdf,
-// surface_rect_diffuse), and its transmitted lobe, at the visibilities
-// surface_direct_light takes. At specular 0 surface_direct_light's
-// specular, sheen and coat lobes are all zero and the layers dim nothing,
-// so the two agree, the specular lobes left unevaluated here; a dynamic GI
-// probe hit takes its lights through this (surface_ray.wgsl's
-// probe_hit_light).
-fn surface_direct_diffuse(surface:Surface,reflectance:SurfaceReflectance,light:LightSample)->vec3<f32> {
- var lit=vec3(0.);
- let front=light.visibility;
- if light.rect!=NO_RECT_LIGHT {
-  let rect=lights[light.rect];
-  if front>0. {
-   let form=rect_light_form(rect.position-surface.position,rect.half_width,light_rect_half_height(rect));
-   lit+=surface_rect_diffuse(surface,reflectance,form,light.direction)*front;
-  }
-  if light.transmitted_visibility>0. {
-   lit+=surface_rect_light_transmitted(surface,reflectance,rect,light.direction,0.)*light.transmitted_visibility;
-  }
-  return lit*light.radiance;
- }
- if front>0. {
-  lit+=surface_diffuse_brdf(surface,reflectance,light.direction,surface_shadowed_cosine(surface,light.direction))*front;
- }
- if light.transmitted_visibility>0. {
-  lit+=surface_transmitted_brdf(surface,reflectance,light.direction,0.)*light.transmitted_visibility;
- }
- return lit*light.radiance;
-}
 // What a light whose specular lobes `specular` scales (LightSample.specular)
 // leaves of the base beneath the sheen: the sheen's scaling at the view
 // (SurfaceReflectance.sheen_scaling), as Filament ef1a133 scales the base
@@ -730,15 +694,6 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
  let coat=surface.coat*visible_specular*surface_rect_specular(surface.coat_normal,surface.view,surface.coat_roughness,vec3(.04),1.,center,rect.half_width,half_height);
  return base+coat*surface_rect_micro_shadow(surface,form,surface.coat_normal);
 }
-// The diffuse lobe of surface_rect_light alone, for a face of vector form
-// factor `form` (rect_light_form) whose centre lies toward
-// `center_direction`, micro-shadowed as surface_rect_light shadows the
-// base's lobes.
-fn surface_rect_diffuse(surface:Surface,reflectance:SurfaceReflectance,form:vec3<f32>,center_direction:vec3<f32>)->vec3<f32> {
- var base=reflectance.diffuse*surface_diffuse_coupling(surface,reflectance,center_direction)*ltc_horizon_clip(form,dot(surface.normal,form));
- base*=surface_rect_micro_shadow(surface,form,surface.normal);
- return base;
-}
 // The micro-shadowing a surface's occlusion casts (occlusion_micro_shadow)
 // on its lobes about normal `n` under a rectangle of vector form factor
 // `form`, at the cosine the face lights `n` from on average
@@ -789,37 +744,29 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
  }
  return LightSample(l,radiance,shadow,transmitted,1.,NO_RECT_LIGHT,disc);
 }
-// The share of the dynamic GI volume's last frame a probe hit reflects
-// again, so the bounces it carries converge: Wicked's energy_conservation
-// (95e357f ddgi_raytraceCS.hlsl 270–275, MIT, src/LICENSE-wicked.txt). The
-// volume holds irradiance / PI, the radiance a hit reflects per unit of its
-// diffuse colour, so nothing else scales it; df44c3d's further division by
-// PI (492–498) dims every bounce by a further PI and is not taken.
-const DYNAMIC_GI_BOUNCE:f32=.95;
 // Irradiance / PI beneath the coat. grid_indirect combines the cascades,
-// runtime light grid and ambient. Probe hits take damped GI with no coat.
+// runtime light grid and ambient.
 struct SurfaceIrradiance {
  light:vec3<f32>,
  sky_visibility:f32,
  deferred:bool,
 }
-fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool,field:vec4<f32>)->SurfaceIrradiance {
- // Moving receivers weigh dormant probes. A mapped coat replaces the
- // geometry normal in the G-buffer. Both need their own sample here.
+fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,deferred:bool,field:vec4<f32>)->SurfaceIrradiance {
+ // A mapped coat replaces the geometry normal in the G-buffer.
  if deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped) {
   return SurfaceIrradiance(vec3(0.),1.,true);
  }
  var sky=vec4(normal,1.);
- if !probe_hit && dot(normal,s.normal)>=0. {
+ if dot(normal,s.normal)>=0. {
   sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,select(0.,s.coat,clearcoat_enabled),s.coat_roughness,select(vec4(0.),s.anisotropy,anisotropy_enabled));
  }
- let gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,probe_hit,s.moving);
- let under_coat=select(1.,select(1.-coat_fresnel,1.,probe_hit),clearcoat_enabled);
- let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
- let indirect=grid_indirect(field,normal,select(1.,s.environment_scale,anisotropy_enabled),gi,bounce);
+ let packed=quantizeToF16(gbuffer_encode_normals(normal,s.geometry_normal));
+ let gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(1.,s.environment_scale,anisotropy_enabled));
+ let under_coat=select(1.,1.-coat_fresnel,clearcoat_enabled);
+ let indirect=grid_indirect(field,normal,select(1.,s.environment_scale,anisotropy_enabled),gi);
  let sky_visibility=indirect.a;
  var light=indirect.rgb*under_coat;
- if !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
+ if (view.flags&VIEW_PROBE_CAPTURE)==0u {
   light+=frame_ambient_floor(s.position,view.eye,normal,sky_visibility)*under_coat;
  }
  return SurfaceIrradiance(light,sky_visibility,false);
@@ -837,13 +784,14 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool
 // (diffuse occlusion 1), so it lies outside Shaded.ambient. The Khronos
 // glTF Sample Renderer 0686eb2 occludes it by the occlusion map with the
 // rest of its image-based light (pbr.frag 276–280); SGL3D does not (D-32).
-fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec3<f32>,base_share:f32,probe_hit:bool,point:vec3<f32>,field:vec4<f32>)->vec3<f32> {
+fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec3<f32>,base_share:f32,point:vec3<f32>,field:vec4<f32>)->vec3<f32> {
  var back=s;
  back.position=point;
+ back.gi_position=point;
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
  // The other side lies outside the pixel that source completion lights.
- let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,probe_hit,false,field);
+ let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,false,field);
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
 fn surface_view_reflectance(s:Surface)->SurfaceReflectance {
@@ -870,7 +818,6 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  let v=s.view;
  let dfg=reflectance.view_dfg;
  let f0=reflectance.f0;
- let probe_hit=context.receiver==SHADOW_RECEIVER_PROBE_HIT;
  // Every source of indirect irradiance lights the surface by one rule
  // (D-32): its irradiance / PI times the environment's diffuse weight and
  // multiple scattering (pbr_ibl_weights), three.js 0.185.1's
@@ -893,20 +840,18 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  // takes prefiltered radiance (397–400): every source of indirect
  // irradiance by the one rule (D-32). Ambient occlusion occludes the lobe
  // with the diffuse share, as three.js does (830–832), so by that share's
- // multi-bounce on the diffuse colour (occlusion_diffuse). A probe
- // hit takes diffuse light alone: neither the sheen nor its dimming, and
- // no multiscattered specular.
- let base_share=select(reflectance.sheen_scaling,1.,probe_hit);
- let sheen=s.sheen*select(reflectance.sheen_albedo,0.,probe_hit);
- let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
+ // multi-bounce on the diffuse colour (occlusion_diffuse).
+ let base_share=reflectance.sheen_scaling;
+ let sheen=s.sheen*reflectance.sheen_albedo;
+ let multi=ibl.multi*base_share;
  var diffuse=ibl.diffuse*base_share+sheen;
  let reduced_ao=toon.enabled && !context.material_occlusion && toon.rim.w<1.;
- let deferred_candidate=deferred_gi_enabled && !probe_hit && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped);
+ let deferred_candidate=deferred_gi_enabled && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped);
  // Grid visibility belongs to the receiver, independent of light direction.
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
  let field=grid_sample(s.position,s.geometry_normal);
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,probe_hit,deferred_candidate && !reduced_ao,field);
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,deferred_candidate && !reduced_ao,field);
  // What the material's occlusion lets reach the surface, where this view
  // occludes by it (ShadeContext.material_occlusion).
  let visibility=select(1.,s.occlusion,context.material_occlusion);
@@ -936,9 +881,9 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  if transmits {
   let other=grid_sample(back,-s.geometry_normal);
   sun.y=grid_sun(other);
-  color+=surface_transmitted_ambient(s,reflectance,ibl.kept,base_share,probe_hit,back,other);
+  color+=surface_transmitted_ambient(s,reflectance,ibl.kept,base_share,back,other);
  }
- if !probe_hit {
+ {
   // The transmitted lobe takes each light's shadow at its own point; the
   // light's direction and fall-off are the surface's.
   let dir_count=select(select(0u,1u,frame.directional_lights[0].illuminance>0.),FRAME_DIRECTIONAL_LIGHTS,frame.directional_lights[1].illuminance>0.);
@@ -1013,9 +958,8 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  // WebGL meshphysical shader do. Three.js's node path
  // (NodeMaterial.setupLighting), Filament ef1a133 (surface_shading_lit.fs
  // evaluateMaterial) and Godot b130438 (scene_forward_clustered.glsl) add
- // emission after the coat instead. A dynamic GI probe hit, which takes
- // diffuse light alone beneath no layer, takes its emission whole too.
- color+=emission*select(1.-reflectance.coat_fresnel,1.,probe_hit || !clearcoat_enabled);
+ // emission after the coat instead.
+ color+=emission*select(1.-reflectance.coat_fresnel,1.,!clearcoat_enabled);
  if visibility<1. {
   let multi_occlusion=occlusion_multiscatter(specular_nv(n,v),rough,visibility,base_lobe.f0);
   color=occlusion_ambient(color,ambient,ambient_multi,occlusion_diffuse(visibility,albedo),multi_occlusion);

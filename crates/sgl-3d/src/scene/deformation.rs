@@ -616,12 +616,21 @@ impl Scene {
             .slots
             .get(instance.state.model)
             .expect("an instance's model lives");
+        let contributes = instance.gi_visible();
         let (Some(deformation), Some(model)) = (&mut instance.deformation, &model.deformation)
         else {
             return Err(SceneError::DeformationMismatch);
         };
+        let before = deformation.bounds;
         if !deformation.set(queue, &self.rays, model, joints, morph_weights)? {
             return Ok(());
+        }
+        if contributes {
+            let pose = instance.state.pose;
+            self.gi_edits.mover(
+                super::static_edits::posed_bounds(before, pose),
+                super::static_edits::posed_bounds(deformation.bounds, pose),
+            );
         }
         // Its candidates take its deformed bounds.
         self.candidates.deformed(id.index(), deformation);

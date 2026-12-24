@@ -3,12 +3,15 @@
 //! completion (D-169, D-178), and their environment and probe specular
 //! from the probes that tiled culling finds for each screen tile; and the
 //! composition that blends a screen-space method's reflections over it.
+mod half_gi;
 use super::probe_culling::ProbeCulling;
 use crate::shading;
 use crate::view::bindings::FogVolume;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::reflection_camera;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use half_gi::RESOLVE_ENTRY;
 
 /// Source completion (`main`) and screen-space composition
 /// (`fullscreen_vs`, `compose_screen_space`), which a program composes with
@@ -35,6 +38,7 @@ pub(crate) static DEFERRED_GI: shading::Module = shading::Module {
     name: "reflection_source_gi",
     source: sgl_post_fx::embed_wgsl!("source_gi.wgsl"),
     deps: &[
+        &shading::BILATERAL,
         &shading::UNIFORMS,
         &shading::LIGHT_GRID,
         &shading::DYNAMIC_GI_SAMPLE,
@@ -143,12 +147,13 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// What completion's deferred dynamic GI light reads beside its own group:
-/// lit group 0's frame uniform, dynamic GI probes and linear sampler.
+/// lit group 0's frame uniform, dynamic GI atlas and linear sampler.
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredGi<'a> {
+    pub generation: Option<u64>,
     pub frame: &'a wgpu::Buffer,
     pub grid: &'a wgpu::TextureView,
-    pub probes: &'a wgpu::TextureView,
+    pub atlas: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
 }
 
@@ -371,6 +376,7 @@ pub(crate) struct ReflectionSource {
     /// The composition pass, one for every variant and compiled apart from
     /// completion, so both compile concurrently.
     composition: Compiled<Composition>,
+    half: half_gi::HalfGi,
     /// The variant used for this frame.
     variant: Variant,
     camera: wgpu::Buffer,
@@ -401,6 +407,7 @@ impl ReflectionSource {
             culling: ProbeCulling::new(device, size),
             completions: Default::default(),
             composition: Default::default(),
+            half: half_gi::HalfGi::new(device),
             shaders: [false, true].map(|deferred_gi| {
                 SharedModule::new("reflection source completion", move || program(deferred_gi))
             }),
@@ -458,6 +465,9 @@ impl ReflectionSource {
             if !variant.composition || self.variant.incident != variant.incident {
                 self.forget_composition();
             }
+            if !variant.deferred_gi {
+                self.half.forget();
+            }
             self.variant = variant;
         }
         self.fit_incident(device);
@@ -488,7 +498,8 @@ impl ReflectionSource {
         } else {
             true
         };
-        completion_ready && composition_ready
+        let resolve_ready = !variant.deferred_gi || self.half.prepare(compiler, shader);
+        completion_ready && composition_ready && resolve_ready
     }
 
     fn completion(&mut self, compiler: &Compiler) -> bool {
@@ -520,8 +531,8 @@ impl ReflectionSource {
             .filter_map(Compiled::ready_mut)
             .for_each(Completion::forget);
         self.forget_composition();
+        self.half.forget();
     }
-
     pub(super) fn forget_composition(&mut self) {
         if let Some(composition) = self.composition.ready_mut() {
             composition.group.forget();
@@ -548,6 +559,7 @@ impl ReflectionSource {
             let texture = view.texture();
             [texture.width(), texture.height()] == size
         };
+        self.half.fit(device, self.size, variant.deferred_gi);
         let incident = size(variant.incident);
         if !sized(&self.incident, incident) {
             self.incident = Self::target(device, incident, "incident radiance");
@@ -626,6 +638,15 @@ impl ReflectionSource {
         else {
             return;
         };
+        if let Some(gi) = input.deferred_gi {
+            if self.half.generation != gi.generation {
+                self.half.forget();
+                completion.deferred_gi.as_mut().unwrap().forget();
+                self.half.generation = gi.generation;
+            }
+            self.half
+                .encode(encoder, device, &input, &self.camera, gi, timing);
+        }
         let group = completion
             .group
             .get(device, "reflection source inputs", &resources);
@@ -633,16 +654,21 @@ impl ReflectionSource {
             let gi = input
                 .deferred_gi
                 .expect("a variant that defers the sample has its inputs");
-            cached.get(
+            cached.get_for_alternating(
                 device,
                 "reflection source deferred dynamic GI",
-                &[
+                [
                     (0, gi.frame.as_entire_binding()),
-                    (1, texture(gi.probes)),
+                    (1, texture(gi.atlas)),
                     (2, wgpu::BindingResource::Sampler(gi.sampler)),
                     (4, texture(gi.grid)),
                     (3, texture(&self.deferred_light)),
-                ],
+                    (5, texture(&self.half.light)),
+                    (6, texture(&self.half.sky)),
+                ]
+                .into_iter(),
+                1,
+                gi.generation,
             )
         });
         let attachment = |view| wgpu::RenderPassColorAttachment {

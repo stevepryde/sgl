@@ -64,7 +64,6 @@ pub(super) fn finish_view(
         effective,
         values,
         slot_lights,
-        environment_revision,
     } = begun;
     let Shared {
         compiler,
@@ -127,7 +126,6 @@ pub(super) fn finish_view(
         pipelines,
         compiler,
         history,
-        environment_revision,
         hardware_rays: HardwareRays::of(
             &effective,
             scene,

@@ -380,11 +380,6 @@ pub(crate) fn constants() -> Vec<crate::shading::layout_tests::Constant> {
                     "SCENE_KIND_MOVING",
                     u32::from(super::acceleration::MASK_MOVING),
                 ),
-                (
-                    "world_reflections",
-                    "SCENE_KIND_DDGI",
-                    u32::from(super::acceleration::MASK_DDGI),
-                ),
             ]
             .map(|(program, name, value)| {
                 crate::shading::layout_tests::Constant::new(

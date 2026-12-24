@@ -14,7 +14,7 @@
     1280,
     720
   ],
-  "warmup_frames": 180,
+  "warmup_frames": 60,
   "exposure_stops": 0,
   "ray_data": "enabled",
   "cameras": [
@@ -137,7 +137,7 @@
     "hardware_ray_tracing": false,
     "ray_traced_shadows": false
   },
-  "lighting": "Intel camera positions/FOV and SUN orientation; explicitly authored 3-lux warm sun and uniform neutral 0.125 linear-radiance environment. Source punctual lights are all zero intensity and remain off. This is a controlled local lighting workload, not an Intel reference-image match. The optional GI fixture adds an authored 952-probe volume over the atrium and galleries; it excludes upper roof/exterior geometry. Its warm-up is not a convergence guarantee.",
+  "lighting": "Intel camera positions/FOV and SUN orientation; explicitly authored 3-lux warm sun and uniform neutral 0.125 linear-radiance environment. Source punctual lights are all zero intensity and remain off. This is a controlled local lighting workload, not an Intel reference-image match. High voxel GI follows the active camera.",
   "provenance": {
     "title": "Intel Sponza 2022 with Colorful Curtains",
     "source": "https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html",
@@ -149,22 +149,5 @@
     "CURTAINS-LICENSE.txt",
     "SGL-ATTRIBUTION.txt",
     "SOURCE.json"
-  ],
-  "dynamic_gi_volume": {
-    "origin": [
-      -14,
-      0,
-      -7
-    ],
-    "spacing": [
-      2,
-      2,
-      2
-    ],
-    "probes": [
-      17,
-      7,
-      8
-    ]
-  }
+  ]
 }

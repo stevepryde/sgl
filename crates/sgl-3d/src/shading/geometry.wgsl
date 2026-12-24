@@ -40,6 +40,9 @@ fn stable_material_lobe(s:Surface,lobe:SurfaceBaseLobe)->StableMaterial {
  // (surface_environment_lobe).
  var o:StableMaterial;
  o.normal=gbuffer_encode_normals(s.normal,select(s.geometry_normal,s.coat_normal,clearcoat_enabled && material.coat>0.));
+ // Match inline cone directions. Attachment conversion may truncate
+ // toward zero, tilting axial normals at octahedral seams.
+ if frame.dynamic_gi.count!=0u { o.normal=quantizeToF16(o.normal); }
  o.f0=gbuffer_encode_f0(lobe.f0,!s.unlit,s.occlusion);
  o.material=gbuffer_encode_material(select(0.,s.coat_roughness,clearcoat_enabled),s.roughness,select(0.,s.coat,clearcoat_enabled),lobe.f90);
  o.anisotropy=gbuffer_encode_anisotropy(select(vec4(0.),s.anisotropy,anisotropy_enabled),select(1.,s.environment_scale,anisotropy_enabled));

@@ -1,5 +1,5 @@
 {
-  "purpose": "Local specular probes for every covered gallery of the sunlit recipe. The dynamic GI volume's sky visibility occludes the sky's reflection where the probes see little sky (#826), so enclosed surfaces reflect these captures instead. Each proxy box follows its wing's walls, floor and ceiling (measured from the source geometry) for box-projected parallax; each influence reaches past its walls by its blend so it holds full weight to them and fades into the open court. Re-export all of them together, explicitly, after scene or lighting edits.",
+  "purpose": "Local specular probes for every covered gallery of the sunlit recipe. Voxel GI attenuates reflected sky where structure blocks it (#826), so enclosed surfaces reflect these captures instead. Each proxy box follows its wing's walls, floor and ceiling (measured from the source geometry) for box-projected parallax; each influence reaches past its walls by its blend so it holds full weight to them and fades into the open court. Re-export all of them together, explicitly, after scene or lighting edits.",
   "specular_probes": [
     {
       "schema": 1,

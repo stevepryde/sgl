@@ -19,19 +19,6 @@ pub(crate) fn ambient_split(share: u8, albedo: Option<u8>, sky: u8) -> f32 {
     crate::test_support::half(&code.to_le_bytes())
 }
 
-/// Decodes a lit pixel's sky visibility from lit colour's binary16 alpha word
-/// (`gbuffer_decode_ambient_split`), negated or not.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn decode_sky_visibility(bits: u16) -> f32 {
-    let code = bits & 0x7fff;
-    if !(0x0400..=0x7bff).contains(&code) {
-        return 1.0;
-    }
-    let packed = code - 0x0400;
-    let sky = packed / (20 * 24);
-    f32::from(sky) / 63.0
-}
-
 /// Packs a synthetic material texel in `gbuffer_encode_material`'s channel
 /// order (`roughness, f90, coat, coat_roughness`).
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -59,6 +46,12 @@ pub(crate) fn ambient_format(device: &wgpu::Device) -> TextureFormat {
     } else {
         AMBIENT_FALLBACK
     }
+}
+
+/// Deferred GI multiplies this response into scene colour, so the compact
+/// target's five blue mantissa bits would become visible even with AO off.
+pub(crate) fn response_format(ambient: TextureFormat, deferred: bool) -> TextureFormat {
+    if deferred { AMBIENT_FALLBACK } else { ambient }
 }
 
 /// Signed octahedral base and coat normals.

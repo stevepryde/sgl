@@ -1,12 +1,3 @@
-//! Cascaded dynamic GI (`Scene::set_dynamic_gi_volumes`, the architecture's
-//! Dynamic diffuse GI) in the scenario harness (`specs/testing.md`, "SGL3D
-//! scenario harness"): what a finer volume inside a coarser one is for, and
-//! what it must not cost. Each test runs alone by name.
-//!
-//! Unless otherwise stated, an emitting card lights a receiver through the
-//! probes alone, with no sun, no fill and a black sky. Frames are read from
-//! the linear scene before tone mapping
-//! (`DiagnosticTarget::Composite`).
 #![cfg(not(target_arch = "wasm32"))]
 mod scenario;
 
@@ -17,7 +8,7 @@ use sgl_3d::asset::{Asset, CpuMesh, Material, Vertex};
 use sgl_3d::diagnostics::DiagnosticTarget;
 use sgl_3d::glam::{Vec2, Vec3};
 use sgl_3d::settings::{self, Antialiasing};
-use sgl_3d::{AmbientFloor, DynamicGiVolume, HemisphereLight, InstanceState, Mobility};
+use sgl_3d::{AmbientFloor, HemisphereLight, InstanceState, Mobility};
 
 /// A closed box about `centre`, `size` metres across, grey and rough, its
 /// faces seen from outside.
@@ -83,8 +74,8 @@ fn slab_of(centre: Vec3, size: Vec3, material: Material) -> Asset {
 const ALBEDO: f32 = 0.7;
 
 /// A rig of one view through `lens` from `eye` looking along -Z, under a
-/// black sky with no fill, with dynamic GI at High over `volumes`.
-fn rig(gpu: &Gpu, lens: View, eye: Vec3, volumes: &[DynamicGiVolume]) -> Rig {
+/// black sky with no fill, with dynamic GI at High.
+fn rig(gpu: &Gpu, lens: View, eye: Vec3) -> Rig {
     let mut rig = Rig::new(gpu, lens, Antialiasing::Off, 0.);
     for view in &mut rig.views {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
@@ -95,9 +86,6 @@ fn rig(gpu: &Gpu, lens: View, eye: Vec3, volumes: &[DynamicGiVolume]) -> Rig {
         };
     }
     rig.look(Pose::at(eye));
-    rig.scene
-        .set_dynamic_gi_volumes(&rig.gpu.device, volumes)
-        .expect("the cascades");
     rig
 }
 
@@ -108,26 +96,6 @@ fn place(rig: &mut Rig, asset: Asset) {
     rig.scene
         .add_instance(device, queue, InstanceState::new(model), Mobility::Static)
         .unwrap();
-}
-
-/// `probes` probes an axis, `spacing` apart, about `centre`.
-fn about(centre: Vec3, spacing: f32, probes: u32) -> DynamicGiVolume {
-    DynamicGiVolume {
-        origin: centre - Vec3::splat((probes - 1) as f32 * spacing * 0.5),
-        spacing: Vec3::splat(spacing),
-        probes: [probes; 3],
-    }
-}
-
-/// The frames a scene's light takes to settle, with a margin: each bounce a
-/// turn of every probe, at most eight frames apart.
-const SETTLE: u32 = 240;
-
-fn settled(rig: &mut Rig) -> Image {
-    for frame in 0..SETTLE {
-        rig.render(frame);
-    }
-    rig.read(DiagnosticTarget::Composite)
 }
 
 /// The mean and the most of `image`'s radiance over the pixels `includes`.
@@ -141,22 +109,15 @@ fn radiance(image: &Image, includes: impl Fn([u32; 2]) -> bool) -> (f32, f32) {
     (mean, values.iter().copied().fold(0., f32::max))
 }
 
-/// The alcove's coarse volume: probes four metres apart, none within three
-/// metres of the alcove.
-fn coarse() -> DynamicGiVolume {
-    about(Vec3::ZERO, 4., 4)
-}
-
-/// An alcove a metre across, open toward +Z, a lamp against one of its
-/// walls, seen from its mouth: the back wall fills the view. Returns the back wall's
-/// mean radiance once the light of `volumes` has settled.
-fn alcove(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> f32 {
+/// A metre-wide alcove viewed from its mouth. Its back wall sees only
+/// indirect light from the side lamp.
+fn alcove(gpu: &Gpu, emission: f32) -> f32 {
     let lens = View {
         size: [64, 64],
         fov_y: 0.5,
         near: 0.05,
     };
-    let mut rig = rig(gpu, lens, Vec3::new(0., 0., 1.2), volumes);
+    let mut rig = rig(gpu, lens, Vec3::new(0., 0., 1.2));
     // Walls a quarter metre thick about the cubic metre at the origin.
     for (centre, size) in [
         (Vec3::new(0., 0., -0.625), Vec3::new(1.5, 1.5, 0.25)),
@@ -172,8 +133,9 @@ fn alcove(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> f32 {
         position: Vec3::new(-0.45, 0., 0.),
         yaw: std::f32::consts::FRAC_PI_2,
     };
-    rig.add_emissive(Vec2::splat(0.6), [4.; 3], across);
-    let image = settled(&mut rig);
+    rig.add_emissive_with_mobility(Vec2::splat(0.6), [emission; 3], across, Mobility::Static);
+    rig.render(0);
+    let image = rig.read(DiagnosticTarget::Composite);
     // The middle of the back wall, clear of the lamp and the side walls.
     radiance(&image, |[x, y]| {
         (24..40).contains(&x) && (28..44).contains(&y)
@@ -181,38 +143,24 @@ fn alcove(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> f32 {
     .0
 }
 
-/// Plausible defect: a finer volume inside a coarser one gives its
-/// receivers nothing, or the coarser one's light: the finer layer never
-/// sampled, its probes never traced, or its share lost where the two hand
-/// over. The fixture: an alcove a metre across, narrower than the coarse
-/// volume's four-metre spacing, so no coarse probe is inside it; a lamp
-/// against one of its walls lights its back wall, which only probes inside the
-/// alcove see lit. Comparative oracle: with a volume of probes a quarter
-/// metre apart about the alcove under the coarse one, the back wall is at
-/// least three times as bright as with the coarse volume alone, and as
-/// bright as with the fine volume alone, whose probes are the same.
+/// A missing fine cascade or lost sub-metre lamp leaves the alcove dark.
+/// Hold the geometry fixed and switch the lamp off for the black control.
 #[test]
-fn a_fine_cascade_lights_an_alcove_the_coarse_one_cannot() {
+fn a_fine_cascade_lights_a_metre_wide_alcove() {
     let Some(gpu) = gpu() else { return };
-    let fine = about(Vec3::ZERO, 0.25, 8);
-    let [one, two, alone] =
-        [&[coarse()][..], &[fine, coarse()], &[fine]].map(|volumes| alcove(&gpu, volumes));
-    eprintln!(
-        "the alcove's back wall: {one} coarse alone, {two} with the fine volume, {alone} fine alone"
-    );
+    let lit = alcove(&gpu, 4.);
+    let dark = alcove(&gpu, 0.);
     assert!(
-        two > 3. * one && two > 0.05,
-        "the back wall reads {two} with two cascades and {one} with the coarse one alone"
-    );
-    assert!(
-        (two / alone - 1.).abs() < 0.02,
-        "the back wall reads {two} with two cascades and {alone} with the fine one alone"
+        lit > 0.05 && lit > 3. * dark,
+        "back wall lit {lit}, dark {dark}"
     );
 }
 
-/// The divider's faces' radiance: the lit face's mean, and the most of the
-/// dark face, once the light of `volumes` has settled.
-fn divider(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> (f32, f32) {
+/// A coarse cascade leaking through the divider would light the back of
+/// a wall with no incident light. The front face must actually be lit.
+#[test]
+fn an_opaque_divider_between_cascades_leaks_nothing() {
+    let Some(gpu) = gpu() else { return };
     // The dark face from three and a half metres: five metres of it across.
     let lens = View {
         size: [64, 64],
@@ -220,11 +168,16 @@ fn divider(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> (f32, f32) {
         near: 0.05,
     };
     let mut faces = [Vec3::new(0., 0., 3.5), Vec3::new(0., 0., -3.5)].map(|eye| {
-        let mut rig = rig(gpu, lens, eye, volumes);
-        // Eight metres across and 0.3 thick, between the probes' planes.
+        let mut rig = rig(&gpu, lens, eye);
+        // Eight metres across and 0.3 thick, with the receiver near the fine cascade edge.
         place(&mut rig, slab(Vec3::ZERO, Vec3::new(8., 8., 0.3)));
         // A lamp a metre and a half before the face toward -Z, facing it.
-        rig.add_emissive(Vec2::splat(1.), [4.; 3], Pose::at(Vec3::new(0., 0., -1.5)));
+        rig.add_emissive_with_mobility(
+            Vec2::splat(1.),
+            [4.; 3],
+            Pose::at(Vec3::new(0., 0., -1.5)),
+            Mobility::Static,
+        );
         if eye.z < 0. {
             // Seen from behind the lamp, looking back along +Z.
             rig.look(Pose {
@@ -232,51 +185,54 @@ fn divider(gpu: &Gpu, volumes: &[DynamicGiVolume]) -> (f32, f32) {
                 yaw: std::f32::consts::PI,
             });
         }
-        settled(&mut rig)
+        rig.render(0);
+        rig.read(DiagnosticTarget::Composite)
     });
     let [dark, lit] = &mut faces;
     // The lit face about the lamp's card, which hides its middle.
     let (lit, _) = radiance(lit, |[x, y]| (4..20).contains(&x) && (24..40).contains(&y));
     let (_, dark) = radiance(dark, |_| true);
-    (lit, dark)
-}
-
-/// Plausible defect: light crosses an opaque wall where two volumes hand
-/// over: a receiver takes a coarser volume's probes from the wall's other
-/// side at the share the finer one left it, or a probe ray's hit takes
-/// light from behind the surface it struck. The fixture: a divider 0.3 m
-/// thick with a lamp on one side and nothing on the other, so no light
-/// reaches its far face at all, across a fine volume's core, its fade and
-/// the coarse volume beyond. Physical oracle: the far face's brightest
-/// pixel is under a thousandth of the lit face's radiance. Comparative: it
-/// is no brighter than under the coarse volume alone.
-#[test]
-fn an_opaque_divider_between_cascades_leaks_nothing() {
-    let Some(gpu) = gpu() else { return };
-    let coarse = about(Vec3::ZERO, 2., 4);
-    let fine = about(Vec3::ZERO, 0.5, 8);
-    let (lit, dark) = divider(&gpu, &[fine, coarse]);
-    let (lit_alone, dark_alone) = divider(&gpu, &[coarse]);
-    eprintln!(
-        "the divider: lit face {lit}, dark face at most {dark}; coarse alone {lit_alone}, {dark_alone}"
-    );
-    assert!(lit > 0.05, "the lit face reads {lit}");
+    assert!(lit > 0.05, "lit face mean {lit}, dark face peak {dark}");
     assert!(
         dark < 1e-3 * lit,
         "the dark face reads {dark} beside a lit face of {lit}"
     );
-    assert!(
-        dark <= dark_alone + 1e-6,
-        "the dark face reads {dark} with two cascades and {dark_alone} with one"
-    );
 }
 
-/// The deferred light's largest relative departure from inline sampling
-/// the parity test allows: the deferring view stores its response in
-/// `AMBIENT` (`Rg11b10Ufloat`, up to 1 ULP = 1/32 on B, 1/64 on R/G; D-195),
-/// plus two half-precision roundings (each <= 1/1024) on each view's
-/// completed scene, and nothing else.
-const PARITY: f32 = 1. / 32. + 2. / 1024.;
+/// Three half-precision roundings at the G-buffer and composition boundaries.
+const PARITY: f32 = 3. / 1024.;
+
+/// A directly sampled pixel must still match to rounding. Reconstruction
+/// may move light within one pixel. Across the image it must have less
+/// squared error than displacing the inline reference by one pixel.
+/// The latter catches smoothing across edges and loss of contrast.
+fn check_reconstruction(inline: &Image, deferred: &Image) {
+    let mut error = 0.;
+    let mut variation = 0.;
+    for [x, y] in pixels(inline.size) {
+        let p = [x, y];
+        let i = inline.at(p);
+        let d = deferred.at(p);
+        let right = inline.at([(x + 1).min(inline.size[0] - 1), y]);
+        let down = inline.at([x, (y + 1).min(inline.size[1] - 1)]);
+        for c in 0..3 {
+            let delta = (i[c] - d[c]).abs();
+            if x % 2 == 0 && y % 2 == 0 {
+                assert!(
+                    delta <= PARITY * i[c].abs().max(1e-3),
+                    "direct sample {p:?}: {d:?} vs {i:?}"
+                );
+            }
+            error += f64::from(delta).powi(2);
+            variation +=
+                0.5 * (f64::from(i[c] - right[c]).powi(2) + f64::from(i[c] - down[c]).powi(2));
+        }
+    }
+    assert!(
+        error <= variation,
+        "reconstruction {error}, inline variation {variation}"
+    );
+}
 
 /// Plausible defect: the deferred dynamic GI light lights a surface
 /// otherwise than its own fragment would: the cascades sampled at another
@@ -284,13 +240,12 @@ const PARITY: f32 = 1. / 32. + 2. / 1024.;
 /// share they leave, a coat's or metal's response lost, or a surface that
 /// keeps its own light (unlit or emissive) lit again
 /// by completion. The fixture: under a sky fill, a lamp lights a floor
-/// and a wall half inside a volume of probes and half beyond it, through
-/// its fade, with a metal, a coated, an unlit and an emissive block on the
+/// and a wall within the camera clipmaps, with a metal, a coated, an unlit and an emissive block on the
 /// floor. Comparative oracle:
 /// two views of the same frame from the same eye, one deferring and one
 /// with the deferral switched off (`DisabledLayers::deferred_gi`), so that
-/// every fragment samples the cascades itself, agree to `PARITY` of each
-/// pixel's radiance (of 0.001 at the least), ambient occlusion off. The deferring view's completion
+/// every fragment samples the cascades itself, agree to `PARITY` at each
+/// direct sample, with bounded reconstruction error between samples (AO off). The deferring view's completion
 /// lights the surfaces in the volume, so the comparison is not vacuous.
 #[test]
 fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
@@ -305,6 +260,7 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     rig.add_view(lens, Antialiasing::Off);
     for (index, view) in rig.views.iter_mut().enumerate() {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
+        view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::Off;
         view.settings.diagnostics.disable.deferred_gi = index == 1;
         view.settings.diagnostics.capture_dynamic_gi_light = true;
         view.input.hemisphere_light = HemisphereLight {
@@ -316,15 +272,6 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     for index in 0..2 {
         rig.look_view(index, Pose::at(eye));
     }
-    // The volume covers the scene's left half; its fade crosses the middle.
-    let volume = DynamicGiVolume {
-        origin: Vec3::new(-4., -0.5, -3.),
-        spacing: Vec3::splat(0.5),
-        probes: [9, 8, 9],
-    };
-    rig.scene
-        .set_dynamic_gi_volumes(&rig.gpu.device, &[volume])
-        .expect("the volume");
     let grey = |base: f32| Material {
         name: "parity fixture".into(),
         base: [base, base, base, 1.],
@@ -378,17 +325,16 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
             slab_of(Vec3::new(x, 0.4, -1.2), Vec3::splat(0.8), material),
         );
     }
-    rig.add_emissive(
+    rig.add_emissive_with_mobility(
         Vec2::splat(1.),
         [6.; 3],
         Pose {
             position: Vec3::new(-3.5, 1.5, -1.),
             yaw: std::f32::consts::FRAC_PI_2,
         },
+        Mobility::Static,
     );
-    for frame in 0..SETTLE {
-        rig.render(frame);
-    }
+    rig.render(0);
     let resolved = rig.read_view(0, DiagnosticTarget::DynamicGiLight);
     let lit = pixels(resolved.size)
         .filter(|&pixel| resolved.at(pixel)[..3].iter().any(|&c| c > 0.))
@@ -398,10 +344,11 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
     let mut peak = 0f32;
     let mut within = [0usize; 2];
     for pixel in pixels(deferred.size) {
-        let [d, i] = [deferred.at(pixel), inline.at(pixel)];
-        for c in 0..3 {
-            peak = peak.max(i[c]);
-            let departure = (d[c] - i[c]).abs() / i[c].abs().max(1e-3);
+        let d = deferred.at(pixel);
+        for (c, &channel) in d[..3].iter().enumerate() {
+            peak = peak.max(inline.at(pixel)[c]);
+            let departure =
+                (channel - inline.at(pixel)[c]).abs() / inline.at(pixel)[c].abs().max(1e-3);
             within[usize::from(departure <= 1e-3)] += 1;
             if departure > most.0 {
                 most = (departure, pixel);
@@ -422,12 +369,7 @@ fn the_deferred_resolve_lights_every_surface_as_its_fragment_would() {
         lit > (lens.size[0] * lens.size[1] / 4) as usize,
         "completion lit {lit} pixels"
     );
-    assert!(
-        most.0 <= PARITY,
-        "the deferred view departs from the inline one by {} at {:?}",
-        most.0,
-        most.1
-    );
+    check_reconstruction(&inline, &deferred);
 }
 
 /// In a corner under directional fill, a bent lookup normal would mix
@@ -458,10 +400,6 @@ fn directional_fill_is_occluded_only_after_the_world_lookup() {
     for i in 0..2 {
         rig.look_view(i, Pose::at(Vec3::new(1.2, 1.2, 1.8)));
     }
-    // The probes stand twenty metres away.
-    rig.scene
-        .set_dynamic_gi_volumes(&rig.gpu.device, &[about(Vec3::splat(20.), 1., 4)])
-        .expect("the volume");
     for (centre, size) in [
         (Vec3::new(0., -0.1, 0.), Vec3::new(6., 0.2, 6.)),
         (Vec3::new(-1.1, 1., 0.), Vec3::new(0.2, 2., 6.)),
@@ -469,9 +407,7 @@ fn directional_fill_is_occluded_only_after_the_world_lookup() {
     ] {
         place(&mut rig, slab(centre, size));
     }
-    for frame in 0..32 {
-        rig.render(frame);
-    }
+    rig.render(0);
     let [ao_light, light] = [0, 1].map(|i| rig.read_view(i, DiagnosticTarget::DynamicGiLight));
     let [ao_scene, scene] = [0, 1].map(|i| rig.read_view(i, DiagnosticTarget::Composite));
     let mut corners = 0;
@@ -497,23 +433,17 @@ fn directional_fill_is_occluded_only_after_the_world_lookup() {
     assert!(corners > 100, "only {corners} contact pixels darkened");
 }
 
-/// A room whose six inward-facing single-sided walls lie directly on interior
-/// probe planes of a larger DDGI volume (so probes on the walls themselves
-/// become inactive and probes behind the walls are dormant void) must never
-/// drop out to pitch black when panning across the walls or 3-axis corners,
-/// under either deferred GI (depth-reconstructed `world`) or inline shading.
+/// A room lit by an internal emitter must stay lit at three-axis corners
+/// as panning changes the reconstructed receiver positions.
 #[test]
-fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_dropouts() {
+fn panning_across_room_corners_produces_no_black_dropouts() {
     let Some(gpu) = gpu() else { return };
     let lens = View {
         size: [96, 72],
         fov_y: 75f32.to_radians(),
         near: 0.1,
     };
-    // 5x5x5 volume, spacing 2 m, planes at -4, -2, 0, +2, +4 on every axis.
-    // Room walls lie strictly on interior planes -2 and +2; -4 and +4 are void.
-    let volume = about(Vec3::ZERO, 2.0, 5);
-    let mut rig = rig(&gpu, lens, Vec3::new(0.2, 0.1, 0.3), &[volume]);
+    let mut rig = rig(&gpu, lens, Vec3::new(0.2, 0.1, 0.3));
     for view in &mut rig.views {
         view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::High;
         view.input.diffuse_environment.intensity = 0.;
@@ -567,7 +497,7 @@ fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_
             instanced: Vec::new(),
         },
     );
-    // Internal emissive cube lighting the room strictly via DDGI bounce.
+    // Internal emissive cube lighting the room strictly via GI bounce.
     place(
         &mut rig,
         slab_of(
@@ -589,19 +519,12 @@ fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_
         yaw: yaw_deg.to_radians(),
     };
 
-    rig.look(orient(0.));
-    let mut frame = 0u32;
-    for _ in 0..20 {
-        rig.render(frame);
-        frame += 1;
-    }
-
     // Pan 360° across all walls (+Z, -Z, +X, -X), ceiling (+Y), and 3-axis corners.
     let yaws = [0.0_f32, 22., 45., 90., 135., 180., 225., 270., 315.];
-    for &yaw in &yaws {
+    let mut failures = Vec::new();
+    for (frame, yaw) in (0..).zip(yaws) {
         rig.look(orient(yaw));
         rig.render(frame);
-        frame += 1;
         let composite = rig.read(DiagnosticTarget::Composite);
         let mut min_luma = f32::INFINITY;
         let mut sum_luma = 0.0_f32;
@@ -617,11 +540,13 @@ fn panning_across_walls_coincident_with_interior_probe_planes_produces_no_black_
             }
         }
         let mean_luma = sum_luma / total as f32;
-        assert!(
-            mean_luma > 0.05 && black_count == 0 && min_luma > mean_luma * 0.05,
-            "yaw={yaw}: deferred GI dropped out on probe-aligned wall (black={black_count}/{total}, min={min_luma:.5}, mean={mean_luma:.5})"
-        );
+        if !(mean_luma > 0.05 && black_count == 0 && min_luma > mean_luma * 0.05) {
+            failures.push(format!(
+                "yaw={yaw}: black={black_count}/{total}, min={min_luma:.5}, mean={mean_luma:.5}"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "room lighting: {failures:?}");
 }
 
 /// Mean RGB over the pixels matching `includes`.
@@ -639,12 +564,12 @@ fn mean_rgb(image: &Image, includes: impl Fn([u32; 2]) -> bool) -> [f32; 3] {
     sum.map(|v| v / count as f32)
 }
 
-/// Dynamic GI probes inside a sealed corridor see no sky. The ambient floor
+/// Receivers inside a sealed corridor see no sky. The ambient floor
 /// lights the wall there, darkens with distance from `near_distance` toward
 /// `far_scale` at `far_distance`, adds zero where `sky_visibility == 1`, and
-/// injects zero bounce energy into DDGI probes.
+/// injects zero bounce energy into the clipmaps.
 #[test]
-fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no_ddgi_bounce() {
+fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no_gi_bounce() {
     let Some(gpu) = gpu() else { return };
     let lens = View {
         size: [64, 48],
@@ -659,13 +584,7 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
         far_distance: 20.,
         far_scale: 0.2,
     };
-    // DDGI cascade covers the sealed cave end around x = -8, z in [-30, -22].
-    let ddgi = DynamicGiVolume {
-        origin: Vec3::new(-11., -3., -30.),
-        spacing: Vec3::splat(2.),
-        probes: [4, 4, 5],
-    };
-    let mut rig = rig(&gpu, lens, Vec3::new(-8., 0., -26.6), &[ddgi]);
+    let mut rig = rig(&gpu, lens, Vec3::new(-8., 0., -26.6));
     rig.views[0].input.diffuse_environment.intensity = 0.;
     rig.views[0].input.ambient_floor = floor;
 
@@ -680,15 +599,12 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
     ] {
         place(&mut rig, slab(centre, size));
     }
-    // Identical matte wall outside DDGI coverage, with unobstructed sky.
+    // Identical matte wall with unobstructed sky.
     place(
         &mut rig,
         slab(Vec3::new(8., 0., -10.), Vec3::new(6., 6., 0.4)),
     );
 
-    for frame in 0..60 {
-        rig.render(frame);
-    }
     let sample = |rig: &mut Rig, eye: Vec3, frame| {
         rig.look(Pose::at(eye));
         rig.render(frame);
@@ -697,19 +613,19 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
         })
     };
     let eye = |distance: f32| Vec3::new(-8., 0., -29.6 + distance);
-    let near_high = sample(&mut rig, eye(3.), 60);
-    let mid1_high = sample(&mut rig, eye(8.), 61);
-    let mid2_high = sample(&mut rig, eye(14.), 62);
-    let far_high = sample(&mut rig, eye(24.), 63);
-    let open_high = sample(&mut rig, Vec3::new(8., 0., -6.8), 64);
-    // The floor must not feed back into the probes during the warmup.
+    let near_high = sample(&mut rig, eye(3.), 0);
+    let mid1_high = sample(&mut rig, eye(8.), 1);
+    let mid2_high = sample(&mut rig, eye(14.), 2);
+    let far_high = sample(&mut rig, eye(24.), 3);
+    let open_high = sample(&mut rig, Vec3::new(8., 0., -6.8), 4);
+    // The floor must not feed back into the clipmaps.
     rig.views[0].input.ambient_floor = AmbientFloor::DEFAULT;
-    let probes_only = sample(&mut rig, eye(3.), 65);
+    let bounce_only = sample(&mut rig, eye(3.), 5);
     // All views share the same GI field. Disable it on the primary view
     // for a separate frame to measure the fallback at the same wall.
     rig.views[0].input.ambient_floor = floor;
     rig.views[0].settings.dynamic_gi = settings::DynamicGiQuality::Off;
-    let near_off = sample(&mut rig, eye(3.), 66);
+    let near_off = sample(&mut rig, eye(3.), 6);
 
     let max_ch = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
     // 1. Only the view with dynamic GI can see that the sky is occluded.
@@ -751,7 +667,7 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
     for (name, rgb) in [
         ("open sky", open_high),
         ("no GI field", near_off),
-        ("probes alone", probes_only),
+        ("bounce alone", bounce_only),
     ] {
         assert!(
             max_ch(rgb) < 1e-5,
@@ -761,7 +677,7 @@ fn ambient_floor_attenuates_with_distance_respects_sky_visibility_and_injects_no
 }
 
 /// Deferred (`source_gi.wgsl`) vs inline (`DisabledLayers::deferred_gi`) parity
-/// with active `AmbientFloor` within `PARITY` (AO off).
+/// with active `AmbientFloor`, including its per-pixel attenuation (AO off).
 #[test]
 fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     let Some(gpu) = gpu() else { return };
@@ -784,6 +700,7 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     rig.add_view(lens, Antialiasing::Off);
     for (index, view) in rig.views.iter_mut().enumerate() {
         view.settings.dynamic_gi = settings::DynamicGiQuality::High;
+        view.settings.ambient_occlusion = settings::AmbientOcclusionQuality::Off;
         view.settings.diagnostics.disable.deferred_gi = index == 1;
         view.settings.diagnostics.capture_dynamic_gi_light = true;
         if index == 2 {
@@ -799,15 +716,6 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     for index in 0..3 {
         rig.look_view(index, Pose::at(eye));
     }
-    // DDGI covers the left half; fade crosses the middle.
-    let ddgi = DynamicGiVolume {
-        origin: Vec3::new(-4., -0.5, -3.),
-        spacing: Vec3::splat(0.5),
-        probes: [9, 8, 9],
-    };
-    rig.scene
-        .set_dynamic_gi_volumes(&rig.gpu.device, &[ddgi])
-        .unwrap();
     let grey = |base: f32| Material {
         name: "ambient floor parity".into(),
         base: [base, base, base, 1.],
@@ -861,18 +769,17 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
             slab_of(Vec3::new(x, 0.4, -1.2), Vec3::splat(0.8), material),
         );
     }
-    rig.add_emissive(
+    rig.add_emissive_with_mobility(
         Vec2::splat(1.),
         [6.; 3],
         Pose {
             position: Vec3::new(-3.5, 1.5, -1.),
             yaw: std::f32::consts::FRAC_PI_2,
         },
+        Mobility::Static,
     );
 
-    for frame in 0..140 {
-        rig.render(frame);
-    }
+    rig.render(0);
     let resolved = rig.read_view(0, DiagnosticTarget::DynamicGiLight);
     let lit = pixels(resolved.size)
         .filter(|&pixel| resolved.at(pixel)[..3].iter().any(|&c| c > 0.))
@@ -885,15 +792,16 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
     let mut darkened = false;
     let mut most = (0f32, [0; 2]);
     for pixel in pixels(deferred.size) {
-        let [d, i] = [deferred.at(pixel), inline.at(pixel)];
+        let d = deferred.at(pixel);
         assert_eq!(
             resolved.at(pixel),
             ao_light.at(pixel),
             "AO moved GI at {pixel:?}"
         );
         darkened |= occluded.at(pixel)[0] < d[0] * (1. - PARITY);
-        for c in 0..3 {
-            let departure = (d[c] - i[c]).abs() / i[c].abs().max(1e-3);
+        for (c, &channel) in d[..3].iter().enumerate() {
+            let departure =
+                (channel - inline.at(pixel)[c]).abs() / inline.at(pixel)[c].abs().max(1e-3);
             if departure > most.0 {
                 most = (departure, pixel);
             }
@@ -913,19 +821,13 @@ fn the_deferred_resolve_matches_inline_with_ambient_floor() {
         lit > (lens.size[0] * lens.size[1] / 4) as usize,
         "AmbientFloor must defer opaque pixels (deferred {lit})"
     );
-    assert!(
-        most.0 <= PARITY,
-        "AmbientFloor deferred vs inline departed by {} at {:?}",
-        most.0,
-        most.1
-    );
+    check_reconstruction(&inline, &deferred);
 }
 
-/// At grazing angles a probe outside a thin shell can see both the wall and
-/// the sky beyond its silhouette in one depth footprint. The closed room has
+/// A grazing ray must not skip the thin shell on a grid crossing. The room has
 /// no light path to the sky. Remove one wall and the same floor strip's
 /// reflected rays go straight through the opening. Only the environment's
-/// specular lobe carries blue. This isolates a settled camera at High.
+/// specular lobe carries blue. This isolates a stationary camera at High.
 #[test]
 fn a_sealed_corner_reflects_the_sky_only_with_an_open_wall() {
     use sgl_3d::environment::{EnvironmentMap, PmremAtlas};
@@ -942,7 +844,6 @@ fn a_sealed_corner_reflects_the_sky_only_with_an_open_wall() {
         yaw: 1.47,
     };
     let camera = lens.camera(pose);
-    let spacing = Vec3::new(1.9, 1.15, 1.9);
     let env = EnvironmentMap {
         panorama: image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255])),
         filtered: PmremAtlas {
@@ -979,12 +880,7 @@ fn a_sealed_corner_reflects_the_sky_only_with_an_open_wall() {
         })
         .collect();
     let measure = |phase: f32, opening: bool| {
-        let volume = DynamicGiVolume {
-            origin: (Vec3::new(-6., -1., -5.) + Vec3::splat(phase)) * spacing,
-            spacing,
-            probes: [8, 5, 7],
-        };
-        let mut r = rig(&gpu, lens, eye, &[volume]);
+        let mut r = rig(&gpu, lens, eye);
         let sky = r
             .scene
             .add_environment(&gpu.device, &gpu.queue, &env)
@@ -1006,9 +902,7 @@ fn a_sealed_corner_reflects_the_sky_only_with_an_open_wall() {
             slab(Vec3::new(-5., 1.125, -1.6), Vec3::new(10.28, 2.25, 0.14));
         }
         r.look(pose);
-        for i in 0..72 {
-            r.render(i);
-        }
+        r.render(0);
         let sky = r.read(DiagnosticTarget::DynamicGiLight);
         let frame = r.read(DiagnosticTarget::Composite);
         let peak = |image: &Image, channel: usize| {

@@ -272,7 +272,7 @@ fn both_opaque_forms_and_captured_radiance_show_the_lit_band() {
 }
 
 #[test]
-fn world_hits_read_edits_but_probe_transport_stays_physical() {
+fn world_hits_read_edits() {
     let Some((device, queue)) = test_support::device() else {
         return;
     };
@@ -290,11 +290,10 @@ fn world_hits_read_edits_but_probe_transport_stays_physical() {
  let o=vec3(0.,0.,2.);let d=vec3(0.,0.,-1.);
  let raw=scene_trace_nearest(SceneRay(vec4(o,0.),vec4(d,10.)),SCENE_SIDES_AS_RASTER);
  let hit=scene_decode_hit(raw,o,d);
- let visible=shade_ray_hit(hit,-d,SHADOW_RECEIVER_CAPTURE,vec3(0.),0.);
- let probe=shade_probe_hit_plan(hit,-d,vec3(0.),0.,1.);
- output[0]=vec4(visible,probe.direct_light.x);
+ let visible=shade_ray_hit(hit,-d,SHADOW_RECEIVER_CAPTURE,0.);
+ output[0]=vec4(visible,1.);
 }"#;
-    let unchanged = (scene.edits, scene.materials.casters);
+    let unchanged = (scene.gi_edits.revision(), scene.materials.casters);
     for (toon, expected) in [
         (Some(ToonShading::default()), 0.14),
         (
@@ -309,7 +308,10 @@ fn world_hits_read_edits_but_probe_transport_stays_physical() {
         let mut values = scene.material(id).unwrap();
         values.toon = toon;
         scene.set_material(&queue, id, values).unwrap();
-        assert_eq!((scene.edits, scene.materials.casters), unchanged);
+        assert_eq!(
+            (scene.gi_edits.revision(), scene.materials.casters),
+            unchanged
+        );
         let row = test_support::observe_ray_hits(
             &device,
             &queue,
@@ -321,7 +323,7 @@ fn world_hits_read_edits_but_probe_transport_stays_physical() {
             1,
         )[0];
         assert!(
-            (row[0] - expected).abs() < 0.001 && (row[3] - 0.28).abs() < 0.001,
+            (row[0] - expected).abs() < 0.001,
             "visible vs transport {row:?} expected {expected}"
         );
     }

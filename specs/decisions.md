@@ -1683,3 +1683,80 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
   other moving blockers opt into transport with `Mobility::MovingStructure`.
   Use purpose masks on existing ray structures and project local shadows
   to limit edit response. Keep one moving population for draws and scheduling.
+
+- **D-262 — Automatic voxel diffuse GI (2026-12-24).**
+  Replace DDGI convergence and placement with deterministic camera-following
+  voxel cone tracing (Wicked 4323a33, Godot ed1daf0). Keep XeGTAO independent.
+  `DynamicGiQuality` defaults to `Off`. `Preset` follows the render tier.
+  Low injects direct light and emission into 3 × 32³ cells. Medium (4 × 32³)
+  and High (4 × 48³) add a same-frame second bounce. Six diffuse sky axes
+  update immediately, even with dynamic GI off. Preserve the emitting area
+  of an overlay on dark geometry. When a cell contains two separated
+  layers, account for the coverage of the one in front. Overlap signed
+  depth samples to stop thin opaque sheets. Reuse unchanged lighting and
+  dispatch only occupied faces on a relight.
+
+  Gather radiance, opacity and raw sky visibility once per occupied 2×2
+  block. Reconstruct by plane distance and normal agreement. Reuse sky
+  visibility within the narrower lobe and trace unsupported samples
+  directly. Apply the receiver's roughness, sky scale, light grid and
+  ambient floor at full resolution.
+  Directly sampled pixels match inline light to half-float rounding.
+  Compare reconstruction error to one pixel of inline spatial variation.
+
+  All emissive geometry uses the same cone quadrature. The former DDGI
+  path sampled up to 32 panels explicitly with multiple importance sampling.
+  High's six cones are less accurate for finite emitters. Against the
+  independent polygon and area integrals across still, pan and cut frames,
+  peak/RMS relative error reached 0.5426/0.2707 for fissures and
+  1.7803/0.9292 for the narrow strip. The measured regression bounds are
+  0.56/0.28 and 1.80/0.95 respectively. The square behind glass measured
+  0.81784 versus 0.55413 (48% error, 50% bound). The partly visible copy
+  measured 0.12057 versus 0.11537. Preserve the 10% partial-visibility
+  bound, 1% leakage limits and the motion limits. The strip's largest
+  view change was 0.0976 peak and 0.0083 RMS, with zero still-frame swing.
+  Step 2 (#1158, Hybrid 3D Radiance Cascades) targets sharper directionality
+  for finite emitters.
+
+  Bistro Daylight street, Apple M5, 1920×1080 split, High preset, 60 warmup
+  and 60 measured frames per run. Moving uses the same `--motion` pan
+  on both backends. GPU medians in ms before → after the receiver and
+  transport fixes. A dash means the pass did not run. The deferred
+  resolve and surrounding passes overlap. A zero timestamp does not
+  mean zero cost. Compare full frames, since pass medians cannot be added.
+  The quarter-size gather did not produce a fourfold speedup. Off also
+  slowed on both backends. Static High minus Off fell from 15.88 to 14.16
+  ms on Metal and rose from 14.94 to 16.12 ms in Chromium. Moving High
+  minus Off changed from 21.32 to 21.98 and 21.63 to 21.43 ms respectively.
+
+  | Backend, camera, GI | Frame | Deferred resolve | Source completion | AO | SSR inputs |
+  | --- | --- | --- | --- | --- | --- |
+  | Metal static Off | 17.34 → 21.03 | – | 0.88 → 0.89 | 1.75 → 1.53 | 0.00 |
+  | Metal static Low | 20.56 → 22.39 | 0.00 | 2.52 → 3.32 | 3.77 → 1.99 | 0.00 |
+  | Metal static Medium | 25.18 → 27.03 | 0.00 | 1.44 → 4.25 | 5.25 → 3.37 | 2.74 → 0.00 |
+  | Metal static High | 33.22 → 35.19 | 0.00 | 7.37 → 5.48 | 7.08 → 4.58 | 0.00 |
+  | Metal moving Off | 19.46 → 21.71 | – | 0.89 → 0.90 | 1.54 → 1.50 | 0.00 |
+  | Metal moving Low | 23.91 → 26.16 | 0.00 | 0.88 → 3.39 | 3.81 → 1.61 | 1.91 → 0.00 |
+  | Metal moving Medium | 28.58 → 31.08 | 0.00 | 0.47 → 1.79 | 5.18 → 6.03 | 3.81 → 2.88 |
+  | Metal moving High | 40.77 → 43.69 | 0.00 | 0.50 → 1.98 | 6.98 → 9.03 | 7.29 → 4.05 |
+  | Chromium static Off | 13.70 → 14.81 | – | 0.07 → 0.59 | 1.57 → 1.44 | 0.92 → 0.33 |
+  | Chromium static Low | 17.96 → 19.60 | 0.00 | 2.23 → 2.49 | 3.54 → 3.74 | 0.00 |
+  | Chromium static High | 28.64 → 30.93 | 0.00 | 6.42 → 4.33 | 6.49 → 8.00 | 0.00 → 0.13 |
+  | Chromium moving Off | 15.73 → 17.04 | – | 0.00 | 1.25 → 1.57 | 0.92 → 0.98 |
+  | Chromium moving Low | 21.23 → 23.13 | 0.00 | 0.72 → 1.38 | 3.34 → 3.67 | 1.84 → 1.38 |
+  | Chromium moving High | 37.36 → 38.47 | 0.00 | 7.01 → 4.52 | 3.41 → 7.86 | 0.00 |
+
+  Stationary frames reuse lighting. Moving update timings below exclude
+  frames without that pass. Each moving High run had one scroll frame,
+  so its compaction and voxelization values each represent a single frame.
+
+  | Moving | Direct | Structural opacity | Filtering | Second bounce | Compact | Voxelize |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Metal Low | 0.99 → 0.97 | – | 0.05 | – | – | – |
+  | Metal Medium | 0.53 → 0.60 | 0.14 | 0.07 | 0.41 → 0.49 | – | – |
+  | Metal High | 1.97 → 2.42 | 0.51 | 0.21 → 0.23 | 2.02 → 2.45 | 0.04 → 0.03 | 10.47 → 10.88 |
+  | Chromium Low | 0.92 | – | 0.07 | – | – | – |
+  | Chromium High | 1.84 → 2.23 | 0.46 | 0.20 | 2.16 → 2.62 | 0.07 → 0.00 | 18.87 → 19.46 |
+
+  Supersedes the DDGI parts of D-158, D-169, D-177, D-178, D-186,
+  D-197 and D-208–210.

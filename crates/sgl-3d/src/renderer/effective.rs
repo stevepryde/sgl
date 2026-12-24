@@ -346,8 +346,6 @@ pub(super) struct SceneContent {
     pub fog_fields: bool,
     /// A blended receiver of screen-space reflections.
     pub receivers: bool,
-    /// A dynamic GI volume.
-    pub dynamic_gi_volume: bool,
     /// Glow, mist and heat distortion to draw.
     pub glow: bool,
     pub particles: bool,
@@ -369,7 +367,6 @@ impl SceneContent {
             fog_volumes: !scene.transient.fog_volume_corners.is_empty(),
             fog_fields: !scene.transient.fog_fields.is_empty(),
             receivers: scene.materials.counts.holds_receivers(),
-            dynamic_gi_volume: scene.dynamic_gi[0].is_some(),
             glow: scene.transient.glow_count > 0,
             particles: !scene.particles.is_empty(),
             mist: !scene.transient.mist_positions.is_empty(),
@@ -550,10 +547,8 @@ pub(super) fn resolve(
         fog_fields,
         fog_filter: settings.fog_filter,
         aerial_perspective: aerial_perspective(input, perspective),
-        dynamic_gi: dynamic_gi.rays().filter(|_| content.dynamic_gi_volume),
-        deferred_gi: dynamic_gi.rays().is_some()
-            && content.dynamic_gi_volume
-            && !disable.deferred_gi,
+        dynamic_gi: dynamic_gi.tier(),
+        deferred_gi: dynamic_gi.tier().is_some() && !disable.deferred_gi,
         volume_paths: volume_paths(settings, tier),
         bloom: bloom(settings),
         hdr_effect: content.hdr_effect,
@@ -571,7 +566,7 @@ pub(super) fn resolve(
         #[cfg(feature = "diagnostics")]
         frame_probe: diagnostics.frame_probe,
         #[cfg(feature = "diagnostics")]
-        dynamic_gi_observation: diagnostics.dynamic_gi || diagnostics.ray_tracing,
+        dynamic_gi_observation: diagnostics.dynamic_gi,
         #[cfg(feature = "diagnostics")]
         ray_observation: diagnostics.ray_tracing,
         capture_tone_target: diagnostics.frame_probe || diagnostics.capture_tone_target,
@@ -628,7 +623,6 @@ mod ray_data_tests {
             tier: BindingTier::Extended,
         };
         let content = SceneContent {
-            dynamic_gi_volume: true,
             ..SceneContent::default()
         };
         let enabled = resolve(&settings, &input, content, device);
@@ -736,6 +730,7 @@ mod ray_data_tests {
                 [16; 2],
                 &mut renderer.view.views,
                 &renderer.view.bindings.frame,
+                Default::default(),
             );
             assert_eq!(
                 renderer.ray_tracing_error().is_some(),
@@ -1015,7 +1010,6 @@ mod sharpening_tests {
         };
         let content = SceneContent {
             ray_data: RayData::Enabled,
-            dynamic_gi_volume: true,
             ..SceneContent::default()
         };
         for (
@@ -1039,7 +1033,7 @@ mod sharpening_tests {
                 Some(Ao::Low),
                 None,
                 Some(Fog::Low),
-                Some(128),
+                Some(RenderPreset::Low),
                 2u16,
             ),
             (
@@ -1051,7 +1045,7 @@ mod sharpening_tests {
                 Some(Ao::Medium),
                 Some(true),
                 Some(Fog::Low),
-                Some(128),
+                Some(RenderPreset::Medium),
                 4u16,
             ),
             (
@@ -1063,11 +1057,12 @@ mod sharpening_tests {
                 Some(Ao::High),
                 Some(false),
                 Some(Fog::High),
-                Some(256),
+                Some(RenderPreset::High),
                 8u16,
             ),
         ] {
             let opt_in = Settings {
+                dynamic_gi: Gi::Preset,
                 preset,
                 ambient_occlusion: Ao::Preset,
                 screen_space_reflections: Ssr::Preset,
@@ -1117,7 +1112,7 @@ mod sharpening_tests {
             antialiasing: A::Taa,
             shadow_quality: Shadow::High,
             anisotropic_filtering: Aniso::X16,
-            dynamic_gi: Gi::Ultra,
+            dynamic_gi: Gi::High,
             ..Settings::default()
         };
         assert_eq!(sizing(&explicit).fsr, None);
@@ -1125,7 +1120,7 @@ mod sharpening_tests {
         let eff = resolve(&explicit, &input, content, device);
         assert_eq!(eff.shadow_quality, Shadow::High);
         assert_eq!(eff.anisotropy, 16);
-        assert_eq!(eff.dynamic_gi, Some(crate::shading::dynamic_gi::MOST_RAYS));
+        assert_eq!(eff.dynamic_gi, Some(RenderPreset::High));
         assert!(
             eff.sharpness.is_none(),
             "Low + TAA without upscaling does not sharpen"
@@ -1140,7 +1135,7 @@ mod sharpening_tests {
         assert_eq!(parsed.screen_space_reflections, Ssr::Preset);
         assert_eq!(parsed.shadow_quality, Shadow::Low);
         assert_eq!(parsed.fsr_quality, Fsr::Preset);
-        assert_eq!(parsed.dynamic_gi, Gi::Preset);
+        assert_eq!(parsed.dynamic_gi, Gi::Off);
     }
 }
 

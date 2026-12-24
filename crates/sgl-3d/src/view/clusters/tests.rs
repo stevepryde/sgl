@@ -1208,7 +1208,7 @@ fn a_full_cluster_keeps_its_lights_then_the_decals_that_fit() {
 // that reaches the box but not the cluster a point outside it takes. The
 // oracle is the brute-force distance, angle and containment test of
 // `judge`, at points inside the cascades' box (on cell faces and corners
-// too), and outside it. A dynamic GI probe ray's hit takes the grid's
+// too), and outside it. A voxel face takes the grid's
 // cluster.
 #[test]
 fn every_light_and_decal_reaching_a_point_is_in_its_world_cell() {

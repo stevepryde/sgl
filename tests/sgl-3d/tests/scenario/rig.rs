@@ -446,6 +446,17 @@ impl Rig {
         emission: [f32; 3],
         pose: Pose,
     ) -> (InstanceId, MaterialId) {
+        self.add_emissive_with_mobility(size, emission, pose, Mobility::Moving)
+    }
+
+    /// Select structural participation for a card that also lights GI.
+    pub fn add_emissive_with_mobility(
+        &mut self,
+        size: Vec2,
+        emission: [f32; 3],
+        pose: Pose,
+        mobility: Mobility,
+    ) -> (InstanceId, MaterialId) {
         let [low, high] = [-size * 0.5, size * 0.5];
         let vertex = |x: f32, y: f32, u: f32, v: f32| Vertex {
             uv1: [0.0; 2],
@@ -506,7 +517,7 @@ impl Rig {
         };
         let instance = self
             .scene
-            .add_instance(device, queue, state, Mobility::Moving)
+            .add_instance(device, queue, state, mobility)
             .expect("an emissive fixture instance");
         (instance, ids.materials[0])
     }

@@ -42,6 +42,8 @@ if compilation.ready() { /* `render` creates no pipelines */ }
 
 ### Several views
 
+Dynamic GI defaults to `Off`. Enable [voxel GI](features.md#lighting-and-shadows) once on the primary view. Its camera centres a shared field that updates in the same frame, including after a cut.
+
 Pass multiple `View`s (split screen, inset, rear view) in a single `Renderer::render` call. `views[0]` is primary and controls scene-wide state (`FrameInput` for GI/ray mask/time, plus `ocean`, `hardware_ray_tracing`, `dynamic_gi`, `anisotropic_filtering`, diagnostics); all other settings and targets are per-view. Keep temporal views in every finished frame (use SMAA or `Off` for intermittently rendered views). One `Renderer` renders one `Scene` at a time. Example: [`examples/views.rs`](../../../examples/sgl-3d/examples/views.rs).
 
 ### A view on an in-world screen
@@ -86,9 +88,9 @@ scene.set_water_medium(Some(sgl_3d::WaterMedium {
 
 `CaptureSession::new` takes a dedicated `Scene`, offscreen format, size, and `Settings` (`scene()` edits between shots; `compile` plans jobs).
 
-1. **Optional warmup:** `session.warmup(&times, [320, 180], evaluate).await` settles probes and simulations at preview size and restores prior resolution cleanly.
+1. **Optional warmup:** `session.warmup(&times, [320, 180], evaluate).await` advances simulations at preview size and restores prior resolution cleanly.
 2. **Capture:** create `CaptureRequest::still(frame, seconds, samples)` (optionally with `shutter` duration and thin-lens `Aperture { pupil_radius, focus_distance }`), then `await` `session.capture(...)`.
-3. **Callback contract:** evaluate at `sample.seconds`, guarding per-frame CPU steps and `step_particle_pool` with `sample.is_first()` (SGL commits water, particles, and GI once on `sample.is_last()`; keep GI placement/exposure/look fixed across the shutter). Subsampling replaces AA, velocity blur, and (with a lens) screen-space DoF.
+3. **Callback contract:** evaluate at `sample.seconds`, guarding per-frame CPU steps and `step_particle_pool` with `sample.is_first()` (SGL commits water, particles, and GI once on `sample.is_last()`; the first sample supplies GI for the shutter, so keep exposure and look fixed). Subsampling replaces AA, velocity blur, and (with a lens) screen-space DoF.
 4. **Output:** read linear pre-post HDR via `CapturedFrame::hdr()` / `read_hdr_async()` (`read_hdr()` native), or composite HUD and export display RGBA8 / WAV-muxed MP4 via [`sgl-capture`](../../sgl-capture/README.md). Return `Err` to cancel and resume at a cut. Example: [`video_capture.rs`](../../../examples/sgl-3d/examples/video_capture.rs).
 
 ## Runnable examples

@@ -8,9 +8,8 @@
 // and the side policies, which every trace module composes.
 // Which sides of a triangle a ray accepts, beside the receiver it leaves:
 // a camera-origin ray rejects a single-sided material's back faces, as
-// raster culls them; a dynamic GI probe ray and its visibility ray accept
-// both sides of every triangle, as Wicked Engine's DDGI trace culls none;
-// a ray-traced shadow ray rejects a single-sided material's front faces,
+// raster culls them.
+// A ray-traced shadow ray rejects a single-sided material's front faces,
 // the shadow maps' rule in a ray's terms (a map draws a single-sided
 // caster's front faces from the light, so a ray from the receiver meets
 // that caster's back), as Wicked Engine 2ff1d9e's RT shadows cull them
@@ -20,9 +19,7 @@
 // accepts: the ray's start past the surface (Wicked's TMin, from an origin
 // lifted off it, traced_ray_origin) keeps it from its own receiver.
 // A double-sided material occludes from either side under every policy.
-// A directional light's ray-traced shadow ray and a dynamic GI probe hit's
-// visibility ray toward the directional light both take
-// SCENE_SIDES_DIRECTIONAL_BOTH: both sides of every triangle, matching the
+// Directional shadow rays take SCENE_SIDES_DIRECTIONAL_BOTH: both sides of every triangle, matching the
 // directional cascades' two-sided rasterization, while passing every triangle
 // of a material that casts no directional shadow
 // (asset::Material::casts_directional_shadow off, the record's

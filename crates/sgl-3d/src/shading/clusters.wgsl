@@ -19,7 +19,7 @@
 // A probe capture's or a ray hit's clusters are one list.
 //
 // A world-space grid of cubic cells (view::clusters's WorldGrid), which a
-// dynamic GI probe ray's hit takes, as Godot's SDFGI bins its probes' lights
+// voxel face takes, as Godot's SDFGI bins its probes' lights
 // in a world-space grid (practice only).
 struct ClusterGrid {
  // A camera's tiles along x and y, or a world grid's cells along x, y and
@@ -142,7 +142,10 @@ fn cluster_range(position:vec3<f32>,pixel:vec2<f32>)->ClusterRange {
  if grid.kind==CLUSTER_TILES {
   return cluster_tile_range(position,pixel);
  }
- if grid.kind==CLUSTER_WORLD {
+ return cluster_volume_range(position);
+}
+fn cluster_volume_range(position:vec3<f32>)->ClusterRange {
+ if clusters.grid.kind==CLUSTER_WORLD {
   return cluster_header_range(cluster_world_index(position)*CLUSTER_HEADER_WORDS);
  }
  return cluster_header_range(0u);

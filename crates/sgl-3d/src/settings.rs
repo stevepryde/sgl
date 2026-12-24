@@ -407,12 +407,11 @@ pub struct Settings {
     /// Hardware ray tracing, off by default and in no preset: a game opts
     /// in by turning it on and requesting the device's feature
     /// (`graphics_device::ray_tracing_features`). Where the device has it, on
-    /// frames that trace rays (world-space reflections, the dynamic GI
-    /// volume, ray-traced shadows), the scene builds acceleration
+    /// frames that trace rays (world-space reflections or ray-traced shadows), the scene builds acceleration
     /// structures over its geometry and keeps them
     /// (`Renderer::ray_tracing_stats`), and the rays trace them; off frees
-    /// them. No feature requires it: without it world-space reflections and
-    /// the dynamic GI volume trace the software BVHs, and the shadow maps
+    /// them. No feature requires it: without it world-space reflections
+    /// trace the software BVHs, and the shadow maps
     /// shadow what ray-traced shadows would.
     pub hardware_ray_tracing: bool,
     /// Ray-traced shadows, off by default and in no preset: while hardware
@@ -452,7 +451,7 @@ pub struct Settings {
     /// Allow the scene's textured fog volumes. Disable per view without
     /// changing ordinary fog, mist or the scene's resource bindings.
     pub fog_fields: bool,
-    /// The scene's dynamic diffuse GI volume's quality, or Off.
+    /// Camera-centred voxel GI quality, off by default.
     pub dynamic_gi: DynamicGiQuality,
     /// Godot's Gaussian filter across each slice of the volumetric fog's
     /// froxels, x then y, before it integrates them (Godot's
@@ -585,7 +584,7 @@ mod diagnostics {
         /// and the two screen passes with `Renderer::take_ray_reports`.
         /// Measure production timings with observation off.
         pub ray_tracing: bool,
-        /// Observe only dynamic GI, including primary and visibility ray work.
+        /// Observe only dynamic GI, including structural edits and cell counts.
         pub dynamic_gi: bool,
     }
 

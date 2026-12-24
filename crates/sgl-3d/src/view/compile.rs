@@ -515,7 +515,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `Compilation::jobs` across worker threads instead of creating a long tail.
 fn compile_priority(label: &str) -> u8 {
     match label {
-        "dynamic GI rays" | "world-space reflection rays" | "ray-traced shadow rays" => 3,
+        "voxel GI" | "world-space reflection rays" | "ray-traced shadow rays" => 3,
         "scene lighting"
         | "fused scene geometry and lighting"
         | "blended scene geometry"
@@ -524,7 +524,6 @@ fn compile_priority(label: &str) -> u8 {
         | "ray-traced shadow denoiser"
         | "reflection source completion" => 2,
         "world-space reflections"
-        | "dynamic GI"
         | "lit scene geometry"
         | "screen-space reflection composition" => 1,
         _ => 0,

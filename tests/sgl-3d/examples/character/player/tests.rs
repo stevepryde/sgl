@@ -81,17 +81,17 @@ fn running_jump_loads_either_boot_and_returns_to_a_run() -> Result<()> {
         // A one-frame change of bend plane at the apex used to pull
         // the knees several centimetres sideways and immediately back.
         for trio in apex.windows(3) {
-            for side in 0..2 {
+            for (side, knee) in trio[1].iter().enumerate() {
                 let midpoint = trio[0][side].lerp(trio[2][side], 0.5);
-                let error = trio[1][side].distance(midpoint);
+                let error = knee.distance(midpoint);
                 assert!(error < 0.01, "knee {side} popped {error} m near the apex");
             }
         }
         // Once the boot rolls forward, releasing the plant should not
         // kick it several centimetres backward for a single frame.
         for frame in recovery.windows(3) {
-            for side in 0..2 {
-                let back = frame[0][side].min(frame[2][side]) - frame[1][side];
+            for (side, boot) in frame[1].iter().enumerate() {
+                let back = frame[0][side].min(frame[2][side]) - boot;
                 assert!(
                     back < 0.01,
                     "boot {side} bounced back {back} m after landing"

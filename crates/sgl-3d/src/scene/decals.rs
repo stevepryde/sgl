@@ -425,7 +425,7 @@ impl Scene {
             self.resources = super::next_generation();
         }
         decals.repack(layout);
-        self.gi_edits.decal(&decal);
+        self.gi_lighting += 1;
         let id = decals.slots.insert(decal);
         decals.count_users(&decal, true);
         decals.write(queue, id.index(), &decal);
@@ -454,13 +454,7 @@ impl Scene {
         decals.count_users(&old, false);
         decals.count_users(&decal, true);
         if old != decal {
-            self.gi_edits.decal(&old);
-            if old.position != decal.position
-                || old.size != decal.size
-                || old.rotation != decal.rotation
-            {
-                self.gi_edits.decal(&decal);
-            }
+            self.gi_lighting += 1;
         }
         *decals.slots.get_mut(id).unwrap() = decal;
         decals.write(queue, id.index(), &decal);
@@ -474,7 +468,7 @@ impl Scene {
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownDecal)?;
-        self.gi_edits.decal(&decal);
+        self.gi_lighting += 1;
         self.decals.count_users(&decal, false);
         Ok(())
     }

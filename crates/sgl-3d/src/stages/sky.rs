@@ -46,6 +46,7 @@
 pub(crate) mod aerial;
 pub(crate) mod environment;
 mod layer;
+pub(crate) mod map;
 mod tables;
 
 use crate::FrameInput;
@@ -222,17 +223,21 @@ struct Plan {
     computed: Computed,
     steps: Range<usize>,
     aerial: Option<SkyAerialUniform>,
+    project_axes: bool,
 }
 
 /// The stage of one view (or one probe capture).
 #[derive(Default)]
 pub(crate) struct Sky {
     pipelines: Compiled<Pipelines>,
+    map: Compiled<map::Projection>,
     tables: Option<Tables>,
     layer: Option<Box<Layer>>,
     committed_layer: Option<Key>,
     /// An abandoned capture may have overwritten the single sharp level.
     retry_capture: bool,
+    /// Procedural diffuse axes need projection before diffuse sky consumers read them.
+    axes_stale: bool,
     /// What the tables hold.
     held: Held,
     /// The environment atlas's cycle.
@@ -280,6 +285,7 @@ impl Sky {
             self.layer = None;
             self.committed_layer = None;
             self.retry_capture = false;
+            self.axes_stale = false;
             self.waiting_for_sky = false;
             self.aerial = None;
             if self.tables.take().is_some() {
@@ -318,6 +324,7 @@ impl Sky {
             self.held = Held::default();
             self.cycle.forget();
             self.aerial = None;
+            self.axes_stale = true;
         }
         let tables = self.tables.as_ref().unwrap();
         let aerial = aerial_pipeline.map(|pipeline| {
@@ -355,6 +362,7 @@ impl Sky {
             computed,
             steps,
             aerial,
+            project_axes: input.diffuse_environment.intensity > 0.,
         });
     }
 
@@ -372,8 +380,16 @@ impl Sky {
             .map(|tables| [&tables.sky_view_view, &tables.environment.view])
     }
 
+    pub(crate) fn capture_sky(&self) -> Option<([wgpu::TextureView; 2], wgpu::Buffer)> {
+        Some((
+            self.views()?.map(Clone::clone),
+            self.tables.as_ref()?.environment.axes.clone(),
+        ))
+    }
+
     /// The revision of the sharp sky captured for environment misses
     /// as this frame leaves it, or zero without a procedural sky.
+    #[cfg(test)]
     pub fn environment_revision(&self) -> u64 {
         self.tables.as_ref().map_or(0, |_| self.cycle.revision())
     }
@@ -382,6 +398,36 @@ impl Sky {
     /// frame's Sky item, first after prepare.
     pub fn encode(&mut self, ctx: &mut FrameContext<'_>) {
         self.encode_planned((ctx.queue, ctx.encoder), ctx.timing);
+        let axes = match ctx.input.environment {
+            FrameEnvironment::Map(_) => {
+                if ctx.effective.dynamic_gi.is_none() {
+                    return;
+                }
+                let Some(map) = self
+                    .map
+                    .get(ctx.compiler, "map diffuse axes", || map::Projection::new)
+                else {
+                    return;
+                };
+                map.encode(ctx);
+                &map.axes
+            }
+            FrameEnvironment::Sky(_) => {
+                if ctx.input.diffuse_environment.intensity <= 0. {
+                    return;
+                }
+                let Some(tables) = &self.tables else { return };
+                &tables.environment.axes
+            }
+            FrameEnvironment::None => return,
+        };
+        ctx.encoder.copy_buffer_to_buffer(
+            axes,
+            0,
+            &ctx.bindings.frame,
+            std::mem::offset_of!(crate::shading::uniforms::FrameUniform, diffuse_sky) as u64,
+            96,
+        );
     }
 
     /// Encodes what `prepare` planned: the tables whose inputs differ from
@@ -403,6 +449,7 @@ impl Sky {
             computed,
             steps,
             aerial,
+            project_axes,
         } = plan;
         if let (Some(layer), Some(key)) = (&mut self.layer, layer) {
             layer.upload(queue, key, inputs.lights[0].direction_to_light);
@@ -450,6 +497,15 @@ impl Sky {
         {
             volume.encode(pipeline, (queue, encoder), &uniform, timing);
         }
+        let axes_changed = computed.sky_view || layer != self.committed_layer || self.retry_capture;
+        if axes_changed {
+            self.axes_stale = true;
+        }
+        if project_axes && self.axes_stale {
+            tables
+                .environment
+                .project(encoder, &pipelines.environment, self.layer.as_deref());
+        }
         tables.environment.encode(
             &pipelines.environment,
             encoder,
@@ -471,8 +527,12 @@ impl Sky {
                 self.committed_layer = plan.layer;
                 self.retry_capture = false;
                 self.waiting_for_sky = false;
-            } else if plan.steps.contains(&0) {
+                if plan.project_axes {
+                    self.axes_stale = false;
+                }
+            } else if plan.steps.contains(&0) || plan.layer != self.committed_layer {
                 self.retry_capture = true;
+                self.axes_stale = true;
             }
         }
     }

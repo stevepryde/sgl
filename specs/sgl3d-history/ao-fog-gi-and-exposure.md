@@ -414,400 +414,46 @@ frame's aerial volume, so its aerial slices are never reprojected and only the f
 
 ## Dynamic GI
 
-The dynamic GI stage keeps world-space probe state: each probe's irradiance estimators, depth
-moments, offset and class, stored at its lattice coordinate plus the volume's scroll. It takes no
-view reset; it restarts for another scene or lattice and after a finished frame without it,
-clears the planes a scroll brings in, and otherwise follows changes through Wicked's multiscale mean
-estimator. A scene's volumes are its cascades, each with a lattice and probe state of its own, and
-every rule here holds for each. A continuously running game trips its scroll clearing (G-4) while
-travelling, and a spacing computed with rounding noise (G-2) restarts a volume every frame.
+These rules cover structural updates and reuse of an unchanged result.
+There is no temporal lighting estimator or random phase. See [Dynamic diffuse GI](../sgl3d/gi-fog-and-sky.md#dynamic-diffuse-gi).
 
-### Probe state
+#### G-1 Lattice identity
 
-#### G-1 Restart for another scene or lattice
+Rebuild on first use, scene or lattice replacement, lost storage and
+reenable. A view cut or render-origin shift alone retains overlap.
+Guards: `switching_scene_and_reenabling_discard_the_previous_structure`
+and `streaming_teleport`.
 
-- **Rule.** When the scene's identity differs from the committed probes', the stage starts fresh
-  probes for every volume, all unblended, which light nothing until traced; when an installed
-  volume's lattice generation is none of the committed ones, that volume's probes start so and the
-  other volumes keep theirs, in whichever place of the stack they now are.
-  Choose the initial observation independently of the cascade's share of
-  the frame budget. Lattices up to one standalone frame at full density
-  (128 probes) start at that density. Larger lattices start with cells that reach
-  the frustum and then the remaining cells, nearest first in each set,
-  at the larger of the tier’s farthest density and the classification grant, limited by
-  distance. On a partial scroll, incoming probes request the full band.
-  Always leave at least 32 sphere rays after emitter draws. A complete
-  scroll has the same readiness as a cold lattice. A retained cell keeps its integer lattice coordinate
-  and both progressive sample counters through scrolls and render-origin moves.
-- **Raised by.** Scene switches; a new lattice (G-2).
-- **Stays triggered while.** As G-2.
-- **Source.** SGL3D's own, after RTXGI's scrolling volume (practice only). Code:
-  `src/stages/dynamic_gi.rs` (`DynamicGi::prepare`).
-- **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them`
-  (`src/stages/dynamic_gi/tests.rs`), `emitter_seeds_survive_tighter_budgets_and_partial_scrolls`
-  (`src/stages/dynamic_gi/allocation_tests.rs`).
-- **Status.** Rule.
+#### G-2 Scroll
 
-#### G-2 Another spacing or count is a new lattice
+Keep overlapping world cells and rebuild entering bricks. Publish in
+logical order, with unsnapped fades. Guards:
+`entering_bricks_wrap_to_a_fresh_logical_atlas` and
+`camera_snap_and_cascade_fade_are_continuous_in_both_directions`.
 
-- **Rule.** `Scene::set_dynamic_gi_volumes` makes a new lattice for a volume, and so G-1's restart
-  of it, when its spacing or probe counts differ at all from every installed volume's. An origin
-  anywhere keeps the lattice: the probes lie at its point nearest the origin given, within half a
-  spacing on each axis, which scrolls them by whole spacings (G-4), and the rest is the cascade's
-  fade ([D-166](../decisions.md)). Exact ties choose the higher lattice coordinate so
-  repeatedly supplying the same midpoint never scrolls back and forth.
-- **Raised by.** A game computing its spacing with rounding noise, or resizing a volume.
-- **Stays triggered while.** The game re-installs a volume of another spacing every frame: its
-  probes restart every frame and never light anything.
-- **Source.** SGL3D's own (RTXGI's scroll anchor practice). Code: `src/scene/dynamic_gi.rs`
-  (`Scene::set_dynamic_gi_volumes`, `InstalledVolume::scrolled_to`).
-- **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them`,
-  `repeated_half_spacing_placements_keep_the_same_probe_planes`,
-  `the_scene_refuses_a_stack_that_is_not_ordered_or_does_not_fit` (`src/stages/dynamic_gi/tests.rs`),
-  `adding_or_removing_a_cascade_keeps_the_others_probes` (`src/stages/dynamic_gi/cascade_tests.rs`).
-- **Status.** Rule.
+#### G-3 Structural edits
 
-#### G-3 A finished frame without the stage restarts it
+Reconstruct old and new dirty regions from all current contributors.
+Guards: `removal_rebuilds_the_remaining_neighbour_then_clears_an_empty_brick`
+and `gpu_displacement_moves_structure_without_ray_tracing`.
 
-- **Rule.** When a frame that does not run the stage (dynamic GI off, ray data disabled, no volume
-  installed) is finished, the committed probes are dropped and the next frame starts fresh. A frame
-  that is not finished commits nothing.
-- **Raised by.** Toggling the setting or the volume.
-- **Stays triggered while.** Nothing: it needs a setting or content change.
-- **Source.** SGL3D's own. Code: `src/stages/dynamic_gi.rs` (`DynamicGi::prepare`, `DynamicGi::finish_frame`).
-- **Guard.** `the_probes_restart_only_for_another_placement_or_scene_or_a_frame_without_them` (`src/stages/dynamic_gi/tests.rs`).
-- **Status.** Rule.
+#### G-4 Lighting
 
-#### G-4 A scroll clears the planes that enter
+Use current lights, emission and diffuse sky. Reuse a finished atlas only
+when placement, structure, mask and lighting inputs remain unchanged.
+Bounce two consumes only this frame's first bounce. Guards:
+`only_the_same_frame_second_bounce_reaches_behind_the_receiver`,
+`sky_colour_changes_immediately_and_only_structural_doors_block_it`
+and `sliding_door`.
 
-- **Rule.** When a volume scrolls by whole spacings, the probes whose lattice coordinates entered
-  are reset to fresh, unblended probes and their data texel zeroed before allocation; a move of a
-  whole lattice or more clears every probe. The others keep their state, as do the other volumes'.
-- **Raised by.** A volume that follows the camera: its origin given passing half a spacing from its
-  first probe on an axis.
-- **Stays triggered while.** The camera travels: the leading planes are always fresh and light
-  nothing until their pose and class are usable (G-5). At speed with a small volume much of it is
-  unconverged. The planes of a volume a coarser one follows enter where it has no share, so
-  receivers there keep the coarser
-  one's light. An origin held at half a spacing from a probe scrolls back and forth and keeps one
-  plane fresh.
-- **Source.** RTXGI's `DDGIClearScrolledPlane` (practice only). Code: `src/stages/dynamic_gi.rs`
-  (`DynamicGi::encode`), `src/stages/dynamic_gi/update.wgsl` (`scroll`, `ddgi_entered`).
-- **Guard.** `a_scroll_starts_only_the_probes_that_enter`, `a_scroll_keeps_each_probe_where_it_lies`
-  (`src/stages/dynamic_gi/tests.rs`); `scrolling_one_cascade_leaves_the_others_word_for_word`
-  (`src/stages/dynamic_gi/cascade_tests.rs`), `a_scroll_step_moves_no_receivers_light`
-  (`src/stages/dynamic_gi/cascade_sample_tests.rs`).
-- **Status.** Rule.
+#### G-5 Frame transaction
 
-#### G-5 A probe's first active blend starts afresh
-
-- **Rule.** Seed each observed irradiance texel at its first non-backface result with the weight of that
-  observation (G-6). Sky visibility counts all observed rays including sky-blocking backfaces.
-  Seed observed depth moments from that turn. A fresh probe or a full spherical grant after
-  relocation or inactivity starts missing texels at zero irradiance (age zero), whole sky
-  and maximum-distance moments. Sparse inactive probes can keep unobserved history privately
-  across four-ray turns (G-7, G-9). They keep their offset and fixed-ray cycle ([D-197](../decisions.md)).
-  Confirmation requires an active probe and at least 32 sphere rays, excluding directed
-  emitter rays. A complete cold lattice keeps immediate first light. An unpushed first
-  observation with no backfaces can also contribute immediately at initial readiness:
-  its sample was taken from the final pose. Otherwise, the first turn establishes coverage
-  and relocates privately. A subsequent complete observation after fixed classification
-  replaces that provisional seed, including depth, and starts visibility age at one.
-  An inactive probe waking with a full observation also starts at age one. A sparse
-  wake remains provisional until a full observation arrives.
-  Give confirmed probes increasing influence over four traced turns (four independent
-  estimates would halve the single-estimate standard error). Dormancy leaves a probe
-  active for moving receivers, so a confirmed probe keeps its readiness when a surface
-  enters or leaves its cell. Readiness controls competition with other estimates and
-  never attenuates the only available classified sample. Scrolling retains the count
-  wherever it retains the probe. Edits to a lit probe do not restart this ramp.
-- **Raised by.** G-1 to G-4, and an inactive probe becoming active after relocation or a geometry edit (G-9).
-- **Stays triggered while.** Until classification and while a probe remains inactive.
-- **Source.** Modified from Wicked Engine (which starts every probe on frame 1) and RTXGI active-probe
-  history practice. Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`).
-- **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`,
-  `inactive_probes_reseed_light_and_depth_on_waking_and_skip_backface_radiance`,
-  `a_new_probe_becomes_ready_only_after_its_fixed_classification`
-  (`src/stages/dynamic_gi/update_tests.rs`),
-  `provisional_light_waits_for_classification_without_admitting_sky`,
-  `a_warming_neighbour_changes_the_mix_without_dimming_an_isolated_cell`
-  (`src/stages/dynamic_gi/cascade_sample_tests.rs`),
-  `a_cold_stack_fills_a_shadowed_wall_without_a_late_step` and
-  `long_a_distant_panel_keeps_its_light_as_cascades_scroll_and_stop`
-  (`scenario_dynamic_gi_emitters.rs`).
-- **Status.** Rule.
-
-#### G-6 Irradiance history
-
-- **Rule.** Store one full-precision RGB irradiance estimate per directional
-  texel. Weigh each batch, including the seed, by min(1, n/32)
-  using its effective ray count n. The ordinary gain is this weight divided
-  by accumulated weight, capped at 256 observations. Store weight in half
-  precision. Very small increments may round away once a history is long,
-  but the full-precision RGB mean keeps updating. A confirmed transition or sustained trend
-  limits retained weight to the reciprocal of its gain. Retain a fast mean,
-  per-ray noise, scheduling inconsistency and the preceding batch's evidence
-  of lost light. Only observed texels advance this state.
-- **Noise.** For m ≥ 2 contributing directions with cosine weights w, estimate
-  variance of the ratio y = ΣwL / Σw by m/(m−1) · Σw²(L−y)² / (Σw)². Add
-  the variance of the sum of independently sampled area contributions,
-  including misses. Store the standard deviation scaled to one effective ray,
-  with effective count n = (Σw)² / Σw², and divide its square by the next
-  observation's n. Below two effective rays include inter-turn spread from
-  the product of residuals before and after the fast update. Otherwise
-  measure spread directly. A changing colour or rising bounce is
-  signal and does not enter the noise.
-- **Response.** Assess innovation before catch-up, relative to the combined
-  errors of new and historical samples. Bound the innovation and lag
-  denominators by a binary16 step relative to the long mean (at least
-  the smallest subnormal), accounting for fast-mean quantization.
-  Preserve the raw radiance of sparse sources. For early observations
-  supported by only one ray, cap the ordinary gain at the batch weight
-  divided by the fast mean's effective number of full batches. This keeps
-  sparse grants proportional even at the cap. Release this bound as the signal
-  rises from 1.2 to 2 standard errors, or the ordinary gain drops below it.
-- **Evidence.** A two-to-three standard error innovation during an edit
-  accelerates the estimate in proportion to the fraction of light replaced.
-  A supported onset out of black has no lit history to preserve. For noisy
-  changes, use only the displacement independently seen in the current
-  batch and the previous fast mean, measured against the uncertainty of
-  that mean and the historical three-sigma envelope. Apply the additional
-  gain earned by this evidence toward the pooled fast estimate. The fast
-  mean takes half the new batch during a full edit and one tenth otherwise.
-  Propagate its variance multiplier as (1−a)² times the old multiplier
-  plus a²/n, starting at 1/n, with gain a and effective count n.
-- **Loss.** Two successive observations of at least four effective rays
-  whose upper three-sigma limits fall below history confirm a possible
-  loss. Equality never counts (`ddgi_equal_observations_do_not_confirm_blackout`).
-  Weigh this evidence by the strongest of edit confidence, historic
-  signal strength and sampling density above the maintenance grant. A
-  dense batch of 12 effective rays (the expected cosine support of 32
-  uniform sphere rays) can thus establish a blackout even
-  outside an edit window. A pair of noisy misses on a sparse grant cannot
-  by itself extinguish a source. A partial loss takes half the response
-  of complete darkness because it needs two observations for support.
-- **Scheduling.** Count the excess innovation above two standard errors
-  before smoothing at 0.08 per turn. Saturate only after integration so
-  a large unexpected change can request a fresh turn immediately.
-- **Raised by.** Lighting changes and ray noise.
-- **Stays triggered while.** Far probes follow slower because they take turns less often (G-12).
-- **Source.** Wicked Engine `ShaderInterop_DDGI.h` (`MultiscaleMeanEstimator`),
-  adapted with effective sample counts and a common response for rising and
-  falling light. RTXGI `ProbeBlendingCS.hlsl` edit hysteresis (practice only).
-  Code: `src/stages/dynamic_gi/common.wgsl` (`multiscale_mean_estimator`).
-- **Guard.** `repeated_traces_preserve_the_rooms_rgb_channels`,
-  `a_single_bright_hit_does_not_get_a_panels_edit_response`,
-  `sub_texel_changes_accumulate_and_repeated_darkness_extinguishes_a_noisy_light`,
-  `reflected_light_tracks_a_colour_switch_dimming_and_blackout`,
-  `sliding_door` and `demolition_and_rebuild` in `scenario_lighting`,
-  `the_bounce_carries_light_between_the_walls_damped` and `scenario_dynamic_gi_emitters`.
-- **Status.** Rule.
-
-#### G-7 An unobserved texel keeps its history
-
-- **Rule.** A texel to which no ray contributes (weight at most 1e-4) keeps its estimator, sky
-  visibility or depth moments unchanged, where Wicked and RTXGI blend zero.
-  The next observation continues at the same confidence, except when a new pose or
-  wake replaces the entire seed under G-5. A gap cannot shorten the history or
-  promote a subsequent pair of noisy samples.
-- **Raised by.** Few rays on dormant or inactive probes.
-- **Stays triggered while.** Not a rejection.
-- **Source.** SGL3D's own. Code: `src/stages/dynamic_gi/update.wgsl` (`update_irradiance`, `update_depth`).
-- **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`,
-  `backface_gaps_preserve_a_converged_estimate_across_sparse_turns` (`src/stages/dynamic_gi/update_tests.rs`).
-- **Status.** Rule.
-
-#### G-8 Depth, sky visibility and relocation blends
-
-- **Rule.** Depth moments and sky visibility blend at the reciprocal of the turn number
-  during the first cycle on turns with at least 32 light rays (G-5).
-  Sparse and later turns normally blend at 0.02.
-  During the affected probe's G-12 geometry edit window raise the depth weight to at least the change in mean
-  distance divided by maximum distance. Raise sky weight to at least the absolute
-  change in open fraction scaled by the observed ray count up to 32 rays.
-  A local blocker can also change sky visibility beyond the stored depth.
-  Keep a sky update pending for three observed turns within the radius where
-  the moved bounding sphere can cover at least 1/32 of a cosine-weighted
-  hemisphere. Mix toward the observed fraction using its effective count
-  (sum of cosine weights)² / sum of squared weights, with four samples of
-  prior weight and at most half of the new observation per turn. Do not
-  amplify an unrelated volume on every frame a prop moves.
-  The probe offset moves by `4 / max(ray_count, 16)` of the turn's pushes on its first turn
-  (`!probe.blended`, stepping full `DDGI_KEEP_DISTANCE` off a coplanar plane without overshooting reach)
-  and blends toward the turn's pushes at 0.01 a turn thereafter, clamped to half a spacing; none has a
-  rejection. Each ray whose depth, less 0.01, is under 0.1 of the volume's longest ray distance (0.15
-  spacings) pushes the probe back along it by the difference. A back face's depth there is 0.9 of its
-  distance, for a single-sided material as for a double-sided one, not the fifth a single-sided one's
-  ray holds for the depth map, so a back face pushes from within 0.17 spacings. A primary ray leaving the
-  front side of a coplanar single-sided surface (an exact `t = 0` back-face tie) steps to `2^-126`
-  (`scene_ray_after`, `DDGI_MOST_COPLANAR_SKIPS = 2`), keeping strictly positive back-face distances and
-  front-face hits at 0 as hits to the depth map, sky visibility, relocation and class (G-9) alike
-  ([D-197](../decisions.md)).
-- **Raised by.** Every turn.
-- **Stays triggered while.** During the edit window, only for observed directions.
-- **Source.** Wicked Engine `ddgi_updateCS.hlsl` and, for a back face's 0.9, `ddgi_raytraceCS.hlsl`,
-  modified on the first turn's ray-count-normalized relocation step and coplanar outgoing backface skip
-  ([D-197](../decisions.md)). Sky visibility and the edit response are SGL3D's own (D-59, D-201).
-  Code: `src/stages/dynamic_gi/trace.wgsl` (`ddgi_trace_ray`), `src/stages/dynamic_gi/update.wgsl`
-  (`update_irradiance`, `update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_ray_keep_depth`, `ddgi_ray_hit`).
-- **Guard.** `four_ray_updates_keep_unobserved_depth_and_irradiance_history`
-  (`src/stages/dynamic_gi/update_tests.rs`), which holds the sky visibility's blend to 0.02 a turn;
-  `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule` (the same file);
-  `a_probe_records_the_share_of_its_rays_that_reach_the_sky`,
-  `a_distant_shutter_exposes_half_the_sky_without_a_long_tail`,
-  `a_back_face_beyond_wickeds_reach_moves_no_probe`,
-  `a_back_face_within_wickeds_reach_pushes_its_probe_as_wickeds_does`,
-  `coplanar_probes_on_a_backed_surface_relocate_and_light_without_dark_discs`
-  (`src/stages/dynamic_gi/tests.rs`).
-- **Status.** Rule.
-
-#### G-9 Probe classification
-
-- **Rule.** A probe is inactive (weighs nothing) when more than 0.25 of its rays meet back faces,
-  and dormant (lights moving receivers alone) when no fixed ray meets a front face within its cell;
-  the class is set from its first turn's rays, then from its 32 fixed rays over each cycle of 8 turns.
-  During a geometry edit in its reach, an inactive probe checks the complete
-  fixed set in a single turn and discards partial counts from earlier poses.
-  Inactivation removes the probe immediately. A newly eligible probe enters at the readiness
-  G-5 gives it. Ordinary moving receivers do not affect classification.
-  A dormant probe may still light moving surfaces, even while paused
-  (`ddgi_moving_receiver_samples_a_paused_volume`).
-- **Raised by.** Geometry about the probe.
-- **Stays triggered while.** A probe whose backface share sits near 0.25 can change class once per cycle.
-- **Source.** RTXGI `ProbeClassificationCS.hlsl` (practice only), modified. Code:
-  `src/stages/dynamic_gi/update.wgsl` (`update_depth`), `src/stages/dynamic_gi/common.wgsl` (`ddgi_probe_active`).
-- **Guard.** `a_retained_cascade_rechecks_a_door_that_moved_before_a_rebase`,
-  `opening_a_door_restores_sky_light_before_the_shadow_can_pop`,
-  `a_probes_class_holds_still_while_what_it_sees_does` (`src/stages/dynamic_gi/tests.rs`);
-  `a_ray_that_meets_a_surface_at_no_distance_is_a_hit_to_every_rule`
-  (`src/stages/dynamic_gi/update_tests.rs`), for a front face at the probe itself.
-- **Status.** Rule.
-
-#### G-10 Convergence pause and its change detection
-
-- **Rule.** A volume pauses (traces nothing, its probes holding their light) once the mean
-  active-probe variability over a window of 16 turns of its slowest probe falls by less than a tenth from
-  the last window's, every probe has started and nothing changed, and every other volume of the
-  scene had settled so too, since its hits take their light. Windows start after ramp-up,
-  count time between scheduled turns, and include dormant and inactive probes in the
-  longest period so classification can catch up after edits. Changes affecting the volume,
-  including local occluder or light edits in its reach,
-  structural deformation edits and adopted hardware ray-geometry updates on the
-  hardware path, the frame data other than the shadow cascades, the clock
-  and the volumes' fades, the bound environment, a procedural sky's sharp capture revision
-  (X-5), the ray budget or the local-lights switch, or a restart, reset the window. A scroll
-  changes a volume's placement in the frame data and resets it; a fade, which moves with a camera
-  every frame between scrolls, does not. Runtime grid changes and ray-emission changes (including procedural parameter or clock edits) reach the
-  convergence check through local radiance edits. A ray field change or removal
-  follows the GI-visible meshes even after a trial frame freed their chain.
-  A masked or untraced mesh emits no edit. Ignore the grid placement
-  in the global frame comparison so rebasing alone never changes lighting.
-  Rigid mover and light edits outside the
-  cascade's reach leave its running window intact. Since probe rays can also meet
-  distant surfaces, wake a paused cascade for ordinary revalidation on such an
-  edit. Keep at least one slowest-probe period for rechecks after the last
-  distant edit before finishing the window. Distant edits preserve an
-  active window's sums and invalidate its comparison baseline. Require
-  a fresh full comparison window after these rechecks before pausing.
-- **Raised by.** A probe-visible edit, including a moving structure's pose.
-  Ignore ordinary moving receivers, their emission, deformation and animated records.
-  Edits to a model or material used only by such receivers or hidden from
-  captures leave the volume paused.
-  Publishing or moving a specular probe leaves diffuse hits unchanged. Under a procedural sky,
-  the frame capturing level zero (X-5), including the cycle a change of the camera's
-  height starts, whose own backdrop values in the frame data (`Inputs::of` zeroes them) the window
-  ignores.
-- **Stays triggered while.** Local structural edits keep affected cascades awake. Distant activity can cause ordinary rechecks, without dropping history.
-- **Source.** RTXGI sample's pause (practice only), modified. Code: `src/stages/dynamic_gi/inputs.rs`
-  (`Inputs::advance`), `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_paused`),
-  `src/stages/dynamic_gi/update.wgsl` (`settle`).
-- **Guard.** `ddgi_ordinary_motion_preserves_a_settled_volume`,
-  `ddgi_shared_edits_follow_capture_visible_contributors`,
-  `ddgi_moving_receiver_samples_a_paused_volume`,
-  `ddgi_ordinary_deformation_does_not_wake_probes`,
-  `ddgi_ordinary_animated_records_do_not_advance_lighting`,
-  `ddgi_ordinary_emission_does_not_light_the_room`,
-  `ddgi_rays_skip_ordinary_movers_but_other_rays_hit_them`,
-  `ddgi_directional_visibility_respects_structure_and_material`,
-  `a_converged_volume_traces_nothing_until_what_its_light_follows_changes`,
-  `distant_motion_and_light_edits_leave_a_sealed_rooms_history_alone`,
-  `a_render_origin_move_translates_the_volume_and_keeps_its_probes`,
-  `distant_dormant_probes_find_a_new_floor_before_pausing`,
-  `the_clock_changes_the_probes_inputs_only_where_a_surface_moves`,
-  `a_sky_atlas_refreshing_under_held_lights_changes_the_probes_environment`
-  (`src/stages/dynamic_gi/tests.rs`).
-- **Status.** Rule.
-
-#### G-11 A ray-budget change keeps the probes
-
-- **Rule.** A change of `Settings::dynamic_gi` (the most rays a probe traces) rebuilds the ray
-  textures and keeps every probe's state.
-- **Raised by.** A settings change.
-- **Stays triggered while.** Not applicable.
-- **Source.** SGL3D's own. Code: `src/stages/dynamic_gi.rs` (`DynamicGi::prepare`).
-- **Guard.** None.
-- **Status.** Rule.
-
-#### G-12 Turn periods
-
-- **Rule.** A probe traces once in a period that grows with its distance from the camera (up to
-  `DDGI_PERIOD_CAP` frames), shortened while its light is inconsistent beyond 0.2, and lengthened by a
-  power of two when requests exceed the budget; between turns it keeps its light. Where a room of the
-  budget still holds less than its probes ask (the boundary bin's starting probes, the shortened
-  turns' spare, or the turns at the longest stride), the probes that trace are those whose claims fit
-  in a claim order fixed by the frame alone ([D-85](../decisions.md)), so the same frames update the same
-  probes on every run.
-  Active surface probes request their distance band's density while
-  warming, edited, inconsistent, near a moving receiver or on a one-frame
-  period. Settled surfaces elsewhere use sixteen maintenance rays in view,
-  eight outside. Camera visibility limits maintenance alone. A provisional
-  active probe, or an inactive one affected by geometry, gets at least
-  32 sphere rays on its next turn. Other idle probes request four. The ledger and stride
-  schedule these actual requests. Separate 16-bit sphere and emitter
-  counters advance by the granted groups of four only. Each sphere
-  group stratifies the sphere. Per lattice cell a sample keeps its direction
-  and light draw across changes in batch size and timing. The tier
-  determines the material footprint. Classification rays remain separate.
-  A local edit requests four traced turns of response. A skipped probe
-  keeps the edit until it receives a grant. An inactive probe that is
-  still blocked after a complete classification can retire the geometry
-  edit early. Global changes retain eight submitted frames of response.
-  Frame lighting and local light changes affect radiance only. A moving
-  rigid structure affects geometry in its swept bounds plus the probe's
-  depth and classification reach. Also update radiance within the projected shadow of the sweep
-  clipped to each local light and cascade reach and along the
-  directional shadow. For local and directional lights include front hits
-  within the maximum world-space diffuse transmission thickness of a
-  shadowed back point, even when that point lies outside the clip.
-  A lamp or decal affects its old and new bounds.
-  Runtime grid writes raise only local `light_turns` in the written box plus
-  its sampling footprint. A grid scroll affects only departing and entering
-  slabs. Replacement or a change of filtering affects the old and new bounds.
-  None of these changes starts a geometry or global lighting edit window.
-  Local overrides update radiance and also geometry if coverage changes.
-  Model replacements and transport material writes retain the volume-wide
-  geometry response only for models with a capture-visible static or moving
-  structure placement. Traced structural deformation also retains it.
-  A quality change, a scroll or a specular probe refresh alone starts
-  neither edit window.
-- **Raised by.** Distance and the ray budget.
-- **Stays triggered while.** Not a rejection: far probes answer a lighting change later.
-- **Source.** Wicked Engine surfel GI ray budget and periods, modified (Wicked reserves rays by
-  atomics in dispatch order). Code: `src/stages/dynamic_gi/allocate.wgsl` (`ddgi_period`,
-  `ddgi_turn`, `ddgi_shortened_period`, `claim`).
-- **Guard.** `ddgi_shared_edits_follow_capture_visible_contributors`,
-  `ddgi_shadow_covers_front_hit_of_thick_receiver`,
-  `ddgi_local_shadow_bounds_cover_occluded_receivers`,
-  `ddgi_local_shadow_bounds_leave_unrelated_cells_alone`,
-  `ddgi_shadow_projection_handles_parallel_and_oversized_sources`,
-  `active_probes_use_their_turns_in_a_mostly_dormant_volume`,
-  `light_ray_prefixes_survive_scroll_and_different_grants`,
-  `requests_past_the_budget_lengthen_every_period_and_starve_none`,
-  `two_runs_trace_the_same_probes_where_their_requests_pass_the_budget`
-  (`src/stages/dynamic_gi/allocation_tests.rs`);
-  `two_renderers_given_the_same_frames_hold_the_same_probes` and its `_tracing_in_hardware` twin
-  (`src/stages/dynamic_gi/tests.rs`).
-- **Status.** Rule.
+Commit on finish. Discarding an encoded update invalidates affected cache
+contents even if inputs revert. Secondary views and later offline samples
+borrow the primary update. Guards:
+`abandoned_structure_never_replaces_the_committed_field`,
+`shared_work_runs_once_a_frame` and
+`warmed_capture_reuses_gpu_objects_and_shader_edits_across_samples`.
 
 ## Exposure and other stages
 
@@ -906,14 +552,14 @@ See M-11, M-16 and M-17a to M-17c.
 #### X-3 Per-frame noise tied to history
 
 - **Rule.** Ambient occlusion's noise index, the fog's Halton offset and the shadow maps' temporal
-  rotation follow the frames since history restarted; the ray-traced shadow seed and the dynamic GI
-  ray rotation follow the stages' own counters. None drops history; each is the variation a temporal
+  rotation follow the frames since history restarted; the ray-traced shadow seed follows its own counter.
+  GI and instant diffuse sky projection have no noise phase. None drops history; each is the variation a temporal
   pass must absorb, so every rejection rule in this file shows it.
   Offline samples (F-18) use the output frame and sample index for screen
   noise and traced shadows. Dynamic GI updates once at the first sample.
 - **Raised by.** Every frame.
 - **Stays triggered while.** Always.
-- **Source.** See AO-9, V-9, S-35, S-26, G-12. Code: `src/stages/opaque/mod.rs`, `src/stages/fog.rs`,
+- **Source.** See AO-9, V-9, S-35, S-26. Code: `src/stages/opaque/mod.rs`, `src/stages/fog.rs`,
   `src/shading/shadow_sampling.wgsl`, `src/stages/shadows/traced.rs`, `src/stages/dynamic_gi.rs`.
 - **Guard.** None.
 - **Status.** Rule.
@@ -942,8 +588,8 @@ clearing or removal), or elapsed time changing when reachable code reads
 time or phase, counts as a changed capture input throughout X-5. None
 invalidates X-4. Commit these inputs only on finish. Retry an abandoned
 layer capture even if the game restores the old inputs. Changes during
-filtering coalesce into the next capture. Only sharp recapture wakes
-dynamic GI for a layer edit. `CaptureSession` uses each sample’s time
+filtering coalesce into the next capture. Diffuse sky projection and GI follow the
+current inputs immediately, separately from specular capture. `CaptureSession` uses each sample’s time
 and cut. Only the last sample commits, so earlier samples may repeat
 uncommitted work. GI still uses the first sample. Covered by `sky_layer_cycle`
 and `every_stage_compiles_in_jobs_for_offline_capture`.
@@ -952,7 +598,7 @@ and `every_stage_compiles_in_jobs_for_offline_capture`.
   cycle, one step per finished frame, written in place. A cycle under way runs to its end
   before the next starts, so a change that arrives the frame after a capture reaches the
   sharp level 16 frames later, counting the frame of the change, and the roughest level,
-  which diffuse environment light reads, 31 frames later; a change to an idle atlas reaches
+  which rough specular reads, 31 frames later; a change to an idle atlas reaches
   them in that frame and 15 frames later. During a cycle the faces and levels it has
   refiltered come from its capture and the rest from the cycle before, so neighbouring faces
   of a level can be a whole cycle apart; each level is filtered from the level before within
@@ -971,8 +617,7 @@ and `every_stage_compiles_in_jobs_for_offline_capture`.
   nothing of the cycle, and a sky-view table it computed is computed again in the next frame
   (X-4), which so starts the cycle that change needs.
   Each level-zero capture attempt gets a unique revision across views.
-  GI follows the primary view's sharp revision, even when another view's
-  atlas has completed the same number of cycles (`sky_layer_primary_view_switch`).
+  Diffuse projection follows the primary inputs even on a view switch.
   Filter steps keep that revision.
   `View::sky_environment_pending` tells a live probe when the requested sky
   still needs work. It stays true while sky or aerial pipelines are missing,

@@ -279,7 +279,7 @@ impl View {
                 &views,
                 shadows.maps(),
                 fog.volume(),
-                shared.dynamic_gi.probes(),
+                shared.dynamic_gi.atlas(),
             )
         });
         let targets = boxed(|| SharedTargets::new(device, queue, render, false));

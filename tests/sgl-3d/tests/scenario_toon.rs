@@ -123,7 +123,7 @@ fn subpixel_edits_survive_abandonment_and_retire_on_submission() {
     }
 }
 
-// Outside the volume, both GI paths see the same known hemisphere.
+// Under an open sky, both GI paths see the same known hemisphere.
 // Only a full-strength material should request deferred irradiance.
 #[test]
 fn reduced_screen_ao_samples_indirect_inline() {
@@ -143,14 +143,6 @@ fn reduced_screen_ao_samples_indirect_inline() {
         direction: Vec3::Z,
         ..Default::default()
     });
-    let volume = sgl_3d::DynamicGiVolume {
-        origin: Vec3::splat(20.),
-        spacing: Vec3::ONE,
-        probes: [4; 3],
-    };
-    rig.scene
-        .set_dynamic_gi_volumes(&gpu.device, &[volume])
-        .unwrap();
     for (x, a) in [(-1., 0.), (0., 0.5), (1., 1.)] {
         let shape = Shape::card(Vec2::splat(0.8), 0., 0.5);
         let id = rig
@@ -273,7 +265,7 @@ fn completed_colour_keeps_material_occlusion_at_every_screen_strength() {
             );
         }
     }
-    // With deferred GI active and red-only hemisphere fill outside the volume,
+    // With deferred GI active and red-only hemisphere fill,
     // reduced strengths must still match deferred strength 1 when screen AO is off.
     rig.views[0].settings.ambient_occlusion = AmbientOcclusionQuality::Off;
     rig.views[0].settings.dynamic_gi = sgl_3d::settings::DynamicGiQuality::Low;
@@ -282,16 +274,6 @@ fn completed_colour_keeps_material_occlusion_at_every_screen_strength() {
         ground_color: [1., 0., 0.],
         intensity: std::f32::consts::PI,
     };
-    rig.scene
-        .set_dynamic_gi_volumes(
-            &gpu.device,
-            &[sgl_3d::DynamicGiVolume {
-                origin: Vec3::splat(20.),
-                spacing: Vec3::ONE,
-                probes: [4; 3],
-            }],
-        )
-        .unwrap();
     let [red_zero, red_half, red_full] =
         [0., 0.5, 1.].map(|a| sample(&mut rig, AmbientOcclusionQuality::Off, Some(a)));
     assert!(

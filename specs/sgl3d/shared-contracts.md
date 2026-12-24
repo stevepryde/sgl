@@ -17,7 +17,7 @@ viewer-distance-attenuated ambient floor for sky-occluded interiors (`FRAME_AMBI
 `ambient_floor_far_scale`), the
 environment's diffuse lighting, reflection sky and backdrop, the fog volume's layout
 (`FogLayout`) and whether the frame has a fog volume, mist, the visibility mask,
-the runtime light grid's placement and the dynamic GI volume's placement,
+the runtime light grid's placement and the dynamic GI clipmap placement,
 its scroll and whether it lights the frame), declared with their flag bits in
 `shading::uniforms` . Named fields; flags are integers with named bits. The renderer packs
 `Frame` from `FrameInput` 's typed values; no GPU layout is public. The phase is where
@@ -48,13 +48,17 @@ sky), or zeros for both when no active directional light reaches the view (`D-24
 For pipelines that draw scene geometry through the shading library. Group 0 has three
 layouts: lit (view and frame data, lights, decals and the atlas their images and spot
 lights' cookies are packed in, clusters, shadows, environment, specular probes,
-the runtime light grid, dynamic GI probe texture, lookup tables and fog volume),
+the runtime light grid, directional voxel texture, lookup tables and fog volume),
 unlit (view and frame data, the frame's environment with its backdrop and the fog volume,
 for the sky, additive effects and mist) and shadow (view and frame data). The fog volume and
 its sampler are visible to fragment stages only. A view that renders into one of those binds
 a neutral stand-in for it; ray hits bind the lit layout with their light and decal lists,
-the local-light atlas's static layers and, as probe captures do, the installed probes; the
-dynamic GI probe rays' hits bind it with the volume's lists. Group 1: the object records,
+the local-light atlas's static layers and, as probe captures do, the installed probes.
+Lit group 0 binding 29 is a filterable `texture_3d<f32>`, neutral when off.
+`shading::dynamic_gi` owns the cascade uniforms, surface stride, face order,
+atlas coordinates, cone sampling and visibility for all consumers. Producer
+passes use dedicated layouts (at most four sampled textures, eight storage
+buffers and two storage textures each). Group 1: the object records,
 the shared geometry and materials, the ray instance buffer for fragment and compute queries, and
 the instances' shader data, which only a game's shader's vertex stage sees
 (`shader_inputs_bound.wgsl`). A vertex stage binds at most four storage buffers
@@ -64,7 +68,7 @@ positions slab's, which `scene::geometry` builds over `shading::bind::caster_pos
 Ports, full-screen passes, the deform stage and the cull stage lay out their own. Four
 groups is the limit. Unlit group 0's backdrop binding holds the environment's panorama or,
 with `FRAME_BACKDROP_SKY` , the view's sky-view table. On both tiers, lit group 0 binds five storage buffers.
-Group 1 adds three for both lit fragments and the dynamic GI, world
+Group 1 adds three for both lit fragments and world
 reflection and traced shadow compute passes. The total is eight, wgpu's
 default limit and S3D-1's floor. The TLAS counts separately. A dedicated ninth
 buffer for the portable walk would exceed that floor. Both levels of the
@@ -75,7 +79,7 @@ into one (the probe collection holds its world grid; the decals' indices share t
 lists). Sampled textures follow the binding tiers ([Binding
 tiers](../sgl3d-architecture.md#designs-that-span-stages)): Basic below 48 sampled textures a stage and Extended at
 48 or more. Lit group 0 binds nine sampled textures for fragments on both tiers, including
-the runtime light grid and dynamic GI probe texture, filtered with its
+the runtime light grid and directional voxel texture, filtered with its
 `linear_sampler`. Group 2 binds 19 material textures on Extended and four on Basic.
 Blended draws add seven and two in group 3 (below), for totals of 35 and 15.
 Only opted-in group 2 layouts add a fragment uniform (25) and, for
@@ -97,17 +101,14 @@ The world-space trace binds 14 to its compute stage (with the receivers'
 depth, normals, material and anisotropy/environment scale, their source identities and its ray list) and 3 storage
 textures (its targets), and its classification, a pass of its own, 4 storage textures (the
 trace's targets and the ray list), wgpu's default `max_storage_textures_per_shader_stage` ,
-and 1 storage buffer (the rays' count). The dynamic GI trace
-binds nine sampled textures (lit group 0 and its ray list). The ray-traced shadow
+and 1 storage buffer (the rays' count). The ray-traced shadow
 trace binds eleven (lit group 0 and the G-buffer's depth, normals and F0).
 `graphics_device::limits` requests the adapter's, and the change that adds another states
 the tier that binds it, with its fallback below that tier, or folds two textures into one
 (one lookup-table texture holds the rectangle lights' fit and the DFG table, the sheen's
-albedo in its blue channel; one array texture, a layer to each cascade, holds the dynamic GI
-volumes' irradiance maps, depth maps and probe data). A stage whose passes bind lit group 0
-and group 1 passes its own per-ray or per-probe data as textures, not storage buffers, as
-the dynamic GI stage does and the world-space reflection trace does (its ray list a texture,
-its count copied into its parameters); the floor test holds a device to S3D-1's floor,
+albedo in its blue channel; one 3D texture holds all GI faces and cascades).
+The world-space reflection trace passes its ray list as a texture,
+with its count copied into its parameters. The floor test holds a device to S3D-1's floor,
 WebGPU's default limits, and the ceiling test one to them but exactly 48 sampled textures a
 stage. The ray-traced shadow trace writes four storage textures (its visibility words,
 linear depth, the denoiser's tile masks and its normals), wgpu's default
@@ -233,7 +234,7 @@ colour and the positions of a mesh without slab positions ([GPU draw
 lists](../sgl3d-architecture.md#designs-that-span-stages)); a masked caster's UV and colour; the deform stage's rest
 normal and tangent, which need nothing of the mesh, so its dispatch is unchanged; the
 portable traversal's leaf test, for a cut-out's UV and colour; and hit decoding for
-world-space reflections and dynamic GI probe rays and their visibility rays. A mesh's
+world-space reflections and triangle decoding for voxelization. A mesh's
 12-word record holds vertex and index addresses, a material address, first vertex,
 UV rectangle, section table address and count, and shader data and UV1 addresses.
 Each section records the leaf's bounds, mesh-relative first index and triangle count,
@@ -309,7 +310,8 @@ its motion is the surface's ([Surface](shared-contracts.md)), since nothing read
 surface's motion once the receivers have drawn theirs. One WGSL module defines its targets
 and encodings with `encode` and `decode` , the receiver layer's included; a port converts at
 its adapter. The ambient target (`ambient_format`, Rg11b10Ufloat where
-`RG11B10UFLOAT_RENDERABLE` is supported, else Rgba16Float) carries in rgb that ambient light,
+`RG11B10UFLOAT_RENDERABLE` is supported, else Rgba16Float, with `gbuffer::response_format` always selecting Rgba16Float
+for `deferred_gi`) carries in rgb that ambient light,
 its diffuse share and the specular multiple scattering it carries together; lit colour's alpha
 (`COLOR`, Rgba16Float) holds, at a lit pixel, one half-float code
 `gbuffer_encode_ambient_split` alone writes across the 30 720 positive, finite, normal half
@@ -324,7 +326,7 @@ normal half float, a cleared texel's 0 decodes to share 0, no albedo and sky vis
 (`gbuffer_encode_ambient`, `gbuffer_multiscatter_share` , `gbuffer_decode_ambient_split` ,
 `gbuffer_ambient` , `gbuffer_sky_visibility` ), and completion writes alpha 1 into the
 composite for every opaque pixel, as glTF's OPAQUE and MASK modes ignore a material's alpha. Where source
-completion lights a lit pixel with the dynamic GI light it samples there
+completion lights a lit pixel with reconstructed or directly sampled dynamic GI
 (`Effective::deferred_gi`, [Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ), lit colour's
 alpha is instead its split code negated (`gbuffer_encode_deferred_split`, `gbuffer_deferred`
 ), which no split code is; lit colour then leaves out the pixel's indirect diffuse light
@@ -372,7 +374,7 @@ existing visibility. A directional rim uses the first active directional light a
 remaining diffuse energy. Shadow tint filters the shadowed band and its indirect
 diffuse fill. Specular lobes, transmission, emission, light reach, shadow
 ownership and coverage retain their existing definitions. World reflection hits
-use recorded material values. Dynamic GI probe hits retain the physical diffuse
+use recorded material values. Voxel injection retains the physical diffuse
 transport response.
 
 One evaluated `Surface` and one set of functions for direct, environment and dynamic GI light,
@@ -433,19 +435,17 @@ whole as the occlusion reaches 1; the transmitted lobe, lit from the other side,
 indirect diffuse light ([D-204](../decisions.md), [D-211](../decisions.md)).
 Inline shading and deferred opaque completion both call `grid_indirect`.
 In the dynamic GI share, use the greater of each bounced channel and the
-[runtime grid](gi-fog-and-sky.md#runtime-light-grid-d-211) channel. Probe
-hits damp the bounce by `DYNAMIC_GI_BOUNCE` before this comparison. Moving
-receivers may draw on dormant probes. In the remaining share use grid light
+[runtime grid](gi-fog-and-sky.md#runtime-light-grid-d-211) channel. In the remaining share use grid light
 plus `frame_ambient` multiplied by grid sky visibility. The sky visibility
 for specular and camera fill blends from grid visibility to the lesser of
 grid and GI visibility by GI share. Without a grid, use zero local light
 and full grid visibility.
-In camera views (`!probe_hit && (view.flags & VIEW_PROBE_CAPTURE) == 0u`),
+In camera views (`(view.flags & VIEW_PROBE_CAPTURE) == 0u`),
 when `FRAME_AMBIENT_FLOOR` is set, `frame_ambient_floor` (`shading/environment.wgsl`) adds a
 viewer-distance-attenuated hemisphere fill weighted by `saturate(1 - sky_visibility)` (full at
 `d <= near_distance`, smoothly attenuating to `far_scale` at `d >= far_distance`) into the open
 indirect irradiance before material occlusion and XeGTAO, identically in inline `surface_irradiance`
-(under coat) and deferred `source_deferred_light` (excluded from DDGI probe hits and
+(under coat) and deferred `source_resolved_light` (excluded from voxel injection and
 specular probe captures, [D-190](../decisions.md)). The lighting model is
 [D-32](../decisions.md) 's hybrid of references, each port naming its reference in its source
 header: glTF 2.0 and its KHR extensions, with Khronos's glTF Sample Renderer, define what a
@@ -479,9 +479,7 @@ it along the reversed geometry normal (`transmission_world_thickness`, 0 for a t
 and attenuated along that thickness by the volume's Beer–Lambert coefficient: under each
 light behind it at that point's visibility, and under its other side's indirect light by the
 one determination there, which no occlusion occludes, so it lies outside the ambient light
-completion occludes. A dynamic GI probe ray's hit takes diffuse light alone: the transmitted
-lobe, and neither the sheen nor the coat, nor either's dimming of the base, its indirect
-light, its lights and its emission alike. In the light loop (`surface_direct_light`), a
+completion occludes. Voxel injection uses diffuse transport and emission alone. In the light loop (`surface_direct_light`), a
 scene light's `specular` weight (`Light::specular`; a directional light's is 1) scales its
 specular lobes (the base's, the sheen's and the coat's), and up to 1 the sheen's and the
 coat's dimming of the base beneath them (`surface_layer_weight`), on both lobes of the base
@@ -497,7 +495,7 @@ those layers' dimming. This is SGL3D's rule; Godot's `light_compute` has no laye
 
 One light record, at its identity's index in the scene's light buffer, and one accessor for
 the lights and decals that reach a point: the cluster in a camera view, culled lists
-elsewhere, a grid of one cluster, or for the dynamic GI probe rays' hits a world grid of
+elsewhere, a grid of one cluster, or for voxel injection a world grid of
 cells (`ClusterGrid.kind` `CLUSTER_WORLD` , [D-177](../decisions.md) ). The camera's clusters
 are its render's tiles of `CLUSTER_TILE_SIZE` (32) pixels, each with two lists, which the
 light culling stage fills over the frame's opaque depth from the candidates prepare lists
@@ -511,7 +509,7 @@ decals. Its three-word header gives the first item offset, light count and decal
 Each tile stores nine words for the depth-masked and frustum headers, slice start,
 slices per metre and occupancy mask. A light record has eight rows. A point or spot light's
 shading reads its first four and, for its shadow, its sixth (its shadow opacity, and whether
-it casts a shadow, a flag a dynamic GI probe hit reads); a rectangle's reads the first six,
+it casts a shadow, a flag voxel injection reads); a rectangle's reads the first six,
 and `surface_direct_light` integrates its face by linearly transformed cosines, from lit
 group 0's table, in one loop over its lobes; a spot's cookie reads the last two: its image's
 place in the decal atlas (offset and size in atlas UV, all zero for a light without one) and
@@ -524,7 +522,7 @@ direction) and z = (p − position)·direction, u = 0.5 + 0.5x/(z tan outer) and
 frame. The light's radiance is multiplied by the image's linear RGB times its alpha (sampled
 as sRGB colour), on both sides of a receiver, independently of its shadow, for every
 receiver: the camera's opaque and blended surfaces, probe captures, world-space reflection
-hits on both ray paths, dynamic GI probe hits and the fog, where Godot b130438 projects
+hits on both ray paths, voxel injection and the fog, where Godot b130438 projects
 through a light's shadow matrix and its fog and GI ignore projectors. One owner,
 `light_cookie` (`shading::light_cookie`), called by `scene_light_sample` once a light
 reaches a side of the point, before its shadow is looked up, so an out-of-cone point samples
@@ -544,7 +542,7 @@ full visibility. A camera surface with a usable traced slot takes its
 visibility before consulting the map record. For an unavailable requested
 map (overflow, a culled light or an unread atlas), a receiver without a
 usable slot takes zero visibility before shadow opacity. This includes the
-transmitted side, fog, captures and reflected hits. GI visibility rays
+transmitted side, fog, captures and reflected hits. Voxel visibility tests
 also work independently of map admission. One
 sampling function per shadow kind, and one set of filters and receiver bias for every 2D
 shadow map, in `shading::shadow_sampling` : Bevy's Castano '13 kernel, its Jimenez '14
@@ -555,9 +553,7 @@ defaults), and for the fog, whose reprojection resolves it, its one hardware 2×
 local light and Godot's fog tap for the directional cascades (the one cascade at the point's
 view depth, one linear tap of the occluder's depth, the light fading exponentially with the
 metres the point lies behind it), chosen by what receives the shadow (a capture's or ray
-hit's surface, the camera's surface or the fog; a dynamic GI probe ray's hit is a fourth
-kind that takes no map: its one light's visibility is a ray,
-[Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages) ), and, but for Godot's fog tap, which takes
+hit's surface, the camera's surface or the fog; voxel injection uses structural visibility without a map), and, but for Godot's fog tap, which takes
 none, its normal offset scaled by the map's texel size plus a depth offset toward the light
 (local lights along the geometry normal via `shadow_receiver_offset`, directional cascades
 scaled by sin θ = |N − L(N·L)| along the geometry normal via `shadow_receiver_offset_directional`
@@ -631,7 +627,7 @@ its front faces, a double-sided one from both); directional cascades (`Direction
 `PairedShadow`, `CaptureShadow`) canonicalize `Cull::None` and draw both sides of every caster
 (after Godot b13043816a's `CULL_VARIANT_DOUBLE_SIDED` and Wicked Engine 4323a33c's
 `RSTYPE_SHADOW_DOUBLESIDED`), so single-sided room shells and inward-facing roofs block sunlight
-coherently across cascades, ray-traced directional shadows and DDGI (`Material::casts_directional_shadow`
+coherently across cascades, ray-traced directional shadows and voxel caster opacity (`Material::casts_directional_shadow`
 opts out). The camera's opaque surfaces have a fifth
 source while ray-traced shadows run: the ray-traced shadow stage's mask, a light's
 visibility at the pixel for each light the mask holds, taken through the one shadow-opacity
@@ -643,8 +639,7 @@ shadows](../sgl3d-architecture.md#designs-that-span-stages)). A surface that tra
 behind its normal on its other side: the light reaches it from either side, and its sample
 (`LightSample`) holds that side's visibility beside its own, looked up from the maps at its
 transmitted lobe's point along the reversed geometry normal, also where the ray-traced
-shadows' mask holds the camera surface's own side; a probe hit's one visibility ray leaves
-from that point toward a light behind it; and a light reaches such a surface where either
+shadows' mask holds the camera surface's own side; and a light reaches such a surface where either
 side sees it. A side no lobe takes a light on looks up no shadow for it: a point, spot or
 directional light skips a surface's own side where its base and coat normals both face
 farther from it than its size, a point or spot light's radius over its distance or the
@@ -747,8 +742,7 @@ of its record: it chooses the material's programs ([Geometry pipelines](shared-c
 and its displacement bound reaches the GPU in the records of the material's draw sets, which
 the cull reads (`DrawSet.displacement_bound`). Which frames mark a material in the temporal
 composition mask is Frame item 9's rule (`Scene::shading_changes`); what rays see of it, the
-record, moves only by its normal layers (`Material::record_moves`), which the dynamic GI
-volume's pause follows. A render texture a material names is no part of its record or of the
+record, moves only by its normal layers (`Material::record_moves`). A render texture a material names is no part of its record or of the
 ray source: raster passes, probe captures among them, sample its picture through group 2,
 and ray hits read the material as authored, its emission factor and its authored emission
 map unless it supplies [ray emission](scene-content.md#ray-emission).
@@ -786,8 +780,8 @@ reads records of the size it always did, as Godot keeps instance uniforms apart 
 instance records ([Programmable surfaces](../sgl3d-architecture.md#designs-that-span-stages)). An instance's
 material override (`Scene::set_instance_material_override`, [D-109](../decisions.md) ) is its
 record's too: the tint with the alpha as applied (clamped to 0..1), the added emission, and
-three flags. `OBJECT_NO_GI_EMISSION` suppresses an instance’s own emission only at probe
-hits, preserving camera and reflection emission and never enabling emission on a material
+three flags. `OBJECT_NO_GI_EMISSION` suppresses an instance’s own emission only in dynamic GI
+voxelization, preserving camera and reflection emission and never enabling emission on a material
 which has disabled it. The other two are `OBJECT_HAS_OVERRIDE` , without which no reader takes the fields, so a zeroed
 record is a plain instance's, and `OBJECT_OVERRIDE_BLENDED` , set where the alpha is under
 0.999: a fade. One module reads them, `shading/object_override.wgsl` , and every reader of a
@@ -900,8 +894,7 @@ filtered in linear light and for linear data. Both follow the texture's own
 mip rules (a BC7 image's stored levels serve both). A hit samples at the
 level of detail its ray's cone gives (`ray_cone`,
 `ray_map_footprint`, `scene_sample_texture`, Akenine-Möller et al., Ray Tracing
-Gems ch. 20, 2019). A dynamic GI
-probe ray spreads by sqrt(4π / its probe's rays). A world reflection hit takes the
+Gems ch. 20, 2019). A world reflection hit takes the
 [receiver lobe's spread](surfaces-and-reflections.md#reflections). Zero width or
 degenerate triangle UVs give level 0. Masked acceptance, including shadow rays,
 always uses level 0.
@@ -984,13 +977,10 @@ kind it wants, both for all, with the world-space ray, and at a leaf each instan
 BVH with the ray in that model's space, the one acceptance predicate (visibility group,
 alpha mode and transmission, rays passing ordinary blends and transmissive surfaces, side under the
 ray's side policy, whether its material casts the directional shadow where the ray is a
-directional light's shadow ray or dynamic GI visibility ray, cut-out texels, the receiver's
+directional light's shadow ray, cut-out texels, the receiver's
 own triangle and an open end of the interval) deciding each candidate; nothing tests a kind
 inside a traversal. Camera-origin rays reject single-sided back faces as raster does
-(`SCENE_SIDES_AS_RASTER`); a dynamic GI probe ray and its visibility ray accept both sides,
-as Wicked's DDGI trace culls none (`SCENE_SIDES_BOTH`), the visibility ray toward a
-directional light also passing a material that casts no directional shadow
-(`SCENE_SIDES_DIRECTIONAL_BOTH`); ray-traced shadow rays take `SCENE_SIDES_SHADOW` for local
+(`SCENE_SIDES_AS_RASTER`); ray-traced shadow rays take `SCENE_SIDES_SHADOW` for local
 lights and `SCENE_SIDES_DIRECTIONAL_BOTH` toward a directional light ([Ray-traced
 shadows](../sgl3d-architecture.md#designs-that-span-stages)); the side policy is given beside the receiver. The
 scene builds both BVHs on the CPU with the model BVHs' builder and node record, into ranges
@@ -999,7 +989,7 @@ it outgrows it: the moving BVH on every traced frame and the static one on the f
 frame after a static edit or a change of the static instances it covers ([Portable
 coverage](../sgl3d-architecture.md#designs-that-span-stages)), rebuilt rather than refitted, as Bevy and Wicked
 rebuild their TLAS every frame and NVIDIA and AMD advise; a frame traces when world-space
-reflections or the dynamic GI stage run. Nothing else is uploaded for unchanged content. The
+reflections run. Voxelization consumes the shared geometry directly. Nothing else is uploaded for unchanged content. The
 entries and both BVHs are in the object records' space, so a ray from the G-buffer traverses
 without a transform; a change of that space's origin (#17) is one scene operation that
 rewrites every entry and rebuilds both BVHs, never a static edit per instance nor a rewrite
@@ -1020,7 +1010,7 @@ padding word for the table address, zero for identity order. Reserve one
 word per mesh at the end of a multi-mesh model's range only on a device
 with hardware ray data. Material edits update the table and the next
 traced frame uses the matching BLAS. The portable BVH, receiver exclusion,
-hit decoding and dynamic GI emitters keep the original mesh order.
+hit decoding and voxelization keep the original mesh order.
 A consumer may decode only the geometry of an accepted hit.
 `shading::scene_rays` resolves distance, triangle identity,
 material address and geometric facing once for both partial and full decodes.
@@ -1184,9 +1174,9 @@ holds a rectangle light, whether it holds a spot light, whether it holds a decal
 holds a cookied light and whether a material has an iridescent film, a sheen, a clearcoat
 (including `may_coat` custom shaders), anisotropy or a non-unit environment scale, or diffuse
 transmission, one value (`LitConstants`) that the world-space
-reflection trace's and dynamic GI trace's pipelines are keyed by too, with whether a
+reflection trace's pipelines are keyed by too, with whether a
 material has an occlusion map of its own or a specular map
-(`occlusion_specular_maps_enabled`), which only those traces read and the geometry
+(`occlusion_specular_maps_enabled`), which only that trace reads and the geometry
 pipelines' keys leave out, so a scene without those maps traces what it did before them
 ([D-87](../decisions.md)). A transmissive material, whatever its alpha mode, takes the blended
 pipelines (`Alpha::of`, from `SurfaceMaterial::blended` ), which discard a masked one's
@@ -1203,8 +1193,8 @@ shadow draw. As in Bevy’s keyed `SpecializedRenderPipelines` cache (9d12036), 
 requested key creates a pipeline. SGL3D creates it on first bind, or in the compile job a
 planning pass queued for that bind ([Program compilation](shared-contracts.md)), and reuses it
 across frames, views and probe captures. An indirect command needs its pipeline even when
-GPU culling leaves it empty. The lit constants specialise the lit passes, world-space
-reflection trace and dynamic GI trace, so a scene without local lights, rectangle lights,
+GPU culling leaves it empty. The lit constants specialise the lit passes and world-space
+reflection trace, so a scene without local lights, rectangle lights,
 spot lights, decals, cookies, films, sheens, clearcoats, anisotropy or diffuse transmission
 pays nothing for their shading: they walk local lights (`local_lights_enabled`) only while
 the scene holds one (skipping cluster lookup altogether when decals are also absent), shade
@@ -1222,10 +1212,10 @@ into a material that has it. A
 change of the lit constants, the diagnostics layers or `transmission_enabled` keeps the
 geometry pipelines of the current and the previous specialisation, so a constant that flips
 back finds its pipelines cached, and drops those of any older one. The world-space
-reflection and dynamic GI rendering trace caches likewise keep the current and previous
-`LitConstants` , including every tracing program and (for reflections) reach compiled under them;
+reflection trace cache likewise keeps the current and previous
+`LitConstants` , including every tracing program and reach compiled under them;
 one retention helper in `view::pipelines` owns their two-slot policy. A pipeline that traces
-(the world-space trace, the dynamic GI trace, the ray-traced shadow trace) is keyed by the
+(the world-space trace or ray-traced shadow trace) is keyed by the
 `view::TracePaths` program key too. The key selects portable tracing or
 the prepared frame's hardware query and coverage independently of the
 device's BLAS construction form. Each program compiles through a
@@ -1346,11 +1336,8 @@ and the poses of the moving casters it drew), committed as that state is. Repeat
 is idempotent, so an abandoned frame, which commits nothing, translates nothing twice: the
 next frame compares the same origins. What a stage keeps in screen space (colour, depth,
 motion, confidence, the fog's volume) needs nothing, and nothing restarts; a reset records
-the frame's origin with the new history. The dynamic GI stage's probe state is world-space
-history about each probe's centre and takes no view reset: the stage keys it on the scene
-identity and the lattice the volume it sees in prepare lies on, restarting when either
-differs (a scroll keeps the probes that stay, clearing those that enter) and after frames in
-which it did not run; the placement a frame scrolled to is committed with it. The ray-traced
+the frame's origin with the new history. The voxel stage retains world-space
+structure and reuses lighting only for unchanged inputs (G-1–5). The ray-traced
 shadow stage's history (its temporal mask pair, and the denoiser's moments and filter
 history for the slots it denoises) is screen space, reset by the view's one reset, after a
 frame in which the stage did not run and when `Settings::ray_traced_shadow_quality` changes;
@@ -1406,9 +1393,8 @@ Crystal's histories, Velvet and world-space rays release theirs; ambient occlusi
 ray-traced shadows and FSR keep theirs and continue), and TAA and Crystal restart where that
 render rebuilt their context because its TAA flag differed from the context's (F-5).
 Otherwise an unfinished frame costs time: its shadow faces, acceleration-structure builds
-and fresh probes are made again. State a stage advances in place on the GPU (the exposure's
-adapted value, the dynamic GI probes) may be one submitted step ahead after it, which no
-frame reads as a discontinuity. Whatever a stage keeps on the CPU to describe its GPU
+and fresh probes are made again. The GPU's adapted exposure may be one submitted step ahead.
+Abandoned voxel writes invalidate the structural cache (G-5). Whatever a stage keeps on the CPU to describe its GPU
 history (its frame count, the half of each pair it wrote, slot assignments, seeds) it keeps
 as the last finished frame left it (`view::history::Kept`), never as the last render did; a
 stage whose pairs are indexed by the history's frame count or its kept run reads and writes
@@ -1423,12 +1409,10 @@ capability and content resolution; explicit choices survive tier changes, scene-
 (`dynamic_gi`, `anisotropic_filtering`) resolve against the primary view's tier, and at a
 common output, device scale and FSR capability, inherited render dimensions never decrease as
 the tier rises. `Settings::dynamic_gi`
-(`DynamicGiQuality`: `Preset`, `Off`, `Low`, `High`, `Ultra`, `Preset` by default: `Low` on
-`Low` and `Medium`, `High` on `High`) is the dynamic GI volume's
-quality tier: the most rays a probe traces a frame, Wicked's 256 at High; the volume's
-placement is content, and everything else about it is SGL3D's (S3D-6); it resolves to `Off`
-when the scene has ray data disabled, reported by `Renderer::dynamic_gi_in_effect`
-([Binding tiers](../sgl3d-architecture.md#designs-that-span-stages)). `Settings::hardware_ray_tracing` (`bool`,
+uses `DynamicGiQuality` with `#[default] Off`. `Preset` maps Low, Medium and
+High directly to Low, Medium and High. Explicit tiers require no placement.
+`RayData::Disabled` forces `Off` in `Renderer::dynamic_gi_in_effect`.
+`Settings::hardware_ray_tracing` (`bool`,
 `false` : off by default and in every preset, the game opts in, the owner's decision,
 [D-28](../decisions.md) ) traces every scene ray through the device's acceleration structures
 where it has ray queries, else through the portable BVHs; `Settings::ray_traced_shadows`
@@ -1476,6 +1460,21 @@ and world-space reflections' rays and denoise record so; ambient occlusion, one 
 one pass in either. A timed frame therefore records more compute passes than the frame a
 game ships.
 
+`GpuTiming` separates voxelization and resolve, occupied face compaction
+(`GI occupied faces`), injection, publication and
+filtering, and the optional second bounce. `GI deferred resolve` measures half-rate
+sampling separately from source completion. The view keeps two ceil-half
+RGBA16F targets while active. One stores premultiplied radiance and opacity.
+The other stores the octahedral sky direction, lobe roughness squared and
+twice the representative index plus raw sky visibility (negative for empty
+blocks). Completion weights the four nearby representatives by bilinear
+weight, symmetric plane distance and fourth-power normal agreement. Reuse
+a sky ray only within the narrower lobe's angular footprint. Evaluate
+unsupported transport directly at support ≤ 0.01. Apply sky roughness,
+environment scale, light grid and ambient floor per pixel. No history. `DynamicGiReport` reports effective quality, cascade count,
+cell widths, dirty and rebuilt brick counts, and whether the second bounce
+ran. It has no probe counters, ray budget or convergence state.
+
 ## Diagnostics
 
 Behind the `diagnostics` feature. Switches are `Settings::diagnostics` , resolved into the
@@ -1495,10 +1494,9 @@ level-selected draw, the GPU's cull accepting every candidate and section.
 `View::diagnostic_view_times` reports the CPU time each camera and cascade list took to
 build and to record.
 
-`Diagnostics::dynamic_gi` adds primary (including fixed rays) and visibility
-work to each cascade's `Renderer::take_dynamic_gi_reports` alongside allocation,
-hits, convergence and changes. `Diagnostics::ray_tracing` observes all three
-stages, with `Renderer::take_ray_reports` returning world reflection and traced
+`Diagnostics::dynamic_gi` reports scrolled, dirty and rebuilt bricks and
+occupied, lit and propagated cells through `Renderer::take_dynamic_gi_reports`.
+`Diagnostics::ray_tracing` observes reflections and traced shadows, with `Renderer::take_ray_reports` returning world reflection and traced
 shadow work separately, summed across observed views of a frame. A missing
 pass has no record. Both queues number by finished renderer frames and map
 only submitted copies, without waiting. Each holds at most eight frames.
@@ -1506,7 +1504,7 @@ A full queue counts skipped submitted observations in its next report.
 An abandoned render or planning pass counts nothing.
 
 A logical ray is one valid scene trace (including a moving reflection's
-static visibility test and each coplanar probe continuation). Count actual
+static visibility test). Count actual
 query starts, the maximum per ray, retries, rejected committed hits, masked
 triangle candidates examined and confirmed, and hardware step exhaustion.
 Separately count portable queries actually entered, node visits, the maximum

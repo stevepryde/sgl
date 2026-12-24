@@ -559,8 +559,9 @@ fn deferred_gi<'p>(
     scene: &'p crate::Scene,
 ) -> Option<source::DeferredGi<'p>> {
     effective.deferred_gi.then_some(source::DeferredGi {
+        generation: bindings.gi_generation,
         frame: &bindings.frame,
-        probes: bindings.dynamic_gi_probes(),
+        atlas: bindings.dynamic_gi_atlas(),
         grid: scene.light_grid.view(),
         sampler: &scene.gi_sampler,
     })

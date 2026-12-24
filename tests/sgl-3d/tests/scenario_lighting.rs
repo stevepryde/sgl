@@ -59,7 +59,7 @@ fn streaming_teleport() {
 }
 
 use sgl_3d::{
-    DynamicGiVolume, HemisphereLight, Scene,
+    HemisphereLight,
     settings::{
         AmbientOcclusionQuality as Ao, DynamicGiQuality as Gi, ScreenSpaceReflections as Ssr,
     },
@@ -152,36 +152,6 @@ fn contact_occlusion_reduces_diffuse_fill_without_creating_light() {
 }
 
 #[test]
-fn covered_box_survives_snapping_and_rebasing() {
-    let Some(gpu) = gpu() else { return };
-    let mut scene = Scene::new(&gpu.device, &gpu.queue);
-    let extent = Vec3::new(2., 1., 3.);
-    let coarse = DynamicGiVolume::covering(Vec3::ZERO, extent * 2., 2.).unwrap();
-    for x in [0., 0.49, 0.5, 0.51, -0.5] {
-        let center = Vec3::X * x;
-        let fine = DynamicGiVolume::covering(center, extent, 1.).unwrap();
-        scene
-            .set_dynamic_gi_volumes(&gpu.device, &[fine, coarse])
-            .unwrap();
-        for corner in 0..8 {
-            let signs = Vec3::from_array(std::array::from_fn(|axis| {
-                if corner & (1 << axis) == 0 { -1. } else { 1. }
-            }));
-            assert_eq!(scene.dynamic_gi_coverage(center + extent * signs), Some(0));
-        }
-        // First lattice spans [-3.5,3.5]. A point at 3.75 crosses its
-        // edge only once the anchor scrolls one whole metre.
-        let index = if x >= 0.5 { 0 } else { 1 };
-        assert_eq!(scene.dynamic_gi_coverage(Vec3::X * 3.75), Some(index));
-    }
-    scene
-        .move_origin(&gpu.device, &gpu.queue, Vec3::X * 100.)
-        .unwrap();
-    assert_eq!(scene.dynamic_gi_coverage(Vec3::ZERO), None);
-    assert_eq!(scene.dynamic_gi_coverage(Vec3::NEG_X * 100.), Some(0));
-}
-
-#[test]
 fn procedural_slabs_isolate_storeys_at_different_lattice_phases() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device);
@@ -190,9 +160,9 @@ fn procedural_slabs_isolate_storeys_at_different_lattice_phases() {
     config.screen_space_reflections = Ssr::Off;
     instrument(&mut config);
     // Coplanar, just on either side of a lattice plane and halfway between
-    // probes. The support spans two rooms even for the 1 cm slab.
+    // cells. The support spans two rooms even for the 1 cm slab.
     for (index, phase) in [0., -0.001, 0.001, 0.25].into_iter().enumerate() {
-        config.dynamic_gi = [Gi::Low, Gi::High, Gi::Ultra, Gi::High][index];
+        config.dynamic_gi = [Gi::Low, Gi::Medium, Gi::High, Gi::High][index];
         let mut stage = Stage::new(
             &gpu.device,
             &gpu.queue,
@@ -205,15 +175,11 @@ fn procedural_slabs_isolate_storeys_at_different_lattice_phases() {
             [0.01, 0.05, 0.12, 0.25][index],
             Vec3::new(phase, phase, -phase),
         );
-        for frame in 0..48 {
-            stage.draw(&mut renderer, frame, None);
-        }
-        let dark = pollster::block_on(stage.measure(47)).unwrap();
+        stage.draw(&mut renderer, 0, None);
+        let dark = pollster::block_on(stage.measure(0)).unwrap();
         stage.remove_floor();
-        for frame in 48..144 {
-            stage.draw(&mut renderer, frame, None);
-        }
-        let lit = pollster::block_on(stage.measure(143)).unwrap();
+        stage.draw(&mut renderer, 1, None);
+        let lit = pollster::block_on(stage.measure(1)).unwrap();
         assert!(
             lit.rgb.x > open_storey().x * 0.5 && dark.rgb.x < lit.rgb.x * 0.01,
             "phase {phase}, floor {dark:?}, removed {lit:?}"
@@ -237,7 +203,7 @@ fn temporal_lighting(method: Antialiasing) {
         return;
     };
     let mut renderer = Renderer::new(&gpu.device);
-    // Exercise DDGI with full SSR and high AO on the same wall. Check
+    // Exercise voxel GI with full SSR and high AO on the same wall. Check
     // both the scene and the temporal output so history cannot hide a
     // lighting discontinuity, or retain the old room after a cut.
     let mut config = settings();
@@ -328,9 +294,7 @@ fn a_partial_opening_matches_cosine_weighted_rays() {
             SIZE,
             config,
         );
-        for _ in 0..144 {
-            stage.draw(&mut renderer, OPEN + 8, None);
-        }
+        stage.draw(&mut renderer, OPEN + 8, None);
         assert_eq!(
             renderer.ray_tracing_in_effect(&config, &stage.scene),
             hardware

@@ -123,9 +123,7 @@ pub(crate) static SURFACE_RASTER: Module = Module {
         &MATERIAL_SHADER,
     ],
 };
-/// A ray hit's `Surface` and its shading, a dynamic GI probe ray's hit's
-/// light with its visibility ray among it, which goes through the ray
-/// function set of the root its pipeline composes (`ray_trace_root`).
+/// A ray hit's `Surface` and its shading.
 /// Reads the lit bindings and the scene's ray buffers.
 pub(crate) static SURFACE_RAY: Module = Module {
     name: "surface_ray",

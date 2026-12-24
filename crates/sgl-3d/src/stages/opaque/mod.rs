@@ -296,9 +296,10 @@ impl Opaque {
                 None
             },
         ];
-        let backdrop = self
-            .backdrop
-            .pipeline(ctx.compiler, BackdropPass::Fused(layout));
+        let backdrop = self.backdrop.pipeline(
+            ctx.compiler,
+            BackdropPass::Fused(layout, ctx.effective.deferred_gi),
+        );
         let started = Moment::now();
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fused opaque material and lighting"),
@@ -490,6 +491,7 @@ impl Opaque {
         let backdrop = self.backdrop.pipeline(
             ctx.compiler,
             BackdropPass::Lighting {
+                deferred_gi: ctx.effective.deferred_gi,
                 source_id: layout.source_id,
             },
         );

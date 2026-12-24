@@ -12,8 +12,6 @@ pub(crate) const FRAME_FOG: u32 = 1;
 pub(crate) const FRAME_BACKDROP_COLOR: u32 = 8;
 /// `Frame::flags`: the camera's shadows take one hardware 2×2 tap.
 pub(crate) const FRAME_HARDWARE_SHADOW_FILTER: u32 = 32;
-/// `Frame::flags`: the dynamic GI volume lights the frame.
-pub(crate) const FRAME_DYNAMIC_GI: u32 = 64;
 /// `Frame::flags`: the backdrop is the procedural sky (`FrameEnvironment::Sky`):
 /// the sky-view table and the lights' discs.
 pub(crate) const FRAME_BACKDROP_SKY: u32 = 256;
@@ -51,7 +49,7 @@ pub(crate) const OBJECT_NO_GI_EMISSION: u32 = 128;
 /// `Object::flags`: its previous pose mirrors, classified by the same CPU
 /// determinant check (`object_mirrored`) as its current pose (D-180).
 pub(crate) const OBJECT_PREVIOUS_MIRRORED: u32 = 256;
-pub(crate) const OBJECT_DDGI: u32 = 1 << 9;
+pub(crate) const OBJECT_GI_STRUCTURAL: u32 = 1 << 9;
 
 /// `OBJECT_MIRRORED` where `pose` mirrors, else 0: the one test of a pose's
 /// mirroring that its object record and its pipeline variant share.
@@ -192,11 +190,9 @@ pub(crate) struct FrameUniform {
     pub grid_step: f32,
     pub grid_cell_size: [f32; 3],
     pub grid_padding: u32,
-    /// With `FRAME_DYNAMIC_GI`, the scene's dynamic GI cascades, finest
-    /// first, and how many of them the frame holds.
-    pub dynamic_gi_cascades:
-        [crate::shading::dynamic_gi::CascadeUniform; crate::DYNAMIC_GI_MAX_CASCADES],
-    pub dynamic_gi_cascade_count: u32,
+    pub dynamic_gi: crate::shading::dynamic_gi::VoxelGiUniform,
+    pub diffuse_sky: [[f32; 4]; 6],
+    pub gi_padding: u32,
     /// With `FRAME_AMBIENT_FLOOR`, residual share (`0.0..=1.0`) retained at
     /// and beyond `ambient_floor_far`.
     pub ambient_floor_far_scale: f32,

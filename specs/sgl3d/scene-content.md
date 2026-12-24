@@ -175,7 +175,7 @@ positions in the original vertex order. Identical positions are a no-op.
 None, removal or model replacement releases the registration. This does
 not change raster positions, motion, shader inputs or emission. The game
 updates its vertex shader and displacement bound as usual. Those inputs
-continue to invalidate local shadow maps. Only changes to probe-visible ray bounds notify GI.
+continue to invalidate local shadow maps. Only changes to GI-visible structural bounds notify GI.
 
 Alternatively, `Scene::use_material_ray_displacement` selects that mesh's
 resource-free material vertex shader and its positive displacement bound.
@@ -398,39 +398,8 @@ boxes off-thread with `PreparedLightRegion::new` and uploads them with
 `Scene::write_light_cells`. Grid edits affect radiance within the changed
 bounds and filter footprint. Whole-cell scrolls retain the overlap.
 The game installs baked specular probes as a collection and recaptures
-those probes when its static content changes. The dynamic
-GI volumes' placements (`DynamicGiVolume`: its origin, the first probe's
-position; its probe spacing on each axis, in metres; and its probe counts,
-at least two on each axis) are installed whole too
-(`Scene::set_dynamic_gi_volumes`; an empty slice removes them), and refused
-with the typed error when a volume's probes would exceed the device's
-texture or buffer limits, even when the probe count overflows. A scene
-holds up to `DYNAMIC_GI_MAX_CASCADES` (4), its
-cascades, the finest first: their longest spacings never fall along the
-slice, and one a coarser volume follows has at least five probes on each
-axis, or the typed error refuses them. A game that installs none pays
-nothing for it. The scene keeps the lattice each volume was installed on,
-its spacing and counts: installing a volume of the same spacing and counts
-again, at any origin and whichever place it has in the slice, is that
-volume moved. Its probes lie at the lattice's point nearest the origin
-given, within half a spacing on each axis (RTXGI's scroll anchor). Exact
-half-spacing ties choose the higher coordinate regardless of travel direction.
-The move scrolls it by whole spacings, the probes that stay keeping their
-state and the ones that enter starting afresh, as RTXGI's infinite
-scrolling volume keeps its probes; and the scene keeps the origin given,
-about which the volume's share fades to the next cascade, and gives it
-back (`Scene::dynamic_gi_volumes`). Another spacing or count is another
-lattice, whose probes all start afresh while the other volumes keep theirs
-([Dynamic diffuse GI](../sgl3d-architecture.md#designs-that-span-stages), [D-166](../decisions.md)).
-
-`DynamicGiVolume::covering(center, half_extent, spacing)` fits an isotropic
-grid around a render-space box, reserving half a cell for snapping and one
-for the fade on each side. Positive finite sizes and spacing are required.
-The count is independent of the centre, so following a camera retains the
-lattice. Installation still enforces device limits. `Scene::dynamic_gi_coverage`
-returns the index of the finest snapped lattice enclosing a point, or none.
-This measures geometric coverage only. It cannot establish probe activity,
-visibility through walls or a surface's final share.
+those probes when its static content changes. The renderer places [voxel clipmaps](gi-fog-and-sky.md#dynamic-diffuse-gi)
+from the primary view. The scene journals changed structural bounds.
 
 **Identities.** Adding content returns its identity: a typed value
 (`ShaderId`, `MaterialId`, `ModelId`, `InstanceId`, `ScatterId`, `LightId`, `DecalImageId`,
@@ -524,7 +493,7 @@ model, the pose, `visible` (the main camera draws it) and `capture_visible`
 Static instances also appear in baked specular probes). `add_instance` and `set_instance` take it
 and reading an instance returns it; the scene's motion history is private. An
 instance has one fixed mobility (D-261). Static and `MovingStructure`
-placements contribute to dynamic diffuse GI when eligible for probe rays.
+placements contribute to dynamic diffuse GI when capture-visible.
 `Moving` placements only receive it. Both moving variants share draw batches,
 motion, direct shadows, reflections and live captures.
 
@@ -1003,17 +972,16 @@ each instance's pose and the pose its motion is measured from, its bounds
 and the culling hierarchy, the object records, the ray source's instances
 and whatever is built over them (the instance BVHs, and the hardware
 path's TLAS at its next build), lights, decals, planar reflectors' planes, fog volumes, transient
-geometry, the installed probes with their grid, `LightGrid::origin`, the dynamic GI
-volume's origin and pending static and local GI edit bounds. The light grid's
+geometry, the installed probes with their grid, `LightGrid::origin`, and
+pending structural GI edit bounds. The light grid's
 texels stay in place when the render origin moves.
 A move that would carry any of them past `f32`'s range fails with
 `InvalidOrigin` before anything changes: each owner checks what its move
 translates, with the move's own arithmetic.
 Geometry, deformed vertices and joint matrices are model-local, and an
 instance's shader data is the game's, which anchors an effect where the
-game puts it. The scene leaves those values alone. A specular probe's
-capture, and a dynamic GI probe's irradiance, depth and offset, are about
-its centre: none changes, and a move is not a scroll. An inverse transform (a probe's
+game puts it. The scene leaves those values alone. A rebase preserves specular probe
+captures and absolute voxel cells. It does not scroll the clipmaps. An inverse transform (a probe's
 `world_to_local`, a shadow face's view) is rebuilt from its translated
 centre or light, not translated. A translated position rounds once,
 at its magnitude in the new frame, so content keeps the precision it was

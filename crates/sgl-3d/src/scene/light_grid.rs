@@ -1,6 +1,6 @@
 //! The live light grid. RGB holds local irradiance / PI and alpha holds
 //! sky occlusion, so an unwritten texel gives open sky and no local light.
-use super::{Scene, SceneError, gi_edits::GiEdits, to_half};
+use super::{Scene, SceneError, to_half};
 use crate::content::light_grid::{LightCell, LightGrid};
 use glam::{DVec3, I64Vec3, Vec3};
 
@@ -210,38 +210,6 @@ impl GridTexture {
     }
 }
 
-// Radiance changes can reach a half-cell past the sampled point along
-// the receiver normal, plus the one-cell fade at an outer grid boundary.
-fn record_box(edits: &mut GiEdits, min: Vec3, max: Vec3, cell_size: Vec3) {
-    let margin = cell_size * 1.5;
-    edits.record([min - margin, max + margin], false);
-}
-
-// For an aligned scroll, only the slabs outside the overlap change.
-// Apply this once in each direction to cover both departing and entering
-// cells. A replacement or a filter change invalidates the entire box.
-fn record_grid(edits: &mut GiEdits, grid: LightGrid, retained: Option<LightGrid>) {
-    let min = grid.origin;
-    let max = min + Vec3::from_array(grid.cells.map(|n| n as f32)) * grid.cell_size;
-    let Some(other) = retained else {
-        record_box(edits, min, max, grid.cell_size);
-        return;
-    };
-    let delta = other.origin - min;
-    for axis in 0..3 {
-        let mut low = min;
-        let mut high = max;
-        if delta[axis] > 0. {
-            high[axis] = other.origin[axis].min(max[axis]);
-        } else if delta[axis] < 0. {
-            low[axis] = (max[axis] + delta[axis]).max(min[axis]);
-        } else {
-            continue;
-        }
-        record_box(edits, low, high, grid.cell_size);
-    }
-}
-
 impl Scene {
     /// Installs a grid of open-sky cells or removes it with `None`.
     /// Moving by whole cells on the same lattice preserves overlap and clears
@@ -259,8 +227,8 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let previous = self.light_grid();
         let Some(grid) = grid else {
-            if let Some(old) = previous {
-                record_grid(&mut self.gi_edits, old, None);
+            if previous.is_some() {
+                self.gi_lighting += 1;
                 self.light_grid.set(None);
                 self.resources = super::next_generation();
             }
@@ -280,29 +248,18 @@ impl Scene {
                 .then(|| current.cells_to(origin, grid.origin))
                 .flatten()
         });
-        if let (Some(current), Some(shift), Some(old)) =
-            (&mut self.light_grid.placement, shift, previous)
-        {
+        if let (Some(current), Some(shift)) = (&mut self.light_grid.placement, shift) {
             let same_filter = current.step == grid.step;
             if shift == I64Vec3::ZERO && same_filter {
                 return Ok(());
             }
+            self.gi_lighting += 1;
             current.step = grid.step;
             if shift != I64Vec3::ZERO {
                 scroll(device, queue, current, shift);
             }
-            // Use the actual snapped placement, including render-origin translation.
-            let new = self.light_grid().unwrap();
-            record_grid(&mut self.gi_edits, old, same_filter.then_some(new));
-            if shift != I64Vec3::ZERO {
-                record_grid(&mut self.gi_edits, new, same_filter.then_some(old));
-            }
             return Ok(());
         }
-        if let Some(old) = previous {
-            record_grid(&mut self.gi_edits, old, None);
-        }
-        record_grid(&mut self.gi_edits, grid, None);
         let placement = Placement {
             origin,
             cell_size: grid.cell_size,
@@ -312,6 +269,7 @@ impl Scene {
             stripes: [None, None, None],
         };
         // Group 0 binds the new texture.
+        self.gi_lighting += 1;
         self.light_grid.set(Some(placement));
         self.resources = super::next_generation();
         Ok(())
@@ -332,8 +290,7 @@ impl Scene {
 
     /// Uploads a prepared box in one texture write. Its corner must be on
     /// the current grid and its extent entirely inside, otherwise returns
-    /// [`SceneError::LightRegionOutside`] without writing. The edit wakes
-    /// nearby GI probes. Recapture stored specular probes as needed.
+    /// [`SceneError::LightRegionOutside`] without writing. Recapture stored specular probes as needed.
     pub fn write_light_cells(
         &mut self,
         queue: &wgpu::Queue,
@@ -355,6 +312,7 @@ impl Scene {
         if !inside {
             return Err(SceneError::LightRegionOutside);
         }
+        self.gi_lighting += 1;
         let first = first.to_array().map(|cell| cell as u32);
         let [width, height, depth] = region.cells;
         crate::counters::write_texture(
@@ -376,13 +334,6 @@ impl Scene {
                 height,
                 depth_or_array_layers: depth,
             },
-        );
-        let extent = Vec3::from_array(region.cells.map(|n| n as f32)) * placement.cell_size;
-        record_box(
-            &mut self.gi_edits,
-            region.corner,
-            region.corner + extent,
-            placement.cell_size,
         );
         Ok(())
     }

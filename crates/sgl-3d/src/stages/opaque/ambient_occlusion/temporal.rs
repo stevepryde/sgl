@@ -45,6 +45,7 @@ pub(crate) static TEMPORAL_MODULE: crate::shading::Module = crate::shading::Modu
     deps: &[
         &crate::shading::PRECISION_F32,
         &crate::shading::GBUFFER,
+        &crate::shading::BILATERAL,
         &super::XE_GTAO_KERNELS,
         &super::AO_WORKING,
         &crate::shading::AMBIENT_VISIBILITY,

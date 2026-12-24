@@ -28,22 +28,26 @@ pub(crate) const BACKDROP_FUSED_FS_ENTRY: &str = "backdrop_fused_fs";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackdropPass {
     Capture,
-    Lighting { source_id: bool },
-    Fused(gbuffer::GBufferTargets),
+    Lighting { source_id: bool, deferred_gi: bool },
+    Fused(gbuffer::GBufferTargets, bool),
 }
 
 impl BackdropPass {
-    /// 1 capture + 2 lighting (`source_id`) + 8 fused (`GBufferTargets`).
-    const COUNT: usize = 11;
+    /// Capture and ten layouts each for ambient and deferred GI response.
+    const COUNT: usize = 21;
 
     fn slot(self) -> usize {
         match self {
             Self::Capture => 0,
-            Self::Lighting { source_id } => 1 + usize::from(source_id),
-            Self::Fused(t) => {
-                3 + ((usize::from(t.coated) << 2)
-                    | (usize::from(t.anisotropy) << 1)
-                    | usize::from(t.source_id))
+            Self::Lighting {
+                source_id,
+                deferred_gi,
+            } => 1 + usize::from(source_id) + 10 * usize::from(deferred_gi),
+            Self::Fused(t, deferred_gi) => {
+                3 + 10 * usize::from(deferred_gi)
+                    + ((usize::from(t.coated) << 2)
+                        | (usize::from(t.anisotropy) << 1)
+                        | usize::from(t.source_id))
             }
         }
     }
@@ -51,10 +55,13 @@ impl BackdropPass {
     /// The geometry pass whose targets it draws into, and the locations of
     /// lit colour (and motion, in camera passes) among them.
     fn targets(self) -> (GeometryPass, &'static [usize], &'static str) {
-        let (shadows, deferred_gi) = (CameraShadows::Maps, false);
+        let shadows = CameraShadows::Maps;
         match self {
             Self::Capture => (GeometryPass::Forward, &[0], BACKDROP_FS_ENTRY),
-            Self::Lighting { source_id } => (
+            Self::Lighting {
+                source_id,
+                deferred_gi,
+            } => (
                 GeometryPass::Lighting {
                     shadows,
                     deferred_gi,
@@ -63,7 +70,7 @@ impl BackdropPass {
                 &[0, 2],
                 BACKDROP_LIGHTING_FS_ENTRY,
             ),
-            Self::Fused(targets) => (
+            Self::Fused(targets, deferred_gi) => (
                 GeometryPass::Fused {
                     shadows,
                     deferred_gi,

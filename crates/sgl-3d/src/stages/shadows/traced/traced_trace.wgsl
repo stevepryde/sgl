@@ -40,7 +40,7 @@
 // front faces and alpha-tests candidates; a material that casts no
 // directional shadow (asset::Material::casts_directional_shadow) is passed
 // by the directional light's rays under that predicate
-// (SCENE_SIDES_DIRECTIONAL_BOTH, both sides as the cascades and DDGI rays
+// (SCENE_SIDES_DIRECTIONAL_BOTH, both sides as the cascades and voxel casters
 // occlude), as the cascades draw none of it, where
 // Wicked's caster flag is an object's, for every light, in its instance
 // mask (4323a33c wiScene.cpp 4766–4773, IsCastingShadow); a pixel the

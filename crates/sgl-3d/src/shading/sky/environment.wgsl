@@ -24,6 +24,7 @@ struct SkyEnvironmentStep {
 @group(0) @binding(5) var<uniform> sky_env_step:SkyEnvironmentStep;
 @group(0) @binding(6) var sky_view_lut_in:texture_2d<f32>;
 @group(0) @binding(7) var atlas_in:texture_2d_array<f32>;
+@group(0) @binding(9) var<storage,read_write> sky_axes:array<vec4<f32>,6>;
 @group(0) @binding(8) var atlas_out:texture_storage_2d<rgba16float,write>;
 
 // The texel `id` writes, and its atlas direction: x and y across a face, z
@@ -39,7 +40,31 @@ fn step_texel(id:vec3<u32>)->StepTexel {
 }
 
 @compute @workgroup_size(8,8,1)
-fn sky_environment_capture(@builtin(global_invocation_id) id:vec3<u32>) {
+fn sky_environment_capture(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) groups:vec3<u32>) {
+ // A separate one-group dispatch integrates the current LUT and layer,
+ // independent of the sharp capture and its multi-frame filter schedule.
+ if groups.x==1u {
+  if id.y!=0u || id.x>=6u { return; }
+  var axis=vec3(0.);
+  axis[id.x/2u]=select(1.,-1.,id.x%2u!=0u);
+  var sum=vec4(0.);
+  // Equal-area Fibonacci quadrature. Normalize the sampled cosine sum
+  // so a constant environment remains constant at every orientation.
+  const SKY_SAMPLES=256u;
+  for(var i=0u;i<SKY_SAMPLES;i++){
+   let y=1.-2.*(f32(i)+.5)/f32(SKY_SAMPLES);
+   let r=sqrt(max(0.,1.-y*y));
+   let a=f32(i)*2.39996323;
+   let d=vec3(r*cos(a),y,r*sin(a));
+   let w=max(0.,dot(axis,d));
+   if w>0. {
+    let ins=sample_sky_view_lut(sky_view_lut_in,sky_lut_sampler,sky.camera_radius,d);
+    sum+=vec4(sky_radiance(ins,d),1.)*w;
+   }
+  }
+  sky_axes[id.x]=vec4(sum.rgb/sum.a,1.);
+  return;
+ }
  if any(id.xy>=vec2(sky_env_step.size)) {
   return;
  }

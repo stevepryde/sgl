@@ -29,6 +29,13 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  }
  var s:Surface;
  s.position=i.world;
+ s.gi_position=i.world;
+ // Match the deferred receiver, including raster depth interpolation.
+ if frame.dynamic_gi.count>0u && (view.flags&VIEW_PROBE_CAPTURE)==0u {
+  let uv=(floor(i.clip.xy)+.5)/view.viewport;
+  let h=view.inverse_view_projection*vec4(uv*vec2(2.,-2.)+vec2(-1.,1.),i.clip.z,1.);
+  s.gi_position=h.xyz/h.w;
+ }
  s.view=material_view(i.world);
  s.normal=n;
  s.geometry_normal=geometry_normal;

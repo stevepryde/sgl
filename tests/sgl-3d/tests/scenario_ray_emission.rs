@@ -8,11 +8,9 @@ use scenario::{
     rig::{self, Gpu, Rig},
 };
 use sgl_3d::{
-    DynamicGiVolume, HemisphereLight, InstanceState, MaterialId, Mobility, ShaderResource,
-    ShaderResourceId,
+    HemisphereLight, InstanceState, MaterialId, Mobility, ShaderResource, ShaderResourceId,
     asset::{self, Asset, CpuMesh, Material, MaterialTexture, Vertex},
     diagnostics::DiagnosticTarget,
-    glam::Vec3,
     settings::{Antialiasing, DynamicGiQuality, ScreenSpaceReflections, WorldSpaceReflections},
 };
 
@@ -93,16 +91,6 @@ fn room(gpu: &Gpu, hardware: bool, roughness: f32, gi: bool) -> Rig {
     if gi {
         view.settings.dynamic_gi = DynamicGiQuality::High;
         view.settings.diagnostics.dynamic_gi = true;
-        r.scene
-            .set_dynamic_gi_volumes(
-                &gpu.device,
-                &[DynamicGiVolume {
-                    origin: Vec3::new(-1.5, -1.5, -2.5),
-                    spacing: Vec3::ONE,
-                    probes: [4, 4, 3],
-                }],
-            )
-            .unwrap();
     }
     panel(
         &mut r,
@@ -200,29 +188,20 @@ fn sample(image: &Image) -> [[f32; 3]; 3] {
     })
 }
 
-fn settled(r: &mut Rig, start: u32) -> [[f32; 3]; 3] {
-    settle_and_count(r, start).0
+fn render_sample(r: &mut Rig, start: u32) -> [[f32; 3]; 3] {
+    render_and_count(r, start).0
 }
 
-fn settle_and_count(r: &mut Rig, start: u32) -> ([[f32; 3]; 3], u32) {
-    let mut probes = 0;
-    for frame in start..start + 512 {
-        r.render(frame);
-        if frame % 8 == 7 {
-            r.gpu
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            let reports = r.renderer.take_dynamic_gi_reports(&r.gpu.device);
-            probes += reports.iter().map(|r| r.traced_probes).sum::<u32>();
-            if reports.last().is_some_and(|r| r.paused) {
-                let result = sample(&r.read(DiagnosticTarget::Composite));
-                eprintln!("frame {frame}, {probes} traced probes, settled {result:?}");
-                return (result, probes);
-            }
-        }
-    }
-    panic!("GI did not converge after frame {start}");
+fn render_and_count(r: &mut Rig, start: u32) -> ([[f32; 3]; 3], u32) {
+    r.render(start);
+    let result = sample(&r.read(DiagnosticTarget::Composite));
+    let rebuilt = r
+        .renderer
+        .take_dynamic_gi_reports(&r.gpu.device)
+        .iter()
+        .map(|r| r.rebuilt_bricks)
+        .sum();
+    (result, rebuilt)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -240,9 +219,8 @@ fn stripe(gpu: &Gpu, hardware: bool, receiver: Receiver) {
         r.views[0].settings.world_space_reflections = WorldSpaceReflections::Off;
     }
     let measure = |r: &mut Rig, start| {
-        // Compare equal response intervals, including the transition
-        // back to authored light. The blocker test follows GI to pause.
-        let frames = if wall { 48 } else { 16 };
+        // The mirror accumulates history. GI must respond on the first draw.
+        let frames = if wall { 1 } else { 16 };
         for frame in start..start + frames {
             r.render(frame);
         }
@@ -291,7 +269,7 @@ fn stripe(gpu: &Gpu, hardware: bool, receiver: Receiver) {
         r.render_unsubmitted(phase * 512);
         measure(&mut r, phase * 512)
     });
-    if hardware {
+    if hardware && !wall {
         assert!(r.renderer.ray_tracing_stats().hardware > 0);
     }
     r.scene
@@ -463,7 +441,7 @@ fn abandoned_disable(submit: bool) {
     );
     let source = field(&mut r, material, [8; 2]);
     write(&mut r, &source, |_| [0., 0., 6., 1.]);
-    let blue = settled(&mut r, 0)[2];
+    let blue = render_sample(&mut r, 0)[2];
     assert!(blue[2] > 0.1 && blue[0] < 0.01, "{blue:?}");
     r.views[0].settings.dynamic_gi = DynamicGiQuality::Off;
     if submit {
@@ -482,9 +460,9 @@ fn abandoned_disable(submit: bool) {
         .unwrap();
     let reports = r.renderer.take_dynamic_gi_reports(&gpu.device);
     let first = reports.last().unwrap();
-    eprintln!("resumed with {} probes", first.traced_probes);
-    assert!(!first.paused && first.traced_probes > 0);
-    let red = settled(&mut r, 513)[2];
+    eprintln!("rebuilt {} bricks", first.rebuilt_bricks);
+    assert!(first.rebuilt_bricks > 0);
+    let red = render_sample(&mut r, 513)[2];
     assert!(red[0] > 0.1 && red[2] < 0.01, "{red:?}");
 }
 
@@ -499,7 +477,7 @@ fn detach_after_submitted_unfinished_disable_wakes_gi() {
 }
 
 // A reflection-only renderer finishing after an overwrite or detach must not
-// consume the pending GI invalidation needed by another paused GI renderer.
+// consume the pending GI invalidation needed by another GI renderer.
 #[test]
 fn reflection_only_renderer_does_not_swallow_gi_invalidation() {
     let Some(gpu) = rig::gpu() else { return };
@@ -524,7 +502,7 @@ fn reflection_only_renderer_does_not_swallow_gi_invalidation() {
     );
     let source = field(&mut r, material, [8; 2]);
     write(&mut r, &source, |_| [0., 0., 6., 1.]);
-    let blue = settled(&mut r, 0)[2];
+    let blue = render_sample(&mut r, 0)[2];
     assert!(blue[2] > 0.1 && blue[0] < 0.01, "{blue:?}");
 
     let mut refl_renderer = sgl_3d::Renderer::new(&gpu.device);
@@ -588,10 +566,10 @@ fn reflection_only_renderer_does_not_swallow_gi_invalidation() {
     let reports = r.renderer.take_dynamic_gi_reports(&gpu.device);
     let first = reports.last().unwrap();
     assert!(
-        !first.paused && first.traced_probes > 0,
+        first.rebuilt_bricks > 0,
         "overwrite swallowed by reflection-only renderer: {first:?}"
     );
-    let green = settled(&mut r, 513)[2];
+    let green = render_sample(&mut r, 513)[2];
     assert!(green[1] > 0.1 && green[2] < 0.01, "{green:?}");
 
     // Phase 2: detach back to authored red, finish on reflection-only renderer B, then resume GI renderer A.
@@ -606,10 +584,10 @@ fn reflection_only_renderer_does_not_swallow_gi_invalidation() {
     let reports = r.renderer.take_dynamic_gi_reports(&gpu.device);
     let second = reports.last().unwrap();
     assert!(
-        !second.paused && second.traced_probes > 0,
+        second.rebuilt_bricks > 0,
         "detach swallowed by reflection-only renderer: {second:?}"
     );
-    let red = settled(&mut r, 1025)[2];
+    let red = render_sample(&mut r, 1025)[2];
     assert!(red[0] > 0.1 && red[1] < 0.01, "{red:?}");
 }
 
@@ -709,22 +687,25 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     });
     r.scene.set_material(&gpu.queue, m, surface).unwrap();
     write(&mut r, &source, |_| [6., 0., 0., 1.]);
-    let lit = settled(&mut r, 0);
+    let lit = render_sample(&mut r, 0);
     assert!(lit[0][0] > 5. && lit[2][0] > 0.1);
     let mut values = r.scene.material(m).unwrap();
     values.emits_into_gi = false;
     r.scene.set_material(&gpu.queue, m, values).unwrap();
-    let excluded = settled(&mut r, 512);
+    let excluded = render_sample(&mut r, 512);
     assert!(excluded[0][0] > 5. && excluded[2][0] < 0.01);
     write(&mut r, &source, |_| [0., 0., 6., 1.]);
-    let (changed, probes) = settle_and_count(&mut r, 1024);
-    assert_eq!(probes, 0, "an excluded edit woke the paused volume");
+    let (changed, rebuilt) = render_and_count(&mut r, 1024);
+    assert_eq!(rebuilt, 0, "an excluded edit rebuilt structural bricks");
     assert!(changed[0][2] > 5. && changed[2][2] < 0.01);
     values.emits_into_gi = true;
     r.scene.set_material(&gpu.queue, m, values).unwrap();
     panel(&mut r, [-4., 4.], 0.5, 1., black(), None);
-    let occluded = settled(&mut r, 1536);
-    assert!(occluded[0][2] < 0.01 && occluded[2][2] < 0.01);
+    let occluded = render_sample(&mut r, 1536);
+    assert!(
+        occluded[0][2] < 0.01 && occluded[2][2] < 0.01,
+        "occluded {occluded:?}"
+    );
 }
 
 // The same unsplit panel has an opaque core over the first mirror sample

@@ -37,12 +37,12 @@ mod native {
         cookies: bool,
         normal_maps: bool,
         split: bool,
+        motion: bool,
         max_quality: bool,
         aa: Option<Antialiasing>,
         no_gi: bool,
         no_ray_shadows: bool,
         settings_file: Option<PathBuf>,
-        gi_volume_file: Option<PathBuf>,
         fixture_file: Option<PathBuf>,
         warmup: Option<u64>,
         cascades: Option<u32>,
@@ -61,12 +61,12 @@ mod native {
                 cookies: true,
                 normal_maps: true,
                 split: false,
+                motion: false,
                 max_quality: false,
                 aa: None,
                 no_gi: false,
                 no_ray_shadows: false,
                 settings_file: None,
-                gi_volume_file: None,
                 fixture_file: None,
                 warmup: None,
                 cascades: None,
@@ -95,10 +95,6 @@ mod native {
                         let text = args.next().ok_or("--size needs WxH")?;
                         let (x, y) = text.split_once('x').ok_or("--size needs WxH")?;
                         options.size = [x.parse()?, y.parse()?];
-                    }
-                    "--gi-volume" => {
-                        options.gi_volume_file =
-                            Some(args.next().ok_or("--gi-volume needs a JSON path")?.into())
                     }
                     "--fixture" => {
                         options.fixture_file =
@@ -138,9 +134,10 @@ mod native {
                     "--no-cookies" => options.cookies = false,
                     "--no-normal-maps" => options.normal_maps = false,
                     "--split" => options.split = true,
+                    "--motion" => options.motion = true,
                     "--help" => {
                         println!(
-                            "bistro [--asset FILE] [--output DIR] [--view all|CAMERA_ID] [--size WxH] [--frames N] [--warmup N] [--exposure STOPS] [--rect-light] [--no-cookies] [--no-normal-maps] [--split] [--max-quality] [--aa taa|fsr3|smaa|off] [--no-gi] [--no-ray-shadows] [--settings FILE] [--gi-volume FILE] [--fixture FILE] [--cascades 1..4] [--capture-probe PLACEMENT_OR_FIXTURE]"
+                            "bistro [--asset FILE] [--output DIR] [--view all|CAMERA_ID] [--size WxH] [--frames N] [--warmup N] [--exposure STOPS] [--rect-light] [--no-cookies] [--no-normal-maps] [--split] [--motion] [--max-quality] [--aa taa|fsr3|smaa|off] [--no-gi] [--no-ray-shadows] [--settings FILE] [--fixture FILE] [--cascades 1..4] [--capture-probe PLACEMENT_OR_FIXTURE]"
                         );
                         std::process::exit(0);
                     }
@@ -254,19 +251,9 @@ mod native {
             options.no_ray_shadows,
             options.aa,
         )?;
-        let gi_volume_file: Option<serde_json::Value> = options
-            .gi_volume_file
-            .as_ref()
-            .map(|path| -> Result<_, Box<dyn Error>> {
-                Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-            })
-            .transpose()?;
-        let gi_volume = bistro_scene::resolve_gi_volume(
-            fixture.as_ref(),
-            gi_volume_file.as_ref(),
-            options.max_quality,
-            options.no_gi,
-        )?;
+        if options.no_gi {
+            settings.dynamic_gi = DynamicGiQuality::Off;
+        }
         let cascades = options.cascades.or(options
             .max_quality
             .then_some(bistro_scene::MAX_QUALITY_CASCADES));
@@ -522,7 +509,6 @@ mod native {
             // the scooter, not a claim that the source asset contains this light.
             local_light_ids.push(scene.add_light(&device, &queue, bistro_scene::rect_light())?);
         }
-        scene.set_dynamic_gi_volumes(&device, gi_volume.as_slice())?;
         let upload_ms = upload.elapsed().as_secs_f64() * 1000.;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Bistro output"),
@@ -587,15 +573,25 @@ mod native {
                 }
             }
             let mut timing = GpuTiming::new(&device, &queue);
+            let mut frame_times = Vec::new();
             let mut times: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
             let mut local_shadows = bistro_scene::LocalShadowMeasurements::default();
             for index in 0..options.frames {
                 frame.camera_cut = index == 0;
                 frame.elapsed_seconds = index as f64 / 60.;
+                if options.motion {
+                    use sgl_3d::glam::{Vec3, camera};
+                    let offset =
+                        Vec3::new((frame.elapsed_seconds as f32 * 0.7).sin() * 0.35, 0., 0.);
+                    frame.camera.eye = eye + offset;
+                    frame.camera.view =
+                        camera::rh::view::look_at_mat4(eye + offset, look_at + offset, Vec3::Y);
+                }
                 frame.frame_time_ms = 1000. / 60.;
                 if let Some(timing) = &mut timing {
                     for done in timing.begin_frame(&device, &queue) {
                         if done.frame > warm_up {
+                            frame_times.push(done.total_ms);
                             for pass in done.passes {
                                 times.entry(pass.name).or_default().push(pass.ms);
                             }
@@ -628,6 +624,7 @@ mod native {
                 if let Some(timing) = &mut timing {
                     for done in timing.begin_frame(&device, &queue) {
                         if done.frame > warm_up {
+                            frame_times.push(done.total_ms);
                             for pass in done.passes {
                                 times.entry(pass.name).or_default().push(pass.ms);
                             }
@@ -709,9 +706,8 @@ mod native {
                 let basename = bistro_scene::probe_payload_name(&spec)?.to_owned();
                 std::fs::write(options.output.join(&basename), &payload)?;
                 spec["capture"] = serde_json::json!({"view":name,"after_frames":options.frames,"warmup_frames":warm_up,
-                    "settings":settings,"normal_maps":options.normal_maps,"split_opaque":options.split,"rect_light":options.rect,"ray_data":format!("{ray_data:?}"),
+                    "settings":settings,"normal_maps":options.normal_maps,"split_opaque":options.split,"motion":options.motion,"rect_light":options.rect,"ray_data":format!("{ray_data:?}"),
                     "applied_frame":applied_capture_frame,"camera_unused_for_capture":true,
-                    "dynamic_gi_volume":gi_volume.map(|v|serde_json::json!({"origin":v.origin.to_array(),"spacing":v.spacing.to_array(),"probes":v.probes})),
                     "dynamic_gi_in_effect":format!("{:?}",renderer.dynamic_gi_in_effect(&settings,&scene)),
                     "model_scale":model_scale,"run_arguments":std::env::args().skip(1).collect::<Vec<_>>(),
                     "fixture":fixture,"excluded_from_frame_timings":true,"payload_bytes":payload.len(),"static_content_only":true});
@@ -722,6 +718,8 @@ mod native {
                     serde_json::to_vec_pretty(&spec)?,
                 )?;
             }
+            frame_times.sort_by(f64::total_cmp);
+            let median_frame_ms = frame_times.get(frame_times.len().saturating_sub(1) / 2);
             let mut groups = serde_json::Map::new();
             for (label, values) in &mut times {
                 values.sort_by(f64::total_cmp);
@@ -737,7 +735,7 @@ mod native {
                 serde_json::json!({"median_ms":at(0.5),"p95_ms":at(0.95),"frames":values.len()}),
             );
             }
-            reports.push(serde_json::json!({"view":name,"eye":frame.camera.eye.to_array(),"look_at":camera_spec.map_or(serde_json::json!(look_at.to_array()),|c| c["look_at"].clone()),"fov_y_degrees":camera_spec.and_then(|c|c["fov_y_degrees"].as_f64()).unwrap_or(55.),"camera_view":frame.camera.view.to_cols_array(),"camera_projection":frame.camera.projection.to_cols_array(),"gpu_timings":groups,"local_shadows":local_shadows.report(),
+            reports.push(serde_json::json!({"view":name,"eye":frame.camera.eye.to_array(),"look_at":(look_at + (frame.camera.eye - eye)).to_array(),"fov_y_degrees":camera_spec.and_then(|c|c["fov_y_degrees"].as_f64()).unwrap_or(55.),"camera_view":frame.camera.view.to_cols_array(),"camera_projection":frame.camera.projection.to_cols_array(),"gpu_frame_median_ms":median_frame_ms,"gpu_timings":groups,"local_shadows":local_shadows.report(),
                 "directional_light": {"direction":frame.directional_lights[0].unwrap().direction.to_array(),"color":frame.directional_lights[0].unwrap().color,"illuminance":frame.directional_lights[0].unwrap().illuminance,"shadow_cascades":frame.directional_lights[0].unwrap().shadow.map(|s|s.cascades),"shadow_distance":frame.directional_lights[0].unwrap().shadow.map(|s|s.distance)},
                 "fog":bistro_scene::fog_report(&frame),"environment":format!("{:?}",frame.environment),"local_exposure":format!("{:?}",frame.local_exposure),
                 "environment_intensity": frame.diffuse_environment.intensity,
@@ -753,16 +751,15 @@ mod native {
                     "ray_tracing_stats": format!("{:?}",renderer.ray_tracing_stats()),
                     "ray_traced_shadows": renderer.ray_traced_shadows_in_effect(&settings, &settings, &scene),
                     "dynamic_gi_quality": format!("{:?}",renderer.dynamic_gi_in_effect(&settings, &scene)),
-                    "dynamic_gi_enabled": gi_volume.is_some() && renderer.dynamic_gi_in_effect(&settings, &scene) != DynamicGiQuality::Off,
+                    "dynamic_gi_enabled": renderer.dynamic_gi_in_effect(&settings, &scene) != DynamicGiQuality::Off,
                 }}));
         }
         std::fs::write(
             options.output.join("measurements.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
                 "adapter":format!("{} / {:?}",info.name,info.backend),"device_features":format!("{:?}",device.features()),"asset":options.asset,"model_scale":model_scale,"triangles":triangles,"vertices":vertices,"material_batches":mesh_count,"materials":material_count,"material_authoring":material_authoring,"decoded_image_bytes":image_bytes,"load_ms":load_ms,"prepare_upload_ms":upload_ms,"ignored":ignored,"ray_data":format!("{ray_data:?}"),"load_budget":{"source_bytes":budget.source_bytes(),"decoded_bytes":budget.decoded_bytes()},"owned_supplied_image_bytes":allowance.used,"compressed_manifest":manifest,
-                "size":options.size,"frames_per_view":options.frames,"local_lights":bistro_scene::local_light_report(&scene, &local_light_ids)?,"specular_probes":specular_probes,"decals":bistro_scene::decal_report(&scene, &decal_ids)?,"warm_up_frames":warm_up,"exposure_stops":exposure,"rect_light":options.rect,"normal_maps":options.normal_maps,"split_opaque":options.split,"views":reports,"fixture":fixture,
+                "size":options.size,"frames_per_view":options.frames,"local_lights":bistro_scene::local_light_report(&scene, &local_light_ids)?,"specular_probes":specular_probes,"decals":bistro_scene::decal_report(&scene, &decal_ids)?,"warm_up_frames":warm_up,"exposure_stops":exposure,"rect_light":options.rect,"normal_maps":options.normal_maps,"split_opaque":options.split,"motion":options.motion,"views":reports,"fixture":fixture,
                 "settings": settings, "max_quality": options.max_quality,
-                "gi_volume": gi_volume.map(|volume| serde_json::json!({"origin":volume.origin.to_array(),"spacing":volume.spacing.to_array(),"probes":volume.probes})),
                 "lighting":"Explicit supplied HDRI/PMREM and authored lights, recorded per view and in the optional fixture; optional LTC rectangle, dynamic GI, authored local specular probes and decals; no reference-renderer parity claim"
             }))?,
         )?;

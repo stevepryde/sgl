@@ -166,6 +166,7 @@ impl AtlasCycle {
 
     /// The sharp capture revision as the frame being rendered leaves it, else as
     /// the last finished frame did: it changes only on a new capture.
+    #[cfg(test)]
     pub fn revision(&self) -> u64 {
         self.rendered
             .map_or(self.revision, |(_, revision, _)| revision)
@@ -298,6 +299,14 @@ impl EnvironmentPipelines {
                 sampler,
                 step,
                 sampled(6, wgpu::TextureViewDimension::D2),
+                entry(
+                    9,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
                 output,
             ],
         );
@@ -348,6 +357,7 @@ pub(super) struct EnvironmentAtlas {
     pub view: wgpu::TextureView,
     scratch: wgpu::Texture,
     capture: wgpu::BindGroup,
+    pub(super) axes: wgpu::Buffer,
     filter: wgpu::BindGroup,
 }
 
@@ -424,6 +434,12 @@ impl EnvironmentAtlas {
             resource: wgpu::BindingResource::TextureView(view),
         };
         let (atlas_storage, scratch_storage) = (storage(&atlas), storage(&scratch));
+        let axes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky diffuse axes"),
+            size: 96,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let capture = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky environment capture"),
             layout: &pipelines.capture_layout,
@@ -435,6 +451,10 @@ impl EnvironmentAtlas {
                 sampler.clone(),
                 step.clone(),
                 texture_entry(6, sky_view),
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: axes.as_entire_binding(),
+                },
                 texture_entry(8, &atlas_storage),
             ],
         });
@@ -449,12 +469,34 @@ impl EnvironmentAtlas {
             ],
         });
         Self {
+            axes,
             atlas,
             view,
             scratch,
             capture,
             filter,
         }
+    }
+
+    pub(super) fn project(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p: &EnvironmentPipelines,
+        layer: Option<&super::layer::Layer>,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sky diffuse"),
+            timestamp_writes: None,
+        });
+        let pipeline = if let Some(layer) = layer {
+            pass.set_bind_group(1, &layer.bindings.group, &[]);
+            layer.capture.ready().unwrap()
+        } else {
+            &p.capture
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.capture, &[0]);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 
     /// Encodes steps `steps` of the cycle, in order: the capture into the

@@ -198,6 +198,7 @@ struct Inputs {
     copy: wgpu::TextureView,
     span: wgpu::TextureView,
     lit: Option<crate::view::cached_group::CachedGroup>,
+    lit_gi: Option<u64>,
     unlit: Option<crate::view::cached_group::CachedGroup>,
     basin: wgpu::Buffer,
     written: Option<Basin>,
@@ -225,6 +226,12 @@ impl Waterline {
     pub fn forget_groups(&mut self) {
         if let Some(live) = &mut self.live {
             live.groups.clear();
+            if let Some(lit) = &mut live.lit {
+                lit.forget();
+            }
+            if let Some(unlit) = &mut live.unlit {
+                unlit.forget();
+            }
         }
     }
     pub fn has_history(&self) -> bool {
@@ -281,6 +288,7 @@ impl Waterline {
                     wgpu::TextureUsages::STORAGE_BINDING,
                 ),
                 lit: None,
+                lit_gi: None,
                 unlit: None,
                 copy: target(device, "water background", size, COLOR),
                 basin: crate::counters::buffer(
@@ -301,6 +309,12 @@ impl Waterline {
                 groups: Vec::new(),
             })
         });
+        if live.lit_gi != ctx.bindings.gi_generation {
+            if let Some(lit) = &mut live.lit {
+                lit.forget();
+            }
+            live.lit_gi = ctx.bindings.gi_generation;
+        }
         let Some(programs) = self.programs.get(ctx.compiler, "waterline", || programs) else {
             return;
         };

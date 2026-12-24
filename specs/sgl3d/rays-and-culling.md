@@ -17,7 +17,7 @@ Use the same blended receiver list as reflection selection. A hardware
 view that keeps screen tracing still has finite reach. Test local shadow
 casters against both the attenuation range and sampled source extent,
 including the frame's sanitized softness for point and spot lights.
-Direct rays, GI visibility and a shadow-casting sun can reach arbitrarily
+Direct rays and a shadow-casting sun can reach arbitrarily
 far. Never require camera visibility. All reachable edits take effect
 together, bounded by the registered vertex and triangle counts and the
 scene allocation limits. The instance reports its selection through
@@ -28,7 +28,7 @@ rest vertices before the BLAS build. Bound each portable triangle once by
 its rest box plus the declared displacement in all directions. Update its
 inline origin and edges on the GPU from the same positions as hardware.
 This trades looser traversal boxes for no bottom-up quantization or readback.
-Keep rest attributes and triangle identities. Journal active motion for GI only on probe-visible placements.
+Keep rest attributes and triangle identities. Journal active motion for GI only on GI-visible structures.
 
 Use the existing per-instance fast-build BLAS cache, without pose deferral
 or snapshot copies. Only portable coverage requires a private EqualCounts
@@ -40,9 +40,8 @@ idle ranges before falling back and retry when coverage or capacity changes.
 Retire dependent TLAS bindings with the structure. Keep the common
 allocator's high-water storage.
 
-GI uses the selected emitter bounds and the union of rest and displaced
-receiver bounds. Only static and moving structural instances request
-displacement for GI or report fallback and recovery to settled probes.
+Only static and moving structural instances request displacement for GI.
+Voxelization uses the current registered positions independently of BLAS admission.
 Direct shadows and reflections request displacement for both moving kinds.
 
 ## Hardware ray tracing
@@ -50,13 +49,13 @@ Direct shadows and reflections request displacement for both moving kinds.
 Where the device has wgpu's
 `EXPERIMENTAL_RAY_QUERY`, the scene keeps acceleration structures beside
 its portable BVHs, and every scene ray traces through them while
-`Settings::hardware_ray_tracing` is on: the world-space trace's queries,
-the dynamic GI probe rays and their visibility rays, and the ray-traced
+`Settings::hardware_ray_tracing` is on: the world-space trace's queries
+and the ray-traced
 shadow rays, through the one set of functions and one hit ([Ray
 source](shared-contracts.md)), so the stages that trace do not change.
-Wicked Engine builds its RT reflections, DDGI and RT shadows on one
+Wicked Engine builds its RT reflections and RT shadows on one
 `RayQuery` beside its software BVH (2ff1d9e `raytracingHF.hlsli`;
-`rtreflectionCS.hlsl` 74–147; `ddgi_raytraceCS_rtapi.hlsl`), and Bevy
+`rtreflectionCS.hlsl` 74–147), and Bevy
 Solari traces its scene through one `trace_ray` over its TLAS (v0.19.1
 b56fc29 `crates/bevy_solari/src/scene/raytracing_scene_bindings.wgsl`
 96–104, resolving a hit by instance and primitive at 159–162). AR-3: the
@@ -71,7 +70,7 @@ feature and turning the setting on, the owner's decision
 *Without it.* No feature requires hardware ray tracing, the owner's
 rule ([D-30](../decisions.md)); each use states its path without it, and a
 new one states it in its design: world-space reflections (`Moving` and
-`All`) and the dynamic GI volume trace the portable BVHs, the same
+`All`) trace the portable BVHs, the same
 stages and functions on the portable path; ray-traced shadows give way
 to the shadow maps, which shadow everything without it, since their
 rays on the portable path cost 3–5 times the hardware's with local
@@ -189,8 +188,7 @@ rejected hit **re-traces**: the ray keeps its origin and direction and
 its t_min becomes the next `f32` above the rejected distance (an
 absolute step rounds back to the same distance far from the origin and
 repeats the hit), so t_min rises strictly and the ray ends once t_min
-passes t_max, as Vulkan requires t_min ≤ t_max (a dynamic GI ray's t_max
-is `f32::MAX`). An acceptable triangle at exactly a rejected one's
+passes t_max, as Vulkan requires t_min ≤ t_max. An acceptable triangle at exactly a rejected one's
 distance (back-to-back single-sided quads, coplanar meshes of a hidden
 and a shown group) is skipped, since one opaque query cannot list ties: a
 limitation stated here, which the oracle test pins by accepting either
@@ -206,8 +204,7 @@ hit, so no nearer occluder is skipped. The cost: under
 rejected, so an occluded shadow ray costs one query when the hardware's
 first hit is the exit face and three when it is the entry face, two on
 average, what nearest queries from the start would cost it; under
-`SCENE_SIDES_BOTH` and `SCENE_SIDES_DIRECTIONAL_BOTH` (dynamic GI visibility rays
-and directional ray-traced shadow rays) a rejection is rare (a hidden group
+`SCENE_SIDES_DIRECTIONAL_BOTH` (directional ray-traced shadow rays) a rejection is rare (a hidden group
 or a non-casting mesh of a mixed model),
 so those visibility rays are one any-hit query almost always, where an
 all-nearest form would make them a slower nearest
@@ -382,11 +379,7 @@ the admitted set can build alone.
 and re-traces through whole non-casters. Each instance carries its
 mobility bit (static 1, moving 2). If any eligible mesh's material casts
 directional shadows, it also carries the corresponding directional bit
-(static 4, moving 8). Static and moving structural instances also carry
-the DDGI bit (16) and, for directional casters, its shifted bit (64).
-DDGI selects only 16 or 64. Its portable walk visits both roots and skips
-leaves without `OBJECT_DDGI` before model traversal, including overflow.
-Other queries select just one mobility pair because any overlap
+(static 4, moving 8). Queries select just one mobility pair because any overlap
 admits an instance. Only `SCENE_SIDES_DIRECTIONAL_BOTH` shifts the requested
 kinds left by two, for both query forms and every retry. The portable walk
 always takes the original kinds.
@@ -418,8 +411,7 @@ compaction budget of 400 000, `blas.rs` 19–21, serves the builds too),
 nearest the camera first, the first pending model always admitted
 whatever its size, so a game whose setting is off allocates no BLAS,
 and one that turns it on, or installs a world, ramps the
-structures in over a few frames rather than one, as the dynamic GI
-volume starts its probes (an RD-2 improvement on Bevy, which builds every
+structures in over a few frames rather than one (an RD-2 improvement on Bevy, which builds every
 extracted mesh in the frame it arrives); the portable walk covers an
 instance whose model's BLAS is pending until it is built
 ([Portable coverage](../sgl3d-architecture.md#designs-that-span-stages)). A replaced model
@@ -506,8 +498,8 @@ candidate form ships there with less local validation than on Metal, a
 risk recorded here: locally, naga's SPIR-V and HLSL writers write both
 forms' tracing programs as wgpu's Vulkan and DX12 backends do (the
 layout tests); DXC, those drivers and the candidate loop's results
-there are not tested. Per-pass GPU timings of the world-space trace, the
-dynamic GI trace and the ray-traced shadows against the portable path on
+there are not tested. Per-pass GPU timings of the world-space trace and
+ray-traced shadows against the portable path on
 the examples and the consumer's route are the measured record (RD-6).
 The baseline form and its Mac validation landed first (#188); the
 candidate specialisation is a separate change after it.

@@ -30,10 +30,10 @@ fn grid_sun(field:vec4<f32>)->f32 {
 }
 // One rule for forward surfaces, ray hits and deferred completion. The
 // game field supplies a floor under GI, never a second copy of its light.
-fn grid_indirect(field:vec4<f32>,normal:vec3<f32>,environment_scale:f32,gi:VolumeLight,bounce:f32)->vec4<f32> {
+fn grid_indirect(field:vec4<f32>,normal:vec3<f32>,environment_scale:f32,gi:VolumeLight)->vec4<f32> {
  let sky=1.-field.a;
  let rest=1.-gi.share;
- var light=max(gi.light*bounce,field.rgb)*gi.share;
+ var light=max(gi.light,field.rgb)*gi.share;
  if rest>0. {
   light+=(field.rgb+frame_ambient(normal,environment_scale)*sky)*rest;
  }

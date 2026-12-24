@@ -271,14 +271,14 @@ fn a_planning_pass_orders_heavy_jobs_ahead_of_light_ones() {
         lighting.get(&compiler, "scene lighting", || counting(&runs));
         bloom.get(&compiler, "bloom", || counting(&runs));
         reflections.get(&compiler, "world-space reflection rays", || counting(&runs));
-        gi.get(&compiler, "dynamic GI rays", || counting(&runs));
+        gi.get(&compiler, "voxel GI", || counting(&runs));
     });
     let labels: Vec<&str> = jobs.iter().map(super::CompileJob::label).collect();
     assert_eq!(
         labels,
         vec![
             "world-space reflection rays",
-            "dynamic GI rays",
+            "voxel GI",
             "scene lighting",
             "shadow caster",
             "bloom",

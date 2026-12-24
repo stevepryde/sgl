@@ -1,0 +1,24 @@
+// Only transport crosses the half-resolution boundary. The receiver's
+// environment scale and local illumination belong to its own pixel.
+struct GiTransport {
+ bounce:vec4<f32>,
+ visibility:f32,
+}
+fn gi_coverage(p:vec3<f32>)->f32{
+ let g=frame.dynamic_gi;
+ if g.count==0u { return 0.; }
+ return voxel_share(g,voxel_radius(g,p),g.cascades[g.count-1u].cell);
+}
+fn gi_transport(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>)->GiTransport{
+ if gi_coverage(p)==0. { return GiTransport(vec4(0.),1.); }
+ let g=frame.dynamic_gi;
+ let v=voxel_diffuse(dynamic_gi_atlas,linear_sampler,g,p,normal,geometry);
+ return GiTransport(v,voxel_sky(dynamic_gi_atlas,g,p,geometry,sky,v.a));
+}
+fn gi_receiver(p:vec3<f32>,normal:vec3<f32>,scale:f32,t:GiTransport)->VolumeLight{
+ let escaped=gi_ambient(normal,scale)*(1.-saturate(t.bounce.a));
+ return VolumeLight(t.bounce.rgb+escaped,t.visibility,gi_coverage(p));
+}
+fn dynamic_gi_irradiance_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,scale:f32)->VolumeLight{
+ return gi_receiver(p,normal,scale,gi_transport(p,geometry,normal,sky));
+}

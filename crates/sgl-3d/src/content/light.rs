@@ -9,8 +9,7 @@ pub enum LightShape {
     /// Every direction alike. `radius` (metres, nonnegative) is the size
     /// of the sphere it shines from: its specular highlights spread over the
     /// sphere's reflection (Karis's representative point, as Bevy's point
-    /// lights), and a ray-traced shadow's rays, and the dynamic GI volume's
-    /// visibility rays, end just short of a point of its disc facing the
+    /// lights), and a ray-traced shadow's rays end just short of a point of its disc facing the
     /// receiver, so a larger light
     /// casts a broader highlight and a softer shadow and 0 a point's, as
     /// Wicked Engine's `LightComponent::radius`
@@ -57,8 +56,8 @@ impl LightShape {
 /// spot's direction, so the cone's circle is inscribed in it, with the
 /// image's top toward `up`. The light's radiance is multiplied by the
 /// image's linear colour times its alpha (the image sampled as sRGB colour)
-/// wherever the light reaches: on surfaces, at reflections' and the dynamic
-/// GI volume's ray hits, and in the volumetric fog, whether or not the
+/// on surfaces, at reflection hits, during voxel GI light injection
+/// and in volumetric fog, whether or not the
 /// light casts a shadow. A white opaque image leaves the light as it was; a
 /// black or transparent one stops it.
 #[derive(Clone, Copy, Debug, PartialEq)]

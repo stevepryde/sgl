@@ -1,6 +1,5 @@
 // Where a ray toward a light ends on it (the architecture's Ray-traced
-// shadows), which ray-traced shadows and the dynamic GI volume's visibility
-// rays draw alike (S3D-5): a point of the disc of a point or spot light's
+// shadows): a point of the disc of a point or spot light's
 // radius that faces the receiver, a point of a rectangle's face, or a
 // direction within a directional light's disc. A size of 0 is the light's
 // centre or direction: a hard shadow.

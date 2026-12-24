@@ -12,7 +12,7 @@ pub struct InstanceState {
     /// The main camera draws it.
     pub visible: bool,
     /// Eligible for shadows, reflections and probe captures. Mobility
-    /// determines whether dynamic diffuse GI rays also see it.
+    /// determines whether it contributes to the voxel field.
     pub capture_visible: bool,
 }
 

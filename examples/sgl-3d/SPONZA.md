@@ -25,14 +25,14 @@ bun scripts/prepare-sponza-lighting.ts
 bun scripts/tasks.ts measure-browser \
   --fixture examples/sgl-3d/fixtures/sponza-sunlit.json \
   --asset-dir .cache/sponza/prepared --view hero \
-  --size 1920x1080 --frames 60 --warmup 720 \
+  --size 1920x1080 --frames 60 --warmup 60 \
   --capture .cache/sponza/captures/sunlit/hero.png \
   --output .cache/sponza/captures/sunlit/hero.json
 ```
 
-- **`sponza-sunlit.json`:** `hero`, `balcony`, `curtains` views; +2.1 EV, ACES, local exposure (`0.75` highlight / `0.45` shadow), TAA, High AO, High GI (4,095 probes at 2 m spacing enclosing the full building `[-18,-2,-11]..[22,22,17]`), 3 High cascades, 16× AF, Full res.
+- **`sponza-sunlit.json`:** `hero`, `balcony`, `curtains` views; +2.1 EV, ACES, local exposure (`0.75` highlight / `0.45` shadow), TAA, High AO, High voxel GI, 3 High cascades, 16× AF, Full res.
 - **`sponza-lamps.json`:** adds 22 shadow-casting warm point lights at source lamp positions (16 cd, 6 m range, 0.07 m radius).
-- **Native match:** run `cargo run --release -p sgl-3d-examples --example bistro -- --asset .cache/sponza/prepared/Sponza.glb --fixture examples/sgl-3d/fixtures/sponza-sunlit.json --view hero --size 1920x1080 --frames 780 --warmup 720 --output ...` (native `--frames` is total frames; add `--split` to isolate split depth/lighting passes).
+- **Native match:** run `cargo run --release -p sgl-3d-examples --example bistro -- --asset .cache/sponza/prepared/Sponza.glb --fixture examples/sgl-3d/fixtures/sponza-sunlit.json --view hero --size 1920x1080 --frames 120 --warmup 60 --output ...` (native `--frames` is total frames; add `--split` to isolate split depth/lighting passes).
 
 ## Covered-gallery reflections
 
@@ -43,7 +43,7 @@ bun scripts/prepare-sponza-gallery.ts
 bun scripts/tasks.ts measure-browser \
   --fixture .cache/sponza/prepared/sponza-gallery.json \
   --asset-dir .cache/sponza/prepared --view hero \
-  --size 1920x1080 --frames 60 --warmup 720 \
+  --size 1920x1080 --frames 60 --warmup 60 \
   --capture .cache/sponza/captures/gallery/hero.png \
   --output .cache/sponza/captures/gallery/hero.json
 ```
@@ -52,7 +52,7 @@ Re-run deliberately after scene or lighting edits (not calibrated for `sponza-la
 
 ## Neutral baselines
 
-`sponza-daylight.json` (`ray_data: "disabled"`) and `sponza-gi.json` (952-probe atrium GI; use `--warmup 180`) use a uniform 0.125 neutral environment with zero HDR download:
+`sponza-daylight.json` (`ray_data: "disabled"`) and `sponza-gi.json` (High voxel GI) use a uniform 0.125 neutral environment with zero HDR download:
 
 ```sh
 cargo run --release -p sgl-3d-examples --example bistro -- --asset .cache/sponza/prepared/Sponza.glb --fixture examples/sgl-3d/fixtures/sponza-daylight.json --view all --size 1280x720 --frames 120 --warmup 60 --output .cache/sponza/captures/native-daylight

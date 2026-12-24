@@ -170,7 +170,7 @@
     "provenance_metadata": "ENVIRONMENT-PROCESSING.json"
   },
   "exposure_stops": 0.6,
-  "lighting": "Bistro Daylight: near-overhead daylight relight of the quality profile with today's renderer. Analytical sun at 78 degrees of elevation and azimuth 220 degrees so the road, terrace and scooter are in direct sun with short shadows, with the sun-reduced San Giuseppe Bridge sky yaw-rotated to match. Measured sun color/strength retained. Fog only beyond 40 m (Fog::start), diffuse transmission on the named leaf materials, soft shadows and sharpening on. Half-resolution Crystal screen-space reflections, four captured local specular probes and two generated puddles on the road. Practical point lights, exposure and GI volume as bistro-quality; the overview camera moved out of the awning it sits inside in the other recipes.",
+  "lighting": "Bistro Daylight: near-overhead daylight relight of the quality profile with today's renderer. Analytical sun at 78 degrees of elevation and azimuth 220 degrees so the road, terrace and scooter are in direct sun with short shadows, with the sun-reduced San Giuseppe Bridge sky yaw-rotated to match. Measured sun color/strength retained. Fog only beyond 40 m (Fog::start), diffuse transmission on the named leaf materials, soft shadows and sharpening on. Half-resolution Crystal screen-space reflections, four captured local specular probes and two generated puddles on the road. Practical point lights, exposure and GI quality as bistro-quality; the overview camera moved out of the awning it sits inside in the other recipes.",
   "notices": [
     "LICENSE.txt",
     "SGL-ATTRIBUTION.txt",
@@ -224,24 +224,7 @@
     1080
   ],
   "source_metadata": "asset-stats.json",
-  "warmup_frames": 720,
-  "dynamic_gi_volume": {
-    "origin": [
-      -18,
-      -1,
-      -16
-    ],
-    "spacing": [
-      3,
-      3,
-      3
-    ],
-    "probes": [
-      18,
-      8,
-      18
-    ]
-  },
+  "warmup_frames": 60,
   "compressed_images": "compressed-images.json",
   "ray_data": "enabled",
   "profile": "Authored desktop daylight look: near-overhead sun over a sunlit street, haze only in the far distance, translucent foliage, full geometry. Kept beside bistro-quality as its control; not a game default.",
@@ -2159,11 +2142,11 @@
     },
     "point_light_shadows": "Unshadowed short-range approximation because opaque emissive enclosures self-occlude lights placed inside. Can leak through nearby surfaces; directional shadows and AO remain enabled.",
     "tone_mapping_note": "ACES filmic kept. Matched captures at the unchanged +0.6 exposure against AgX with the Punchy look: both keep the sunlit cobbles, scooter and facades below clipping (under 0.08% of pixels within 4% of white), but Punchy halves the mean frame brightness and takes the shaded majority of the courtyard toward black. No custom color grading.",
-    "gi_coverage": "2592 probes, origin[-18,-1,-16], 3m spacing, [18,8,18] probes, bounds[-18,-1,-16] to[33,20,35]. Covers the main courtyard and visible right facades; not the full asset. Earlier 840-probe volume ended at z10, leaving right facades at z19-27 on unoccluded sky fallback.",
+    "gi_coverage": "Automatic Low voxel clipmaps follow the primary camera.",
     "sun_azimuth_degrees": 220,
     "fog_note": "Fog only beyond the middle distance: every camera fog has density 0.004 per metre starting 40 m from the camera (Fog::start), a 100 m froxel length, anisotropy 0.3, lit by the sun only. Nothing nearer than 40 m can be fogged; the haze shows on the far building at the street's end and faintly through the arch. It replaces #838's two far-end fog_volumes, which gave the same haze at the same cost (interleaved street runs: within 0.6 ms) but had to be placed by hand.",
     "foliage_note": "diffuse_transmission_materials gives the five leaf materials (named exactly, found from the glTF material list; trunks, branches and flowers excluded) KHR_materials_diffuse_transmission factor 0.5, its color taken from each leaf's own base-color map and factor. The asset has no transmission maps.",
-    "reflections_note": "Screen-space reflections at half resolution with Crystal, chosen over Velvet from matched street/bike captures: the two looked alike on these receivers (window glass, scooter chrome) and Crystal's passes cost about half. Probes are captured natively from this recipe after 720 GI warm-up frames (bistro --capture-probe on this fixture) and sit in the open: street (the square between the bistro corner and the west buildings, scooter excluded from its capture), terrace (south terrace and the bistro's south glass), arch (under the archway at the terrace's far end) and facades (the street in front of the west buildings' east facades). Influences overlap by their 2 m blends; no proxy boxes, since the street is open. Two puddle decals on the road were tried and left out: under the near-overhead sun the stone beneath them is sunlit and they read as darker damp patches rather than water. Under the near-overhead sun (#838) the stone beneath them is sunlit, so they read as a wet sheen with sun glints more than as mirrors; moving the far one toward the hedges found no shaded road left to put it in.",
+    "reflections_note": "Screen-space reflections at half resolution with Crystal, chosen over Velvet from matched street/bike captures: the two looked alike on these receivers (window glass, scooter chrome) and Crystal's passes cost about half. Probes are captured natively from this recipe (bistro --capture-probe on this fixture) and sit in the open: street (the square between the bistro corner and the west buildings, scooter excluded from its capture), terrace (south terrace and the bistro's south glass), arch (under the archway at the terrace's far end) and facades (the street in front of the west buildings' east facades). Influences overlap by their 2 m blends; no proxy boxes, since the street is open. Two puddle decals on the road were tried and left out: under the near-overhead sun the stone beneath them is sunlit and they read as darker damp patches rather than water. Under the near-overhead sun (#838) the stone beneath them is sunlit, so they read as a wet sheen with sun glints more than as mirrors; moving the far one toward the hedges found no shaded road left to put it in.",
     "overview_camera_note": "The overview camera is moved in this recipe only, to eye [-12,16,12] looking at [0,0,0], above the open square: it shows the street, the terrace and the scooter from above with nothing in front of the lens. The other recipes keep eye [-16,8,15], inside an awning.",
     "features_note": "Settings judged on matched native captures of bevy, street and bike (each feature flipped, all else as the recipe): soft shadows (on through the High preset) and sharpening (On, 0.16-0.19 ms) are kept. Left off: contact_shadows Medium (2.4-2.5 ms native; at this sun height the sun's own short shadows already ground chair legs, planters, bollards and the scooter, and the pair shows no visible gain); screen_space_indirect Low (0.9-4 ms, in the AO and opaque passes; no visible bounce under the awnings or on shaded facades, slightly darker); local_exposure 0.75/1.0 (0.3-0.4 ms; no visible change at this exposure); the procedural sky with aerial perspective (the fixture key sky; frames about a quarter darker with a deeper sky, not clearly better than the captured panorama); MASTER_Glass_Exterior as a screen-space-reflection receiver (ssr_receiver_materials; 1.0-1.2 ms; no visible change, as the probes already put the street in the glass's 4% dielectric reflection). Micro-shadowing was not tried: it needs the derived occlusion export, whose source download and ktx tool are not on the authoring machine."
   },

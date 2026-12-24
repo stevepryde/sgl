@@ -458,6 +458,8 @@ crates/sgl-3d/src/LICENSE-godot.txt
 
 Godot Engine, https://github.com/godotengine/godot
 Revision ed1daf0bf001b61586d9930840f2f1394092c079 (4.7.2-stable), LICENSE.txt.
+SGL3D adapts the cone quadrature and march from servers/rendering/renderer_rd/
+shaders/environment/gi.glsl and voxel_gi.glsl in shading/dynamic_gi_sample.wgsl.
 SGL3D ports the local medium and additive source from
 servers/rendering/renderer_rd/shaders/environment/volumetric_fog.glsl,
 volumetric_fog_process.glsl and scene/resources/3d/fog_material.cpp
@@ -974,6 +976,8 @@ crates/sgl-3d/src/LICENSE-wicked.txt
 
 Wicked Engine, https://github.com/turanszkij/WickedEngine
 Revision 4323a33c94d021d45404adaf863e9b01673ab365, LICENSE.txt. SGL3D adapts
+WickedEngine/shaders/voxelConeTracingHF.hlsli and vxgi_temporalCS.hlsl
+directional face sampling in shading/dynamic_gi_sample.wgsl. SGL3D adapts
 WickedEngine/shaders/hairparticle_simulateCS.hlsl and hairparticleVS.hlsl
 distance rejection and fade in stages/cull/scatter.wgsl and shading/scatter.wgsl. SGL3D adapts
 WickedEngine/wiOcean.cpp and shaders/oceanSimulatorCS.hlsl's Phillips
@@ -997,14 +1001,7 @@ trace and denoiser (rtreflectionCS.hlsl, ssr_resolveCS.hlsl, ssr_temporalCS.hlsl
 ssr_upsampleCS.hlsl, stochasticSSRHF.hlsli and brdf.hlsli in
 WickedEngine/shaders/) in world_reflections*.wgsl and temporal_reprojection.wgsl,
 through which Godot's screen-space reflections (godot_reflections_temporal.wgsl)
-also accumulate; from revision df44c3db4c4927492bc9c791eac715d98d7ed091 its
-dynamic diffuse GI (ddgi_rayallocationCS.hlsl, ddgi_indirectprepareCS.hlsl,
-ddgi_raytraceCS.hlsl, ddgi_updateCS.hlsl, ShaderInterop_DDGI.h and the RNG
-and octahedral helpers of globals.hlsli in WickedEngine/shaders/, and
-wiRenderer.cpp's DDGI) in shading/dynamic_gi*.wgsl, shading/surface_ray.wgsl
-and stages/dynamic_gi/, with the irradiance map of revision
-95e357f73f28d24e70ce7a1ab8f9fb954de457e4 (ShaderInterop_DDGI.h and
-ddgi_updateCS.hlsl). The procedural sky's Earth (its radii and its media's
+also accumulate. The procedural sky's Earth (its radii and its media's
 coefficients and profiles) is ShaderInterop_Weather.h's, as shading/sky.wgsl's
 constants, and its ground term and texel centres follow skyAtmosphere.hlsli,
 skyAtmosphere_multiScatteredLuminanceLutCS.hlsl and skyAtmosphere_skyViewLutCS.hlsl.

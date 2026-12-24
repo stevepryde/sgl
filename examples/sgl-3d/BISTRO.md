@@ -12,8 +12,8 @@ cargo run --release -p sgl-3d-examples --example bistro
 ```
 
 - **Conversion fixes:** decodes Basis/UASTC to PNG (default max 1024 px; `--max-texture 2048` needs several GiB RAM), moves `*_Specular` green/blue channels to `metallicRoughnessTexture` (leaving zeroed red unused), reconstructs Z on XY-only normals, flips DirectX green-down maps to OpenGL green-up (preserving the 12 already-green-up sources in `GREEN_UP_SOURCES`), and bakes `san_giuseppe_bridge_4k.hdr` via Three's WebGPU `PMREMGenerator`. Optional `--occlusion derived` integrates periodic height-field horizon occlusion into ORM red on tiled power-of-two materials.
-- **Native CLI flags:** `--asset FILE`, `--output DIR` (default `target/bistro/captures/`), `--view all|street|bike|overview|bevy|<fixture-cam>`, `--size WxH`, `--frames N` (total frames, `> 8`), `--warmup N`, `--exposure STOPS`, `--cascades 1..4`, `--aa taa|fsr3|smaa|off`, `--rect-light`, `--no-normal-maps`, `--no-gi`, `--no-ray-shadows`, `--no-cookies`, `--split`, `--settings FILE`, `--gi-volume FILE`, `--fixture FILE`, `--capture-probe FILE`, `--max-quality`.
-- **`--max-quality`:** example bundle enabling Full res, FSR Native AA, 16× AF, Ultra AO, Full Velvet SSR, `All` WSR, HWRT, High RT shadows, 4 High cascades, bloom, and High GI (2,584 probes at 2 m spacing when no fixture supplies a volume; use `--frames >= 300`). Incompatible with `--settings` or `ray_data: "disabled"`.
+- **Native CLI flags:** `--asset FILE`, `--output DIR` (default `target/bistro/captures/`), `--view all|street|bike|overview|bevy|<fixture-cam>`, `--size WxH`, `--frames N` (total frames, `> 8`), `--warmup N`, `--exposure STOPS`, `--cascades 1..4`, `--aa taa|fsr3|smaa|off`, `--rect-light`, `--no-normal-maps`, `--no-gi`, `--no-ray-shadows`, `--no-cookies`, `--split`, `--motion` (same 1/60 s sine X pan as the browser), `--settings FILE`, `--fixture FILE`, `--capture-probe FILE`, `--max-quality`.
+- **`--max-quality`:** example bundle enabling Full res, FSR Native AA, 16× AF, Ultra AO, Full Velvet SSR, `All` WSR, HWRT, High RT shadows, 4 High cascades, bloom, and High GI. Incompatible with `--settings` or `ray_data: "disabled"`.
 - **Rough Bevy reference:** `--view bevy --max-quality --size 1280x766 --frames 90` (leave `--rect-light` off) approximates Bevy 0.19's Solari framing for visual comparison.
 
 ## Browser WebGPU benchmark & packages
@@ -26,13 +26,13 @@ bun scripts/package-bistro-browser.ts --prepared target/bistro-512/prepared --en
 bun scripts/tasks.ts measure-browser --bistro --frames 180 --view street --capture target/bistro-web/street.png --output target/bistro-web/street.json
 ```
 
-- **Note on frame counts:** native `--frames` is *total* frames (including `--warmup`); browser `--frames` is *measured* frames *after* `--warmup` (so native `--frames 480 --warmup 360` matches browser `--warmup 360 --frames 120`).
+- **Note on frame counts:** native `--frames` is *total* frames (including `--warmup`); browser `--frames` is *measured* frames *after* `--warmup` (so native `--frames 180 --warmup 60` matches browser `--warmup 60 --frames 120`).
 - **Browser CLI flags:** `--asset-dir DIR`, `--fixture FILE`, `--compressed-manifest NAME`, `--ray-data disabled`, `--view`, `--size`, `--warmup`, `--frames`, `--exposure`, `--cascades`, `--aa taa|smaa|fsr3|off`, `--rect-light`, `--no-cookies`, `--no-normal-maps`, `--settings FILE`, `--skip-build`, `--observe-gi` (separate diagnostic run—adds overhead), `--split`, `--motion` (1/60 s sine X pan), `--sequence DIR` (32 PNGs over 192 frames), `--capture FILE`, `--output FILE`.
-- **Generic fixtures:** `--fixture FILE` accepts any schema-1 descriptor (e.g., `fixtures/metal-rough-spheres.json`) with optional keys: `scale`, `compressed_images` (`bc7`/`etc2`/`astc4x4`), `ray_data`, `load_budget`, `dynamic_gi_volume`, `specular_probes`, `point_lights`, `spot_lights` (+ `cookie`), `rect_lights`, `fog_volumes`, `sky`, `local_exposure`, `transmissive_materials`, `diffuse_transmission_materials`, `ssr_receiver_materials`, `decals` (`"puddle"`), and per-camera `fog`, `sun.shadow`, `ambient_occlusion_radius`, `reflection_environment_intensity`.
+- **Generic fixtures:** `--fixture FILE` accepts any schema-1 descriptor (e.g., `fixtures/metal-rough-spheres.json`) with optional keys: `scale`, `compressed_images` (`bc7`/`etc2`/`astc4x4`), `ray_data`, `load_budget`, `specular_probes`, `point_lights`, `spot_lights` (+ `cookie`), `rect_lights`, `fog_volumes`, `sky`, `local_exposure`, `transmissive_materials`, `diffuse_transmission_materials`, `ssr_receiver_materials`, `decals` (`"puddle"`), and per-camera `fog`, `sun.shadow`, `ambient_occlusion_radius`, `reflection_environment_intensity`.
 
 ### Quality & lean BC7 packages
 
-Prepare `target/bistro-quality` (1024 px BC7 + sun-reduced HDRI) for `fixtures/bistro-quality.json` (1080p, TAA, 16× AF, Medium AO, 4 cascades, 2,592-probe Low GI, Medium contact shadows, 111 unshadowed point lights, ACES +0.6 EV):
+Prepare `target/bistro-quality` (1024 px BC7 + sun-reduced HDRI) for `fixtures/bistro-quality.json` (1080p, TAA, 16× AF, Medium AO, 4 cascades, automatic Low GI, Medium contact shadows, 111 unshadowed point lights, ACES +0.6 EV):
 
 ```sh
 bun scripts/prepare-bistro.ts --max-texture 1024 --output target/bistro-1024
@@ -62,8 +62,8 @@ For `target/bistro-lean` (512 px, `ray_data: "disabled"`, GI/contact shadows off
 `fixtures/bistro-daylight.json` relights `bistro-quality` with a 78° sun (azimuth 220°, env yaw 3.0696), distance-started haze (`fog.start = 40 m`, `density = 0.004`, `length = 100 m`), diffuse transmission on 5 foliage materials, High soft shadows, sharpening, and a raised `overview` camera (`[-12, 16, 12]`). Contact shadows, local exposure, procedural sky, and glass SSR receivers are left off based on matched visual/timing A/B runs (`bistro-quality` remains the control):
 
 ```sh
-cargo run --release -p sgl-3d-examples --example bistro -- --asset target/bistro-quality/BistroExterior.glb --fixture examples/sgl-3d/fixtures/bistro-daylight.json --view all --size 1920x1080 --frames 840 --warmup 720 --output target/bistro-daylight/daylight
-bun scripts/tasks.ts measure-browser --fixture examples/sgl-3d/fixtures/bistro-daylight.json --asset-dir target/bistro-quality --view street --size 1920x1080 --warmup 720 --frames 120 --capture target/bistro-daylight/web/street.png --output target/bistro-daylight/web/street.json
+cargo run --release -p sgl-3d-examples --example bistro -- --asset target/bistro-quality/BistroExterior.glb --fixture examples/sgl-3d/fixtures/bistro-daylight.json --view all --size 1920x1080 --frames 180 --warmup 60 --output target/bistro-daylight/daylight
+bun scripts/tasks.ts measure-browser --fixture examples/sgl-3d/fixtures/bistro-daylight.json --asset-dir target/bistro-quality --view street --size 1920x1080 --warmup 60 --frames 120 --capture target/bistro-daylight/web/street.png --output target/bistro-daylight/web/street.json
 ```
 
 ### Bistro Daylight reflections
@@ -71,7 +71,7 @@ bun scripts/tasks.ts measure-browser --fixture examples/sgl-3d/fixtures/bistro-d
 Uses half-resolution Crystal SSR and 4 local reflection probes (`street`, `terrace`, `arch`, `facades`, 2 m blend; `street` excludes the scooter). Probe payloads are generated content—capture natively and copy into `target/bistro-quality/` (recapture after changing probes, sun/lighting, or decals):
 
 ```sh
-cargo run --release -p sgl-3d-examples --example bistro -- --asset target/bistro-quality/BistroExterior.glb --fixture examples/sgl-3d/fixtures/bistro-daylight.json --capture-probe examples/sgl-3d/fixtures/bistro-daylight.json --view street --size 1920x1080 --frames 840 --warmup 720 --output target/bistro-daylight/probes
+cargo run --release -p sgl-3d-examples --example bistro -- --asset target/bistro-quality/BistroExterior.glb --fixture examples/sgl-3d/fixtures/bistro-daylight.json --capture-probe examples/sgl-3d/fixtures/bistro-daylight.json --view street --size 1920x1080 --frames 180 --warmup 60 --output target/bistro-daylight/probes
 cp target/bistro-daylight/probes/bistro-daylight-*-probe.rgba16 target/bistro-quality/
 ```
 

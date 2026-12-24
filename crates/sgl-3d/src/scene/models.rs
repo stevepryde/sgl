@@ -415,7 +415,6 @@ impl Scene {
             return Err(SceneError::RayDataMismatch);
         }
         self.validate_outline_model(&model)?;
-        self.edited();
         let model = Models::place(
             device,
             queue,
@@ -505,8 +504,13 @@ impl Scene {
         });
         self.refresh_scene_group(device);
         let (built, posed) = posed?;
-        if self.instances.gi_placements(id).next().is_some() {
-            self.edited();
+        for i in self.instances.gi_placements(id) {
+            for bounds in [i.bounds(self.drawn_model(id)), built.bounds] {
+                self.gi_edits.record(super::static_edits::posed_bounds(
+                    i.ray_edit_bounds(bounds),
+                    i.state.pose,
+                ));
+            }
         }
         if built.meshes.iter().all(|mesh| mesh.count == 0) {
             for instance in self.instances.showing(id) {
@@ -582,7 +586,6 @@ impl Scene {
         if self.models.get(id)?.in_use(false) || self.scatter.iter().any(|(_, b)| b.model == id) {
             return Err(SceneError::ModelInUse);
         }
-        self.edited();
         let model = self.models.slots.remove(id).unwrap();
         self.candidates.remove_chains(id);
         self.models.release(&mut self.materials, id, &model.meshes);

@@ -49,14 +49,14 @@ export async function prepareSponzaGallery(
     // capture renders the recipe without probes, so none sees another.
     await runCommand(["cargo", "run", "--release", "-p", "sgl-3d-examples", "--example", "bistro", "--",
       "--asset", join(prepared, "Sponza.glb"), "--fixture", fixturePath, "--view", "hero",
-      "--size", "640x360", "--frames", "721", "--warmup", "720", "--capture-probe", placementsPath, "--output", work]);
+      "--size", "640x360", "--frames", "61", "--warmup", "60", "--capture-probe", placementsPath, "--output", work]);
     // Publish nothing unless every probe was captured.
     for (const name of outputs.slice(0, -1)) {
       if (!await stat(join(work, name)).then(s => s.isFile(), () => false)) throw new Error(`Capture did not write ${name}`);
     }
     fixture.scene = "intel-sponza-curtains-sunlit-gallery-v2";
     fixture.specular_probes = placements;
-    fixture.lighting += ` ${placements.length} locally captured specular probes stand in for the sky's reflection inside the covered galleries, where the dynamic GI volume's sky visibility occludes it; they do not change diffuse light or materials.`;
+    fixture.lighting += ` ${placements.length} locally captured specular probes stand in for the sky's reflection inside the covered galleries, where voxel GI occludes it; they do not change diffuse light or materials.`;
     fixture.notices.push(...files.map(f => f.metadata));
     await writeFile(join(work, recipeName), JSON.stringify(fixture, null, 2) + "\n");
     // Per-file atomic replacement; the recipe is published after every payload

@@ -13,8 +13,8 @@
 //! shadowed sun, its occlusion and specular maps in an image of their own;
 //! a masked grate and a blended pane that receives
 //! screen-space reflections; a skinned and morphed box; point, spot and
-//! rectangle lights; a decal; a baked specular probe; a dynamic GI volume
-//! over the ground; glow, heat shimmer and mist; a fog volume; a glass pane whose
+//! rectangle lights; a decal; a baked specular probe; camera-following
+//! voxel GI; glow, heat shimmer and mist; a fog volume; a glass pane whose
 //! thickness varies across it through a game's shader
 //! (`support/glass.wgsl`, composed and validated through naga in the
 //! browser); a closed glass box whose shader reads its volume path
@@ -66,10 +66,10 @@ mod lighting;
 use sgl_3d::glam::camera;
 use sgl_3d::{
     AlphaMode, Backdrop, BakedSpecularProbe, Camera, Decal, DirectionalLight, DirectionalShadow,
-    DynamicGiVolume, EnvironmentId, Fog, FogVolume, FrameInput, HemisphereLight, InstanceId,
-    InstanceState, Light, LightShape, MaterialShader, Mist, Mobility, ModelMesh, Outline,
-    PreparedModel, RenderTexture, Renderer, Scene, ShaderSource, SpecularProbeBox,
-    SpecularProbeRadiance, SpecularProbeTexels, SurfaceMaterial, View, ViewFrame, ViewOutput,
+    EnvironmentId, Fog, FogVolume, FrameInput, HemisphereLight, InstanceId, InstanceState, Light,
+    LightShape, MaterialShader, Mist, Mobility, ModelMesh, Outline, PreparedModel, RenderTexture,
+    Renderer, Scene, ShaderSource, SpecularProbeBox, SpecularProbeRadiance, SpecularProbeTexels,
+    SurfaceMaterial, View, ViewFrame, ViewOutput,
     asset::{
         Asset, CompressedImage, CpuMesh, Image, Material, MaterialTexture, Sampler, TextureFilter,
         TextureWrap, UvSet, UvTransform, Vertex,
@@ -765,17 +765,6 @@ fn add_content(
     scene
         .set_baked_specular_probes(device, queue, &[probe(bc)])
         .map_err(|e| format!("set_baked_specular_probes: {e}"))?;
-    // Probes a metre apart over the ground around the box.
-    scene
-        .set_dynamic_gi_volumes(
-            device,
-            &[DynamicGiVolume {
-                origin: Vec3::new(-4., 0.25, -4.),
-                spacing: Vec3::ONE,
-                probes: [9, 3, 9],
-            }],
-        )
-        .map_err(|e| format!("set_dynamic_gi_volumes: {e}"))?;
     let environment = scene
         .add_environment(device, queue, &environment())
         .map_err(|e| format!("add_environment: {e}"))?;
@@ -3412,7 +3401,10 @@ async fn lighting_routes(
                 samples.push(stage.measure(frame).await?);
             }
         }
-        lighting::validate(route, &samples)?;
+        if let Err(error) = lighting::validate(route, &samples) {
+            let _ = writeln!(report, "FAIL lighting {route:?}: {error}");
+            continue;
+        }
         let _ = writeln!(
             report,
             "ok lighting {route:?}, final receiver {:?}",

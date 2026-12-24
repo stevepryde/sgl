@@ -1,0 +1,366 @@
+use super::*;
+
+impl Room {
+    fn unit_sky(&mut self) {
+        self.input.hemisphere_light = crate::HemisphereLight {
+            sky_color: [1.; 3],
+            ground_color: [1.; 3],
+            intensity: std::f32::consts::PI,
+        };
+    }
+
+    // Signed face in the finest grid. Read a world-space point well
+    // inside the panel so edge coverage does not enter the expectation.
+    fn face(&self, p: Vec3, f: usize, direct: bool) -> [f32; 4] {
+        let gi = self.renderer.test_dynamic_gi();
+        let (grid, output) = gi.lights(&self.scene).unwrap();
+        let view = if direct && self.settings.dynamic_gi != Gi::Low {
+            &gi.field.as_ref().unwrap().buffers.atlases[0].view
+        } else {
+            output
+        };
+        let level = grid.cascades[0];
+        let [x, y, z] = ((p - Vec3::from_array(level.origin)) / level.cell)
+            .floor()
+            .as_uvec3()
+            .to_array();
+        let tex = view.texture();
+        let offset = 8 * ((z * tex.height() + y) * tex.width() + x + f as u32 * grid.n) as usize;
+        let bytes = t::read(&self.d, &self.q, tex, 8);
+        std::array::from_fn(|i| t::half(&bytes[offset + 2 * i..]))
+    }
+}
+
+#[test]
+fn white_corner_never_exceeds_unit_sky_after_injection_and_propagation() {
+    let Some(mut r) = Room::new() else { return };
+    r.unit_sky();
+    r.floor();
+    r.plane(
+        0,
+        Vec3::new(1.7, 1.5, 0.),
+        Vec3::new(1., 3., 6.),
+        [1.; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        let (_, atlas) = r.committed();
+        let mut peak = 0f32;
+        for texel in atlas.chunks_exact(8) {
+            for channel in texel[..6].chunks_exact(2) {
+                let v = t::half(channel);
+                assert!((0.0..=1.).contains(&v), "{quality:?} {v}");
+                peak = peak.max(v);
+            }
+        }
+        assert!(peak > 0.9, "{quality:?} dark furnace {peak}");
+    }
+}
+
+#[test]
+fn outdoor_wall_receives_sky_above_an_opposite_wall() {
+    let Some(mut r) = Room::new() else { return };
+    r.unit_sky();
+    for (face, x) in [(0, 1.7), (1, -1.7)] {
+        r.plane(
+            face,
+            Vec3::new(x, 0., 0.),
+            Vec3::new(1., 2., 8.),
+            [1.; 3],
+            [0.; 3],
+            Mobility::Static,
+        );
+    }
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        let wall = r.face(Vec3::X * 1.2, 1, true);
+        assert!(
+            wall[0] > 0. && wall[0] < 1. && wall[3] == 1.,
+            "{quality:?} {wall:?}"
+        );
+    }
+}
+
+#[test]
+fn unlit_white_panel_emits_but_reflects_no_sun() {
+    let Some(mut r) = Room::new() else { return };
+    let panel = r.plane(
+        0,
+        Vec3::X * 1.7,
+        Vec3::splat(1.),
+        [1.; 3],
+        [0.; 3],
+        Mobility::Static,
+    );
+    let m = r
+        .scene
+        .drawn_model(r.scene.instance(panel).unwrap().model)
+        .meshes[0]
+        .material;
+    let mut material = r.scene.material(m).unwrap();
+    material.unlit = true;
+    r.scene.set_material(&r.q, m, material).unwrap();
+    r.frame();
+    let p = Vec3::X * 1.2;
+    assert_eq!(r.face(p, 1, false), [1.; 4]);
+    r.input.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::X,
+        ..Default::default()
+    });
+    // A coloured decal on an unlit voxel must never restore diffuse reflectance.
+    let decal_image = r
+        .scene
+        .add_decal_image(crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 255, 0, 255]),
+        )))
+        .unwrap();
+    r.scene
+        .add_decal(
+            &r.d,
+            &r.q,
+            crate::Decal {
+                position: p,
+                ..crate::Decal::new(decal_image)
+            },
+        )
+        .unwrap();
+    r.frame();
+    assert_eq!(r.face(p, 1, false), [1.; 4]);
+    let mut material = r.scene.material(m).unwrap();
+    material.emits_into_gi = false;
+    r.scene.set_material(&r.q, m, material).unwrap();
+    r.frame();
+    assert_eq!(r.face(p, 1, false), [0., 0., 0., 1.]);
+}
+
+#[test]
+fn gpu_displacement_moves_structure_without_ray_tracing() {
+    let Some(mut r) = Room::new() else { return };
+    r.settings.world_space_reflections = crate::settings::WorldSpaceReflections::Off;
+    r.settings.ray_traced_shadows = false;
+    let mut cube = t::cube();
+    cube.materials[0].emissive = [1.; 3];
+    let (ids, id) = t::add_static(&r.d, &r.q, &mut r.scene, cube);
+    t::ray_cube(&r.d, &r.q, &mut r.scene, id);
+    let m = r.scene.drawn_model(ids.model).meshes[0].material;
+    let shader = r
+        .scene
+        .add_shader(crate::ShaderSource {
+            label: "lift".into(),
+            wgsl: "struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex {
+ var result=v;
+ result.position.y+=2.25*c.time;
+ return result;
+}
+fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface{return s;}"
+                .into(),
+        })
+        .unwrap();
+    let mut material = r.scene.material(m).unwrap();
+    material.shader = Some(crate::MaterialShader {
+        shader,
+        displacement_bound: 2.5,
+    });
+    r.scene.set_material(&r.q, m, material).unwrap();
+    r.scene.use_material_ray_displacement(id).unwrap();
+    let rest = Vec3::new(0.5, 0., 0.);
+    let moved = rest + 2.25 * Vec3::Y;
+    r.frame();
+    assert_eq!(r.face(rest, 0, false), [1.; 4]);
+    r.input.elapsed_seconds = 1.;
+    r.frame();
+    assert_eq!(r.face(moved, 0, false), [1.; 4]);
+    assert_eq!(r.face(rest, 0, false), [0.; 4]);
+}
+
+#[test]
+fn map_diffuse_axes_follow_environment_yaw() {
+    let Some(mut r) = Room::new() else { return };
+    let mut map = t::environment([0; 4], &[0; 8]);
+    // CubeUV roughness-one tiles: +X red and +Z green.
+    for (tile, rgb) in [(0, [1., 0., 0.]), (2, [0., 1., 0.])] {
+        for y in 0..16 {
+            for x in 288 + tile * 16..304 + tile * 16 {
+                let i = (y * 336 + x) * 8;
+                map.filtered.rgba16[i..i + 6]
+                    .copy_from_slice(bytemuck::cast_slice(&rgb.map(t::to_half)));
+            }
+        }
+    }
+    let id = r.scene.add_environment(&r.d, &r.q, &map).unwrap();
+    r.input.environment = crate::FrameEnvironment::Map(id);
+    let axis = |r: &Room| {
+        let words = t::read_words(
+            &r.d,
+            &r.q,
+            &r.renderer
+                .test_dynamic_gi()
+                .committed
+                .as_ref()
+                .unwrap()
+                .axes,
+        );
+        [words[0], words[1], words[2]].map(f32::from_bits)
+    };
+    r.frame();
+    assert_eq!(axis(&r), [1., 0., 0.]);
+    r.input.diffuse_environment.yaw = std::f32::consts::FRAC_PI_2;
+    r.frame();
+    assert_eq!(axis(&r), [0., 1., 0.]);
+}
+
+#[test]
+fn live_refresh_after_abandonment_reads_committed_gi_and_releases_it_on_disable() {
+    let Some(mut r) = Room::new() else { return };
+    r.settings.dynamic_gi = Gi::High;
+    r.floor();
+    let wall = r.plane(
+        0,
+        Vec3::new(1.7, 1.5, 0.),
+        Vec3::new(1., 4., 6.),
+        [0.; 3],
+        [1., 0., 0.],
+        Mobility::MovingStructure,
+    );
+    let center = r.input.camera.eye;
+    let probe = r
+        .scene
+        .add_live_specular_probe(
+            &r.d,
+            &r.q,
+            crate::LiveSpecularProbe {
+                center,
+                world_to_local: Mat4::from_translation(-center),
+                influence: crate::baked_specular_probe::SpecularProbeBox {
+                    min: Vec3::splat(-1.),
+                    max: Vec3::splat(1.),
+                },
+                blend: Vec3::ZERO,
+                proxy: None,
+                face_size: 64,
+                hidden_groups: 0,
+            },
+        )
+        .unwrap();
+    assert!(r.frame()[0] > 0.);
+    r.move_by(wall, Vec3::X * 64.);
+    let abandoned = r.encode();
+    r.q.submit([abandoned]);
+    assert_eq!(r.read()[0], 0.);
+    assert_eq!(
+        r.renderer
+            .renderer
+            .refresh_specular_probe(
+                &r.d,
+                &r.q,
+                &mut r.scene,
+                &mut r.renderer.view,
+                &r.input,
+                &r.settings,
+                None,
+                probe,
+                crate::ProbeRefreshPace::Whole
+            )
+            .unwrap(),
+        crate::ProbeRefresh::Published
+    );
+    let cube = r.scene.live_probe_cube(probe).unwrap();
+    let texels = t::read(&r.d, &r.q, &cube.texture, 8);
+    // The wall has moved away. Only its committed indirect light can
+    // leave red on the floor seen from the centre of the probe.
+    let face = 64 * 64 * 8;
+    assert!((0..6).any(|i| {
+        let at = face * (6 * cube.cube as usize + i) + (32 * 64 + 32) * 8;
+        t::half(&texels[at..]) > 0. && t::half(&texels[at + 2..]) == 0.
+    }));
+    let bound = || {
+        r.renderer
+            .view
+            .bindings
+            .refresh
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|pair| pair[0].cached().is_some())
+            .count()
+    };
+    assert_eq!(bound(), 6);
+    r.settings.dynamic_gi = Gi::Off;
+    let commands = r.encode();
+    r.q.submit([commands]);
+    r.renderer.finish_frame(&mut r.scene);
+    assert!(r.renderer.test_dynamic_gi().lights(&r.scene).is_none());
+    assert!(
+        r.renderer
+            .view
+            .bindings
+            .refresh
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|pair| pair[0].cached().is_none())
+    );
+}
+
+#[test]
+fn coplanar_receivers_keep_their_own_sky_scale_in_deferred_light() {
+    let Some(mut r) = Room::new() else { return };
+    let map = t::environment(
+        [0; 4],
+        bytemuck::cast_slice(&[0x3c00u16, 0x3800, 0, 0x3c00]),
+    );
+    r.input.environment =
+        crate::FrameEnvironment::Map(r.scene.add_environment(&r.d, &r.q, &map).unwrap());
+    for x in [-0.5, 0.5] {
+        let id = r.plane(
+            3,
+            Vec3::new(x, -0.5, 0.),
+            Vec3::new(1., 1., 2.),
+            [1.; 3],
+            [0.; 3],
+            Mobility::Static,
+        );
+        // Isolate escaping sky from actual reflected floor radiance.
+        let mut state = *r.scene.instance(id).unwrap();
+        state.capture_visible = false;
+        r.scene.set_instance(&r.q, id, state).unwrap();
+        if x < 0. {
+            let m = r
+                .scene
+                .drawn_model(r.scene.instance(id).unwrap().model)
+                .meshes[0]
+                .material;
+            let mut material = r.scene.material(m).unwrap();
+            material.environment_scale = 0.;
+            r.scene.set_material(&r.q, m, material).unwrap();
+        }
+    }
+    r.frame();
+    // Pixel 7 interpolates representatives 6 and 8 across the seam.
+    let bytes = t::read(
+        &r.d,
+        &r.q,
+        r.renderer.dynamic_gi_light().unwrap().texture(),
+        16,
+    );
+    let pixel = |x: usize| -> [f32; 4] {
+        let i = 16 * (8 * 16 + x);
+        bytemuck::pod_read_unaligned(&bytes[i..i + 16])
+    };
+    assert_eq!(pixel(8), [1., 0.5, 0., 1.]);
+    assert_eq!(pixel(7), [0., 0., 0., 1.]);
+    // Also check the colour after applying the stored material response.
+    let color = t::read(&r.d, &r.q, r.renderer.targets().composite.texture(), 8);
+    let rgb = |x: usize| -> [f32; 3] {
+        std::array::from_fn(|c| t::half(&color[8 * (8 * 16 + x) + 2 * c..]))
+    };
+    assert!(rgb(8)[0] > 0. && rgb(8)[1] > 0., "{:?}", rgb(8));
+    assert_eq!(rgb(7), [0.; 3]);
+}

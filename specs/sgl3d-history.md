@@ -43,7 +43,7 @@ A rule is in one of three states:
 Identifiers are stable. Their prefixes: `F` the frame, the renderer and its views, `M` motion
 vectors and the temporal masks' writers, `T` temporal antialiasing, `U` FSR
 upscaling, `R` reflections, `S` shadows, `AO` ambient occlusion, `SI`
-`V` volumetric fog, `G` dynamic GI, `E` exposure, `X` other
+`V` volumetric fog, `G` voxel GI placement and structural cache (no radiance history), `E` exposure, `X` other
 stages.
 
 ## What a game does to keep history

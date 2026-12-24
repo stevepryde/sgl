@@ -371,7 +371,9 @@ fn frame(
     let traced = effectives
         .clone()
         .any(|effective| Prepare::traces(scene, effective));
-    if !scene.instances.displaced.is_empty() && (traced || scene.instances.displacement_live) {
+    let gi = primary_effective.dynamic_gi.is_some();
+    if !scene.instances.displaced.is_empty() && (traced || gi || scene.instances.displacement_live)
+    {
         let listed = begun.iter().zip(views.iter()).filter_map(|(begun, frame)| {
             begun
                 .as_ref()
@@ -385,7 +387,7 @@ fn frame(
             (device, queue),
             scene,
             views[0].input,
-            traced,
+            (traced, gi),
             listed.chain(reflected),
         );
     }
@@ -408,7 +410,6 @@ fn frame(
             Moving if scope == Off => Moving,
             _ => scope,
         });
-        let gi = primary_effective.dynamic_gi.is_some() && scene.dynamic_gi[0].is_some();
         scene.prepare_emission(device, queue, gi, scope)
     } else {
         false
