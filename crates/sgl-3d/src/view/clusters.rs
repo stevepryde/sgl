@@ -125,6 +125,9 @@ pub(crate) struct Clusters {
     /// The camera's tiles, which the last `tiles` laid out; none after a
     /// list or a grid.
     tiles: Option<Tiles>,
+    /// Whether any decal survived view-frustum culling in the last `tiles`
+    /// call; always false after a list or a grid.
+    has_decals: bool,
 }
 
 impl Clusters {
@@ -138,6 +141,7 @@ impl Clusters {
             pairs: Vec::new(),
             cursor: Vec::new(),
             tiles: None,
+            has_decals: false,
         }
     }
 
@@ -150,6 +154,12 @@ impl Clusters {
     /// The camera's tiles the last `tiles` laid out.
     pub fn tile_layout(&self) -> Option<Tiles> {
         self.tiles
+    }
+
+    /// Whether any decal survived view-frustum culling in the last `tiles`
+    /// layout.
+    pub fn has_decals(&self) -> bool {
+        self.has_decals
     }
 
     /// Lists as the camera's candidates the scene's lights, when
@@ -213,6 +223,7 @@ impl Clusters {
             )
         };
         self.tiles = Some(Tiles { tiles, candidates }).filter(|_| candidates > 0);
+        self.has_decals = counts[1] > 0;
         self.upload(device, queue, grid, total);
     }
 
@@ -245,6 +256,7 @@ impl Clusters {
         }
         pack(1, &self.pairs, &mut self.cursor, &mut self.words);
         self.tiles = None;
+        self.has_decals = false;
         self.upload(device, queue, ClusterGrid::LIST, self.words.len() as u64);
     }
 
@@ -301,6 +313,7 @@ impl Clusters {
             &mut self.words,
         );
         self.tiles = None;
+        self.has_decals = false;
         self.upload(device, queue, world.uniform(), self.words.len() as u64);
     }
 

@@ -343,7 +343,8 @@ pub(super) fn finish_view(
 /// or contact shadows; then the lighting part (the fused pass, or the
 /// lighting pass), each with the sky; then ambient occlusion. The two-pass
 /// form's G-buffer pass applies the decals, before the depth is complete:
-/// while the scene holds one, light culling first runs over the sky.
+/// while a decal reaches the camera's frustum, light culling first runs over
+/// the sky.
 pub(super) fn encode_opaque(
     opaque: &mut Opaque,
     cull: &mut Cull,
@@ -352,7 +353,7 @@ pub(super) fn encode_opaque(
     slot_lights: &SlotLights,
     ctx: &mut FrameContext<'_>,
 ) {
-    if !ctx.effective.fused && !ctx.scene.decals.is_empty() {
+    if !ctx.effective.fused && ctx.views.clusters.has_decals() {
         light_culling.encode(ctx, CullDepth::Sky);
     }
     opaque.encode_gbuffer(ctx, Phase::Early);

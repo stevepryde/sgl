@@ -101,17 +101,24 @@ fn cluster_header_range(at:u32)->ClusterRange {
  return ClusterRange(first,light_count,min(clusters.data[at+2u],room-light_count));
 }
 // Where a camera's tiles' words begin: after the candidates.
-fn cluster_tiles_start()->u32 {
- let candidates=cluster_header_range(0u);
+fn cluster_tiles_start_of(candidates:ClusterRange)->u32 {
  return candidates.first+candidates.lights+candidates.decals;
+}
+fn cluster_tiles_start()->u32 {
+ return cluster_tiles_start_of(cluster_header_range(0u));
 }
 // The lights and decals that reach a point at `position`, seen at a
 // camera's `pixel`: its tile's depth-masked list where its view depth falls
 // in a slice holding an opaque pixel, else the tile's frustum list.
+// Clamps lights and decals to zero whenever the current frame's candidate
+// header holds none of that kind, so skipping the preliminary sky-depth cull
+// when no decal survives view-frustum culling can never leak stale tile
+// decal counts from a prior frame.
 fn cluster_tile_range(position:vec3<f32>,pixel:vec2<f32>)->ClusterRange {
+ let candidates=cluster_header_range(0u);
  let grid=clusters.grid;
  let tile=min(vec2<u32>(max(pixel,vec2(0.))/f32(CLUSTER_TILE_SIZE)),max(grid.dimensions.xy,vec2(1u))-vec2(1u));
- let at=cluster_tiles_start()+(tile.y*grid.dimensions.x+tile.x)*CLUSTER_TILE_WORDS;
+ let at=cluster_tiles_start_of(candidates)+(tile.y*grid.dimensions.x+tile.x)*CLUSTER_TILE_WORDS;
  let length=arrayLength(&clusters.data);
  if at>=length || length-at<CLUSTER_TILE_WORDS {
   return ClusterRange(0u,0u,0u);
@@ -121,7 +128,10 @@ fn cluster_tile_range(position:vec3<f32>,pixel:vec2<f32>)->ClusterRange {
  // A point that is not a number takes the frustum list.
  let occupied=slice>=0. && slice<f32(CLUSTER_TILE_SLICES)
   && ((clusters.data[at+CLUSTER_TILE_OCCUPANCY]>>u32(slice))&1u)!=0u;
- return cluster_header_range(at+select(CLUSTER_HEADER_WORDS,0u,occupied));
+ var range=cluster_header_range(at+select(CLUSTER_HEADER_WORDS,0u,occupied));
+ range.lights=select(0u,range.lights,candidates.lights>0u);
+ range.decals=select(0u,range.decals,candidates.decals>0u);
+ return range;
 }
 // The lights and decals that reach a point at `position`, seen at the
 // view's `pixel` (ignored but by a camera's tiles): at most

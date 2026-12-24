@@ -321,10 +321,10 @@ fn ray_fetch_surface_maps(hit:SceneHit,material:SceneMaterial,cone:RayCone,need_
     }
    }
   }
-  if !probe_hit && material.values.anisotropy_strength>0. && material.textures[SCENE_TEXTURE_ANISOTROPY]!=0u {
+  if anisotropy_enabled && !probe_hit && material.values.anisotropy_strength>0. && material.textures[SCENE_TEXTURE_ANISOTROPY]!=0u {
    pending|=1u<<RAY_FETCH_ANISOTROPY;
   }
-  if !probe_hit && material.values.coat>0. {
+  if clearcoat_enabled && !probe_hit && material.values.coat>0. {
    if material.textures[SCENE_TEXTURE_CLEARCOAT]!=0u {
     pending|=1u<<RAY_FETCH_CLEARCOAT;
    }
@@ -446,23 +446,25 @@ fn ray_fetch_surface_maps(hit:SceneHit,material:SceneMaterial,cone:RayCone,need_
     }
    }
    case RAY_FETCH_ANISOTROPY: {
-    if !probe_hit {
+    if anisotropy_enabled && !probe_hit {
      image=material.textures[SCENE_TEXTURE_ANISOTROPY];
      slot=MATERIAL_SLOT_ANISOTROPY;
     }
    }
    case RAY_FETCH_CLEARCOAT: {
-    image=material.textures[SCENE_TEXTURE_CLEARCOAT];
-    slot=MATERIAL_SLOT_CLEARCOAT;
+    if clearcoat_enabled && !probe_hit {
+     image=material.textures[SCENE_TEXTURE_CLEARCOAT];
+     slot=MATERIAL_SLOT_CLEARCOAT;
+    }
    }
    case RAY_FETCH_COAT_ROUGHNESS: {
-    if !probe_hit {
+    if clearcoat_enabled && !probe_hit {
      image=material.textures[SCENE_TEXTURE_COAT_ROUGHNESS];
      slot=MATERIAL_SLOT_COAT_ROUGHNESS;
     }
    }
    case RAY_FETCH_COAT_NORMAL: {
-    if normal_maps_enabled {
+    if clearcoat_enabled && !probe_hit && normal_maps_enabled {
      image=material.textures[SCENE_TEXTURE_COAT_NORMAL];
      slot=MATERIAL_SLOT_COAT_NORMAL;
     }
@@ -561,10 +563,10 @@ fn ray_fetch_surface_maps(hit:SceneHit,material:SceneMaterial,cone:RayCone,need_
    case RAY_FETCH_BUMP_1: { if bump_maps_enabled { out.bump.y=texel.r; } }
    case RAY_FETCH_BUMP_2: { if bump_maps_enabled { out.bump.z=texel.r; } }
    case RAY_FETCH_BUMP_3: { if bump_maps_enabled { out.bump.w=texel.r; } }
-   case RAY_FETCH_ANISOTROPY: { if !probe_hit { out.anisotropy=texel.rgb; } }
-   case RAY_FETCH_CLEARCOAT: { out.clearcoat=texel; }
-   case RAY_FETCH_COAT_ROUGHNESS: { if !probe_hit { out.coat_roughness=texel; } }
-   case RAY_FETCH_COAT_NORMAL: { if normal_maps_enabled { out.coat_normal=texel; } }
+   case RAY_FETCH_ANISOTROPY: { if anisotropy_enabled && !probe_hit { out.anisotropy=texel.rgb; } }
+   case RAY_FETCH_CLEARCOAT: { if clearcoat_enabled && !probe_hit { out.clearcoat=texel; } }
+   case RAY_FETCH_COAT_ROUGHNESS: { if clearcoat_enabled && !probe_hit { out.coat_roughness=texel; } }
+   case RAY_FETCH_COAT_NORMAL: { if clearcoat_enabled && !probe_hit && normal_maps_enabled { out.coat_normal=texel; } }
    case RAY_FETCH_SPECULAR: { if occlusion_specular_maps_enabled { out.specular=texel; } }
    case RAY_FETCH_SPECULAR_COLOR: { if occlusion_specular_maps_enabled { out.specular_color=texel; } }
    case RAY_FETCH_OCCLUSION: { if occlusion_specular_maps_enabled { out.occlusion=texel; } }
@@ -616,7 +618,7 @@ fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emis
  }
  let n=decaled.normal;
  var anisotropy=vec4(0.);
- if !probe_hit && material.values.anisotropy_strength>0. {
+ if anisotropy_enabled && !probe_hit && material.values.anisotropy_strength>0. {
   anisotropy=pbr_resolve_anisotropy(n,ray_tangent_frame(hit),material.values.anisotropy_strength,material.values.anisotropy_rotation,(maps&MATERIAL_MAP_ANISOTROPY)!=0u,fetched.anisotropy);
  }
  var s:Surface;
@@ -651,20 +653,23 @@ fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emis
  s.roughness=clamp(decaled.roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  // The coat's and the film's maps, as raster_surface takes them; a map
  // not in effect reads white (texture word 0).
- var coat_roughness=material.values.coat_roughness;
- s.coat_normal=hit.normal;
- if !probe_hit && material.values.coat>0. {
-  s.coat=material_coat(material.values,fetched.clearcoat);
-  coat_roughness=material_coat_roughness(material.values,fetched.coat_roughness);
-  if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u && fetched.has_coat_normal_frame {
-   s.coat_normal=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,fetched.coat_normal));
+ s.coat_normal=n;
+ if clearcoat_enabled {
+  var coat_roughness=material.values.coat_roughness;
+  s.coat_normal=hit.normal;
+  if !probe_hit && material.values.coat>0. {
+   s.coat=material_coat(material.values,fetched.clearcoat);
+   coat_roughness=material_coat_roughness(material.values,fetched.coat_roughness);
+   if normal_maps_enabled && (maps&MATERIAL_MAP_COAT_NORMAL)!=0u && fetched.has_coat_normal_frame {
+    s.coat_normal=normalize(ray_map_frame(hit,material,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material.values,fetched.coat_normal));
+   }
   }
+  // A coatless surface's coat normal is its base normal (Surface).
+  if s.coat<=0. {
+   s.coat_normal=n;
+  }
+  s.coat_roughness=clamp(coat_roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  }
- // A coatless surface's coat normal is its base normal (Surface).
- if s.coat<=0. {
-  s.coat_normal=n;
- }
- s.coat_roughness=clamp(coat_roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
  // The sheen's and the diffuse transmission's maps likewise, their colours
  // sRGB.
  var sheen_roughness=material.values.sheen_roughness;
@@ -684,7 +689,7 @@ fn ray_surface_from_maps(hit:SceneHit,material:SceneMaterial,base:vec4<f32>,emis
  }
  s.anisotropy=anisotropy;
  s.emission=emission;
- s.environment_scale=material.values.environment_scale;
+ s.environment_scale=select(1.,material.values.environment_scale,anisotropy_enabled);
  s.occlusion=material_occlusion(material.values,occlusion);
  s.unlit=unlit;
  s.moving=(hit.instance_flags&OBJECT_STATIC)==0u;
@@ -799,10 +804,11 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
  var sun_cached=vec2(-1.);
  // The directional lights, then the cluster's, in their lists' order: at
  // most FRAME_DIRECTIONAL_LIGHTS and CLUSTER_MOST_ITEMS (cluster_range).
- for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+list.lights;at++) {
+ let local_count=select(0u,list.lights,local_lights_enabled);
+ for (var at=0u;at<FRAME_DIRECTIONAL_LIGHTS+local_count;at++) {
   var sample:LightSample;
   var index=at;
-  let directional=at<FRAME_DIRECTIONAL_LIGHTS;
+  let directional=!local_lights_enabled || at<FRAME_DIRECTIONAL_LIGHTS;
   if directional {
    let light=frame.directional_lights[at];
    if light.illuminance<=0. {
@@ -866,7 +872,7 @@ fn probe_hit_light_plan(base_color:vec3<f32>,s:Surface,reflectance:SurfaceReflec
  // Where the visibility ray leaves: the hit, or, toward a light behind a
  // hit that passes light through, its transmitted lobe's point.
  var origin=s.position;
- if pick.directional {
+ if !local_lights_enabled || pick.directional {
   let light=frame.directional_lights[pick.index];
   origin=select(s.position,back,dot(s.normal,pick.direction)<=0.);
   // The light with the frame's cascades is the one directional light
@@ -943,7 +949,11 @@ fn shade_probe_hit_plan(hit:SceneHit,outgoing:vec3<f32>,random:vec3<f32>,cone_sp
   empty.base_color=max(vec3(0.),shade_unlit(unlit_surface(base,emission)).color);
   return empty;
  }
- let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_PROBE_HIT,false,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
+ var clusters=ClusterRange(0u,0u,0u);
+ if local_lights_enabled || decals_enabled {
+  clusters=cluster_range(hit.position,vec2(0.));
+ }
+ let context=ShadeContext(vec2(0.),SHADOW_RECEIVER_PROBE_HIT,false,true,clusters,untraced_reflection(),vec3(0.),vec3(0.));
  let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,true);
  let reflectance=surface_view_reflectance(s);
  let color=shade_lit_reflecting(s,context,reflectance).color;
@@ -998,7 +1008,11 @@ fn shade_ray_hit(hit:SceneHit,outgoing:vec3<f32>,receiver:u32,random:vec3<f32>,c
  if unlit {
   return shade_unlit(unlit_surface(base,emission)).color;
  }
- let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,cluster_range(hit.position,vec2(0.)),untraced_reflection(),vec3(0.),vec3(0.));
+ var clusters=ClusterRange(0u,0u,0u);
+ if local_lights_enabled || decals_enabled {
+  clusters=cluster_range(hit.position,vec2(0.));
+ }
+ let context=ShadeContext(vec2(0.),receiver,!probe_hit,true,clusters,untraced_reflection(),vec3(0.),vec3(0.));
  let s=ray_surface_from_maps(hit,material,base,emission,outgoing,context.clusters,fetched,probe_hit);
  let reflectance=surface_view_reflectance(s);
  if ray_toon_enabled && !probe_hit && (material.values.flags&MATERIAL_TOON)!=0u {

@@ -64,6 +64,20 @@ impl LayerConstants {
 /// reflection trace's constants that follow the scene's content.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct LitConstants {
+    /// Local lights (`local_lights_enabled` in surface.wgsl), compiled in only
+    /// while the scene holds at least one local light so sun-only scenes drop
+    /// the clustered local-light loop and skip cluster lookups when decals are
+    /// also absent.
+    pub local_lights: bool,
+    /// Clearcoat (`clearcoat_enabled` in surface.wgsl), compiled in only while
+    /// a material or custom shader (`may_coat`) may coat a surface, dropping
+    /// coat normal sampling, Fresnel, lobes and roughness filtering otherwise.
+    pub clearcoat: bool,
+    /// Anisotropy and non-unit environment scale (`anisotropy_enabled` in
+    /// surface.wgsl), compiled in only while a material holds either, dropping
+    /// tangent-frame anisotropy resolution and the anisotropic GGX branch
+    /// otherwise.
+    pub anisotropy: bool,
     /// Rectangle lights' shading (`rect_lights_enabled` in lights.wgsl), as
     /// Godot specialises its clustered pass on `cluster_has_area_light`.
     pub rect_lights: bool,
@@ -117,6 +131,9 @@ impl LitConstants {
     /// What `scene` holds.
     pub fn of(scene: &Scene) -> Self {
         Self {
+            local_lights: !scene.lights.is_empty(),
+            clearcoat: scene.materials.counts.holds_clearcoat(),
+            anisotropy: scene.materials.counts.holds_anisotropy(),
             rect_lights: scene.lights.holds_rect(),
             spot_lights: scene.lights.holds_spot(),
             decals: !scene.decals.is_empty(),
@@ -130,8 +147,14 @@ impl LitConstants {
         }
     }
 
-    pub fn constants(self) -> [(&'static str, f64); 8] {
+    pub fn constants(self) -> [(&'static str, f64); 11] {
         [
+            (
+                "local_lights_enabled",
+                f64::from(u8::from(self.local_lights)),
+            ),
+            ("clearcoat_enabled", f64::from(u8::from(self.clearcoat))),
+            ("anisotropy_enabled", f64::from(u8::from(self.anisotropy))),
             ("rect_lights_enabled", f64::from(u8::from(self.rect_lights))),
             ("spot_lights_enabled", f64::from(u8::from(self.spot_lights))),
             ("decals_enabled", f64::from(u8::from(self.decals))),
@@ -359,6 +382,10 @@ impl PipelineKey {
             "deformed_vertices",
             f64::from(u8::from(self.variant.deformed)),
         );
+        let constant = self.pass.outline()
+            || self.pass.caster()
+            || self.pass == GeometryPass::Depth
+            || self.pass.volume();
         let opaque_depth = self.pass == GeometryPass::Depth && self.variant.alpha == Alpha::Opaque;
         let mut constants = Vec::new();
         if self.pass.caster() && self.variant.alpha == Alpha::Mask && self.shader.is_some() {
@@ -366,7 +393,9 @@ impl PipelineKey {
         }
         if !self.pass.caster() && !opaque_depth {
             constants.extend(self.layers.constants());
-            constants.extend(self.lit.constants());
+            if !constant {
+                constants.extend(self.lit.constants());
+            }
             constants.push((
                 "soft_shadows_enabled",
                 f64::from(u8::from(self.soft_shadows)),

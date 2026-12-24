@@ -1179,9 +1179,11 @@ for the passes that read them, whose pipelines alone are created from programs t
 those maps' sampling provider, each map's own bit read from its record, so a material
 without them draws with the programs and pipelines it always did,
 [Binding tiers](../sgl3d-architecture.md#designs-that-span-stages) , [D-87](../decisions.md) ), not a field per
-variant, and by the lit constants: whether the scene holds a rectangle light, whether it
-holds a decal, whether it holds a cookied light and whether a material has an iridescent
-film, a sheen or diffuse transmission, one value (`LitConstants`) that the world-space
+variant, and by the lit constants: whether the scene holds any local light, whether it
+holds a rectangle light, whether it holds a spot light, whether it holds a decal, whether it
+holds a cookied light and whether a material has an iridescent film, a sheen, a clearcoat
+(including `may_coat` custom shaders), anisotropy or a non-unit environment scale, or diffuse
+transmission, one value (`LitConstants`) that the world-space
 reflection trace's and dynamic GI trace's pipelines are keyed by too, with whether a
 material has an occlusion map of its own or a specular map
 (`occlusion_specular_maps_enabled`), which only those traces read and the geometry
@@ -1201,17 +1203,22 @@ shadow draw. As in Bevy’s keyed `SpecializedRenderPipelines` cache (9d12036), 
 requested key creates a pipeline. SGL3D creates it on first bind, or in the compile job a
 planning pass queued for that bind ([Program compilation](shared-contracts.md)), and reuses it
 across frames, views and probe captures. An indirect command needs its pipeline even when
-GPU culling leaves it empty. The lit constants specialise the lit passes and the world-space
-reflection trace, so a scene without rectangle lights, decals, cookies, films, sheens or
-diffuse transmission pays nothing for their shading: they shade rectangles
-(`rect_lights_enabled`) only while the scene holds one, as Godot specialises its clustered
-pass on `cluster_has_area_light` , apply decals (`decals_enabled`) only while it holds one,
-sample spot lights' cookies (`light_cookies_enabled`) only while it holds a cookied light,
-as Godot specialises on `use_light_projector` , evaluate films (`films_enabled`) and sheens
-(`sheens_enabled`) only while a material has one, as Filament compiles iridescence and sheen
-only into a material that has them, and pass diffuse light through
-(`diffuse_transmission_enabled`: the transmitted lobe, its back-side shadows and indirect
-light) only while a material does, as Bevy compiles it only into a material that has it. A
+GPU culling leaves it empty. The lit constants specialise the lit passes, world-space
+reflection trace and dynamic GI trace, so a scene without local lights, rectangle lights,
+spot lights, decals, cookies, films, sheens, clearcoats, anisotropy or diffuse transmission
+pays nothing for their shading: they walk local lights (`local_lights_enabled`) only while
+the scene holds one (skipping cluster lookup altogether when decals are also absent), shade
+rectangles (`rect_lights_enabled`) only while the scene holds one, as Godot specialises its
+clustered pass on `cluster_has_area_light` , evaluate spot lights (`spot_lights_enabled`)
+only while it holds one, apply decals (`decals_enabled`) only while it holds one, sample spot
+lights' cookies (`light_cookies_enabled`) only while it holds a cookied light, as Godot
+specialises on `use_light_projector` , evaluate films (`films_enabled`), sheens
+(`sheens_enabled`), clearcoats (`clearcoat_enabled`, including Extended clearcoat map
+sampling) and anisotropy (`anisotropy_enabled`) only while a material has one, as Filament
+compiles iridescence, sheen, clearcoat and anisotropy only into a material that has them, and
+pass diffuse light through (`diffuse_transmission_enabled`: the transmitted lobe, its
+back-side shadows and indirect light) only while a material does, as Bevy compiles it only
+into a material that has it. A
 change of the lit constants, the diagnostics layers or `transmission_enabled` keeps the
 geometry pipelines of the current and the previous specialisation, so a constant that flips
 back finds its pipelines cached, and drops those of any older one. The world-space

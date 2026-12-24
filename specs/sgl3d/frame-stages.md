@@ -431,9 +431,9 @@ retires the view's projection. Removing a field evicts its input groups.
    999–1061;
    [Lights](../sgl3d-architecture.md#designs-that-span-stages), [D-183](../decisions.md)). The
    two-pass form's G-buffer pass applies decals before the depth is
-   complete, so while the scene holds a decal it first runs once before the
-   G-buffer pass over a depth of the sky alone, which leaves every tile its
-   frustum list.
+   complete, so while a decal reaches the camera's frustum
+   (`Clusters::has_decals`) it first runs once before the G-buffer pass over
+   a depth of the sky alone, which leaves every tile its frustum list.
    After ambient occlusion, Opaque draws the camera’s outlined material sets over the
    completed opaque depth. It draws their expanded back faces from the same selected
    geometry and deformation, writing depth, unlit scene colour, motion and the

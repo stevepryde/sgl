@@ -39,10 +39,10 @@ fn stable_material_lobe(s:Surface,lobe:SurfaceBaseLobe)->StableMaterial {
  // environment lights at the camera's view, beneath its sheen
  // (surface_environment_lobe).
  var o:StableMaterial;
- o.normal=gbuffer_encode_normals(s.normal,select(s.geometry_normal,s.coat_normal,material.coat>0.));
+ o.normal=gbuffer_encode_normals(s.normal,select(s.geometry_normal,s.coat_normal,clearcoat_enabled && material.coat>0.));
  o.f0=gbuffer_encode_f0(lobe.f0,!s.unlit,s.occlusion);
- o.material=gbuffer_encode_material(s.coat_roughness,s.roughness,s.coat,lobe.f90);
- o.anisotropy=gbuffer_encode_anisotropy(s.anisotropy,s.environment_scale);
+ o.material=gbuffer_encode_material(select(0.,s.coat_roughness,clearcoat_enabled),s.roughness,select(0.,s.coat,clearcoat_enabled),lobe.f90);
+ o.anisotropy=gbuffer_encode_anisotropy(select(vec4(0.),s.anisotropy,anisotropy_enabled),select(1.,s.environment_scale,anisotropy_enabled));
  return o;
 }
 fn stable_material_reflecting(s:Surface,reflectance:SurfaceReflectance)->StableMaterial {
@@ -106,9 +106,14 @@ fn raster_unlit_shaded(i:Fragment,front:bool)->UnlitShaded {
  material_alpha_discard(base.a);
  return UnlitShaded(shade_unlit(unlit_surface(base,raster_emission(i,emission))),base.a);
 }
-// The G-buffer records no emission.
+// The G-buffer records no emission and shades no lights; only decals
+// read the cluster list here.
 fn stable_raster_surface(i:Fragment,front:bool)->Surface {
- return raster_surface(i,front,raster_material(i,front),cluster_range(i.world,i.clip.xy));
+ var clusters=ClusterRange(0u,0u,0u);
+ if decals_enabled {
+  clusters=cluster_range(i.world,i.clip.xy);
+ }
+ return raster_surface(i,front,raster_material(i,front),clusters);
 }
 @fragment fn stable_fs(i:Fragment,@builtin(front_facing) raster_front:bool)->StableOutput {
  let front=object_front_face(i,raster_front);
@@ -396,7 +401,11 @@ struct BlendedColor {
 }
 fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
  let front=object_front_face(i,raster_front);
- let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,cluster_range(i.world,i.clip.xy),blended_traced_reflection(i),raster_position_dx(i.world),raster_position_dy(i.world));
+ var clusters=ClusterRange(0u,0u,0u);
+ if local_lights_enabled || decals_enabled {
+  clusters=cluster_range(i.world,i.clip.xy);
+ }
+ let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,clusters,blended_traced_reflection(i),raster_position_dx(i.world),raster_position_dy(i.world));
  let m=raster_material(i,front);
  var s=raster_surface(i,front,m,context.clusters);
  let coverage=select(1.,s.base.a,material_blends(material.flags,object_override_blends(fragment_object(i))));
@@ -417,7 +426,7 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
   // The fragment on the frame the copy holds, and its linear view depth.
   let depth=-(view.view*vec4(s.position,1.)).z;
   transmitted=getIBLVolumeRefraction(s.normal,s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion,i.clip.xy/view.viewport,depth);
-  through=s.transmission*surface_sheen_scaling(s)*(1.-pbr_coat_fresnel(s.coat_normal,s.view,s.coat));
+  through=s.transmission*surface_sheen_scaling(s)*select(1.,1.-pbr_coat_fresnel(s.coat_normal,s.view,s.coat),clearcoat_enabled);
   own_share=coverage*(1.-through*transmitted.share);
  }
  let keeps_specular=(material.flags&MATERIAL_KEEPS_SPECULAR)!=0u;
@@ -454,8 +463,12 @@ fn blended_color(i:Fragment,raster_front:bool)->BlendedColor {
 // surface that keeps its specular gives the pixel whatever its alpha.
 fn blended_reflectance(s:Surface)->f32 {
  let base=pbr_split_sum(surface_f0(s),surface_f90(s),surface_dfg(specular_nv(s.normal,s.view),s.roughness));
+ let mean=(base.r+base.g+base.b)/3.;
+ if !clearcoat_enabled {
+  return mean;
+ }
  let coat=pbr_coat_fresnel(s.coat_normal,s.view,s.coat);
- return coat+(1.-coat)*(base.r+base.g+base.b)/3.;
+ return coat+(1.-coat)*mean;
 }
 @fragment fn blended_fs(i:Fragment,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
  return blended_color(i,front).color;

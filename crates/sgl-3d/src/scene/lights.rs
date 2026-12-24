@@ -51,6 +51,11 @@ impl Lights {
         (self.buffer.size() / RECORD) as usize
     }
 
+    /// Whether the scene holds no local lights.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// Whether the scene holds a rectangle light: the lit pipelines shade
     /// rectangles only while it does.
     pub fn holds_rect(&self) -> bool {

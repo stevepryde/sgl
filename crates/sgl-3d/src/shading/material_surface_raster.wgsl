@@ -186,7 +186,7 @@ fn raster_material(i:Fragment,front:bool)->MaterialSurface {
  let specular=material_specular_texel(i.uv,i.uv1);
  var coat=vec4(1.);
  var coat_roughness=vec4(1.);
- if material.coat>0. {
+ if clearcoat_enabled && material.coat>0. {
   coat=material_clearcoat_texel(i.uv,i.uv1);
   coat_roughness=material_coat_roughness_texel(i.uv,i.uv1);
  }

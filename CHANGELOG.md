@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `GpuTiming` (`light culling before geometry`) — two-pass opaque frames previously ran the preliminary sky-depth cull whenever the scene held any decal → now skips it when no decal reaches the camera's frustum. No game-code changes are needed.
+
 - `sgl-3d` `Mobility::Moving` now only receives dynamic GI. Use `Mobility::MovingStructure` for moving blockers and emitters.
 
 - `sgl-3d` `biped` — SGBP v1 positional actions → v2 named libraries, `Controller`, natural layers and equipment. Retrain actions and repack, use `model.actions(&rig)?` and action names, and pass the reaching `Hand` to `Body::reach`.

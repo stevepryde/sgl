@@ -5,9 +5,10 @@
 //! (`light_culling.wgsl`, which states where it differs). The renderer runs
 //! it once the opaque stage's depth part has left the depth complete, before
 //! the lighting part; in the opaque stage's two-pass form, whose G-buffer
-//! pass applies the decals before the depth is complete, while the scene
-//! holds a decal it first runs before the G-buffer pass over a depth of the
-//! sky alone, which leaves every tile its frustum list.
+//! pass applies the decals before the depth is complete, while a decal
+//! reaches the camera's frustum (`Clusters::has_decals`) it first runs
+//! before the G-buffer pass over a depth of the sky alone, which leaves
+//! every tile its frustum list.
 //!
 //! Reads: the camera's view uniform, its depth (complete), the scene's light
 //! and decal records, and the candidates in its clusters.

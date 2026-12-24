@@ -1323,3 +1323,122 @@ fn a_turned_flat_decal_overlaps_only_the_cells_it_crosses() {
         assert!(!cell.overlaps_decal(&marking), "{cell:?}");
     }
 }
+
+// Plausible defect: when frame 2 has a point light in view but no decal
+// survives frustum culling (`has_decals() == false`), skipping the preliminary
+// sky-depth cull leaves frame 1's tile headers in the buffer; without clamping
+// tile counts against `candidates` in `cluster_tile_range`, stale decals leak
+// into frame 2's G-buffer pass.
+#[test]
+fn tiles_tracks_has_decals_and_clamps_stale_tile_counts() {
+    let Some((device, queue)) = crate::test_support::device() else {
+        return;
+    };
+    let screen = [64, 64];
+    let camera = Camera::plain(
+        "stale-decal-guard",
+        Mat4::IDENTITY,
+        crate::perspective(1., 1., 0.1),
+        screen,
+    );
+    let mut scene = Scene::new(&device, &queue);
+    scene
+        .add_light(
+            &device,
+            &queue,
+            Light {
+                position: Vec3::new(0., 0., -2.),
+                shape: LightShape::Point {
+                    radius: LightShape::DEFAULT_RADIUS,
+                },
+                intensity: 5.,
+                range: 10.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let img = scene
+        .add_decal_image(crate::asset::Image::Rgba8(image::RgbaImage::new(1, 1)))
+        .unwrap();
+    let in_view = Decal {
+        base_color: img,
+        ..decal(Vec3::new(0., 0., -2.), Quat::IDENTITY, Vec3::splat(2.))
+    };
+    let decal_id = scene.add_decal(&device, &queue, in_view).unwrap();
+    scene.upload_decals(&device, &queue);
+
+    let mut clusters = Clusters::new(&device, "stale decal test");
+    assert!(!clusters.has_decals());
+
+    // Frame 1: both light and decal in view; sky-depth cull populates tiles.
+    camera_tiles(&device, &queue, &camera, &mut clusters, &scene);
+    assert!(clusters.has_decals());
+    assert!(clusters.tile_layout().is_some());
+    let sky = vec![0.0f32; (screen[0] * screen[1]) as usize];
+    cull(
+        (&device, &queue),
+        &camera,
+        &scene,
+        &clusters,
+        &sky,
+        clusters.buffer(),
+    );
+    let sample = [(Vec3::new(0., 0., -2.), [32.5, 32.5])];
+    let frame1 = look_up(&device, &queue, &camera, clusters.buffer(), &sample);
+    assert_eq!(frame1[0][1], 1, "frame 1 sees the light");
+    assert_eq!(frame1[0][2], 1, "frame 1 sees the decal");
+
+    // Frame 2: move decal behind camera while point light remains in view.
+    let out_of_view = Decal {
+        position: Vec3::new(0., 0., 50.),
+        ..in_view
+    };
+    scene.set_decal(&queue, decal_id, out_of_view).unwrap();
+    scene.upload_decals(&device, &queue);
+    camera_tiles(&device, &queue, &camera, &mut clusters, &scene);
+    assert!(
+        !clusters.has_decals(),
+        "decal moved out of frustum must clear has_decals"
+    );
+    assert!(
+        clusters.tile_layout().is_some(),
+        "point light stays in frustum so tile grid stays active"
+    );
+    // Deliberately do NOT run `cull(...)` here (simulating skipped CullDepth::Sky):
+    // tile headers still contain stale Frame 1 bytes, yet lookup must clamp
+    // decals to 0 because candidate decals == 0.
+    let frame2_before_cull = look_up(&device, &queue, &camera, clusters.buffer(), &sample);
+    assert_eq!(
+        frame2_before_cull[0][2], 0,
+        "stale tile decal count must be clamped to 0 when no decal candidate exists"
+    );
+
+    // `list` and `grid` also reset `has_decals`.
+    scene.set_decal(&queue, decal_id, in_view).unwrap();
+    camera_tiles(&device, &queue, &camera, &mut clusters, &scene);
+    assert!(clusters.has_decals());
+    clusters.list(
+        &device,
+        &queue,
+        &scene.lights,
+        true,
+        |_| true,
+        &scene.decals,
+        |_| true,
+    );
+    assert!(!clusters.has_decals());
+    camera_tiles(&device, &queue, &camera, &mut clusters, &scene);
+    assert!(clusters.has_decals());
+    clusters.grid(
+        &device,
+        &queue,
+        &scene.lights,
+        true,
+        &scene.decals,
+        &BoxVolume {
+            min: Vec3::splat(-5.),
+            max: Vec3::splat(5.),
+        },
+    );
+    assert!(!clusters.has_decals());
+}

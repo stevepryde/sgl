@@ -7,6 +7,16 @@
 // world-space ray hits (surface_ray.wgsl). The builders evaluate materials;
 // direct, indirect and emitted light are computed here. Reads the
 // lit bindings (bind_lit.wgsl).
+// Whether the scene holds any local light (LitConstants::local_lights):
+// where it does not, lit shading compiles out the clustered local-light
+// loop and skips cluster lookups when decals are also absent.
+override local_lights_enabled:bool=true;
+// Whether any material in the scene holds anisotropy or a non-unit
+// environment scale (LitConstants::anisotropy): where none does,
+// anisotropy tangent resolution and the anisotropic GGX branch compile out.
+// `clearcoat_enabled` lives in `surface_options.wgsl` so raster material
+// sampling shares one owner (AR-2).
+override anisotropy_enabled:bool=true;
 // Whether the scene holds an iridescent film (LitConstants::films): where
 // it does not, surface_f0s compiles its evaluation out.
 override films_enabled:bool=true;
@@ -331,7 +341,10 @@ fn surface_reflectance(surface:Surface,view_dfg:vec2<f32>)->SurfaceReflectance {
  if surface_transmits(surface) {
   transmitted=surface.diffuse_transmission_color*dielectric*surface.diffuse_transmission*surface_volume_transmittance(surface);
  }
- let coat_fresnel=pbr_coat_fresnel(surface.coat_normal,surface.view,surface.coat);
+ var coat_fresnel=0.;
+ if clearcoat_enabled {
+  coat_fresnel=pbr_coat_fresnel(surface.coat_normal,surface.view,surface.coat);
+ }
  let sheen_albedo=surface_view_sheen_albedo(surface);
  return SurfaceReflectance(diffuse,transmitted,f0s,f0,surface_f90(surface),view_dfg,pbr_multiscatter_gain(f0,view_dfg),coat_fresnel,sheen_albedo,sheen_scaling(surface.sheen,sheen_albedo));
 }
@@ -504,6 +517,9 @@ fn surface_sheen_dimming(reflectance:SurfaceReflectance,specular:f32)->f32 {
 // (SurfaceReflectance.coat_fresnel), as KHR_materials_clearcoat layers it,
 // weighted by `specular` up to 1 (surface_layer_weight).
 fn surface_coat_dimming(reflectance:SurfaceReflectance,specular:f32)->f32 {
+ if !clearcoat_enabled {
+  return 1.;
+ }
  return 1.-surface_layer_weight(specular)*reflectance.coat_fresnel;
 }
 // How much of a layer's dimming of the base (the sheen's, the coat's) a
@@ -606,9 +622,17 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   base=surface_diffuse_brdf(surface,reflectance,light_direction,shadowed_cosine);
  }
  if specular>0. {
-  let alphas=pbr_anisotropic_alphas(surface.roughness,surface.anisotropy.w);
-  let sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,alphas);
-  let lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,sized.alphas,reflectance.f0,reflectance.f90,surface.anisotropy);
+  var lobe:vec3<f32>;
+  var sized:PbrSizedLight;
+  if anisotropy_enabled {
+   let alphas=pbr_anisotropic_alphas(surface.roughness,surface.anisotropy.w);
+   sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,alphas);
+   lobe=pbr_anisotropic_specular(surface.normal,surface.view,sized.direction,sized.alphas,reflectance.f0,reflectance.f90,surface.anisotropy);
+  } else {
+   let alpha=surface.roughness*surface.roughness;
+   sized=pbr_sized_light(light_direction,size,reflect(-surface.view,surface.normal),surface.view,vec2(alpha));
+   lobe=pbr_ggx_lobe(surface.normal,surface.view,sized.direction,sized.alphas.y,reflectance.f0,reflectance.f90);
+  }
   let lobe_cosine=clamp(dot(surface.normal,sized.direction),0.,1.);
   base+=lobe*reflectance.multiscatter*sized.intensity*lobe_cosine*occlusion_micro_shadow(lobe_cosine,surface.occlusion)*visible_specular;
  }
@@ -616,7 +640,7 @@ fn surface_direct_brdf(surface:Surface,reflectance:SurfaceReflectance,light_dire
   let sheen=sheen_lobe(surface.sheen,surface.sheen_roughness,surface.normal,surface.view,light_direction);
   base=base*surface_sheen_dimming(reflectance,specular)+sheen*shadowed_cosine*visible_specular;
  }
- if surface.coat<=0. {
+ if !clearcoat_enabled || surface.coat<=0. {
   return base;
  }
  var coat=vec3(0.);
@@ -696,7 +720,7 @@ fn surface_rect_light(surface:Surface,reflectance:SurfaceReflectance,rect:Light,
  base*=surface_rect_micro_shadow(surface,form,surface.normal);
  // A diffuse-only light takes nothing for the coat either
  // (surface_coat_dimming).
- if surface.coat<=0. || specular<=0. {
+ if !clearcoat_enabled || surface.coat<=0. || specular<=0. {
   return base;
  }
  base*=surface_coat_dimming(reflectance,specular);
@@ -782,17 +806,17 @@ struct SurfaceIrradiance {
 fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,probe_hit:bool,deferred:bool,field:vec4<f32>)->SurfaceIrradiance {
  // Moving receivers weigh dormant probes. A mapped coat replaces the
  // geometry normal in the G-buffer. Both need their own sample here.
- if deferred && !s.moving && !s.coat_normal_mapped {
+ if deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped) {
   return SurfaceIrradiance(vec3(0.),1.,true);
  }
  var sky=vec4(normal,1.);
  if !probe_hit && dot(normal,s.normal)>=0. {
-  sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,s.coat,s.coat_roughness,s.anisotropy);
+  sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,select(0.,s.coat,clearcoat_enabled),s.coat_roughness,select(vec4(0.),s.anisotropy,anisotropy_enabled));
  }
  let gi=dynamic_gi_irradiance_sky(s.position,s.geometry_normal,normal,sky.xyz,sky.w,s.view,s.viewer,probe_hit,s.moving);
- let under_coat=select(1.-coat_fresnel,1.,probe_hit);
+ let under_coat=select(1.,select(1.-coat_fresnel,1.,probe_hit),clearcoat_enabled);
  let bounce=select(1.,DYNAMIC_GI_BOUNCE,probe_hit);
- let indirect=grid_indirect(field,normal,s.environment_scale,gi,bounce);
+ let indirect=grid_indirect(field,normal,select(1.,s.environment_scale,anisotropy_enabled),gi,bounce);
  let sky_visibility=indirect.a;
  var light=indirect.rgb*under_coat;
  if !probe_hit && (view.flags&VIEW_PROBE_CAPTURE)==0u {
@@ -838,9 +862,9 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  let base=s.base;
  let metallic=s.metallic;
  let n=s.normal;
- let coat_n=s.coat_normal;
+ let coat_n=select(n,s.coat_normal,clearcoat_enabled);
  let rough=s.roughness;
- let coat=s.coat;
+ let coat=select(0.,s.coat,clearcoat_enabled);
  let coat_rough=s.coat_roughness;
  let emission=s.emission;
  let v=s.view;
@@ -877,7 +901,7 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  let multi=select(ibl.multi*base_share,vec3(0.),probe_hit);
  var diffuse=ibl.diffuse*base_share+sheen;
  let reduced_ao=toon.enabled && !context.material_occlusion && toon.rim.w<1.;
- let deferred_candidate=deferred_gi_enabled && !probe_hit && !s.moving && !s.coat_normal_mapped;
+ let deferred_candidate=deferred_gi_enabled && !probe_hit && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped);
  // Grid visibility belongs to the receiver, independent of light direction.
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
@@ -943,32 +967,36 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
    ambient=diffuse*irradiance.light;
    color+=(diffuse+multi)*irradiance.light;
   }
-  let cluster=context.clusters;
-  let end=cluster.first+cluster.lights;
-  if cluster.first<end {
-   // What the lights' shadow lookups share at this pixel, found once.
-   var shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
-   for (var at=cluster.first;at<end;at++) {
-    let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,&shadow_pixel);
-    if light.visibility>0. || light.transmitted_visibility>0. {
-     color+=surface_visible_light(s,reflectance,light,toon,false).radiance;
+  if local_lights_enabled {
+   let cluster=context.clusters;
+   let end=cluster.first+cluster.lights;
+   if cluster.first<end {
+    // What the lights' shadow lookups share at this pixel, found once.
+    var shadow_pixel=local_shadow_pixel(context.pixel,context.receiver);
+    for (var at=cluster.first;at<end;at++) {
+     let light=scene_light_sample_at(cluster_item(at),s.position,n,coat_n,s.geometry_normal,context.pixel,context.receiver,transmits,back,0.,context.position_dx,context.position_dy,&shadow_pixel);
+     if light.visibility>0. || light.transmitted_visibility>0. {
+      color+=surface_visible_light(s,reflectance,light,toon,false).radiance;
+     }
     }
    }
   }
  }
  if context.environment_specular {
-  let lobes=specular_lobes(n,coat_n,v,base_lobe.f0,base_lobe.f90,rough,dfg,coat,coat_rough,s.anisotropy,lookup_tables,environment_sampler);
+  let aniso=select(vec4(0.),s.anisotropy,anisotropy_enabled);
+  let lobes=specular_lobes(n,coat_n,v,base_lobe.f0,base_lobe.f90,rough,dfg,coat,coat_rough,aniso,lookup_tables,environment_sampler);
   let traced=context.traced;
   for (var lobe=SPECULAR_BASE;lobe<=SPECULAR_COAT;lobe++) {
-   if lobe==SPECULAR_COAT && coat<=0. {
+   if lobe==SPECULAR_COAT && (!clearcoat_enabled || coat<=0.) {
     continue;
    }
    // The material's occlusion occludes the probes' and the sky's shares,
    // the cascades' sky visibility the sky's alone
    // (occlusion_environment).
+   let is_coat=clearcoat_enabled && lobe==SPECULAR_COAT;
    let resolved=probe_environment(s.position,lobes[lobe].direction,lobes[lobe].roughness);
-   let occluded=occlusion_environment(lobes[lobe],lobe==SPECULAR_COAT,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);
-   let environment=occluded*s.environment_scale;
+   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);
+   let environment=occluded*select(1.,s.environment_scale,anisotropy_enabled);
    if lobe==specular_traced_lobe(coat) && specular_traces(lobes[lobe].roughness,traced.cutoff*traced.cutoff) {
     let fade=specular_trace_fade(lobes[lobe].roughness,traced.cutoff,traced.fade);
     color+=specular_traced(lobes[lobe],traced.reflected,fade,environment);
@@ -987,7 +1015,7 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  // evaluateMaterial) and Godot b130438 (scene_forward_clustered.glsl) add
  // emission after the coat instead. A dynamic GI probe hit, which takes
  // diffuse light alone beneath no layer, takes its emission whole too.
- color+=emission*select(1.-reflectance.coat_fresnel,1.,probe_hit);
+ color+=emission*select(1.-reflectance.coat_fresnel,1.,probe_hit || !clearcoat_enabled);
  if visibility<1. {
   let multi_occlusion=occlusion_multiscatter(specular_nv(n,v),rough,visibility,base_lobe.f0);
   color=occlusion_ambient(color,ambient,ambient_multi,occlusion_diffuse(visibility,albedo),multi_occlusion);
@@ -997,7 +1025,7 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
   // `ambient_multi` would hold for each unit of it beneath the coat, as
   // surface_irradiance's `under_coat` takes it. The diffuse colour in that
   // light is the response's, whatever the light's colour.
-  let under_coat=1.-reflectance.coat_fresnel;
+  let under_coat=select(1.,1.-reflectance.coat_fresnel,clearcoat_enabled);
   return Shaded(color,diffuse*under_coat,multi*under_coat,1.,occlusion_albedo(albedo,diffuse),true);
  }
  // Source completion's occlusion of the ambient diffuse bounces on the one

@@ -1420,3 +1420,189 @@ fn pulled_depth_prepass_matches_source_vs_across_rigid_deforming_shaded_and_scat
         }
     }
 }
+
+// Plausible defects: two-pass opaque still runs `light culling before geometry`
+// when all decals are outside the view frustum; or skipping it leaks frame 1's
+// stale decal tile counts onto frame 2's G-buffer; or skips opaque light
+// culling and drops the point light.
+#[test]
+fn two_pass_skips_sky_cull_when_decals_out_of_frustum_without_leaking_stale_decals() {
+    let Some((device, queue)) = test_support::device_choosing(|adapter| {
+        crate::graphics_device::features(adapter)
+            | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY)
+    }) else {
+        return;
+    };
+    let mut scene = Scene::new(&device, &queue);
+    let mut wall = test_support::cube();
+    wall.meshes = vec![square(-2., 3.)];
+    wall.materials[0].base = [0.9, 0.9, 0.9, 1.];
+    wall.materials[0].roughness = 0.8;
+    test_support::add_static(&device, &queue, &mut scene, wall);
+
+    // A bright red decal image and a white point light in view.
+    let red_image = scene
+        .add_decal_image(crate::asset::Image::Rgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        )))
+        .unwrap();
+    let in_view = crate::Decal {
+        position: Vec3::new(0., 0., -2.),
+        rotation: glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        size: Vec3::new(4., 1., 4.),
+        base_color: red_image,
+        normal: None,
+        metallic_roughness: None,
+        color: [1.; 4],
+        base_color_mix: 1.,
+        upper_fade: 0.,
+        lower_fade: 0.,
+        normal_fade: 0.,
+    };
+    let decal_id = scene.add_decal(&device, &queue, in_view).unwrap();
+    scene
+        .add_light(
+            &device,
+            &queue,
+            crate::Light {
+                position: Vec3::new(0., 0., -0.5),
+                shape: crate::LightShape::Point {
+                    radius: crate::LightShape::DEFAULT_RADIUS,
+                },
+                color: [1.; 3],
+                intensity: 15.,
+                range: 10.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut settings = Settings {
+        ambient_occlusion: AmbientOcclusionQuality::Off,
+        antialiasing: Antialiasing::Off,
+        ..Settings::default()
+    };
+    settings.diagnostics.disable.fused_opaque = true;
+
+    let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+    let mut timing = crate::timing::GpuTiming::new(&device, &queue);
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("two-pass decal test output"),
+        size: wgpu::Extent3d {
+            width: SIZE[0],
+            height: SIZE[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&Default::default());
+    let input = FrameInput::new(Camera {
+        view: Mat4::IDENTITY,
+        projection: perspective(1., 1., 0.1),
+        eye: Vec3::ZERO,
+    });
+    let center = (SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) as usize;
+
+    let mut render_frame = |scene: &mut Scene| {
+        if let Some(t) = timing.as_mut() {
+            let _ = t.begin_frame(&device, &queue);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            scene,
+            &input,
+            &settings,
+            &output_view,
+            timing.as_ref(),
+        );
+        queue.submit([encoder.finish()]);
+        if let Some(t) = timing.as_mut() {
+            t.submitted(&queue);
+        }
+        renderer.finish_frame(scene);
+        let has_decals = renderer.view.views.clusters.has_decals();
+        let color = test_support::read_view(&device, &queue, &renderer.targets().color, SIZE);
+        let normal = test_support::read_view(&device, &queue, &renderer.targets().normal, SIZE);
+        let material = test_support::read_view(&device, &queue, &renderer.targets().material, SIZE);
+        let passes = timing.as_mut().map(|t| {
+            for _ in 0..8 {
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                if let Some(frame) = t.begin_frame(&device, &queue).next_back() {
+                    return frame.passes;
+                }
+            }
+            panic!("frame timings did not complete");
+        });
+        (has_decals, color, normal, material, passes)
+    };
+
+    // Frame 1: decal in view -> preliminary sky-depth cull runs and red decal applies.
+    let (f1_decals, f1_color, _, _, f1_passes) = render_frame(&mut scene);
+    assert!(f1_decals, "frame 1 decal is in frustum");
+    if let Some(passes) = f1_passes {
+        assert!(
+            passes
+                .iter()
+                .any(|p| p.name == "light culling before geometry"),
+            "frame 1 must run preliminary sky-depth light cull: {passes:?}"
+        );
+    }
+    let c1 = f1_color[center];
+    assert!(
+        c1[0] > 0.1 && c1[0] > c1[1] * 2.0,
+        "frame 1 wall should be tinted red by decal: {c1:?}"
+    );
+
+    // Frame 2: move decal far behind camera while point light stays in view.
+    let out_of_view = crate::Decal {
+        position: Vec3::new(0., 0., 50.),
+        ..in_view
+    };
+    scene.set_decal(&queue, decal_id, out_of_view).unwrap();
+    let (f2_decals, f2_color, f2_normal, f2_material, f2_passes) = render_frame(&mut scene);
+    assert!(!f2_decals, "frame 2 decal is outside frustum");
+    if let Some(passes) = f2_passes {
+        assert!(
+            !passes
+                .iter()
+                .any(|p| p.name == "light culling before geometry"),
+            "frame 2 must skip preliminary sky-depth light cull: {passes:?}"
+        );
+        assert!(
+            passes.iter().any(|p| p.name == "light culling"),
+            "frame 2 must still run opaque light culling for the point light: {passes:?}"
+        );
+    }
+    let c2 = f2_color[center];
+    assert!(
+        c2[0] > 0.1 && (c2[0] - c2[1]).abs() < 1e-3 && (c2[1] - c2[2]).abs() < 1e-3,
+        "frame 2 wall must be neutral white lit by point light with zero stale red decal: {c2:?}"
+    );
+
+    // Frame 3: remove decal completely -> Frame 2 must match Frame 3 identically.
+    scene.remove_decal(decal_id).unwrap();
+    let (f3_decals, f3_color, f3_normal, f3_material, _) = render_frame(&mut scene);
+    assert!(!f3_decals);
+    assert_eq!(
+        f2_color, f3_color,
+        "frame 2 color must match decal-free frame 3"
+    );
+    assert_eq!(
+        f2_normal, f3_normal,
+        "frame 2 normal must match decal-free frame 3"
+    );
+    assert_eq!(
+        f2_material, f3_material,
+        "frame 2 material must match decal-free frame 3"
+    );
+}
