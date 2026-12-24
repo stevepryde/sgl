@@ -47,14 +47,16 @@ fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec
  let side=grid.cell*f32(g.n);
  let value=voxel_level(atlas,linear,c,(centre-grid.origin)/side,d,level,(q-grid.origin)/side);
  // Check the near half of the footprint along the receiver's strongest
- // axis. Filtering through depth can give a solid sheet fractional
- // opacity, even though it spans the entire transverse footprint.
+ // axis at the cone ray's midpoint (0.5 * travel). Filtering through depth
+ // can give a solid sheet fractional opacity, even though it spans the
+ // entire transverse footprint; evaluating at the midpoint avoids sampling
+ // ceilings overhead behind oblique cones in covered galleries.
  let n=abs(geometry);
  let axis=select(select(2u,1u,n.y>=n.z),0u,n.x>=max(n.y,n.z));
  if d[axis]*geometry[axis]<=0. { return VoxelTap(share*value,share); }
  let facing=sign(d[axis]);
- var probe=p-travel*d;
- let start=(probe[axis]-grid.origin[axis])/pitch;
+ let start=(p[axis]-travel*d[axis]-grid.origin[axis])/pitch;
+ var probe=p-.5*travel*d;
  probe[axis]=q[axis]-facing*.5*pitch;
  let dims=vec3<f32>(textureDimensions(atlas,level));
  let z=dims.z;
@@ -71,11 +73,17 @@ fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec
   texel[axis]=clamp(texel[axis]+facing,.5,z-.5);
   cover=voxel_over(cover,textureSampleLevel(atlas,linear,(texel+offset)/dims,f32(level)));
  }
- // At coverage a, at least max(0, 2a−1) of either half must be
- // covered. Cap each channel in radiance space before increasing
- // opacity. A unit-radiance field must stay at one after adding sky.
- let weight=saturate(2.*cover.a-1.);
- let occluded=vec4(min(value.rgb/max(1e-20,value.a),cover.rgb/max(.5,cover.a)),1.);
+ // Enforce opaque near-half coverage when blocking open sky or brighter
+ // light behind it; never inflate a finite bright emitter's premultiplied
+ // radiance or perturb a uniform white furnace where the near layer already
+ // matches the tap's radiance.
+ let v_rad=value.rgb/max(1e-20,value.a);
+ let c_rad=cover.rgb/max(.5,cover.a);
+ let v_peak=max(v_rad.x,max(v_rad.y,v_rad.z));
+ let c_peak=max(c_rad.x,max(c_rad.y,c_rad.z));
+ let dark_blocker=select(1.,1.-smoothstep(.8,.98,c_peak/max(1e-6,v_peak)),value.a>1e-4 && c_peak>1e-4);
+ let weight=smoothstep(.5,.95,cover.a)*dark_blocker;
+ let occluded=vec4(min(v_rad,c_rad),1.);
  return VoxelTap(share*mix(value,occluded,weight),share);
 }
 
@@ -259,17 +267,87 @@ fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geome
  return visibility;
 }
 
-// The dominant direction supplies the sharp lobe. Reuse the diffuse
-// quadrature for the broad part without tracing additional sky rays.
-fn voxel_sky(atlas:texture_3d<f32>,g:VoxelGiUniform,p:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>,occ:f32)->f32{
- let start=voxel_start(p,geometry,voxel_pitch(g,p));
- let centre=voxel_sky_ray(atlas,g,p,geometry,start,sky.xyz);
- return voxel_sky_response(centre,sky.w,occ);
+// Glossy specular sky occlusion cone. Smoothly integrates visibility
+// over the GGX lobe aperture (tan half-angle = alpha) so normal-mapped
+// rough surfaces never snap discontinuously across voxel boundaries.
+// At most SKY_CONE_STEPS taps; unvisited space stays transparent.
+const SKY_CONE_STEPS=32u;
+fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->vec2<f32> {
+ let grid=g.cascades[c];
+ let side=grid.cell*f32(g.n);
+ let inside=all(p>=grid.origin) && all(p<grid.origin+vec3(side));
+ if !inside { return vec2(0.); }
+ var share=1.;
+ if c+1u<g.count {
+  let limit=.5*f32(g.n);
+  let r=voxel_radius(g,p)/grid.cell;
+  share=1.-smoothstep(limit-2.,limit,r);
+  if share==0. { return vec2(0.); }
+ }
+ // Keep the sample's normal-axis coordinate clear of the receiver's own
+ // mip cell so grazing glossy cones never self-occlude on an opaque floor,
+ // while snapping the axial coordinate to its texel centre so one-cell
+ // shells never dilute along depth.
+ let dims=vec3<f32>(textureDimensions(atlas,level));
+ let s=dims.z;
+ var coord=((p-grid.origin)/side)*s;
+ let n=abs(geometry);
+ let g_axis=select(select(2u,1u,n.y>=n.z),0u,n.x>=max(n.y,n.z));
+ let r_cell=floor(((receiver[g_axis]-grid.origin[g_axis])/side)*s);
+ if geometry[g_axis]>0. {
+  coord[g_axis]=max(coord[g_axis],r_cell+1.5);
+ } else {
+  coord[g_axis]=min(coord[g_axis],r_cell-.5);
+ }
+ let ax=clamp(floor(coord)+.5,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
+ let uvw=select(clamp(coord,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.),ax,level==0u);
+ let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
+ let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))/dims,f32(level)).a;
+ let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))/dims,f32(level)).a;
+ let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))/dims,f32(level)).a;
+ let projected=vec3(a,b,z)*smoothstep(vec3(0.),vec3(.05),abs(d)+vec3(cone_alpha));
+ let alpha=saturate(projected.x+projected.y+projected.z);
+ return vec2(share*alpha,share);
 }
-fn voxel_sky_response(centre:f32,alpha:f32,occ:f32)->f32{
- // Preserve exact visibility at either endpoint. Only a partially
- // covered ray has uncertain coverage. Its available headroom bounds
- // the contribution of the broad lobe, peaking at half coverage.
- let uncertainty=4.*centre*(1.-centre);
- return mix(centre,1.-saturate(occ),alpha*uncertainty);
+fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>,alpha:f32)->f32 {
+ let base=g.cascades[0].cell;
+ let outer=g.cascades[g.count-1u];
+ let max_dist=outer.cell*f32(g.n)*1.732051;
+ let limit=.5*f32(g.n);
+ let aperture=2.*alpha;
+ var dist=0.;
+ var opacity=0.;
+ for(var i=0u;i<SKY_CONE_STEPS;i++){
+  if opacity>=1. || dist>max_dist { break; }
+  let p=start+d*dist;
+  let r=voxel_radius(g,p);
+  let c_r=u32(r>=limit*base)+u32(r>=2.*limit*base)+u32(r>=4.*limit*base);
+  let c=min(g.count-1u,c_r);
+  let min_cell=g.cascades[c].cell;
+  let max_cell=min_cell*f32(1u<<VOXEL_LAST_MIP);
+  let diameter=clamp(aperture*dist,min_cell,max_cell);
+  let mip=u32(max(0.,round(log2(diameter/min_cell))));
+  let level=min(VOXEL_LAST_MIP,mip);
+  let a=voxel_sky_cone_tap(atlas,linear,g,c,receiver,p,d,geometry,alpha,level);
+  var tap=a.x;
+  if a.y<1. && c+1u<g.count {
+   let b=voxel_sky_cone_tap(atlas,linear,g,c+1u,receiver,p,d,geometry,alpha,max(level,1u)-1u);
+   tap+=(1.-a.y)*b.x;
+  }
+  opacity=opacity+(1.-opacity)*tap;
+  dist+=max(min_cell,.5*diameter);
+ }
+ return 1.-saturate(opacity);
+}
+
+// Mirrors trace an exact mip-0 DDA ray; rougher surfaces trace a
+// roughness-matched glossy cone so normal-mapped materials integrate
+// sky occlusion smoothly across edges.
+fn voxel_sky(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>)->f32{
+ let cell=voxel_pitch(g,p);
+ let start=voxel_start(p,geometry,cell);
+ if sky.w<=1e-4 {
+  return voxel_sky_ray(atlas,g,p,geometry,start,sky.xyz);
+ }
+ return voxel_sky_cone(atlas,linear,g,p,geometry,start,sky.xyz,sky.w);
 }

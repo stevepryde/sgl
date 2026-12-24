@@ -381,10 +381,10 @@ impl Fixture {
     return;
    }
    if q.p.w== -4. {
-    results[id.x]=vec4(0.,0.,0.,voxel_sky(atlas,g,q.p.xyz,q.n.xyz,q.v,light.a));
+    results[id.x]=vec4(0.,0.,0.,voxel_sky(atlas,linear,g,q.p.xyz,q.n.xyz,q.v));
     return;
    }
-   results[id.x]=vec4(light.rgb,voxel_sky(atlas,g,q.p.xyz,q.n.xyz,sky,light.a));
+   results[id.x]=vec4(light.rgb,voxel_sky(atlas,linear,g,q.p.xyz,q.n.xyz,sky));
   }
  }
  "#,

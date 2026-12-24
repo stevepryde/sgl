@@ -13,7 +13,7 @@ fn gi_transport(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>)->
  if gi_coverage(p)==0. { return GiTransport(vec4(0.),1.); }
  let g=frame.dynamic_gi;
  let v=voxel_diffuse(dynamic_gi_atlas,linear_sampler,g,p,normal,geometry);
- return GiTransport(v,voxel_sky(dynamic_gi_atlas,g,p,geometry,sky,v.a));
+ return GiTransport(v,voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky));
 }
 fn gi_receiver(p:vec3<f32>,normal:vec3<f32>,scale:f32,t:GiTransport)->VolumeLight{
  let escaped=gi_ambient(normal,scale)*(1.-saturate(t.bounce.a));

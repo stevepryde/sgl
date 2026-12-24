@@ -38,9 +38,7 @@ const GI_BLOCK=4u;
   let base=gbuffer_base_normal(normals);
   let geometry=gbuffer_coat_normal(normals);
   let sky=source_sky(base,geometry,view,gbuffer_material(textureLoad(receiver_material,p,0)),gbuffer_anisotropy(anisotropy));
-  // Zero broad-lobe weight keeps the raw ray visibility. Apply
-  // roughness only after reconstruction with the receiving material.
-  let t=gi_transport(world,geometry,base,vec4(sky.xyz,0.));
+  let t=gi_transport(world,geometry,base,sky);
   return HalfGi(min(vec4(65504.),t.bounce),vec4(octahedral_encode(sky.xyz),sky.w,t.visibility+2.*f32(i)));
  }
  return HalfGi(vec4(0.),vec4(0.,0.,0.,-1.));
@@ -72,7 +70,7 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
    // (tan(theta) = alpha), allowing for octahedral roundoff.
    let slope=min(value.z,sky.w);
    let alignment=min(.999,inverseSqrt(1.+slope*slope));
-   if dot(octahedral_decode(value.xy),sky.xyz)>=alignment {
+   if dot(octahedral_decode(value.xy),sky.xyz)>=alignment && abs(value.z-sky.w)<=.15 {
     visibility+=weight*(value.a-2.*f32(code));
     compatible+=weight;
    }
@@ -81,11 +79,10 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
   if support>.01 {
    let bounce=sum/support;
    if compatible>.01 {
-    let centre=visibility/compatible;
-    return GiTransport(bounce,voxel_sky_response(centre,sky.w,bounce.a));
+    return GiTransport(bounce,saturate(visibility/compatible));
    }
    if gi_coverage(world)==0. { return GiTransport(bounce,1.); }
-   return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,frame.dynamic_gi,world,geometry,sky,bounce.a));
+   return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
   }
  }
  return gi_transport(world,geometry,base,sky);
