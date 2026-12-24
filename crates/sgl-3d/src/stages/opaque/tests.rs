@@ -1166,3 +1166,257 @@ fn an_orthographic_camera_shades_every_surface_along_its_axis() {
         }
     }
 }
+
+// Opaque depth prepass pulls 12-byte positions from group 3 (`caster_positions`)
+// for rigid meshes and scatter LOD 0, and falls back to `scene_pulled_position`
+// for deforming meshes, shader-displaced meshes, and scatter LOD alternatives.
+// Its @invariant clip depth must match `source_vs` bit-for-bit so `Equal` passes
+// (fused, lighting, anisotropy fallback) with read-only `depth_ops: None`
+// produce byte-identical targets to the split G-buffer + lighting path.
+#[test]
+fn pulled_depth_prepass_matches_source_vs_across_rigid_deforming_shaded_and_scatter() {
+    let Some(adapter) = test_support::adapter() else {
+        return;
+    };
+    // Exercise both the full fused/split comparison and the 32-byte anisotropy
+    // fallback path (read-only depth on GBufferAnisotropy + Lighting).
+    let budgets = [adapter.limits().max_color_attachment_bytes_per_sample, 32];
+    for budget in budgets {
+        let (device, queue) = device_at_budget(&adapter, budget);
+        let mut scene = Scene::new(&device, &queue);
+        let mut base = test_support::cube();
+        base.materials[0].anisotropy_strength = 0.4;
+        for v in &mut base.meshes[0].vertices {
+            v.tangent = Vec3::from(v.normal)
+                .any_orthonormal_vector()
+                .extend(1.)
+                .to_array();
+        }
+        // 1. Rigid mesh (pulls 12-byte positions from caster_positions).
+        let rigid_model = scene
+            .add_asset(&device, &queue, base.clone())
+            .unwrap()
+            .model;
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::new(-1.4, 0.5, -4.))
+                        * Mat4::from_scale(Vec3::splat(0.45)),
+                    ..InstanceState::new(rigid_model)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        // 2. Deforming (skinned) mesh (falls back to scene_deformed_position).
+        let mut skinned = base.clone();
+        for mesh in &mut skinned.meshes {
+            mesh.deformation.influences = vec![
+                crate::deformation::Influence {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.],
+                };
+                mesh.vertices.len()
+            ];
+        }
+        let skinned_model = scene.add_asset(&device, &queue, skinned).unwrap().model;
+        let skinned_id = scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::new(1.4, 0.5, -4.))
+                        * Mat4::from_scale(Vec3::splat(0.45)),
+                    ..InstanceState::new(skinned_model)
+                },
+                Mobility::Moving,
+            )
+            .unwrap();
+        scene
+            .set_instance_deformation(&queue, skinned_id, &[Mat4::from_rotation_y(0.35)], &[])
+            .unwrap();
+        // 3. Shader-displaced opaque mesh (`depth_has_shader = true`).
+        let shader = test_support::add_test_shader(&mut scene);
+        let shaded_ids = scene.add_asset(&device, &queue, base.clone()).unwrap();
+        test_support::set_shader(&mut scene, &queue, shaded_ids.materials[0], (shader, 0.5));
+        test_support::set_test_params(
+            &mut scene,
+            &queue,
+            shaded_ids.materials[0],
+            test_support::TestShaderParams {
+                direction: [0., 1., 0.],
+                amplitude: 0.2,
+                frequency: 1.,
+                ..Default::default()
+            },
+        );
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState {
+                    pose: Mat4::from_translation(Vec3::new(-1.4, -0.7, -4.))
+                        * Mat4::from_scale(Vec3::splat(0.45)),
+                    ..InstanceState::new(shaded_ids.model)
+                },
+                Mobility::Static,
+            )
+            .unwrap();
+        // 4. Scatter instances: near placement forces LOD 0 (12-byte
+        // caster_positions slab) and far placement forces LOD 1 (NO_POSITIONS
+        // scene_source fallback), in disjoint bottom-right sub-regions.
+        let scatter_model = scene
+            .add_asset(&device, &queue, base.clone())
+            .unwrap()
+            .model;
+        let mut lod_asset = base;
+        lod_asset.meshes[0].vertices = lod_asset.meshes[0]
+            .vertices
+            .iter()
+            .map(|v| Vertex {
+                position: (Vec3::from(v.position) * 0.9).to_array(),
+                ..*v
+            })
+            .collect();
+        let lod_model = scene.add_asset(&device, &queue, lod_asset).unwrap().model;
+        let max_error = 0.05;
+        scene
+            .set_mesh_lods(
+                scatter_model,
+                0,
+                vec![crate::lod::MeshLod {
+                    model: lod_model,
+                    mesh: 0,
+                    max_error,
+                }],
+            )
+            .unwrap();
+        let near_pose = Mat4::from_translation(Vec3::new(0.45, -0.7, -2.5))
+            * Mat4::from_scale(Vec3::splat(0.45));
+        let far_pose = Mat4::from_translation(Vec3::new(10.0, -7.0, -25.0))
+            * Mat4::from_scale(Vec3::splat(1.4));
+        let projection = perspective(1., 1., 0.1);
+        let bounds = [Vec3::splat(-0.5), Vec3::splat(0.5)];
+        assert!(
+            crate::shading::lod::projected_error(
+                [near_pose, Mat4::IDENTITY, projection],
+                bounds,
+                max_error,
+                SIZE
+            ) > f64::from(crate::shading::lod::LOD_PIXELS),
+            "near scatter placement must select LOD 0 (caster_positions slab)"
+        );
+        assert!(
+            crate::shading::lod::projected_error(
+                [far_pose, Mat4::IDENTITY, projection],
+                bounds,
+                max_error,
+                SIZE
+            ) <= f64::from(crate::shading::lod::LOD_PIXELS),
+            "far scatter placement must select LOD 1 (NO_POSITIONS fallback)"
+        );
+        let batch = crate::ScatterBatch::new(
+            scatter_model,
+            &[
+                crate::ScatterInstance {
+                    pose: near_pose,
+                    shader_data: [0.; 4],
+                },
+                crate::ScatterInstance {
+                    pose: far_pose,
+                    shader_data: [0.; 4],
+                },
+            ],
+        )
+        .unwrap();
+        scene.add_scatter(&device, &queue, batch).unwrap();
+
+        let settings = Settings {
+            ambient_occlusion: AmbientOcclusionQuality::Off,
+            antialiasing: Antialiasing::Off,
+            diagnostics: crate::settings::Diagnostics {
+                capture_source_id: true,
+                ..Default::default()
+            },
+            ..Settings::default()
+        };
+        let mut renderer = TestRenderer::for_test(&device, &queue, SIZE, &settings);
+        let mut input = FrameInput::new(Camera {
+            view: Mat4::IDENTITY,
+            projection,
+            eye: Vec3::ZERO,
+        });
+        input.elapsed_seconds = 1.;
+        input.directional_lights[0] = Some(crate::DirectionalLight {
+            direction: Vec3::new(0.2, -0.5, -1.).normalize(),
+            color: [1.; 3],
+            illuminance: 2.,
+            shadow: None,
+            ..Default::default()
+        });
+        let mut frame = renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &settings);
+        let fused_fits = renderer.test_fused_fits(renderer.targets().gbuffer());
+        let mut run = |fused| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_test_opaque(&device, &queue, &mut encoder, &scene, &mut frame, fused);
+            queue.submit([encoder.finish()]);
+            let shared = renderer.targets();
+            [
+                ("depth", &shared.depth),
+                ("normal", &shared.normal),
+                ("material", &shared.material),
+                ("f0", &shared.f0),
+                ("anisotropy", &shared.anisotropy),
+                ("motion", &shared.motion),
+                ("color", &shared.color),
+                ("ambient", &shared.ambient),
+                ("source identity", &shared.source_id),
+            ]
+            .map(|(name, view)| {
+                let tex = view.texture();
+                let bpp = tex.format().block_copy_size(None).unwrap();
+                (name, test_support::read(&device, &queue, tex, bpp))
+            })
+        };
+        let split = run(false);
+        // Verify all 4 quadrants actually rasterized geometry.
+        let depth_bytes = &split[0].1;
+        let has_depth_in = |x0: u32, x1: u32, y0: u32, y1: u32, range: std::ops::Range<f32>| {
+            (y0..y1).any(|y| {
+                (x0..x1).any(|x| {
+                    let i = ((y * SIZE[0] + x) * 4) as usize;
+                    range.contains(&f32::from_le_bytes(
+                        depth_bytes[i..i + 4].try_into().unwrap(),
+                    ))
+                })
+            })
+        };
+        let has_depth = |x0, x1, y0, y1| has_depth_in(x0, x1, y0, y1, f32::MIN_POSITIVE..1.0);
+        assert!(has_depth(0, 32, 0, 32), "budget {budget}: rigid missing");
+        assert!(
+            has_depth(32, 64, 0, 32),
+            "budget {budget}: deforming missing"
+        );
+        assert!(has_depth(0, 32, 32, 64), "budget {budget}: shaded missing");
+        assert!(
+            has_depth_in(32, 50, 32, 64, 0.02..1.0),
+            "budget {budget}: near scatter (LOD 0) missing"
+        );
+        assert!(
+            has_depth_in(52, 64, 32, 64, 0.001..0.01),
+            "budget {budget}: far scatter (LOD 1) missing"
+        );
+        // Correctness oracle: bit-exact parity between fused depth prepass and
+        // split G-buffer across rigid, deforming, shaded, and scatter LOD 0/1.
+        if fused_fits {
+            let fused = run(true);
+            for ((name, fused), (_, split)) in fused.iter().zip(&split) {
+                assert!(
+                    fused == split,
+                    "budget {budget}: fused depth prepass and split differed on {name}"
+                );
+            }
+        }
+    }
+}

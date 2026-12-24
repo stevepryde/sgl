@@ -869,7 +869,9 @@ as Bevy's `morph_vertex` subtracts `MeshUniform::first_vertex_index` (`mesh.wgsl
 or replacing a model frees its ranges for reuse; nothing creates a buffer per mesh, and a
 steady stream of bounded geometry creates none once the slabs hold its peak. The camera's
 and probes' pulled passes read vertices and indices from the ray source and bind no geometry
-buffer.
+buffer, except the opaque depth prepass (`GeometryPass::Depth`), which binds its mesh's
+12-byte positions slab at group 3 (`shading::bind::caster_positions`) for plain rigid
+geometry just as a GPU-built cascade's casters do.
 
 ## Ray source
 

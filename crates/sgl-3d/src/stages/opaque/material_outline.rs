@@ -26,10 +26,12 @@ pub(crate) fn encode(ctx: &mut FrameContext<'_>) {
             color_attachments: colors,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                depth_ops: crate::view::pipelines::depth(kind)
+                    .0
+                    .then_some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
                 stencil_ops: None,
             }),
             timestamp_writes: ctx.timing.and_then(|t| t.render_pass("material outline")),

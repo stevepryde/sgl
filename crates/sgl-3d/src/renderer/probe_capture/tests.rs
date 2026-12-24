@@ -88,7 +88,6 @@ fn camera_surfaces_exclude_specular_ibl_and_keep_diffuse_and_emission() {
             .set_material(&queue, world.materials[0], values)
             .unwrap();
         let color = target("lit surface", crate::shading::gbuffer::COLOR);
-        let motion = target("motion", crate::shading::gbuffer::MOTION);
         let depth = target("depth", crate::shading::gbuffer::DEPTH);
         renderer.prepare_test_frame(&device, &queue, &mut scene, &input, &settings);
         if capture {
@@ -99,7 +98,7 @@ fn camera_surfaces_exclude_specular_ibl_and_keep_diffuse_and_emission() {
             let attachment = crate::view::targets::attachment;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("camera and capture surfaces"),
-                color_attachments: &[attachment(&color), attachment(&motion)],
+                color_attachments: &[attachment(&color)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {

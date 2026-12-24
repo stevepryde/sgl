@@ -113,7 +113,11 @@ impl GpuList {
                             mesh: model.ray.mesh_word(mesh),
                             draw_set: 0,
                             chain: scene.candidates.chain(p.model, mesh),
-                            positions: m.positions.first,
+                            positions: if m.positions.count == 0 {
+                                crate::shading::vertex::NO_POSITIONS
+                            } else {
+                                m.positions.first
+                            },
                             flags: chunks,
                         },
                         count,
@@ -286,19 +290,18 @@ impl Run {
         pass: &mut wgpu::RenderPass<'_>,
         phase: Phase,
         kind: GeometryPass,
+        positions: &mut Option<u32>,
     ) -> usize {
         let material = scene.drawn_material(self.material);
-        let bound = binder.scatter(
-            pass,
-            scene,
-            camera_variant(material, self.mirrored, false),
-            self.material,
-            &self.raster[0].1,
-        );
-        if kind.binds_caster_positions() {
+        let variant = camera_variant(material, self.mirrored, false);
+        let bound = binder.scatter(pass, scene, variant, self.material, &self.raster[0].1);
+        if kind.binds_caster_positions(variant.alpha) {
             let p = scene.scatter.get(self.id).unwrap();
-            let m = &scene.drawn_model(p.model).meshes[self.mesh];
-            pass.set_bind_group(3, scene.geometry.positions_group(m.positions.slab), &[]);
+            let slab = scene.drawn_model(p.model).meshes[self.mesh].positions.slab;
+            if *positions != Some(slab) {
+                pass.set_bind_group(3, scene.geometry.positions_group(slab), &[]);
+                *positions = Some(slab);
+            }
         }
         if bound {
             let stride = bytes_of::<DrawInstance>(self.count);

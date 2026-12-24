@@ -131,7 +131,7 @@ fn programs() -> Vec<(&'static str, String)> {
         use crate::shading::bind::BindingTier::{Basic, Extended};
         use crate::shading::programs::{
             CameraShadows::{ContactMask, ShadowMask},
-            GeometryForm::{Blended, Camera, Plain},
+            GeometryForm::{Blended, Camera, Depth, Plain},
             ProgramShader::{Default as Ordinary, Game},
             caster_program, geometry_program,
         };
@@ -268,6 +268,29 @@ fn programs() -> Vec<(&'static str, String)> {
                     false,
                     Default::default(),
                 ),
+            ),
+            (
+                "depth_prepass",
+                geometry_program(
+                    Instance,
+                    Depth,
+                    Extended,
+                    Ordinary,
+                    false,
+                    Default::default(),
+                ),
+            ),
+            (
+                "depth_prepass_basic",
+                geometry_program(Instance, Depth, Basic, Ordinary, false, Default::default()),
+            ),
+            (
+                "depth_prepass_shader",
+                geometry_program(Instance, Depth, Extended, game, false, Default::default()),
+            ),
+            (
+                "depth_prepass_shader_basic",
+                geometry_program(Instance, Depth, Basic, game, false, Default::default()),
             ),
             (
                 "caster",
@@ -417,7 +440,6 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         view::ANISOTROPY_FS_ENTRY,
         view::SOURCE_FS_ENTRY,
         view::FUSED_OPAQUE_FS_ENTRY,
-        view::DEPTH_VS_ENTRY,
         view::DEPTH_MASKED_FS_ENTRY,
         view::BLENDED_DEPTH_FS_ENTRY,
         view::BLENDED_FS_ENTRY,
@@ -487,6 +509,10 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
         ("geometry_occlusion_specular", geometry.clone()),
         ("geometry_occlusion_specular_shader", geometry.clone()),
         ("blended_occlusion_specular_shader", geometry),
+        (view::DEPTH_PREPASS.name, vec![view::DEPTH_VS_ENTRY]),
+        ("depth_prepass_basic", vec![view::DEPTH_VS_ENTRY]),
+        ("depth_prepass_shader", vec![view::DEPTH_VS_ENTRY]),
+        ("depth_prepass_shader_basic", vec![view::DEPTH_VS_ENTRY]),
         ("caster_occlusion_specular_shader", caster.clone()),
         ("caster_shader", caster.clone()),
         ("caster_shader_basic", caster.clone()),
@@ -1725,6 +1751,7 @@ fn vertex_layouts_match_wgsl_inputs() {
             &[&DRAW_INSTANCE_LAYOUT][..],
             &[
                 (view::GEOMETRY.name, view::SOURCE_VS_ENTRY),
+                (view::DEPTH_PREPASS.name, view::DEPTH_VS_ENTRY),
                 (caster, view::SHADOW_PULLED_VS_ENTRY),
                 (caster, view::SHADOW_PULLED_UNCLIPPED_VS_ENTRY),
                 (caster, view::SHADOW_PULLED_MASKED_VS_ENTRY),

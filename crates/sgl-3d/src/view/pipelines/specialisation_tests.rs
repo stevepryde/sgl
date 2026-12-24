@@ -228,3 +228,85 @@ fn directional_shadow_passes_canonicalize_cull_none_while_local_and_camera_keep_
         );
     }
 }
+
+#[test]
+fn motion_vertices_disabled_only_for_passes_that_write_no_motion() {
+    use super::{CameraShadows, LitConstants, PipelineKey};
+    use crate::shading::gbuffer::GBufferTargets;
+    let motion_of = |pass, alpha| {
+        let key = PipelineKey::new(
+            pass,
+            Variant {
+                source: Default::default(),
+                cull: Cull::Back,
+                alpha,
+                deformed: false,
+                shader_sampled: 0,
+                uv1: 0,
+                transformed: 0,
+                occlusion_specular: false,
+                toon: false,
+                modifiers: Default::default(),
+            },
+            None,
+            (LayerConstants::ALL, LitConstants::default()),
+            false,
+            true,
+        );
+        key.constants()
+            .into_iter()
+            .find(|&(name, _)| name == "motion_vertices")
+            .map(|(_, value)| value)
+    };
+    for pass in [
+        GeometryPass::Forward,
+        GeometryPass::Lighting {
+            shadows: CameraShadows::Maps,
+            deferred_gi: false,
+            source_id: false,
+        },
+        GeometryPass::GBufferAnisotropy,
+        GeometryPass::OutlineAnisotropy,
+        GeometryPass::Blended {
+            temporal_masks: false,
+            planar: false,
+            water: false,
+        },
+        GeometryPass::TemporalComposition { footprint: false },
+        GeometryPass::PlanarCoverage,
+        GeometryPass::VolumeEntry,
+    ] {
+        assert_eq!(
+            motion_of(pass, Alpha::Opaque),
+            Some(0.),
+            "{pass:?} must disable motion_vertices"
+        );
+    }
+    assert_eq!(motion_of(GeometryPass::Depth, Alpha::Mask), Some(0.));
+    assert_eq!(motion_of(GeometryPass::Depth, Alpha::Opaque), None);
+    for pass in [
+        GeometryPass::GBuffer {
+            coated: false,
+            anisotropy: true,
+        },
+        GeometryPass::Fused {
+            shadows: CameraShadows::Maps,
+            deferred_gi: false,
+            targets: GBufferTargets::ALL,
+        },
+        GeometryPass::Receivers,
+        GeometryPass::WaterReceiver,
+        GeometryPass::OutlineFused(GBufferTargets::ALL),
+        GeometryPass::OutlineStable {
+            coated: false,
+            anisotropy: false,
+        },
+        GeometryPass::OutlineColor { source_id: false },
+    ] {
+        assert_eq!(
+            motion_of(pass, Alpha::Opaque),
+            Some(1.),
+            "{pass:?} must keep motion_vertices enabled"
+        );
+    }
+}

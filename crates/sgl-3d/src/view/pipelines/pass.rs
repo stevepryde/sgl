@@ -14,8 +14,7 @@ pub(crate) enum GeometryPass {
     OutlineColor {
         source_id: bool,
     },
-    /// Lit colour and motion with depth: probe captures and standalone
-    /// camera draws.
+    /// Lit colour with depth: probe captures and standalone camera draws.
     Forward,
     /// The G-buffer and depth: `coated` widens `MATERIAL` from `Rg8Unorm` to
     /// `Rgba8Unorm`, and `anisotropy` includes `ANISOTROPY` inline when the
@@ -180,11 +179,12 @@ impl GeometryPass {
         !matches!(self, Self::CaptureShadow | Self::LocalShadow)
     }
 
-    /// Whether the pass's casters pull their positions from a positions
-    /// slab, which its draws bind as group 3 (`shading::bind::caster_positions`):
-    /// a GPU-built cascade's.
-    pub fn binds_caster_positions(self) -> bool {
+    /// Whether the pass pulls positions from a positions slab bound as
+    /// group 3 (`shading::bind::caster_positions`): a GPU-built cascade's
+    /// casters, or the GPU-built opaque depth prepass (`alpha == Alpha::Opaque`).
+    pub fn binds_caster_positions(self, alpha: Alpha) -> bool {
         matches!(self, Self::DirectionalShadow | Self::PairedShadow)
+            || (self == Self::Depth && alpha == Alpha::Opaque)
     }
 }
 
@@ -235,7 +235,7 @@ pub(crate) fn targets(
 ) -> Vec<Option<wgpu::TextureFormat>> {
     use GeometryPass::*;
     match pass {
-        Forward => vec![Some(gbuffer::COLOR), Some(gbuffer::MOTION)],
+        Forward => vec![Some(gbuffer::COLOR)],
         OutlineStable { coated, anisotropy } | GBuffer { coated, anisotropy } => {
             let mut targets = vec![
                 Some(gbuffer::NORMAL),

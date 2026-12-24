@@ -450,7 +450,6 @@ impl SharedTargets {
 /// writes; its view is `ViewData::probe_face`.
 pub(crate) struct CaptureFace {
     pub color: wgpu::TextureView,
-    pub motion: wgpu::TextureView,
     pub depth: wgpu::TextureView,
 }
 

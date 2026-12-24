@@ -169,6 +169,7 @@ impl CameraShadows {
 pub(crate) enum GeometryForm {
     Outline,
     Plain,
+    Depth,
     Camera { shadows: CameraShadows },
     Blended,
     WaterBlended,
@@ -181,7 +182,7 @@ impl GeometryForm {
     pub fn distinct(self, tier: BindingTier, shader: ProgramShader<'_>) -> bool {
         match self {
             Self::Plain => false,
-            Self::Outline | Self::WaterBlended => true,
+            Self::Outline | Self::Depth | Self::WaterBlended => true,
             Self::Camera { shadows } => shadows != CameraShadows::Maps,
             Self::Blended => {
                 tier == BindingTier::Extended && matches!(shader, ProgramShader::Game(_))
@@ -215,6 +216,21 @@ pub(crate) static GEOMETRY: Module = Module {
         &super::FRAME_FOG,
         &super::TEMPORAL_MASKS,
         &super::TRANSMISSION,
+        &super::MATERIAL_SHADER,
+    ],
+};
+/// The fused form's opaque depth prepass, pulling 12-byte rigid positions
+/// from group 3 (`PULLED_CASTER_POSITION`).
+pub(crate) static DEPTH_PREPASS: Module = Module {
+    name: "depth_prepass",
+    source: sgl_post_fx::embed_wgsl!("depth_prepass.wgsl"),
+    deps: &[
+        &super::BIND_LIT,
+        &super::BIND_SCENE,
+        &super::SCENE_RAYS,
+        &super::VERTEX_PULL,
+        &super::MATERIAL_SURFACE_RASTER,
+        &super::PULLED_CASTER_POSITION,
         &super::MATERIAL_SHADER,
     ],
 };
@@ -260,6 +276,21 @@ pub(crate) fn geometry_program(
     occlusion_specular: bool,
     modifiers: Modifiers,
 ) -> String {
+    if form == GeometryForm::Depth {
+        return compose_shaded(
+            provider,
+            &[
+                &DEPTH_PREPASS,
+                super::material_provider(tier),
+                super::occlusion_specular_provider(tier, occlusion_specular),
+                &SHADER_SCENE_DEPTH_NONE,
+            ],
+            shader,
+            false,
+            false,
+            modifiers,
+        );
+    }
     let shadows = match form {
         GeometryForm::Camera { shadows } => shadows,
         _ => CameraShadows::Maps,
@@ -319,7 +350,7 @@ pub(crate) static CASTER: Module = Module {
         &super::SCENE_RAYS,
         &super::VERTEX_PULL,
         &super::MATERIAL_SURFACE_RASTER,
-        &super::BIND_CASTER_POSITIONS,
+        &super::PULLED_CASTER_POSITION,
         &super::MATERIAL_SHADER,
     ],
 };

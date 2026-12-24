@@ -151,20 +151,19 @@ impl PrefilterPrograms {
 }
 
 /// A face's attachments at `size`, over `color`, a view of one
-/// `gbuffer::COLOR` level that size: the motion attachment the capture's
-/// pass writes and nothing reads, and its depth.
+/// `gbuffer::COLOR` level that size, and its depth.
 fn face(device: &wgpu::Device, color: wgpu::TextureView, size: u32) -> CaptureFace {
-    let auxiliary = |format, label| {
-        image(device, size, 1, 1, format, ATTACHMENT, label).create_view(&Default::default())
-    };
-    CaptureFace {
-        color,
-        motion: auxiliary(
-            crate::shading::gbuffer::MOTION,
-            "specular probe unused motion attachment",
-        ),
-        depth: auxiliary(crate::shading::gbuffer::DEPTH, "specular probe depth"),
-    }
+    let depth = image(
+        device,
+        size,
+        1,
+        1,
+        crate::shading::gbuffer::DEPTH,
+        ATTACHMENT,
+        "specular probe depth",
+    )
+    .create_view(&Default::default());
+    CaptureFace { color, depth }
 }
 
 /// The attachments a live refresh's face renders into, at `face_size`,
@@ -194,8 +193,7 @@ pub(crate) struct ProbePrefilter {
     /// The face being captured, at the capture size, with a mip chain down
     /// to the face size.
     rendered: wgpu::Texture,
-    /// What a face renders into: `rendered`'s first level, with the motion
-    /// attachment the pass writes and nothing reads, and its depth.
+    /// What a face renders into: `rendered`'s first level and its depth.
     face: CaptureFace,
     /// The captured faces with a solid-angle mip chain for filtered
     /// importance sampling.

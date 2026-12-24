@@ -653,7 +653,7 @@ impl TestRenderer {
     }
 
     /// Draws the static capture-visible instances, whole and double-sided, into a
-    /// colour and motion pass with depth under the camera's lit group 0 of the
+    /// colour pass with depth under the camera's lit group 0 of the
     /// prepared frame: a probe face's population and pipeline from the camera.
     pub(crate) fn draw_static(
         &mut self,

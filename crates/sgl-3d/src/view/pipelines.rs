@@ -57,6 +57,9 @@ pub(crate) struct GeometryPipelines {
     /// `shadow`'s, then the caster positions group 3, for the GPU-built
     /// cascades' casters.
     pulled_shadow: PassLayout,
+    /// `lit`'s, then the caster positions group 3, for the GPU-built
+    /// opaque depth prepass.
+    pulled_depth: PassLayout,
     /// The programs of materials without a shader.
     programs: ProgramSet,
     /// The programs of each shader a material names, dropped with their
@@ -202,6 +205,10 @@ impl GeometryPipelines {
             pulled_shadow: layout(
                 "GPU-built cascade casters",
                 &[shadow, scene, material, positions],
+            ),
+            pulled_depth: layout(
+                "GPU-built opaque depth prepass",
+                &[lit, scene, material, positions],
             ),
             programs: ProgramSet::default_set(),
             shader_programs: HashMap::new(),
@@ -476,6 +483,11 @@ impl GeometryPipelines {
                 } else {
                     "fused scene geometry and lighting"
                 },
+            ),
+            Depth if key.variant.alpha == Alpha::Opaque => (
+                Program::Geometry(GeometryForm::Depth),
+                &self.pulled_depth,
+                "opaque depth prepass",
             ),
             Depth => (
                 Program::Geometry(GeometryForm::Plain),

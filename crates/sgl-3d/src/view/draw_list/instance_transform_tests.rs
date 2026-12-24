@@ -99,8 +99,7 @@ fn scaled_and_mirrored_instances_preserve_normals_and_material_sides() {
                 .into_iter()
                 .map(|format| target(&device, format))
                 .collect();
-            let color = [shading::gbuffer::COLOR, shading::gbuffer::MOTION]
-                .map(|format| target(&device, format));
+            let color = [shading::gbuffer::COLOR].map(|format| target(&device, format));
             let full_targets = shading::gbuffer::GBufferTargets {
                 coated: false,
                 anisotropy: true,

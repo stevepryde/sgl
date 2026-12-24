@@ -236,6 +236,17 @@ fn programs(tier: BindingTier, shader: ProgramShader<'_>) -> Vec<(String, String
         ),
     ));
     programs.push((
+        "depth prepass".to_owned(),
+        geometry_program(
+            Instance,
+            GeometryForm::Depth,
+            tier,
+            shader,
+            false,
+            Default::default(),
+        ),
+    ));
+    programs.push((
         "casters".to_owned(),
         caster_program(Instance, tier, shader, false, Default::default()),
     ));

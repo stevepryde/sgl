@@ -90,18 +90,14 @@ fn sky_motion(i:Backdrop)->vec2<f32> {
  let previous=view.previous_view_projection*vec4(was,0.);
  return gbuffer_encode_motion(current,previous);
 }
-// The backdrop's colour and motion at the locations of the pass it is drawn
-// in, after that pass's surfaces, where they left the cleared far depth
-// (stages/opaque/backdrop.rs): a probe capture face's, lit colour then
-// motion; the lighting pass's, lit colour, its ambient light, motion and
-// source identity; the fused pass's, the G-buffer's with lit colour at 4.
-// The others it leaves cleared.
-struct BackdropOutput {
- @location(0) color:vec4<f32>,
- @location(1) motion:vec4<f32>,
-}
-@fragment fn backdrop_fs(i:Backdrop)->BackdropOutput {
- return BackdropOutput(backdrop_color(i),vec4(sky_motion(i),0.,0.));
+// The backdrop's colour (and motion in camera passes) at the locations of
+// the pass it is drawn in, after that pass's surfaces, where they left the
+// cleared far depth (stages/opaque/backdrop.rs): a probe capture face's,
+// lit colour alone; the lighting pass's, lit colour, its ambient light,
+// motion and source identity; the fused pass's, the G-buffer's with lit
+// colour at 4. The others it leaves cleared.
+@fragment fn backdrop_fs(i:Backdrop)->@location(0) vec4<f32> {
+ return backdrop_color(i);
 }
 struct BackdropLightingOutput {
  @location(0) color:vec4<f32>,

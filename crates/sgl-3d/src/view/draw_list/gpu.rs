@@ -567,9 +567,10 @@ impl GpuList {
             );
             if !kind.outline() {
                 let mut binder = Binder::new(pipelines, kind);
+                let mut positions = None;
                 for r in self.active_scatter() {
                     if drawn(r.material) {
-                        issued += r.issue(scene, &mut binder, pass, phase, kind)
+                        issued += r.issue(scene, &mut binder, pass, phase, kind, &mut positions)
                     }
                 }
             }
@@ -596,7 +597,15 @@ impl GpuList {
             }
             for r in self.active_scatter() {
                 let kind = select(r.material == receiver, pass);
-                r.issue(scene, &mut Binder::new(pipelines, kind), pass, phase, kind);
+                let mut positions = None;
+                r.issue(
+                    scene,
+                    &mut Binder::new(pipelines, kind),
+                    pass,
+                    phase,
+                    kind,
+                    &mut positions,
+                );
             }
         }
     }
@@ -633,7 +642,7 @@ impl GpuList {
                 pass.set_bind_group(3, &scene.outlines.groups[&set.material], &[]);
             }
             let bound = binder.bind(pass, scene, variant, set.material);
-            if kind.binds_caster_positions() && positions != Some(set.positions) {
+            if kind.binds_caster_positions(variant.alpha) && positions != Some(set.positions) {
                 pass.set_bind_group(3, scene.geometry.positions_group(set.positions), &[]);
                 positions = Some(set.positions);
             }

@@ -89,3 +89,47 @@ fn sharp_level_holds_each_texels_box_average_through_cube_sampling() {
         );
     }
 }
+
+// Probe capture faces render color-only with depth; no motion texture is
+// allocated for either a live/baked prefilter or a planning capture face.
+#[test]
+fn capture_face_allocates_only_color_and_depth() {
+    let Some((instance, device, _queue)) =
+        crate::test_support::counted_device_choosing(|_, _| wgpu::Features::empty())
+    else {
+        return;
+    };
+    let textures = || {
+        instance
+            .generate_report()
+            .unwrap()
+            .hub_report()
+            .textures
+            .num_allocated
+    };
+    let before_plan = textures();
+    let planned = planning_face(&device, 64);
+    assert_eq!(
+        textures(),
+        before_plan + 2,
+        "planning_face must allocate only color and depth (no motion)"
+    );
+    drop(planned);
+    let programs = Programs::new(&crate::view::compile::Creator::now(&device)).now();
+    let before_prefilter = textures();
+    let prefilter = ProbePrefilter::new(&device, programs, 64, 64);
+    // rendered color face, face depth, captured cube, prefiltered cube.
+    assert_eq!(
+        textures(),
+        before_prefilter + 4,
+        "ProbePrefilter must allocate rendered, depth, cube and filtered only (no motion)"
+    );
+    assert_eq!(
+        prefilter.face().color.texture().format(),
+        crate::shading::gbuffer::COLOR
+    );
+    assert_eq!(
+        prefilter.face().depth.texture().format(),
+        crate::shading::gbuffer::DEPTH
+    );
+}

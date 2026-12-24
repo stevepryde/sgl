@@ -48,19 +48,6 @@ fn indexed_caster_clip(position:vec3<f32>,drawn:DrawInstance,index:u32)->vec4<f3
 @vertex fn shadow_vs(@location(0) position:vec3<f32>,drawn:DrawInstance,@builtin(vertex_index) index:u32)->@builtin(position) vec4<f32> {
  return indexed_caster_clip(position,drawn,index);
 }
-// A GPU-built cascade's caster's vertex `vertex_index` of the mesh `drawn`
-// names: its position in its positions slab, 12 bytes a vertex, as a
-// CPU-built caster list's vertex buffer reads it, rather than from the scene
-// source's 28-byte vertex records, which cost the depth-only cascades their
-// bandwidth (#192); a deforming instance's deformed position, or a mesh's
-// without slab positions from the scene source.
-fn pulled_caster_position(drawn:DrawInstance,vertex_index:u32)->vec3<f32> {
- if deformed_vertices || drawn.first_vertex==NO_POSITIONS {
-  return scene_pulled_position(drawn.object,drawn.mesh,vertex_index);
- }
- let at=(drawn.first_vertex+vertex_index)*CASTER_VERTEX_WORDS;
- return vec3(caster_positions[at],caster_positions[at+1u],caster_positions[at+2u]);
-}
 // A GPU-built cascade's caster: draw vertex `vertex` of the section `drawn`
 // names, or a dummy past its triangles.
 fn pulled_caster_clip(drawn:DrawInstance,vertex:u32)->vec4<f32> {

@@ -269,11 +269,20 @@ pub(crate) static BIND_MATERIAL: Module = Module {
     source: sgl_post_fx::embed_wgsl!("bind_material.wgsl"),
     deps: &[&MATERIAL],
 };
-/// The GPU-built directional cascades' casters' group 3: a positions slab.
+/// The GPU-built depth-only passes' group 3: a positions slab.
 pub(crate) static BIND_CASTER_POSITIONS: Module = Module {
     name: "bind_caster_positions",
     source: sgl_post_fx::embed_wgsl!("bind_caster_positions.wgsl"),
     deps: &[],
+};
+/// Position pulling for GPU-built depth-only passes (directional shadow
+/// cascades and opaque depth prepass): 12-byte positions from group 3,
+/// falling back to `scene_pulled_position` for deforming instances and meshes
+/// without slab positions.
+pub(crate) static PULLED_CASTER_POSITION: Module = Module {
+    name: "pulled_caster_position",
+    source: sgl_post_fx::embed_wgsl!("pulled_caster_position.wgsl"),
+    deps: &[&BIND_CASTER_POSITIONS, &VERTEX_PULL],
 };
 /// The blended pipelines' group 3: the screen-space method's result, the
 /// surface depth and the method's cutoff and fade.

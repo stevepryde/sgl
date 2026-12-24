@@ -305,10 +305,7 @@ impl Opaque {
             color_attachments: &attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                depth_ops: None,
                 stencil_ops: None,
             }),
             timestamp_writes: ctx
@@ -454,10 +451,7 @@ impl Opaque {
                 color_attachments: &[attachment(&targets.anisotropy)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
+                    depth_ops: None,
                     stencil_ops: None,
                 }),
                 timestamp_writes: ctx.timing.and_then(|t| t.render_pass("geometry")),
@@ -506,10 +500,7 @@ impl Opaque {
             color_attachments: &attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                depth_ops: None,
                 stencil_ops: None,
             }),
             ..Default::default()
@@ -536,7 +527,7 @@ impl Opaque {
         ctx.views.camera.recorded_since(started);
     }
 
-    /// Probe capture face `face`: `list`'s lit colour and motion with depth
+    /// Probe capture face `face`: `list`'s lit colour with depth
     /// under `lit`, from the capture's draw instances, then the sky under
     /// `unlit`; a live refresh's `timing` times it as `probe refresh
     /// faces`.
@@ -556,12 +547,12 @@ impl Opaque {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("probe capture face"),
             timestamp_writes: timing.and_then(|timing| timing.render_pass("probe refresh faces")),
-            color_attachments: &[attachment(&face.color), attachment(&face.motion)],
+            color_attachments: &[attachment(&face.color)],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &face.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.),
-                    store: wgpu::StoreOp::Store,
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),

@@ -49,18 +49,18 @@ impl BackdropPass {
     }
 
     /// The geometry pass whose targets it draws into, and the locations of
-    /// lit colour and motion among them.
-    fn targets(self) -> (GeometryPass, [usize; 2], &'static str) {
+    /// lit colour (and motion, in camera passes) among them.
+    fn targets(self) -> (GeometryPass, &'static [usize], &'static str) {
         let (shadows, deferred_gi) = (CameraShadows::Maps, false);
         match self {
-            Self::Capture => (GeometryPass::Forward, [0, 1], BACKDROP_FS_ENTRY),
+            Self::Capture => (GeometryPass::Forward, &[0], BACKDROP_FS_ENTRY),
             Self::Lighting { source_id } => (
                 GeometryPass::Lighting {
                     shadows,
                     deferred_gi,
                     source_id,
                 },
-                [0, 2],
+                &[0, 2],
                 BACKDROP_LIGHTING_FS_ENTRY,
             ),
             Self::Fused(targets) => (
@@ -69,7 +69,7 @@ impl BackdropPass {
                     deferred_gi,
                     targets,
                 },
-                [4, 2],
+                &[4, 2],
                 BACKDROP_FUSED_FS_ENTRY,
             ),
         }

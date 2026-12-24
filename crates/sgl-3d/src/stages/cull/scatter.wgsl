@@ -82,5 +82,6 @@ fn scatter_cull(@builtin(workgroup_id) wg:vec3<u32>,@builtin(local_invocation_in
  // Exactly one invocation per placement in the winding, at most one
  // increment in one region. Each region holds params.count records.
  let slot=atomicAdd(&commands[at+1u],1u);
- visible[command*params.count+slot]=DrawInstance(i,chosen.mesh,0u,triangles,params.candidate.positions);
+ let first_vertex=select(NO_POSITIONS,params.candidate.positions,chosen.mesh==params.candidate.mesh);
+ visible[command*params.count+slot]=DrawInstance(i,chosen.mesh,0u,triangles,first_vertex);
 }

@@ -207,9 +207,12 @@ impl Plan {
             return;
         }
         self.allocate();
+        self.stats.shadowed = self.placements.len();
+        self.stats.unshadowed = self.scratch.candidates.len() - self.placements.len();
+        if self.placements.is_empty() {
+            return;
+        }
         let placements = std::mem::take(&mut self.placements);
-        self.stats.shadowed = placements.len();
-        self.stats.unshadowed = self.scratch.candidates.len() - placements.len();
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         let sun_bits = frame.primary_sun.bits();
         shaded_statics(scene, frame.mask, frame.time, sun_bits, &mut shaded);
@@ -307,6 +310,9 @@ impl Plan {
     ) {
         self.rank_capture(scene, center, enabled);
         self.allocate();
+        if self.placements.is_empty() {
+            return;
+        }
         let placements = std::mem::take(&mut self.placements);
         let mut shaded = std::mem::take(&mut self.scratch.shaded);
         shaded_statics(
@@ -901,5 +907,107 @@ mod moving_tests {
                 .unwrap();
             assert_eq!(frame(&mut plan, &scene), expected, "the cube {step}");
         }
+    }
+
+    // With zero placed lights, both frame and capture planning skip collecting
+    // moving and custom-shader static casters while preserving stats, records,
+    // and cache state cleanly.
+    #[test]
+    fn zero_placed_lights_skips_caster_collection_and_preserves_state() {
+        let (device, queue) = device();
+        let mut scene = Scene::new(&device, &queue);
+        let shader = crate::test_support::add_test_shader(&mut scene);
+        let (shaded_ids, _) = crate::test_support::add_static(
+            &device,
+            &queue,
+            &mut scene,
+            crate::test_support::cube(),
+        );
+        crate::test_support::set_shader(&mut scene, &queue, shaded_ids.materials[0], (shader, 0.5));
+        let moving_model = scene
+            .add_asset(&device, &queue, crate::test_support::cube())
+            .unwrap()
+            .model;
+        scene
+            .add_instance(
+                &device,
+                &queue,
+                InstanceState::new(moving_model),
+                Mobility::Moving,
+            )
+            .unwrap();
+        // A casting light placed behind the camera frustum so candidates is
+        // empty (0 placed) while its record must be marked UNAVAILABLE.
+        let light = scene
+            .add_light(
+                &device,
+                &queue,
+                Light {
+                    position: Vec3::new(0., 0., 100.),
+                    range: 5.,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut plan = Plan::new(2048);
+        let shadow_frame = ShadowFrame {
+            eye: Vec3::ZERO,
+            mask: 1,
+            time: 0.,
+            primary_sun: Default::default(),
+            layers: LayerConstants::ALL,
+        };
+        plan.rank_lights(&scene, (Mat4::IDENTITY, Mat4::IDENTITY), true);
+        plan.prepare(&mut DrawInstances::default(), &scene, shadow_frame, true);
+        assert!(plan.faces().is_empty());
+        assert_eq!(plan.stats.shadowed, 0);
+        assert_eq!(plan.stats.unshadowed, 0);
+        assert_eq!(
+            plan.records()[light.index()],
+            LocalShadowRecord::UNAVAILABLE
+        );
+        assert!(
+            plan.scratch.shaded.is_empty() && plan.scratch.moving.is_empty(),
+            "zero placements must skip shaded static and moving caster collection"
+        );
+        plan.finish();
+
+        // Capture with local shadows disabled: 0 placed lights, skips shaded
+        // static collection, leaves prior frame stats intact, marks NONE.
+        plan.stats.shadowed = 3;
+        plan.stats.unshadowed = 1;
+        plan.prepare_capture(
+            &mut DrawInstances::default(),
+            &scene,
+            Vec3::ZERO,
+            shadow_frame,
+            false,
+        );
+        assert!(plan.faces().is_empty());
+        assert_eq!(plan.stats.shadowed, 3);
+        assert_eq!(plan.stats.unshadowed, 1);
+        assert_eq!(plan.records()[light.index()], LocalShadowRecord::NONE);
+        assert!(plan.scratch.shaded.is_empty());
+
+        // Move the light into view: cache and placement resume normally.
+        scene
+            .set_light(
+                &queue,
+                light,
+                Light {
+                    position: Vec3::ZERO,
+                    range: 9.,
+                    casts_shadow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let drawn = frame(&mut plan, &scene);
+        assert_eq!(drawn.len(), 6);
+        assert_eq!(plan.stats.shadowed, 1);
+        assert_eq!(plan.stats.unshadowed, 0);
+        assert!(!plan.scratch.shaded.is_empty());
+        assert!(!plan.scratch.moving.is_empty());
     }
 }

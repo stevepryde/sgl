@@ -346,9 +346,10 @@ impl PipelineKey {
     /// material_raster.wgsl), for the pulled passes deformed vertices, and
     /// for the camera and probe passes the layers and the lit constants and
     /// whether they write motion (`motion_vertices`, material_shader.wgsl:
-    /// not the blended draws, the depth prepass, the temporal composition
-    /// mask, the planar coverage mask or the volume layers), and for the
-    /// blended passes whether transmission is compiled in.
+    /// not probe captures, the lighting pass, the anisotropy fallback, the
+    /// blended draws, the depth prepass, the temporal composition mask, the
+    /// planar coverage mask or the volume layers), and for the blended passes
+    /// whether transmission is compiled in.
     pub(super) fn constants(self) -> Vec<(&'static str, f64)> {
         // The temporal composition's footprint marks cut-out texels too.
         let discards = self.variant.alpha == Alpha::Mask
@@ -358,11 +359,12 @@ impl PipelineKey {
             "deformed_vertices",
             f64::from(u8::from(self.variant.deformed)),
         );
+        let opaque_depth = self.pass == GeometryPass::Depth && self.variant.alpha == Alpha::Opaque;
         let mut constants = Vec::new();
         if self.pass.caster() && self.variant.alpha == Alpha::Mask && self.shader.is_some() {
             constants.extend(self.layers.map_constants());
         }
-        if !self.pass.caster() {
+        if !self.pass.caster() && !opaque_depth {
             constants.extend(self.layers.constants());
             constants.extend(self.lit.constants());
             constants.push((
@@ -371,7 +373,11 @@ impl PipelineKey {
             ));
             let motion = !matches!(
                 self.pass,
-                GeometryPass::Blended { .. }
+                GeometryPass::Forward
+                    | GeometryPass::Lighting { .. }
+                    | GeometryPass::GBufferAnisotropy
+                    | GeometryPass::OutlineAnisotropy
+                    | GeometryPass::Blended { .. }
                     | GeometryPass::Depth
                     | GeometryPass::TemporalComposition { .. }
                     | GeometryPass::PlanarCoverage
