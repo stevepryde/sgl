@@ -343,7 +343,11 @@ pub(crate) fn voxel_inputs(device: &wgpu::Device, direct: bool) -> wgpu::BindGro
         matches!(
             e.binding,
             FRAME | CLUSTERS | DECALS | DECAL_ATLAS | DECAL_SAMPLER | LINEAR_SAMPLER
-        ) || (direct && matches!(e.binding, LIGHTS | LOOKUP_TABLES | ENVIRONMENT_SAMPLER))
+        ) || (direct
+            && matches!(
+                e.binding,
+                LIGHTS | LOOKUP_TABLES | ENVIRONMENT_SAMPLER | LIGHT_GRID
+            ))
     });
     layout(device, "voxel lighting inputs", &inputs)
 }

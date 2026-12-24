@@ -761,7 +761,7 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,deferred:bool,
   sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,select(0.,s.coat,clearcoat_enabled),s.coat_roughness,select(vec4(0.),s.anisotropy,anisotropy_enabled));
  }
  let packed=quantizeToF16(gbuffer_encode_normals(normal,s.geometry_normal));
- let gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(1.,s.environment_scale,anisotropy_enabled));
+ let gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(1.,s.environment_scale,anisotropy_enabled),1.-field.a);
  let under_coat=select(1.,1.-coat_fresnel,clearcoat_enabled);
  let indirect=grid_indirect(field,normal,select(1.,s.environment_scale,anisotropy_enabled),gi);
  let sky_visibility=indirect.a;

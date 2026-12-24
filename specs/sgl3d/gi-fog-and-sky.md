@@ -329,7 +329,12 @@ with diffuse escape by roughness for partial coverage, weighting by
 zero regardless of emission. Diffuse escape uses current diffuse sky
 projection without a second cosine or π division.
 
-Inline and deferred receivers use the same sample. Inside coverage take
+Inline and deferred receivers use the same sample. Direct voxel injection
+and receiver diffuse escape gate sky light by `LightGrid` sky visibility
+(`1 − field.a`), and direct voxel injection gates directional light by
+`grid_sun`, so unloaded exterior geometry cannot leak daylight into
+grid-occluded interiors while interior emitters and local lights bounce
+normally. Inside coverage take
 the componentwise maximum of bounce and `LightGrid` local light. Outside,
 use grid light plus ambient times grid visibility. Blend specular visibility
 from grid visibility to its minimum with directional GI visibility by

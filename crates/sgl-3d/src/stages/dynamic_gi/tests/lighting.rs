@@ -364,3 +364,94 @@ fn coplanar_receivers_keep_their_own_sky_scale_in_deferred_light() {
     assert!(rgb(8)[0] > 0. && rgb(8)[1] > 0., "{:?}", rgb(8));
     assert_eq!(rgb(7), [0.; 3]);
 }
+
+#[test]
+fn light_grid_sky_occlusion_gates_voxel_gi_sky_and_sun_while_keeping_emission() {
+    let Some(mut r) = Room::new() else { return };
+    r.unit_sky();
+    r.input.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::NEG_Y,
+        illuminance: 4.,
+        ..Default::default()
+    });
+    r.floor();
+    let grid = crate::LightGrid {
+        origin: Vec3::splat(-12.),
+        cell_size: Vec3::splat(2.),
+        cells: [12, 12, 12],
+        step: 0.,
+    };
+    r.scene.set_light_grid(&r.d, &r.q, Some(grid)).unwrap();
+    let dark = vec![
+        crate::LightCell {
+            irradiance: [0.; 3],
+            sky_visibility: 0.,
+        };
+        12 * 12 * 12
+    ];
+    let dark_region = crate::PreparedLightRegion::new(grid.origin, grid.cells, &dark).unwrap();
+    r.scene.write_light_cells(&r.q, &dark_region).unwrap();
+    for quality in [Gi::Low, Gi::Medium, Gi::High] {
+        r.settings.dynamic_gi = quality;
+        r.frame();
+        // Open-topped floor inside zero-sky LightGrid must receive neither sun nor sky
+        // in the voxel atlas or in deferred receiver shading.
+        let floor_face = r.face(Vec3::new(0., 0.1, 0.), 2, true);
+        assert_eq!(
+            floor_face,
+            [0., 0., 0., 1.],
+            "{quality:?} leaked sun/sky into voxel face (or missed floor voxel): {floor_face:?}"
+        );
+        let bytes = t::read(
+            &r.d,
+            &r.q,
+            r.renderer.dynamic_gi_light().unwrap().texture(),
+            16,
+        );
+        let center: [f32; 4] = bytemuck::pod_read_unaligned(&bytes[16 * (8 * 16 + 8)..][..16]);
+        assert_eq!(
+            center,
+            [0., 0., 0., 0.],
+            "{quality:?} leaked escaped sky onto receiver: {center:?}"
+        );
+    }
+    // Emissive geometry inside the dark LightGrid must still bounce into the floor.
+    let emitter = r.plane(
+        0,
+        Vec3::new(1.7, 1.5, 0.),
+        Vec3::new(1., 2., 4.),
+        [0.; 3],
+        [6., 0., 0.],
+        Mobility::Static,
+    );
+    r.settings.dynamic_gi = Gi::High;
+    r.frame();
+    let bytes = t::read(
+        &r.d,
+        &r.q,
+        r.renderer.dynamic_gi_light().unwrap().texture(),
+        16,
+    );
+    let center: [f32; 4] = bytemuck::pod_read_unaligned(&bytes[16 * (8 * 16 + 8)..][..16]);
+    assert!(
+        center[0] > 0.05 && center[1] == 0. && center[2] == 0. && center[3] == 0.,
+        "emissive bounce should remain intact under dark LightGrid: {center:?}"
+    );
+    r.scene.remove_instance(emitter).unwrap();
+    // Opening LightGrid sky visibility must invalidate cached GI lighting and admit sun/sky.
+    let open = vec![
+        crate::LightCell {
+            irradiance: [0.; 3],
+            sky_visibility: 1.,
+        };
+        12 * 12 * 12
+    ];
+    let open_region = crate::PreparedLightRegion::new(grid.origin, grid.cells, &open).unwrap();
+    r.scene.write_light_cells(&r.q, &open_region).unwrap();
+    r.frame();
+    let floor_face = r.face(Vec3::new(0., 0.1, 0.), 2, true);
+    assert!(
+        floor_face[0] > 1.0 && floor_face[3] == 1.,
+        "opening LightGrid sky must restore voxel sun/sky lighting: {floor_face:?}"
+    );
+}

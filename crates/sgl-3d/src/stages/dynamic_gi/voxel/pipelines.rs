@@ -42,6 +42,7 @@ pub(crate) static DIRECT: Module = Module {
     deps: &[
         &shading::BIND_LIT,
         &shading::ENVIRONMENT,
+        &shading::LIGHT_GRID,
         &shading::VOXEL_CONES,
         &shading::LIGHT_REACH,
         &shading::LIGHT_COOKIE,

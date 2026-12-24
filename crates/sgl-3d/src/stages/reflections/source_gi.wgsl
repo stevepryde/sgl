@@ -90,8 +90,9 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
 fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let sky=source_sky(base,geometry_normal,v,material,aniso);
  let t=source_transport(id,world,base,geometry_normal,sky,camera);
- let gi=gi_receiver(world,base,environment_scale,t);
- let indirect=grid_indirect(grid_sample(world,geometry_normal),base,environment_scale,gi);
+ let field=grid_sample(world,geometry_normal);
+ let gi=gi_receiver(world,base,environment_scale,1.-field.a,t);
+ let indirect=grid_indirect(field,base,environment_scale,gi);
  let floor_light=frame_ambient_floor(world,camera.eye.xyz,base,indirect.a);
  return vec4(indirect.rgb+floor_light,indirect.a);
 }

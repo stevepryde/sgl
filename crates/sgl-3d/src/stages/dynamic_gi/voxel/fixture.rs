@@ -286,6 +286,7 @@ impl Fixture {
                 (LIGHTS, scene.lights.buffer().as_entire_binding()),
                 (LOOKUP_TABLES, TextureView(&scene.lookup_tables)),
                 (ENVIRONMENT_SAMPLER, Sampler(&scene.environments.sampler)),
+                (LIGHT_GRID, TextureView(scene.light_grid.view())),
             ]),
             None,
         );

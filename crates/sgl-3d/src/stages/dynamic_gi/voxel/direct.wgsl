@@ -93,21 +93,26 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
  let material=voxel_material(p,f,grid.cell,a.rgb,lit);
  let list=material.list;
  let normal=material.normal;
+ let field=grid_sample(p,material.geometry);
+ let sky_gate=1.-field.a;
+ let sun_gate=grid_sun(field);
  var budget=DIRECT_VISIBILITY_BUDGET;
- var light=gi_ambient(normal,1.);
+ var light=gi_ambient(normal,1.)*sky_gate;
  if any(light>vec3(0.)) { light*=sky_escape(c,p,material,&budget); }
  const INV_PI=1./3.14159265359;
- for(var i=0u;i<FRAME_DIRECTIONAL_LIGHTS;i++){
-  let l=frame.directional_lights[i];
-  if l.illuminance<=0. { continue; }
-  let d=normalize(l.direction_to_light);
-  let cosine=dot(d,normal);
-  if cosine<=0. {continue;}
-  var v=1.;
-  if (l.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
-   v=shadow_opacity_visibility(structural_visibility(c,p,d,1e30,true,&budget),l.shadow_opacity);
+ if sun_gate>0. {
+  for(var i=0u;i<FRAME_DIRECTIONAL_LIGHTS;i++){
+   let l=frame.directional_lights[i];
+   if l.illuminance<=0. { continue; }
+   let d=normalize(l.direction_to_light);
+   let cosine=dot(d,normal);
+   if cosine<=0. {continue;}
+   var v=sun_gate;
+   if (l.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
+    v*=shadow_opacity_visibility(structural_visibility(c,p,d,1e30,true,&budget),l.shadow_opacity);
+   }
+   light+=l.color*(l.illuminance*INV_PI*cosine*v);
   }
-  light+=l.color*(l.illuminance*INV_PI*cosine*v);
  }
  for(var i=0u;i<CLUSTER_MOST_ITEMS;i++){
   if i>=list.lights {break;}

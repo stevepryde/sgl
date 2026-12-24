@@ -131,6 +131,10 @@ impl DynamicGi {
         self.pending = None;
         let Some(tier) = effective.dynamic_gi else {
             self.field = None;
+            if let Some(p) = self.pipelines.ready_mut() {
+                p.direct_inputs.forget();
+                p.gather_inputs.forget();
+            }
             return;
         };
         let Some(p) = Pipelines::get(&mut self.pipelines, compiler) else {
@@ -267,7 +271,7 @@ impl DynamicGi {
                 (LINEAR_SAMPLER, Sampler(&ctx.scene.gi_sampler)),
             ];
             let lights = (LIGHTS, ctx.scene.lights.buffer().as_entire_binding());
-            let inputs = p.direct_inputs.get_from(
+            let inputs = p.direct_inputs.get_for_alternating(
                 ctx.device,
                 "GI direct inputs",
                 common.iter().cloned().chain([
@@ -277,7 +281,9 @@ impl DynamicGi {
                         ENVIRONMENT_SAMPLER,
                         Sampler(&ctx.scene.environments.sampler),
                     ),
+                    (LIGHT_GRID, TextureView(ctx.scene.light_grid.view())),
                 ]),
+                0,
                 None,
             );
             let pass = passes.group("GI direct lighting");
