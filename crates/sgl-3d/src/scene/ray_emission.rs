@@ -398,9 +398,8 @@ impl Scene {
             let meshes = self.models.get(model).unwrap();
             for &id in self.instances.of_model(model) {
                 let i = self.instances.get(id).unwrap();
-                if !(self.ray_reachable(id, meshes, i) || gi && i.gi_visible())
-                    || !i.ray_visible(&m.values)
-                {
+                let ray_reachable = self.ray_reachable(id, meshes, i);
+                if !(ray_reachable || gi && i.gi_visible()) || !i.ray_visible(&m.values) {
                     continue;
                 }
                 let contributes = gi
@@ -412,9 +411,10 @@ impl Scene {
                         continue;
                     }
                     wanted.gi |= contributes;
-                    wanted.moving |=
-                        reflections != WorldSpaceReflections::Off && i.mobility.is_moving();
-                    wanted.all |= reflections == WorldSpaceReflections::All;
+                    wanted.moving |= ray_reachable
+                        && reflections != WorldSpaceReflections::Off
+                        && i.mobility.is_moving();
+                    wanted.all |= ray_reachable && reflections == WorldSpaceReflections::All;
                     if contributes && mark {
                         let bounds = i.mesh_bounds(meshes, index).unwrap_or(meshes.bounds);
                         let [min, max] = posed_bounds(i.ray_edit_bounds(bounds), i.state.pose);

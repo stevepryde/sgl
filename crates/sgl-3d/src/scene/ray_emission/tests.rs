@@ -36,10 +36,16 @@ fn portable_rays_skip_deforming_emitters() {
     let before = scene.gi_edits.revision();
     for _ in 0..2 {
         scene.shader_resource_written(field).unwrap();
-        assert!(!scene.prepare_emission(&device, &queue, true, WorldSpaceReflections::All));
+        assert!(!scene.prepare_emission(&device, &queue, false, WorldSpaceReflections::All));
         assert_eq!(scene.diagnostic_resources().ray_source_live, live);
         assert_eq!(scene.gi_edits.revision(), before);
     }
+    // Voxel GI voxelizes deforming MovingStructure emitters directly, while
+    // portable reflections still leave their reflection consumers inactive.
+    scene.shader_resource_written(field).unwrap();
+    assert!(scene.prepare_emission(&device, &queue, true, WorldSpaceReflections::All));
+    assert!(!scene.ray_emission.reflects(WorldSpaceReflections::All));
+    assert!(!scene.ray_emission.reflects(WorldSpaceReflections::Moving));
 }
 
 // Read the actual packed pyramid before lighting. A single unbounded HDR

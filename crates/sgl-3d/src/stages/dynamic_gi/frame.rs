@@ -406,7 +406,7 @@ mod tests {
             projection: crate::perspective(1., 1., 0.1),
             eye: Vec3::ZERO,
         });
-        let mut b_in = a_in.clone();
+        let mut b_in = a_in;
         b_in.camera.eye = Vec3::new(0.1, 0.0, -0.1);
         let a = Inputs::new(&scene, &a_in, RenderPreset::High, true);
         let b = Inputs::new(&scene, &b_in, RenderPreset::High, true);
