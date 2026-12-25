@@ -30,7 +30,7 @@ bun scripts/tasks.ts measure-browser \
   --output .cache/sponza/captures/sunlit/hero.json
 ```
 
-- **`sponza-sunlit.json`:** `hero`, `balcony`, `curtains` views; +2.1 EV, ACES, local exposure (`0.75` highlight / `0.45` shadow), TAA, High AO, High voxel GI, 3 High cascades, 16× AF, Full res.
+- **`sponza-sunlit.json`:** `hero`, `balcony`, `curtains` views; +1.6 EV, ACES, local exposure (`0.85` highlight / `0.75` shadow), TAA, High AO, High voxel GI, 3 High cascades, 16× AF, Full res.
 - **`sponza-lamps.json`:** adds 22 shadow-casting warm point lights at source lamp positions (16 cd, 6 m range, 0.07 m radius).
 - **Native match:** run `cargo run --release -p sgl-3d-examples --example bistro -- --asset .cache/sponza/prepared/Sponza.glb --fixture examples/sgl-3d/fixtures/sponza-sunlit.json --view hero --size 1920x1080 --frames 120 --warmup 60 --output ...` (native `--frames` is total frames; add `--split` to isolate split depth/lighting passes).
 

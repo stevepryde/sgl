@@ -65,10 +65,20 @@ type Capture = { image: string; report: string };
 type ShowcaseScene = {
   id: string;
   hero: string;
-  report: string;
+  report?: string;
   thumbnail: string;
-  features: { id: string; on: string; onReport: string; off: string; offReport: string }[];
+  features: { id: string; on: string; onReport?: string; off?: string; offReport?: string }[];
 };
+
+function usesCurrentRenders(scene: ShowcaseScene): boolean {
+  const paths = [
+    scene.hero,
+    scene.thumbnail,
+    scene.report,
+    ...scene.features.flatMap((feature) => [feature.on, feature.off, feature.onReport, feature.offReport]),
+  ];
+  return paths.some((path) => typeof path === 'string' && path.startsWith('/renders/current/'));
+}
 
 const catalog: { scenes: ShowcaseScene[] } = await Bun.file(resolve(root, 'showcase/catalog.json')).json();
 const workspace = resolve(root, 'target/showcase');
@@ -99,12 +109,18 @@ async function capture(
 
 try {
   for (const scene of catalog.scenes) {
+    if (!usesCurrentRenders(scene)) {
+      console.log(`Skipping static scene ${scene.id}`);
+      continue;
+    }
     const input = inputs.get(scene.id);
     if (!input) throw new Error(`Missing showcase capture input for ${scene.id}`);
     const settings = { ...(await Bun.file(input.fixture).json()).settings, ...showcaseQuality };
     const baseline = scene.features[0];
+    if (!baseline?.onReport) throw new Error(`Missing baseline report for ${scene.id}`);
     await capture(input, settings, comparisonSize, { image: baseline.on, report: baseline.onReport });
     if (scene.hero !== baseline.on) {
+      if (!scene.report) throw new Error(`Missing hero report for ${scene.id}`);
       await capture(input, settings, input.overviewSize, { image: scene.hero, report: scene.report });
     }
     const thumbnail = capturedFile(scene.thumbnail);
@@ -116,6 +132,7 @@ try {
     for (const feature of scene.features) {
       const field = featureSettings.get(feature.id);
       if (!field) throw new Error(`Missing showcase capture setting for ${feature.id}`);
+      if (!feature.off || !feature.offReport) throw new Error(`Missing off capture for ${scene.id}/${feature.id}`);
       await capture(input, { ...settings, [field]: 'Off' }, comparisonSize, {
         image: feature.off, report: feature.offReport,
       });

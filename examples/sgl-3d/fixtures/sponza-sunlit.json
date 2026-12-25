@@ -15,10 +15,10 @@
     1080
   ],
   "warmup_frames": 60,
-  "exposure_stops": 2.1,
+  "exposure_stops": 1.6,
   "local_exposure": {
-    "highlight_contrast": 0.75,
-    "shadow_contrast": 0.45
+    "highlight_contrast": 0.85,
+    "shadow_contrast": 0.75
   },
   "ray_data": "enabled",
   "cameras": [
@@ -142,7 +142,7 @@
     "tone_mapping": "AcesFilmic",
     "anisotropic_filtering": "X16"
   },
-  "lighting": "Kloppenheim 05 HDR sky with its measured sun lobe replaced by aligned directional shadows. Authored hero camera, +2.1 EV ACES exposure with local exposure lifting the shaded galleries (shadow contrast 0.45) and holding the sunlit paving's detail (highlight contrast 0.75), High voxel GI, full geometry, no artificial fill or practical lights. Source balcony/curtains cameras remain available.",
+  "lighting": "Kloppenheim 05 HDR sky with its measured sun lobe replaced by aligned directional shadows. Authored hero camera, +1.6 EV ACES exposure with local exposure balancing the shaded galleries (shadow contrast 0.75) and sunlit paving (highlight contrast 0.85), High voxel GI, full geometry, no artificial fill or practical lights. Source balcony/curtains cameras remain available.",
   "provenance": {
     "title": "Intel Sponza 2022 with Colorful Curtains",
     "source": "https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html",

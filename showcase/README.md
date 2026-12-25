@@ -22,7 +22,7 @@ Requires the [browser setup](../CONTRIBUTING.md#setup), `cwebp`, prepared [Bistr
 bun scripts/showcase-capture.ts
 ```
 
-Pass `--bistro-assets DIR` and `--sponza-assets DIR` to override paths. The harness builds the release WebGPU example, applies a single still-quality overlay (Ultra AO, Ultra GI, High soft shadows, 16× AF, sharpening, Long contact shadows, full-res Crystal SSR, and `All` world-space reflections) to each baseline and A/B comparison (720 warmup + 60 measured frames at 1080p, plus a 4K Bistro overview), and writes PNGs, WebP thumbnails, and JSON reports to `target/showcase/site/renders/current/`. Failed runs keep logs in `target/showcase/capture-*/`.
+Pass `--bistro-assets DIR` and `--sponza-assets DIR` to override paths. The harness builds the release WebGPU example, applies a single still-quality overlay (Ultra AO, High GI, High soft shadows, 16× AF, sharpening, Long contact shadows, full-res Crystal SSR, and `All` world-space reflections) to each baseline and A/B comparison (60 warmup + 60 measured frames at 1080p, plus a 4K Bistro overview), and writes PNGs, WebP thumbnails, and JSON reports to `target/showcase/site/renders/current/`. Failed runs keep logs in `target/showcase/capture-*/`.
 
 ## Add a scene or comparison
 

@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` voxel GI `voxelize_large` compute shader previously returned early before `workgroupBarrier()` on an atomic job-count check (failing WebGPU WGSL uniformity validation in Chromium) → now checks the job bound inside lane `(0, 0)` before the barrier and exits uniformly afterward. No game-code changes are needed.
+
 - `sgl-3d` `Light` gains `emits_into_gi: bool` (default `true`) so fast-moving or decorative local lights can opt out of dynamic voxel GI injection and avoid invalidating the GI cache. Add `emits_into_gi: true` or `..Default::default()` to exhaustive `Light` literals.
 
 - `sgl-3d` voxel GI now retains direct voxel radiance in toroidal brick storage and relights only entering bricks and bricks overlapping changed GI-emitting local lights on inner-cascade scrolls and local light edits. No game-code changes are needed.
