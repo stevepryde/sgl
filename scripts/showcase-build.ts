@@ -1,4 +1,4 @@
-import { mkdir, copyFile, rename, rm } from 'node:fs/promises';
+import { mkdir, copyFile, rename, rm, cp, stat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 
 export async function buildShowcase({
@@ -73,6 +73,15 @@ export async function buildShowcase({
       }
     }
     if (!current) await copyFile(cached, destination);
+  }
+  const demos = resolve(media, 'demos');
+  try {
+    if ((await stat(demos)).isDirectory()) {
+      await cp(demos, resolve(output, 'demos'), { recursive: true });
+      console.log('Copied cached demos into ' + resolve(output, 'demos'));
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   for (const name of ['BISTRO-LICENSE.txt', 'SPONZA-LICENSE.txt']) {
     await copyFile(resolve(root, 'assets/showcase', name), resolve(output, 'credits', name));
