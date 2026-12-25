@@ -13,7 +13,7 @@ Watch the 4K **Thalassa Sanctum** showcase on YouTube, or visit the [SGL render 
 **Thalassa Sanctum** · [Watch 4K video on YouTube ↗](https://youtu.be/bCcyO-gNvuU) · [Explore the showcase ↗](https://sgl.inspiredjourneys.dev/?scene=thalassa)
 Real-time Rust and SGL3D showcase featuring hardware ray tracing, dynamic diffuse GI, world-space and planar reflections, ray-traced shadows, FSR 3.1, open-ocean swells, GPU wave wakes, shallow water caustics, a continuous underwater waterline, volumetric fog fields, spatial audio, and offline HDR multi-sample video capture.
 
-*All renders are unretouched SGL3D captures; see [capture details and scene credits](assets/showcase/README.md).*
+*All renders are unretouched SGL3D captures; capture reports and scene credits are hosted on the [render showcase](https://sgl.inspiredjourneys.dev).*
 
 ## Getting started
 

@@ -17,13 +17,6 @@ and runnable examples must be usable without access to the source games.
 [The consumer guide](../docs/README.md) routes agents by task; the root README
 introduces the project to people.
 
-The [render showcase](../showcase/README.md) is a static consumer-facing website
-of real SGL3D WebGPU captures and matched feature comparisons, deployed via the
-root `deploy.yml` to Cloudflare Workers Static Assets. Site source, scene
-metadata, and attribution live in Git while rendered media stay on Cloudflare
-and in ignored local capture directories; the site switches captured images and
-does not alter the library's composition boundary.
-
 SGL began by consolidating recurring code from AI-authored games:
 elemental_chaos (multiplayer action), shadow-sp (2D platforming), tiny / Kindred
 Acre (persistent co-op farming), and torchmates (co-op action adventure).
