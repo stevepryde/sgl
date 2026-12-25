@@ -50,8 +50,7 @@ cargo run -p sgl-direct-game
 
 ## Crates
 
-Use the same release or Git revision for all SGL dependencies. The current
-crates.io release is `0.22.0`. Velox and the shared shader checker are available from Git until their first release.
+Use the same release or Git revision for all SGL dependencies. All twelve library crates are published on crates.io under `0.23.0`.
 
 | Crate | Purpose |
 | --- | --- |

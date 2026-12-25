@@ -15,6 +15,24 @@ docs and specs the entry links.
 
 ## Unreleased
 
+## 0.23.0 — 2026-12-25
+
+Move every SGL crate to `0.23.0` together and commit the updated `Cargo.lock`.
+This release publishes [`sgl-velox`](crates/sgl-velox/README.md) and
+[`sgl-wgsl`](crates/sgl-wgsl/README.md) for the first time and requires
+game-code, data, and settings updates in `sgl-3d`: DDGI is replaced by
+automatic clipmapped voxel GI (remove `DynamicGiVolume` and
+`set_dynamic_gi_volumes`, replace `DynamicGiQuality::Ultra` with `High` or
+`Preset`, and update `DynamicGiReport` / `GpuTiming` readers), `Light` gains
+`emits_into_gi: bool`, `Mobility::Moving` now only receives GI (use
+`Mobility::MovingStructure` for moving blockers and emitters), `MorphWeight`
+gains `name` and loses `Copy`, and character motion replaces earlier
+matching/grounding helpers with `CharacterAnimator`, `MotionDatabase` (SGMM
+v1), `MotionSource::Generated`, SGBP v2 named biped libraries, and SGTN v2
+full-body transitions (rebake/retrain affected motion assets and update
+exhaustive matches/literals). Other crates need no game-code, data, or settings
+changes.
+
 - `sgl-3d` voxel GI `voxelize_large` compute shader previously returned early before `workgroupBarrier()` on an atomic job-count check (failing WebGPU WGSL uniformity validation in Chromium) → now checks the job bound inside lane `(0, 0)` before the barrier and exits uniformly afterward. No game-code changes are needed.
 
 - `sgl-3d` `Light` gains `emits_into_gi: bool` (default `true`) so fast-moving or decorative local lights can opt out of dynamic voxel GI injection and avoid invalidating the GI cache. Add `emits_into_gi: true` or `..Default::default()` to exhaustive `Light` literals.
