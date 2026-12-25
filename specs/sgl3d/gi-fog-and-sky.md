@@ -286,13 +286,22 @@ Non-casters still block local light and contribute bounce. Only
 a bounded batch of dirty bricks needs atomic storage.
 
 On resolve retain a packed list of occupied signed faces per toroidal
-brick. On a structural rebuild scan the brick counts to place groups
-of up to 64 faces in logical coordinates for indirect dispatch. Dispatch lighting
-and propagation on that list. Clear the direct target on a rebuild or
-when switching Low targets. Structural publication initializes the second
-bounce target. Reuse the published result without a scene GI dispatch
-when placement, visibility, structure, lights (including the local-light enable), environment, sky layer,
-decals and light grid are unchanged.
+brick, and retain each face's direct radiance and opacity in a toroidal
+direct-radiance buffer. On a structural rebuild scan the brick counts to
+place groups of up to 64 faces in logical coordinates for indirect dispatch.
+When only inner cascades scroll or local GI-emitting lights change, compact
+and relight only the entering bricks and bricks overlapping changed local
+light bounds; fall back to relighting all occupied faces on a fresh build,
+global lighting/structure/mask/sky/decal/light-grid change, light-edit
+journal overflow, or outermost-cascade scroll. Publish the toroidal direct
+radiance into the logical direct target (writing zero for empty faces) before
+filtering and propagation. Structural publication initializes the second
+bounce target. Local lights may opt out of GI injection with
+`Light::emits_into_gi = false` (default `true`); opted-out lights never
+contribute to voxel lighting or invalidate the cached field. Reuse the
+published result without a scene GI dispatch when placement, visibility,
+structure, GI-emitting lights (including the local-light enable), environment,
+sky layer, decals and light grid are unchanged.
 
 Inject current emission and diffuse direct illumination before shadows
 using structural visibility, including directional caster rules. Bias each

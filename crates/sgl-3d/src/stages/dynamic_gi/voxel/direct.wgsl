@@ -4,9 +4,23 @@
 // Local segments stop before testing the light's own destination cell so
 // ceiling- or wall-mounted lights never self-occlude on their backing surface.
 @group(1) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
-@group(1) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
+@group(1) @binding(2) var<storage,read_write> direct_torus:array<vec2<u32>>;
 @group(1) @binding(3) var structural:texture_3d<f32>;
+@group(1) @binding(5) var<storage,read> descriptors:ActiveFaces;
 
+fn direct_face_position(i:u32)->vec3<u32>{
+ let group=2u*(i/GI_FACE_GROUP);
+ let lane=i%GI_FACE_GROUP;
+ let span=descriptors.faces[group+1u];
+ if lane>=span>>24u { return vec3(0xffffffffu); }
+ let word=descriptors.faces[group]+active_faces.faces[(span&0xffffffu)+lane];
+ return vec3(word&1023u,(word>>10u)&255u,word>>18u);
+}
+fn store_direct(g:VoxelGiUniform,c:u32,cell:vec3<u32>,f:u32,rgb:vec3<f32>,alpha:f32){
+ let out=min(vec3(65504.),rgb);
+ let idx=voxel_index(g,c,cell)*VOXEL_FACES+f;
+ direct_torus[idx]=vec2(pack2x16float(out.rg),pack2x16float(vec2(out.b,alpha)));
+}
 
 // At most three crossings per cell of the largest side, plus handovers.
 const VISITS=VOXEL_CASCADES*(3u*48u+1u);
@@ -114,7 +128,7 @@ fn sky_escape(c:u32,p:vec3<f32>,m:VoxelMaterial,budget:ptr<function,u32>)->f32 {
 }
 @compute @workgroup_size(GI_FACE_GROUP)
 fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
- let id=face_position(lane.x);
+ let id=direct_face_position(lane.x);
  if id.x==0xffffffffu { return; }
  let g=frame.dynamic_gi;
  let f=id.x/g.n;
@@ -128,7 +142,7 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
  let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
  let material=voxel_material(p,f,grid.cell,a.rgb,lit);
  if !any(material.rho>vec3(0.)) {
-  textureStore(output_mip,id,vec4(min(vec3(65504.),emission*a.a),a.a));
+  store_direct(g,c,cell,f,emission*a.a,a.a);
   return;
  }
  let list=material.list;
@@ -157,6 +171,7 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
  for(var i=0u;i<CLUSTER_MOST_ITEMS;i++){
   if i>=list.lights {break;}
   let l=lights[cluster_item(list.first+i)];
+  if (l.flags&LIGHT_EMITS_INTO_GI)==0u { continue; }
   let reach=light_reach(l,p,normal,normal,false,0.);
   if reach.attenuation<=0. {continue;}
   let delta=l.position-p;
@@ -178,5 +193,5 @@ fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
   light+=factor*l.color*reach.attenuation*light_cookie(l,p,material.dx,material.dy);
  }
  let result=emission+light*material.rho;
- textureStore(output_mip,id,vec4(min(vec3(65504.),result*a.a),a.a));
+ store_direct(g,c,cell,f,result*a.a,a.a);
 }

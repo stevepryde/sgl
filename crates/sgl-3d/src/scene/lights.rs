@@ -207,6 +207,16 @@ fn is_spot(light: &Light) -> bool {
     matches!(light.shape, LightShape::Spot { .. })
 }
 
+/// World-space AABB affected by `light` in voxel GI, or `None` when the light
+/// is opted out (`!emits_into_gi`) or dark.
+fn gi_light_bounds(light: &Light) -> Option<[glam::Vec3; 2]> {
+    if !light.emits_into_gi || light.intensity <= 0. || !light.color.iter().any(|&c| c > 0.) {
+        return None;
+    }
+    let reach = glam::Vec3::splat(light.range);
+    Some([light.position - reach, light.position + reach])
+}
+
 /// The decal atlas's image `light` projects, sampled as colour.
 pub(crate) fn cookie_key(light: &Light) -> Option<super::decal_atlas::AtlasKey> {
     light.cookie.map(|cookie| (cookie.image, Sampling::Color))
@@ -339,7 +349,9 @@ impl Scene {
             self.resources = super::next_generation();
         }
         self.decals.repack(layout);
-        self.gi_lighting += 1;
+        if let Some(bounds) = gi_light_bounds(&light) {
+            self.gi_light_edits.record(bounds);
+        }
         let id = self.lights.slots.insert(light);
         self.count_light(&light, true);
         let decals = &self.decals;
@@ -367,7 +379,12 @@ impl Scene {
         self.count_light(&old, false);
         self.count_light(&light, true);
         if old != light {
-            self.gi_lighting += 1;
+            match (gi_light_bounds(&old), gi_light_bounds(&light)) {
+                (Some(before), Some(after)) => self.gi_light_edits.mover(before, after),
+                (Some(before), None) => self.gi_light_edits.record(before),
+                (None, Some(after)) => self.gi_light_edits.record(after),
+                (None, None) => {}
+            }
         }
         *self.lights.slots.get_mut(id).unwrap() = light;
         let decals = &self.decals;
@@ -383,7 +400,9 @@ impl Scene {
             .slots
             .remove(id)
             .ok_or(SceneError::UnknownLight)?;
-        self.gi_lighting += 1;
+        if let Some(bounds) = gi_light_bounds(&light) {
+            self.gi_light_edits.record(bounds);
+        }
         self.count_light(&light, false);
         Ok(())
     }

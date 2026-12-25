@@ -164,6 +164,7 @@ impl DynamicGi {
             let retained = self.field.as_ref().filter(|_| same_tier).map(|f| {
                 (
                     f.buffers.surfaces.clone(),
+                    f.buffers.direct_torus.clone(),
                     f.buffers.counts.clone(),
                     f.buffers.occupied.clone(),
                 )
@@ -175,9 +176,8 @@ impl DynamicGi {
                 uncommitted: true,
                 buffers: Buffers::new(device, p, grid, capacity, retained),
             });
-        }
-        if !compiler.planning() && !self.planner.dirty.is_empty() {
-            self.field.as_mut().unwrap().uncommitted = true;
+            self.planner.relight_all = true;
+            self.planner.relight.clear();
         }
         let first = usize::from(tier != RenderPreset::Low);
         next.output = first + usize::from(old.is_some_and(|i| i.output == first));
@@ -185,10 +185,15 @@ impl DynamicGi {
             && clean
             && !fresh
             && self.planner.dirty.is_empty()
+            && !self.planner.relight_all
+            && self.planner.relight.is_empty()
             && next.unchanged(i)
         {
             next.output = i.output;
             next.reuse = true;
+        }
+        if !compiler.planning() && !next.reuse {
+            self.field.as_mut().unwrap().uncommitted = true;
         }
         self.pending = Some(next);
     }
@@ -229,15 +234,24 @@ impl DynamicGi {
             );
             let p = self.pipelines.ready_mut().unwrap();
             let direct = if second { 0 } else { i.output };
+            let relight_all = self.planner.relight_all;
+            let relight_count = self.planner.relight.len() as u32;
+            let run_direct = relight_all || relight_count != 0;
             b.upload(
                 ctx.queue,
                 &i.placement,
                 &self.planner.dirty,
                 &self.planner.sections,
             );
+            if !relight_all && relight_count != 0 {
+                b.upload_relight(ctx.queue, &self.planner.relight);
+            }
             if dirty != 0 {
                 ctx.encoder.clear_buffer(&b.occupied, 0, Some(8));
                 ctx.encoder.clear_buffer(&b.indirect, 0, None);
+            }
+            if !relight_all && relight_count != 0 {
+                ctx.encoder.clear_buffer(&b.relight_indirect, 0, None);
             }
             let mut passes = ComputeGroups::new(ctx.encoder, ctx.timing, "dynamic GI");
             if dirty != 0 {
@@ -251,10 +265,10 @@ impl DynamicGi {
                 );
                 b.compact(passes.group("GI occupied faces"), p);
             }
-            if !second || dirty != 0 {
-                b.clear(passes.group("GI directional filtering"), p, direct);
+            if !relight_all && relight_count != 0 {
+                b.compact_relight(passes.group("GI occupied faces"), p, relight_count);
             }
-            if second {
+            if second && run_direct {
                 let pass = passes.group("GI structural opacity");
                 b.opacity(pass, p, i.output);
                 b.filter(pass, p, i.output, true);
@@ -272,28 +286,37 @@ impl DynamicGi {
                 (DECAL_SAMPLER, Sampler(&ctx.scene.decals.sampler)),
                 (LINEAR_SAMPLER, Sampler(&ctx.scene.gi_sampler)),
             ];
-            let lights = (LIGHTS, ctx.scene.lights.buffer().as_entire_binding());
-            let inputs = p.direct_inputs.get_for_alternating(
-                ctx.device,
-                "GI direct inputs",
-                common.iter().cloned().chain([
-                    lights,
-                    (LOOKUP_TABLES, TextureView(&ctx.scene.lookup_tables)),
-                    (
-                        ENVIRONMENT_SAMPLER,
-                        Sampler(&ctx.scene.environments.sampler),
-                    ),
-                    (LIGHT_GRID, TextureView(ctx.scene.light_grid.view())),
-                ]),
-                0,
-                None,
-            );
-            let pass = passes.group("GI direct lighting");
-            pass.set_pipeline(&p.direct);
-            pass.set_bind_group(0, inputs, &[]);
-            pass.set_bind_group(1, b.atlases[i.output].direct.as_ref().unwrap(), &[]);
-            pass.dispatch_workgroups_indirect(&b.indirect, 0);
-            b.filter(passes.group("GI directional filtering"), p, direct, !second);
+            if run_direct {
+                let lights = (LIGHTS, ctx.scene.lights.buffer().as_entire_binding());
+                let inputs = p.direct_inputs.get_for_alternating(
+                    ctx.device,
+                    "GI direct inputs",
+                    common.iter().cloned().chain([
+                        lights,
+                        (LOOKUP_TABLES, TextureView(&ctx.scene.lookup_tables)),
+                        (
+                            ENVIRONMENT_SAMPLER,
+                            Sampler(&ctx.scene.environments.sampler),
+                        ),
+                        (LIGHT_GRID, TextureView(ctx.scene.light_grid.view())),
+                    ]),
+                    0,
+                    None,
+                );
+                let pass = passes.group("GI direct lighting");
+                pass.set_pipeline(&p.direct);
+                pass.set_bind_group(0, inputs, &[]);
+                if relight_all {
+                    pass.set_bind_group(1, b.atlases[i.output].direct_all.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups_indirect(&b.indirect, 0);
+                } else {
+                    pass.set_bind_group(1, b.atlases[i.output].direct_dirty.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups_indirect(&b.relight_indirect, 0);
+                }
+            }
+            let filter_pass = passes.group("GI directional filtering");
+            b.publish_direct(filter_pass, p, direct);
+            b.filter(filter_pass, p, direct, !second);
             if second {
                 let pass = passes.group("GI second bounce");
                 pass.set_pipeline(&p.propagate);

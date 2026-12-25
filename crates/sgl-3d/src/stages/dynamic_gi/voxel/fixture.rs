@@ -298,13 +298,13 @@ impl Fixture {
         self.queue.write_buffer(&b.indirect, 0, &[0; 12]);
         self.run(|pass| {
             b.compact(pass, p);
-            b.clear(pass, p, 0);
             b.opacity(pass, p, 1);
             b.filter(pass, p, 1, true);
             pass.set_pipeline(&p.direct);
             pass.set_bind_group(0, direct, &[]);
-            pass.set_bind_group(1, b.atlases[1].direct.as_ref().unwrap(), &[]);
+            pass.set_bind_group(1, b.atlases[1].direct_all.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups_indirect(&b.indirect, 0);
+            b.publish_direct(pass, p, 0);
             b.filter(pass, p, 0, false);
             pass.set_pipeline(&p.propagate);
             pass.set_bind_group(0, bounce, &[]);

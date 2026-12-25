@@ -57,6 +57,7 @@ impl Scene {
         self.footprints.move_origin(to);
         self.static_edits.move_origin(to);
         self.gi_edits.move_origin(to);
+        self.gi_light_edits.move_origin(to);
         let decals = &self.decals;
         self.lights
             .move_origin(queue, to, &super::lights::cookie_rects(decals));

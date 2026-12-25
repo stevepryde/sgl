@@ -71,16 +71,20 @@ pub(crate) struct Buffers {
     grid: Grid,
     pub uniform: wgpu::Buffer,
     dirty: wgpu::Buffer,
+    relight_bricks: wgpu::Buffer,
     dispatch: wgpu::Buffer,
     dispatch_group: wgpu::BindGroup,
     lists: wgpu::BindGroup,
     batches: Vec<SectionBatch>,
     pub surfaces: wgpu::Buffer,
+    pub direct_torus: wgpu::Buffer,
     pub counts: wgpu::Buffer,
     pub atlases: Vec<Atlas>,
     pub occupied: wgpu::Buffer,
     pub indirect: wgpu::Buffer,
+    pub relight_indirect: wgpu::Buffer,
     scan: wgpu::BindGroup,
+    relight_scan: wgpu::BindGroup,
 }
 impl Buffers {
     pub fn new(
@@ -88,7 +92,7 @@ impl Buffers {
         p: &Pipelines,
         grid: Grid,
         section_capacity: usize,
-        retained: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
+        retained: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
     ) -> Self {
         let buffer = |label, size: u64, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -105,8 +109,14 @@ impl Buffers {
             U::UNIFORM | U::COPY_DST,
         );
         let cells = grid.n.pow(3) * grid.count;
-        let batches = (cells / BRICK.pow(3)).div_ceil(BATCH);
+        let max_bricks = cells / BRICK.pow(3);
+        let batches = max_bricks.div_ceil(BATCH);
         let dirty = buffer("dirty bricks", u64::from(batches) * WINDOW, input);
+        let relight_bricks = buffer(
+            "relight bricks",
+            u64::from(max_bricks) * size_of::<DirtyBrick>() as u64,
+            input,
+        );
 
         let dispatch = buffer(
             "voxel intersection dispatch",
@@ -128,7 +138,7 @@ impl Buffers {
             u64::from(BATCH * BRICK.pow(3) * FACES * SUM_WORDS * 4),
             U::STORAGE,
         );
-        let (surfaces, counts, occupied) = retained.unwrap_or_else(|| {
+        let (surfaces, direct_torus, counts, occupied) = retained.unwrap_or_else(|| {
             (
                 buffer(
                     "toroidal surfaces",
@@ -136,10 +146,11 @@ impl Buffers {
                     input | U::COPY_SRC,
                 ),
                 buffer(
-                    "GI brick counts",
-                    u64::from(cells / BRICK.pow(3)) * 4,
+                    "toroidal direct radiance",
+                    u64::from(cells * FACES) * 8,
                     U::STORAGE,
                 ),
+                buffer("GI brick counts", u64::from(max_bricks) * 4, U::STORAGE),
                 buffer(
                     "GI occupied faces",
                     8 + u64::from(cells * FACES) * 4 + u64::from(cells * FACES / 64) * 8,
@@ -147,6 +158,11 @@ impl Buffers {
                 ),
             )
         });
+        let relight_groups = buffer(
+            "GI relight descriptors",
+            8 + u64::from(cells * FACES / 64) * 8,
+            U::STORAGE,
+        );
         let group = |label, layout, entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -234,6 +250,11 @@ impl Buffers {
             12,
             U::STORAGE | U::COPY_DST | U::INDIRECT,
         );
+        let relight_indirect = buffer(
+            "GI relight dispatch",
+            12,
+            U::STORAGE | U::COPY_DST | U::INDIRECT,
+        );
         let scan = group(
             "GI occupied faces",
             &p.scan,
@@ -244,9 +265,19 @@ impl Buffers {
                 entry(5, indirect.as_entire_binding()),
             ],
         );
+        let relight_scan = group(
+            "GI relight faces",
+            &p.relight_scan,
+            &[
+                entry(0, uniform.as_entire_binding()),
+                entry(6, counts.as_entire_binding()),
+                entry(4, relight_groups.as_entire_binding()),
+                entry(5, relight_indirect.as_entire_binding()),
+                entry(8, relight_bricks.as_entire_binding()),
+            ],
+        );
         let mut atlases = Vec::<Atlas>::new();
         let low = grid.count == 3;
-        let mut direct_target = None;
         for index in 0..if low { 2 } else { 3 } {
             let atlas = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("directional voxel radiance"),
@@ -275,6 +306,16 @@ impl Buffers {
                     entry(2, BindingResource::TextureView(&levels[0])),
                 ],
             );
+            let publish_direct = group(
+                "voxel direct publication",
+                &p.publish_direct_layout,
+                &[
+                    entry(0, uniform.as_entire_binding()),
+                    entry(1, surfaces.as_entire_binding()),
+                    entry(2, BindingResource::TextureView(&levels[0])),
+                    entry(7, direct_torus.as_entire_binding()),
+                ],
+            );
             let mips = std::array::from_fn(|i| {
                 group(
                     "voxel reduction",
@@ -287,27 +328,38 @@ impl Buffers {
             });
 
             // Low never reads opacity. Bind the disjoint mip 1.
-            // Other tiers read the pending atlas and write immutable slot 0.
-            if !low && index == 0 {
-                direct_target = Some(levels[0].clone());
-            }
-            let direct = if low || index != 0 {
+            // Other tiers read the pending atlas as structural opacity.
+            let direct_all = if low || index != 0 {
                 Some(group(
-                    "direct",
+                    "direct all",
                     &p.injection,
                     &[
                         entry(1, surfaces.as_entire_binding()),
-                        entry(
-                            2,
-                            BindingResource::TextureView(
-                                direct_target.as_ref().unwrap_or(&levels[0]),
-                            ),
-                        ),
+                        entry(2, direct_torus.as_entire_binding()),
                         entry(
                             3,
                             BindingResource::TextureView(if low { &levels[1] } else { &view }),
                         ),
                         entry(4, occupied.as_entire_binding()),
+                        entry(5, occupied.as_entire_binding()),
+                    ],
+                ))
+            } else {
+                None
+            };
+            let direct_dirty = if low || index != 0 {
+                Some(group(
+                    "direct dirty",
+                    &p.injection,
+                    &[
+                        entry(1, surfaces.as_entire_binding()),
+                        entry(2, direct_torus.as_entire_binding()),
+                        entry(
+                            3,
+                            BindingResource::TextureView(if low { &levels[1] } else { &view }),
+                        ),
+                        entry(4, occupied.as_entire_binding()),
+                        entry(5, relight_groups.as_entire_binding()),
                     ],
                 ))
             } else {
@@ -331,8 +383,10 @@ impl Buffers {
                 axes: buffer("published GI sky", 96, U::COPY_DST | U::COPY_SRC),
                 view,
                 base,
+                publish_direct,
                 mips,
-                direct,
+                direct_all,
+                direct_dirty,
                 propagate,
             });
         }
@@ -340,16 +394,20 @@ impl Buffers {
             grid,
             uniform,
             dirty,
+            relight_bricks,
             dispatch,
             dispatch_group,
             lists,
             batches,
             surfaces,
+            direct_torus,
             counts,
             atlases,
             occupied,
             indirect,
+            relight_indirect,
             scan,
+            relight_scan,
         }
     }
 
@@ -427,15 +485,25 @@ impl Buffers {
             pass.dispatch_workgroups(BRICK, bricks, 1);
         }
     }
+    pub fn upload_relight(&self, queue: &wgpu::Queue, relight: &[DirtyBrick]) {
+        if !relight.is_empty() {
+            queue.write_buffer(&self.relight_bricks, 0, bytemuck::cast_slice(relight));
+        }
+    }
+    pub fn compact_relight(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, count: u32) {
+        pass.set_pipeline(&p.compact_relight);
+        pass.set_bind_group(0, &self.relight_scan, &[]);
+        pass.dispatch_workgroups(count, 1, 1);
+    }
     pub fn compact(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines) {
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0, &self.scan, &[]);
         let n = self.grid.n / BRICK;
         pass.dispatch_workgroups(n, n * self.grid.count, n);
     }
-    pub fn clear(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, index: usize) {
-        pass.set_pipeline(&p.clear);
-        pass.set_bind_group(0, &self.atlases[index].base, &[]);
+    pub fn publish_direct(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, index: usize) {
+        pass.set_pipeline(&p.publish_direct);
+        pass.set_bind_group(0, &self.atlases[index].publish_direct, &[]);
         self.dispatch(pass, 0);
     }
     pub fn opacity(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, index: usize) {
@@ -483,7 +551,9 @@ pub(crate) struct Atlas {
     pub axes: wgpu::Buffer,
     pub view: wgpu::TextureView,
     base: wgpu::BindGroup,
+    publish_direct: wgpu::BindGroup,
     mips: [wgpu::BindGroup; MIPS as usize],
-    pub direct: Option<wgpu::BindGroup>,
+    pub direct_all: Option<wgpu::BindGroup>,
+    pub direct_dirty: Option<wgpu::BindGroup>,
     pub propagate: Option<wgpu::BindGroup>,
 }

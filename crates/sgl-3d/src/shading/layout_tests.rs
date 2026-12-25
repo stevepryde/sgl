@@ -843,7 +843,8 @@ fn pipeline_entries() -> Vec<(&'static str, Vec<&'static str>)> {
             voxel::FILTER.name,
             vec![
                 "compact",
-                "clear_faces",
+                "compact_relight",
+                "publish_direct",
                 voxel::PUBLISH,
                 voxel::REDUCE,
                 "macro_mask",

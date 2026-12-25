@@ -83,8 +83,11 @@ pub(crate) struct Pipelines {
     pub build_large: wgpu::ComputePipeline,
     pub resolve: wgpu::ComputePipeline,
     pub scan: wgpu::BindGroupLayout,
+    pub relight_scan: wgpu::BindGroupLayout,
     pub compact: wgpu::ComputePipeline,
-    pub clear: wgpu::ComputePipeline,
+    pub compact_relight: wgpu::ComputePipeline,
+    pub publish_direct_layout: wgpu::BindGroupLayout,
+    pub publish_direct: wgpu::ComputePipeline,
     pub publish: wgpu::ComputePipeline,
     pub mask: wgpu::ComputePipeline,
     pub reduce: wgpu::ComputePipeline,
@@ -193,13 +196,33 @@ impl Pipelines {
                 storage(5, false),
             ],
         );
+        let relight_scan = layout(
+            "GI relight faces",
+            &[
+                uniform,
+                storage(6, true),
+                storage(4, false),
+                storage(5, false),
+                storage(8, true),
+            ],
+        );
         let base = layout("voxel publication", &[uniform, storage(1, true), output]);
+        let publish_direct_layout = layout(
+            "voxel direct publication",
+            &[uniform, storage(1, true), output, storage(7, true)],
+        );
         let mip = layout("voxel reduction", &[output, input]);
         let direct_inputs = shading::bind::voxel_inputs(device, true);
         let gather_inputs = shading::bind::voxel_inputs(device, false);
         let injection = layout(
             "voxel direct",
-            &[storage(1, true), output, input, storage(4, true)],
+            &[
+                storage(1, true),
+                storage(2, false),
+                input,
+                storage(4, true),
+                storage(5, true),
+            ],
         );
         let gather = layout(
             "voxel propagation",
@@ -270,7 +293,8 @@ impl Pipelines {
             pipeline("prepare_large_dispatch", &dispatch_layout, &resolve_module),
             pipeline("reset_jobs", &dispatch_layout, &resolve_module),
             pipeline("compact", &scan, &filter),
-            pipeline("clear_faces", &base, &filter),
+            pipeline("compact_relight", &relight_scan, &filter),
+            pipeline("publish_direct", &publish_direct_layout, &filter),
             pipeline(PUBLISH, &base, &filter),
             pipeline("macro_mask", &mip, &filter),
             pipeline(REDUCE, &mip, &filter),
@@ -288,7 +312,8 @@ impl Pipelines {
                 prepare_large,
                 reset,
                 compact,
-                clear,
+                compact_relight,
+                publish_direct,
                 publish,
                 mask,
                 reduce,
@@ -315,8 +340,11 @@ impl Pipelines {
                 build_large,
                 resolve,
                 scan,
+                relight_scan,
                 compact,
-                clear,
+                compact_relight,
+                publish_direct_layout,
+                publish_direct,
                 publish,
                 reduce,
                 structure,

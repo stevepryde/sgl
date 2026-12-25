@@ -93,6 +93,8 @@ const LIGHT_RECT:u32=1u;
 // surfaces, captures and ray hits take a light's shadow from its shadow
 // record. Voxel lighting uses the same flag for structural visibility.
 const LIGHT_CASTS_SHADOW:u32=1u;
+// Light.flags: voxel GI gathers direct illumination from this light (Light::emits_into_gi).
+const LIGHT_EMITS_INTO_GI:u32=2u;
 // LocalShadow.kind: a light without a shadow, one with six cube faces, and
 // a spot with one face.
 const LOCAL_SHADOW_NONE:u32=0u;

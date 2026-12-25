@@ -15,6 +15,10 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `Light` gains `emits_into_gi: bool` (default `true`) so fast-moving or decorative local lights can opt out of dynamic voxel GI injection and avoid invalidating the GI cache. Add `emits_into_gi: true` or `..Default::default()` to exhaustive `Light` literals.
+
+- `sgl-3d` voxel GI now retains direct voxel radiance in toroidal brick storage and relights only entering bricks and bricks overlapping changed GI-emitting local lights on inner-cascade scrolls and local light edits. No game-code changes are needed.
+
 - `sgl-3d` voxel GI direct-lighting visibility walks now bias one cell along the emitting face normal (and across cascade handovers) and test only axes crossed before reaching a local light, fixing grazing self-shadowing and ceiling/wall-mounted lamp self-occlusion. No game-code changes are needed.
 
 - `sgl-3d` voxel GI removes the snapped near-layer `voxel_axial` override that caused discontinuous dark blotches and sub-pixel flicker on flat walls and floors in narrow interiors. No game-code changes are needed.

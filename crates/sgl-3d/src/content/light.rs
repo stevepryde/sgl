@@ -113,6 +113,11 @@ pub struct Light {
     /// casters, 0.4 lets 0.6 of it through, and at most 0.001 (Godot's
     /// cutoff) draws no shadow and skips the lookup.
     pub shadow_opacity: f32,
+    /// Whether voxel GI gathers direct illumination from this light
+    /// (`true` by default). Set it false on fast-moving local lights whose
+    /// indirect bounce is unnecessary so moving them does not trigger GI
+    /// relighting; surfaces, reflections and volumetric fog are unaffected.
+    pub emits_into_gi: bool,
     /// The image a spot light projects (`LightCookie`); a point or
     /// rectangle light takes none.
     pub cookie: Option<LightCookie>,
@@ -139,6 +144,7 @@ impl Default for Light {
             fog_energy: 1.,
             casts_shadow: false,
             shadow_opacity: 1.,
+            emits_into_gi: true,
             cookie: None,
         }
     }

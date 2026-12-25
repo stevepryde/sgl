@@ -126,6 +126,7 @@ pub(super) struct Inputs {
     pub eye: DVec3,
     pub placement: Placement,
     pub(super) revision: u64,
+    pub(super) light_revision: u64,
     pub(super) mask: u32,
     pub output: usize,
 }
@@ -166,6 +167,7 @@ impl Inputs {
             eye,
             placement: Grid::new(tier).placement(eye, scene.origin()),
             revision: scene.gi_edits.revision(),
+            light_revision: scene.gi_light_edits.revision(),
             mask: input.visibility_mask,
             output: 0,
         }
@@ -175,6 +177,8 @@ impl Inputs {
 #[derive(Default)]
 pub(super) struct Planner {
     pub dirty: Vec<DirtyBrick>,
+    pub relight: Vec<DirtyBrick>,
+    pub relight_all: bool,
     pub sections: Vec<SectionRef>,
     pub scrolled: u32,
     visibility: Vec<[Vec3; 2]>,
@@ -237,6 +241,8 @@ impl Planner {
     }
     pub fn plan(&mut self, scene: &Scene, next: &Inputs, old: Option<Inputs>) {
         self.dirty.clear();
+        self.relight.clear();
+        self.relight_all = false;
         self.scrolled = 0;
         let g = next.placement.uniform;
         let old = old.filter(|i| i.scene == next.scene && i.tier == next.tier);
@@ -262,6 +268,12 @@ impl Planner {
             }
         }
         let edits = old.and_then(|i| scene.gi_edits.since(i.revision));
+        let light_edits = old.and_then(|i| scene.gi_light_edits.since(i.light_revision));
+        let global_relight = old.is_none_or(|i| {
+            i.lighting != next.lighting || i.mask != next.mask || i.revision != next.revision
+        }) || edits.is_none()
+            || light_edits.is_none();
+        let mut outer_scrolled = false;
         for c in 0..g.count as usize {
             let grid = g.cascades[c];
             let delta = old.map(|i| next.placement.cells[c] - i.placement.cells[c]);
@@ -278,7 +290,14 @@ impl Planner {
                         let hi = lo + Vec3::splat(BRICK as f32 * grid.cell);
                         if entering {
                             self.scrolled += 1;
+                            if c + 1 == g.count as usize {
+                                outer_scrolled = true;
+                            }
                         }
+                        let brick = DirtyBrick {
+                            base: base.to_array(),
+                            cascade: c as u32,
+                        };
                         if entering
                             || edits.clone().is_none_or(|changes| {
                                 changes
@@ -289,14 +308,25 @@ impl Planner {
                                     })
                             })
                         {
-                            self.dirty.push(DirtyBrick {
-                                base: base.to_array(),
-                                cascade: c as u32,
-                            });
+                            self.dirty.push(brick);
+                        }
+                        if !global_relight
+                            && (entering
+                                || light_edits.clone().is_some_and(|mut changes| {
+                                    changes.any(|e| {
+                                        e.bounds[0].cmple(hi).all() && e.bounds[1].cmpge(lo).all()
+                                    })
+                                }))
+                        {
+                            self.relight.push(brick);
                         }
                     }
                 }
             }
+        }
+        self.relight_all = global_relight || outer_scrolled;
+        if self.relight_all {
+            self.relight.clear();
         }
     }
 }

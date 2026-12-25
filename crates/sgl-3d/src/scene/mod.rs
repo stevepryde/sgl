@@ -166,6 +166,7 @@ pub struct Scene {
     pub(crate) resources: u64,
     pub(crate) gi_lighting: u64,
     pub(crate) gi_edits: gi_edits::GiEdits,
+    pub(crate) gi_light_edits: gi_edits::GiEdits,
     /// Caller-authored glow, heat and mist geometry.
     pub(crate) transient: Box<transient::Transient>,
     /// Device-resident sparks and their pending game step.
@@ -282,6 +283,7 @@ impl Scene {
             resources: next_generation(),
             gi_lighting: 0,
             gi_edits: gi_edits::GiEdits::default(),
+            gi_light_edits: gi_edits::GiEdits::default(),
             transient: Box::new(transient::Transient::new(device)),
             particles: Default::default(),
             sprites: Box::default(),

@@ -612,3 +612,217 @@ fn grazing_shadowed_sun_and_ceiling_mounted_local_light_do_not_self_occlude() {
     );
     r.scene.remove_light(lamp).unwrap();
 }
+
+#[test]
+fn light_emits_into_gi_false_skips_injection_and_keeps_gi_reused() {
+    let Some(mut r) = Room::new() else { return };
+    r.settings.dynamic_gi = Gi::High;
+    r.floor();
+    r.plane(
+        0,
+        Vec3::new(1.7, 1.5, 0.),
+        Vec3::new(1., 4., 6.),
+        [1., 0., 0.],
+        [0.; 3],
+        Mobility::Static,
+    );
+    let lamp = r
+        .scene
+        .add_light(
+            &r.d,
+            &r.q,
+            crate::Light {
+                position: Vec3::new(0.2, 1.0, 0.),
+                color: [1., 1., 1.],
+                intensity: 120.,
+                range: 8.,
+                emits_into_gi: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let baseline = r.frame();
+    assert_eq!(
+        baseline[..3],
+        [0.; 3],
+        "emits_into_gi = false must inject no GI bounce: {baseline:?}"
+    );
+    // Moving an opted-out light must reuse the published GI field without relighting.
+    r.scene
+        .set_light(
+            &r.q,
+            lamp,
+            crate::Light {
+                position: Vec3::new(0.4, 1.1, 0.3),
+                color: [1., 1., 1.],
+                intensity: 120.,
+                range: 8.,
+                emits_into_gi: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after_move = r.frame();
+    assert_eq!(after_move[..3], [0.; 3]);
+    let gi = r.renderer.test_dynamic_gi();
+    assert!(
+        gi.committed.as_ref().unwrap().inputs.reuse,
+        "moving emits_into_gi = false light must reuse GI"
+    );
+    assert!(!gi.planner.relight_all && gi.planner.relight.is_empty());
+
+    // Opting the same light back in must trigger incremental relighting and bounce red off the wall.
+    r.scene
+        .set_light(
+            &r.q,
+            lamp,
+            crate::Light {
+                position: Vec3::new(0.4, 1.1, 0.3),
+                color: [1., 1., 1.],
+                intensity: 120.,
+                range: 8.,
+                emits_into_gi: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let lit = r.frame();
+    assert!(
+        lit[0] > 0.05,
+        "enabling emits_into_gi must inject light and bounce off red wall: {lit:?}"
+    );
+    r.scene.remove_light(lamp).unwrap();
+}
+
+#[test]
+fn incremental_local_light_and_inner_scroll_relight_only_touched_bricks() {
+    let Some(mut r) = Room::new() else { return };
+    r.settings.dynamic_gi = Gi::High;
+    r.floor();
+    r.plane(
+        0,
+        Vec3::new(1.7, 1.5, 0.),
+        Vec3::new(1., 4., 6.),
+        [1., 0., 0.],
+        [0.; 3],
+        Mobility::Static,
+    );
+    let lamp = r
+        .scene
+        .add_light(
+            &r.d,
+            &r.q,
+            crate::Light {
+                position: Vec3::new(0.3, 1.0, 0.),
+                color: [0., 1., 0.],
+                intensity: 60.,
+                range: 2.0,
+                emits_into_gi: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Initial full build lights the scene.
+    let initial = r.frame();
+    assert!(
+        initial[1] > 0.01,
+        "initial green lamp should bounce on floor: {initial:?}"
+    );
+    let total_bricks = 4 * 6 * 6 * 6; // High: 4 cascades x 6^3 bricks = 864.
+
+    // 1. Moving a short-range GI-emitting light relights only overlapping bricks,
+    //    not the entire clipmap, and updates the direct-radiance torus accurately.
+    r.scene
+        .set_light(
+            &r.q,
+            lamp,
+            crate::Light {
+                position: Vec3::new(0.3, 1.0, 0.),
+                color: [0., 0., 1.],
+                intensity: 60.,
+                range: 2.0,
+                emits_into_gi: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let blue_lit = r.frame();
+    {
+        let gi = r.renderer.test_dynamic_gi();
+        assert!(
+            !gi.planner.relight_all,
+            "local light edit must stay incremental"
+        );
+        assert!(
+            !gi.planner.relight.is_empty() && gi.planner.relight.len() < total_bricks,
+            "expected partial brick relight, got {} / {total_bricks}",
+            gi.planner.relight.len()
+        );
+    }
+    assert!(
+        blue_lit[2] > 0.01 && blue_lit[1] < 0.001,
+        "incremental light color change should replace green with blue bounce: {blue_lit:?}"
+    );
+
+    // 2. Moving a GI-emitting light far outside the clipmap reuses the published GI field.
+    let far = r
+        .scene
+        .add_light(
+            &r.d,
+            &r.q,
+            crate::Light {
+                position: Vec3::new(200., 0., 0.),
+                intensity: 50.,
+                range: 5.,
+                emits_into_gi: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    r.frame();
+    {
+        let gi = r.renderer.test_dynamic_gi();
+        assert!(
+            gi.committed.as_ref().unwrap().inputs.reuse,
+            "light outside clipmap bounds should reuse GI"
+        );
+        assert!(!gi.planner.relight_all && gi.planner.relight.is_empty());
+    }
+    r.scene.remove_light(far).unwrap();
+    r.frame();
+
+    // 3. Turn on sun so the red wall stays brightly lit across an inner-cascade scroll.
+    r.input.directional_lights[0] = Some(DirectionalLight {
+        direction: Vec3::new(1., -0.5, 0.).normalize(),
+        illuminance: 6.,
+        ..Default::default()
+    });
+    let sunlit = r.frame();
+    assert!(
+        sunlit[0] > 0.05,
+        "sunlit red wall should bounce red: {sunlit:?}"
+    );
+
+    // Scroll camera by one Cascade-0 brick (1.5 m on High) so only inner cascades scroll.
+    r.input.camera = camera(r.input.camera.eye + Vec3::X * 1.5, -Vec3::Y, -Vec3::Z);
+    let scrolled = r.frame();
+    {
+        let gi = r.renderer.test_dynamic_gi();
+        assert!(
+            !gi.planner.relight_all,
+            "inner-cascade scroll must relight only entering bricks"
+        );
+        assert!(
+            !gi.planner.relight.is_empty() && gi.planner.relight.len() < total_bricks,
+            "expected partial brick relight on inner scroll, got {} / {total_bricks}",
+            gi.planner.relight.len()
+        );
+    }
+    // Retained sunlit red-wall direct radiance must survive the inner scroll intact.
+    let wall_face = r.face(Vec3::new(1.2, 1.5, 0.), 1, true);
+    assert!(
+        wall_face[0] > 0.5 && scrolled[0] > 0.02,
+        "retained direct radiance should survive inner scroll: wall={wall_face:?} floor={scrolled:?}"
+    );
+    r.scene.remove_light(lamp).unwrap();
+}

@@ -56,6 +56,9 @@ pub(crate) const LIGHT_PUNCTUAL: u32 = 0;
 pub(crate) const LIGHT_RECT: u32 = 1;
 /// `LightRecord::flags`: the light casts a shadow (`Light::casts_shadow`).
 pub(crate) const LIGHT_CASTS_SHADOW: u32 = 1;
+/// `LightRecord::flags`: voxel GI gathers illumination from this light
+/// (`Light::emits_into_gi`).
+pub(crate) const LIGHT_EMITS_INTO_GI: u32 = 2;
 /// The shadow opacity at or below which a light's shadow is not looked up
 /// (`SHADOW_OPACITY_CUTOFF` in shadow_sampling.wgsl, Godot's).
 pub(crate) const SHADOW_OPACITY_CUTOFF: f32 = 0.001;
@@ -126,6 +129,10 @@ impl LightRecord {
             shadow_opacity: light.shadow_opacity,
             flags: if light.casts_shadow {
                 LIGHT_CASTS_SHADOW
+            } else {
+                0
+            } | if light.emits_into_gi {
+                LIGHT_EMITS_INTO_GI
             } else {
                 0
             },
@@ -242,13 +249,14 @@ impl LocalShadowRecord {
 }
 
 #[cfg(test)]
-pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 8] {
+pub(crate) fn constants() -> [crate::shading::layout_tests::Constant; 9] {
     use crate::shading::layout_tests::Constant;
     use naga::Literal::U32;
     [
         Constant::new("geometry", "LIGHT_PUNCTUAL", U32(LIGHT_PUNCTUAL)),
         Constant::new("geometry", "LIGHT_RECT", U32(LIGHT_RECT)),
         Constant::new("geometry", "LIGHT_CASTS_SHADOW", U32(LIGHT_CASTS_SHADOW)),
+        Constant::new("geometry", "LIGHT_EMITS_INTO_GI", U32(LIGHT_EMITS_INTO_GI)),
         Constant::new(
             "geometry",
             "SHADOW_OPACITY_CUTOFF",

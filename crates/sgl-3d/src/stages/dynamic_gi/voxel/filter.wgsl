@@ -5,6 +5,7 @@
 @group(0) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
 @group(0) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
 @group(0) @binding(3) var input_mip:texture_3d<f32>;
+@group(0) @binding(7) var<storage,read> direct_torus:array<vec2<u32>>;
 
 const VOXEL_MIP_WIDTH=4u;
 @compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
@@ -16,6 +17,21 @@ fn publish(@builtin(global_invocation_id) p:vec3<u32>){
  // Structural emission is the self-lit component of outgoing radiance.
  let radiance=voxel_hdr(cell.emission[f]);
  textureStore(output_mip,p,vec4(radiance*a,a));
+}
+// Publish toroidal direct-lit radiance into logical 3D texture coordinates.
+// Empty faces write zero directly, superseding a separate clear pass.
+@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
+fn publish_direct(@builtin(global_invocation_id) p:vec3<u32>){
+ let f=p.x/grid.n;
+ let c=p.y/grid.n;
+ let idx=voxel_index(grid,c,p%vec3(grid.n));
+ let a=unpack4x8unorm(surfaces[idx].albedo_opacity[f]).a;
+ if a==0. {
+  textureStore(output_mip,p,vec4(0.));
+  return;
+ }
+ let packed=direct_torus[idx*VOXEL_FACES+f];
+ textureStore(output_mip,p,vec4(unpack2x16float(packed.x),unpack2x16float(packed.y)));
 }
 @compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
 fn reduce(@builtin(global_invocation_id) p:vec3<u32>){
@@ -59,13 +75,13 @@ fn macro_mask(@builtin(global_invocation_id) p:vec3<u32>){
 }
 
 // The surface torus can scroll relative to every logical atlas texel.
-// Rebuild logical indices after structural changes. Clear only the new
-// direct field, never the published atlas. The other bounce target is
-// initialized by publish before injection.
+// Rebuild logical indices after structural changes.
 struct ActiveFaces { cells:atomic<u32>, pad:u32, faces:array<u32> }
+struct RelightBrick { base:vec3<u32>, cascade:u32 }
 @group(0) @binding(4) var<storage,read_write> active_faces:ActiveFaces;
 @group(0) @binding(5) var<storage,read_write> args:array<atomic<u32>,3>;
 @group(0) @binding(6) var<storage,read> counts:array<u32>;
+@group(0) @binding(8) var<storage,read> relight_bricks:array<RelightBrick>;
 var<workgroup> first_group:u32;
 // Each occupied brick emits at most 3072 / 64 = 48 descriptors.
 // At most 48^3 * 4 * 6 / 64 = 41472 groups on either backend.
@@ -92,7 +108,27 @@ fn compact(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) 
  active_faces.faces[index]=pack_face(p);
  active_faces.faces[index+1u]=(face_start(grid,key)+offset)|(length<<24u);
 }
-@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
-fn clear_faces(@builtin(global_invocation_id) p:vec3<u32>){
- textureStore(output_mip,p,vec4(0.));
+// Compact only bricks scheduled for incremental direct relighting.
+@compute @workgroup_size(GI_FACE_GROUP)
+fn compact_relight(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let brick=relight_bricks[id.x];
+ let p=vec3(brick.base.x,brick.base.y+brick.cascade*grid.n,brick.base.z);
+ let key=brick_index(grid,brick.cascade,brick.base);
+ let total=counts[key];
+ let count=total&4095u;
+ let groups=(count+GI_FACE_GROUP-1u)/GI_FACE_GROUP;
+ if lane==0u && groups!=0u {
+  first_group=atomicAdd(&args[0],groups);
+  if first_group==0u {
+   atomicStore(&args[1],1u);
+   atomicStore(&args[2],1u);
+  }
+ }
+ workgroupBarrier();
+ if lane>=groups {return;}
+ let index=2u*(first_group+lane);
+ let offset=lane*GI_FACE_GROUP;
+ let length=min(GI_FACE_GROUP,count-offset);
+ active_faces.faces[index]=pack_face(p);
+ active_faces.faces[index+1u]=(face_start(grid,key)+offset)|(length<<24u);
 }
