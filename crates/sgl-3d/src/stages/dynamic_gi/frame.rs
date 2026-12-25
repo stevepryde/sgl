@@ -146,7 +146,10 @@ impl Inputs {
     pub fn unchanged(&self, old: Self) -> bool {
         self.mask == old.mask
             && self.lighting == old.lighting
-            && self.placement.uniform == old.placement.uniform
+            && self.placement.cells == old.placement.cells
+            && self.placement.uniform.n == old.placement.uniform.n
+            && self.placement.uniform.count == old.placement.uniform.count
+            && self.placement.uniform.cascades == old.placement.uniform.cascades
     }
 
     pub fn new(scene: &Scene, input: &FrameInput, tier: RenderPreset, local_lights: bool) -> Self {
@@ -179,6 +182,7 @@ pub(super) struct Planner {
     pub dirty: Vec<DirtyBrick>,
     pub relight: Vec<DirtyBrick>,
     pub relight_all: bool,
+    pub structural_dirty: bool,
     pub sections: Vec<SectionRef>,
     pub scrolled: u32,
     visibility: Vec<[Vec3; 2]>,
@@ -243,6 +247,7 @@ impl Planner {
         self.dirty.clear();
         self.relight.clear();
         self.relight_all = false;
+        self.structural_dirty = false;
         self.scrolled = 0;
         let g = next.placement.uniform;
         let old = old.filter(|i| i.scene == next.scene && i.tier == next.tier);
@@ -269,10 +274,11 @@ impl Planner {
         }
         let edits = old.and_then(|i| scene.gi_edits.since(i.revision));
         let light_edits = old.and_then(|i| scene.gi_light_edits.since(i.light_revision));
-        let global_relight = old.is_none_or(|i| {
-            i.lighting != next.lighting || i.mask != next.mask || i.revision != next.revision
-        }) || edits.is_none()
+        let base_global_relight = old
+            .is_none_or(|i| i.lighting != next.lighting || i.mask != next.mask)
+            || edits.is_none()
             || light_edits.is_none();
+        let mut structural_dirty = false;
         let mut outer_scrolled = false;
         for c in 0..g.count as usize {
             let grid = g.cascades[c];
@@ -298,20 +304,35 @@ impl Planner {
                             base: base.to_array(),
                             cascade: c as u32,
                         };
-                        if entering
-                            || edits.clone().is_none_or(|changes| {
-                                changes
-                                    .map(|e| e.bounds)
-                                    .chain(self.visibility.iter().copied())
-                                    .any(|bounds| {
-                                        bounds[0].cmple(hi).all() && bounds[1].cmpge(lo).all()
-                                    })
-                            })
-                        {
+                        let mut hit_structural = false;
+                        let mut hit_surface = false;
+                        if let Some(changes) = edits.clone() {
+                            for e in changes {
+                                if e.bounds[0].cmple(hi).all() && e.bounds[1].cmpge(lo).all() {
+                                    if e.structural {
+                                        hit_structural = true;
+                                        break;
+                                    }
+                                    hit_surface = true;
+                                }
+                            }
+                        } else {
+                            hit_structural = true;
+                        }
+                        let hit_visibility = self
+                            .visibility
+                            .iter()
+                            .any(|bounds| bounds[0].cmple(hi).all() && bounds[1].cmpge(lo).all());
+                        if hit_structural || hit_visibility {
+                            structural_dirty = true;
+                        }
+                        if entering || hit_structural || hit_surface || hit_visibility {
                             self.dirty.push(brick);
                         }
-                        if !global_relight
+                        if !base_global_relight
+                            && !structural_dirty
                             && (entering
+                                || hit_surface
                                 || light_edits.clone().is_some_and(|mut changes| {
                                     changes.any(|e| {
                                         e.bounds[0].cmple(hi).all() && e.bounds[1].cmpge(lo).all()
@@ -324,7 +345,8 @@ impl Planner {
                 }
             }
         }
-        self.relight_all = global_relight || outer_scrolled;
+        self.structural_dirty = structural_dirty;
+        self.relight_all = base_global_relight || structural_dirty || outer_scrolled;
         if self.relight_all {
             self.relight.clear();
         }
@@ -371,5 +393,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sub_brick_camera_motion_keeps_inputs_unchanged() {
+        let Some((device, queue)) = crate::test_support::device() else {
+            return;
+        };
+        let scene = Scene::new(&device, &queue);
+        let mut a_in = FrameInput::new(crate::Camera {
+            view: glam::Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye: Vec3::ZERO,
+        });
+        let mut b_in = a_in.clone();
+        b_in.camera.eye = Vec3::new(0.1, 0.0, -0.1);
+        let a = Inputs::new(&scene, &a_in, RenderPreset::High, true);
+        let b = Inputs::new(&scene, &b_in, RenderPreset::High, true);
+        assert_eq!(a.placement.cells, b.placement.cells);
+        assert!(b.unchanged(a));
+
+        a_in.camera.eye = Vec3::new(4.0, 0.0, 0.0);
+        let c = Inputs::new(&scene, &a_in, RenderPreset::High, true);
+        assert!(!c.unchanged(a));
+    }
+
+    #[test]
+    fn surface_only_and_out_of_range_gi_edits_avoid_global_relight() {
+        let Some((device, queue)) = crate::test_support::device() else {
+            return;
+        };
+        let mut scene = Scene::new(&device, &queue);
+        let frame = FrameInput::new(crate::Camera {
+            view: glam::Mat4::IDENTITY,
+            projection: crate::perspective(1., 1., 0.1),
+            eye: Vec3::ZERO,
+        });
+        let old = Inputs::new(&scene, &frame, RenderPreset::High, true);
+
+        // Out-of-range structural edit touches no brick and does not trigger global relight.
+        scene
+            .gi_edits
+            .record([Vec3::splat(500.), Vec3::splat(501.)]);
+        let next = Inputs::new(&scene, &frame, RenderPreset::High, true);
+        let mut planner = Planner::default();
+        planner.plan(&scene, &next, Some(old));
+        assert!(planner.dirty.is_empty());
+        assert!(planner.relight.is_empty());
+        assert!(!planner.relight_all);
+        assert!(!planner.structural_dirty);
+
+        // In-range surface-only (emission/albedo) edit dirties and relights only touched bricks.
+        let prev = next;
+        scene
+            .gi_edits
+            .record_surface([Vec3::new(0.2, 0.2, 0.2), Vec3::new(0.4, 0.4, 0.4)]);
+        let next = Inputs::new(&scene, &frame, RenderPreset::High, true);
+        planner.plan(&scene, &next, Some(prev));
+        assert!(!planner.dirty.is_empty());
+        assert_eq!(planner.dirty.len(), planner.relight.len());
+        assert!(!planner.relight_all);
+        assert!(!planner.structural_dirty);
+
+        // In-range structural edit sets structural_dirty and relight_all.
+        let prev = next;
+        scene
+            .gi_edits
+            .record([Vec3::new(0.2, 0.2, 0.2), Vec3::new(0.4, 0.4, 0.4)]);
+        let next = Inputs::new(&scene, &frame, RenderPreset::High, true);
+        planner.plan(&scene, &next, Some(prev));
+        assert!(!planner.dirty.is_empty());
+        assert!(planner.structural_dirty);
+        assert!(planner.relight_all);
+        assert!(planner.relight.is_empty());
     }
 }

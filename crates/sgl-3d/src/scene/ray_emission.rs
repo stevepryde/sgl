@@ -418,7 +418,7 @@ impl Scene {
                     if contributes && mark {
                         let bounds = i.mesh_bounds(meshes, index).unwrap_or(meshes.bounds);
                         let [min, max] = posed_bounds(i.ray_edit_bounds(bounds), i.state.pose);
-                        self.gi_edits.record([min, max]);
+                        self.gi_edits.record_surface([min, max]);
                     }
                 }
             }

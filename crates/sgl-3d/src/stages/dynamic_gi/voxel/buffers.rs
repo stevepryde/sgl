@@ -388,6 +388,7 @@ impl Buffers {
                 direct_all,
                 direct_dirty,
                 propagate,
+                structure_gen: 0,
             });
         }
         Self {
@@ -504,12 +505,19 @@ impl Buffers {
     pub fn publish_direct(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, index: usize) {
         pass.set_pipeline(&p.publish_direct);
         pass.set_bind_group(0, &self.atlases[index].publish_direct, &[]);
-        self.dispatch(pass, 0);
+        self.dispatch_cells(pass);
     }
     pub fn opacity(&self, pass: &mut wgpu::ComputePass<'_>, p: &Pipelines, index: usize) {
         pass.set_pipeline(&p.publish);
         pass.set_bind_group(0, &self.atlases[index].base, &[]);
-        self.dispatch(pass, 0);
+        self.dispatch_cells(pass);
+    }
+    fn dispatch_cells(&self, pass: &mut wgpu::ComputePass<'_>) {
+        pass.dispatch_workgroups(
+            self.grid.n.div_ceil(MIP_WIDTH),
+            (self.grid.n * self.grid.count).div_ceil(MIP_WIDTH),
+            self.grid.n.div_ceil(MIP_WIDTH),
+        );
     }
     pub fn filter(
         &self,
@@ -556,4 +564,5 @@ pub(crate) struct Atlas {
     pub direct_all: Option<wgpu::BindGroup>,
     pub direct_dirty: Option<wgpu::BindGroup>,
     pub propagate: Option<wgpu::BindGroup>,
+    pub structure_gen: u64,
 }

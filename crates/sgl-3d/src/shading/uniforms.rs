@@ -24,6 +24,10 @@ pub(crate) const FRAME_AMBIENT_FLOOR: u32 = 2048;
 /// `Frame::flags`: the view's frame applies an HDR effect, so geometry and
 /// masked sprites encode their surface mask payload into `MOTION.a`.
 pub(crate) const FRAME_HDR_EFFECT_MASK: u32 = 4096;
+/// `Frame::flags`: the frame supplies a non-black specular environment map
+/// with positive reflection intensity, so receivers need directional sky
+/// visibility from the voxel cascades.
+pub(crate) const FRAME_SKY_ENVIRONMENT: u32 = 8192;
 /// `Object::flags`: a static instance; a moving one has the bit clear.
 pub(crate) const OBJECT_STATIC: u32 = 1;
 /// `Object::flags`: the main camera draws it (`InstanceState::visible`).

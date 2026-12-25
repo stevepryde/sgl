@@ -10,6 +10,9 @@ pub(crate) const MAX_EDITS: usize = 256;
 #[derive(Clone, Copy)]
 pub(crate) struct GiEdit {
     pub bounds: [Vec3; 2],
+    /// False for albedo/emission-only material updates that cannot change
+    /// voxel structural opacity or shadow casting for other bricks.
+    pub structural: bool,
 }
 
 pub(crate) struct GiEdits {
@@ -54,12 +57,20 @@ impl GiEdits {
         }
     }
 
-    pub fn record(&mut self, bounds: [Vec3; 2]) {
+    fn push(&mut self, bounds: [Vec3; 2], structural: bool) {
         if self.entries.len() == MAX_EDITS {
             self.entries.pop_front();
         }
-        self.entries.push_back(GiEdit { bounds });
+        self.entries.push_back(GiEdit { bounds, structural });
         self.revision += 1;
+    }
+
+    pub fn record(&mut self, bounds: [Vec3; 2]) {
+        self.push(bounds, true);
+    }
+
+    pub fn record_surface(&mut self, bounds: [Vec3; 2]) {
+        self.push(bounds, false);
     }
 
     pub fn mover(&mut self, before: [Vec3; 2], after: [Vec3; 2]) {

@@ -27,6 +27,10 @@ struct Field {
     // Encoded structural writes may be submitted even if the frame is
     // abandoned. Planning never submits and leaves a clean torus alone.
     uncommitted: bool,
+    // Increments whenever voxel occupancy or cascade layout changes so
+    // non-structural updates can reuse an atlas's cleared empty cells and
+    // mip-4 macro mask without re-running the structural opacity pass.
+    structure_gen: u64,
     buffers: Buffers,
 }
 struct Published {
@@ -174,6 +178,7 @@ impl DynamicGi {
                 tier,
                 capacity,
                 uncommitted: true,
+                structure_gen: 1,
                 buffers: Buffers::new(device, p, grid, capacity, retained),
             });
             self.planner.relight_all = true;
@@ -193,7 +198,19 @@ impl DynamicGi {
             next.reuse = true;
         }
         if !compiler.planning() && !next.reuse {
-            self.field.as_mut().unwrap().uncommitted = true;
+            let field = self.field.as_mut().unwrap();
+            field.uncommitted = true;
+            let structure_changed = fresh
+                || !clean
+                || self.planner.scrolled != 0
+                || self.planner.structural_dirty
+                || old.is_none_or(|i| {
+                    i.mask != next.mask
+                        || i.placement.uniform.cascades != next.placement.uniform.cascades
+                });
+            if structure_changed {
+                field.structure_gen += 1;
+            }
         }
         self.pending = Some(next);
     }
@@ -221,7 +238,9 @@ impl DynamicGi {
     }
     pub fn encode(&mut self, ctx: &mut FrameContext<'_>) {
         let Some(i) = self.pending else { return };
-        let b = &self.field.as_ref().unwrap().buffers;
+        let field = self.field.as_mut().unwrap();
+        let structure_gen = field.structure_gen;
+        let b = &mut field.buffers;
         let dirty = self.planner.dirty.len() as u32;
         let second = i.tier != RenderPreset::Low;
         if !i.reuse {
@@ -237,6 +256,7 @@ impl DynamicGi {
             let relight_all = self.planner.relight_all;
             let relight_count = self.planner.relight.len() as u32;
             let run_direct = relight_all || relight_count != 0;
+            let need_opacity = second && b.atlases[i.output].structure_gen != structure_gen;
             b.upload(
                 ctx.queue,
                 &i.placement,
@@ -268,10 +288,11 @@ impl DynamicGi {
             if !relight_all && relight_count != 0 {
                 b.compact_relight(passes.group("GI occupied faces"), p, relight_count);
             }
-            if second && run_direct {
+            if need_opacity {
                 let pass = passes.group("GI structural opacity");
                 b.opacity(pass, p, i.output);
                 b.filter(pass, p, i.output, true);
+                b.atlases[i.output].structure_gen = structure_gen;
             }
             use crate::shading::bind::group0::*;
             use wgpu::BindingResource::{Sampler, TextureView};
@@ -316,7 +337,11 @@ impl DynamicGi {
             }
             let filter_pass = passes.group("GI directional filtering");
             b.publish_direct(filter_pass, p, direct);
-            b.filter(filter_pass, p, direct, !second);
+            let low_need_mask = !second && b.atlases[direct].structure_gen != structure_gen;
+            b.filter(filter_pass, p, direct, low_need_mask);
+            if low_need_mask {
+                b.atlases[direct].structure_gen = structure_gen;
+            }
             if second {
                 let pass = passes.group("GI second bounce");
                 pass.set_pipeline(&p.propagate);
@@ -327,7 +352,9 @@ impl DynamicGi {
                 );
                 pass.set_bind_group(1, b.atlases[i.output].propagate.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups_indirect(&b.indirect, 0);
-                b.filter(passes.group("GI directional filtering"), p, i.output, true);
+                // Mip 4 macro mask was already built by GI structural opacity
+                // for this structure_gen and propagate preserves mip-0 alpha.
+                b.filter(passes.group("GI directional filtering"), p, i.output, false);
             }
         }
         #[cfg(feature = "diagnostics")]

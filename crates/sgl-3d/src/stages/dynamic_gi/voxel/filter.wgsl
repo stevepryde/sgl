@@ -8,30 +8,33 @@
 @group(0) @binding(7) var<storage,read> direct_torus:array<vec2<u32>>;
 
 const VOXEL_MIP_WIDTH=4u;
+// One thread per voxel cell writes structural opacity for all six faces,
+// clearing empty texels and skipping unused emission loads.
 @compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
 fn publish(@builtin(global_invocation_id) p:vec3<u32>){
- let f=p.x/grid.n;
  let c=p.y/grid.n;
- let cell=surfaces[voxel_index(grid,c,p%vec3(grid.n))];
- let a=unpack4x8unorm(cell.albedo_opacity[f]).a;
- // Structural emission is the self-lit component of outgoing radiance.
- let radiance=voxel_hdr(cell.emission[f]);
- textureStore(output_mip,p,vec4(radiance*a,a));
+ let idx=voxel_index(grid,c,vec3(p.x,p.y%grid.n,p.z));
+ for(var f=0u;f<VOXEL_FACES;f++){
+  let a=f32(surfaces[idx].albedo_opacity[f]>>24u)*(1./255.);
+  textureStore(output_mip,vec3(p.x+f*grid.n,p.y,p.z),vec4(0.,0.,0.,a));
+ }
 }
 // Publish toroidal direct-lit radiance into logical 3D texture coordinates.
 // Empty faces write zero directly, superseding a separate clear pass.
 @compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
 fn publish_direct(@builtin(global_invocation_id) p:vec3<u32>){
- let f=p.x/grid.n;
  let c=p.y/grid.n;
- let idx=voxel_index(grid,c,p%vec3(grid.n));
- let a=unpack4x8unorm(surfaces[idx].albedo_opacity[f]).a;
- if a==0. {
-  textureStore(output_mip,p,vec4(0.));
-  return;
+ let idx=voxel_index(grid,c,vec3(p.x,p.y%grid.n,p.z));
+ let base=idx*VOXEL_FACES;
+ for(var f=0u;f<VOXEL_FACES;f++){
+  let dst=vec3(p.x+f*grid.n,p.y,p.z);
+  if (surfaces[idx].albedo_opacity[f]>>24u)==0u {
+   textureStore(output_mip,dst,vec4(0.));
+   continue;
+  }
+  let packed=direct_torus[base+f];
+  textureStore(output_mip,dst,vec4(unpack2x16float(packed.x),unpack2x16float(packed.y)));
  }
- let packed=direct_torus[idx*VOXEL_FACES+f];
- textureStore(output_mip,p,vec4(unpack2x16float(packed.x),unpack2x16float(packed.y)));
 }
 @compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
 fn reduce(@builtin(global_invocation_id) p:vec3<u32>){

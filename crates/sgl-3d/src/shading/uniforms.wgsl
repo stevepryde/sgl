@@ -157,6 +157,9 @@ const FRAME_AMBIENT_FLOOR:u32=2048u;
 // The view's frame applies an HDR effect, so geometry and masked sprites
 // encode their surface mask payload into MOTION.a.
 const FRAME_HDR_EFFECT_MASK:u32=4096u;
+// The frame supplies a non-black specular environment map with positive
+// reflection intensity, so receivers need directional sky visibility.
+const FRAME_SKY_ENVIRONMENT:u32=8192u;
 // One instance's record, at its index in the scene's object buffer. That
 // index plus one is the source identity the G-buffer stores.
 struct Object {

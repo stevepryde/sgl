@@ -6,17 +6,20 @@
 // Tracing. Premultiplied rgb, opacity in a. No frame phase or light history.
 
 const VOXEL_LAST_MIP=3u;
-fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>)->vec4<f32> {
+fn voxel_level_dims(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>,dims:vec3<f32>)->vec4<f32> {
  // Clamp at this mip so neighbouring signs and cascades cannot bleed.
- let dims=vec3<f32>(textureDimensions(atlas,level));
  let side=dims.z;
+ let inv_dims=1./dims;
  let p=clamp(uvw*side,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
  let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
  let w=abs(d);
  let q=clamp(axial*side,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
- let a=textureSampleLevel(atlas,linear,(vec3(q.x,p.y,p.z)+vec3(side*f.x,0.,0.))/dims,f32(level));
- let b=textureSampleLevel(atlas,linear,(vec3(p.x,q.y,p.z)+vec3(side*f.y,0.,0.))/dims,f32(level));
- let z=textureSampleLevel(atlas,linear,(vec3(p.xy,q.z)+vec3(side*f.z,0.,0.))/dims,f32(level));
+ var a=vec4(0.);
+ if w.x>1e-5 { a=textureSampleLevel(atlas,linear,(vec3(q.x,p.y,p.z)+vec3(side*f.x,0.,0.))*inv_dims,f32(level)); }
+ var b=vec4(0.);
+ if w.y>1e-5 { b=textureSampleLevel(atlas,linear,(vec3(p.x,q.y,p.z)+vec3(side*f.y,0.,0.))*inv_dims,f32(level)); }
+ var z=vec4(0.);
+ if w.z>1e-5 { z=textureSampleLevel(atlas,linear,(vec3(p.xy,q.z)+vec3(side*f.z,0.,0.))*inv_dims,f32(level)); }
  // A sheet covers its projected footprint even when the other axes
  // are empty. Blend the premultiplied colours over occupied area only.
  let opacity=vec3(a.a,b.a,z.a);
@@ -26,6 +29,9 @@ fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f
  let area=dot(opacity,weight);
  let rgb=(a.rgb*weight.x+b.rgb*weight.y+z.rgb*weight.z)*(alpha/max(area,1e-20));
  return vec4(rgb,alpha);
+}
+fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>)->vec4<f32> {
+ return voxel_level_dims(atlas,linear,c,uvw,d,level,axial,vec3<f32>(textureDimensions(atlas,level)));
 }
 
 // Advance the signed axis by one footprint from the biased origin.
@@ -45,7 +51,9 @@ fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec
  let share=voxel_share(g,max(voxel_radius(g,centre),voxel_radius(g,q))+select(0.,2.*grid.cell,level==VOXEL_LAST_MIP),grid.cell);
  if share==0. { return VoxelTap(vec4(0.),0.); }
  let side=grid.cell*f32(g.n);
- let value=voxel_level(atlas,linear,c,(centre-grid.origin)/side,d,level,(q-grid.origin)/side);
+ let mip_side=f32(g.n>>level);
+ let dims=vec3(mip_side*f32(VOXEL_FACES),mip_side*f32(g.count),mip_side);
+ let value=voxel_level_dims(atlas,linear,c,(centre-grid.origin)/side,d,level,(q-grid.origin)/side,dims);
  return VoxelTap(share*value,share);
 }
 
@@ -58,20 +66,25 @@ fn voxel_share(g:VoxelGiUniform,r:f32,cell:f32)->f32 {
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
  return 1.-smoothstep(end-2.,end,r/cell);
 }
-fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,diameter:f32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
+fn voxel_sample_mip(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,mip:u32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
  // Pick the first grid with room for this footprint. The next grid
  // is only needed across the two-cell coverage transition.
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
  let r=voxel_radius(g,p);
  let base=g.cascades[0].cell;
- let mip=u32(max(0.,round(log2(diameter/base))));
  let extent=max(r/end,base*f32(1u<<min(mip,VOXEL_LAST_MIP+g.count-1u))*.25);
  let c=min(g.count-1u,u32(extent>base)+u32(extent>2.*base)+u32(extent>4.*base));
+ if travel<g.cascades[c].cell { return vec4(0.); }
  let level=min(VOXEL_LAST_MIP,max(c,mip)-c);
  let a=voxel_axial(atlas,linear,g,c,p,d,travel,geometry,level);
- if a.share>=1. || c+1u>=g.count { return a.value; }
+ if a.share>=.995 || c+1u>=g.count { return a.value; }
  let b=voxel_axial(atlas,linear,g,c+1u,p,d,travel,geometry,max(level,1u)-1u);
  return a.value+(1.-a.share)*b.value;
+}
+fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,diameter:f32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
+ let base=g.cascades[0].cell;
+ let mip=u32(max(0.,round(log2(diameter/base))));
+ return voxel_sample_mip(atlas,linear,g,p,d,mip,travel,geometry);
 }
 fn voxel_pitch(g:VoxelGiUniform,p:vec3<f32>)->f32 {
  let r=voxel_radius(g,p);
@@ -92,13 +105,14 @@ const VOXEL_STEPS=8u;
 const VOXEL_CONES=6u;
 fn voxel_march(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,start:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>)->vec4<f32>{
  let width=g.cascades[g.count-1u].cell*f32(1u<<VOXEL_LAST_MIP);
+ let max_mip=VOXEL_LAST_MIP+g.count-1u;
  var dist=g.cascades[0].cell;
  var value=vec4(0.);
  for(var i=0u;i<VOXEL_STEPS;i++){
-  if i>=g.steps || value.a>=1. { break; }
+  if i>=g.steps || value.a>=.99 { break; }
   let diameter=min(width,dist);
   let p=start+d*dist;
-  let tap=voxel_sample(atlas,linear,g,p,d,diameter,dist,geometry);
+  let tap=voxel_sample_mip(atlas,linear,g,p,d,min(i,max_mip),dist,geometry);
   value=voxel_over(value,tap);
   dist+=diameter;
  }
@@ -234,25 +248,26 @@ fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geome
 // rough surfaces never snap discontinuously across voxel boundaries.
 // At most SKY_CONE_STEPS taps; unvisited space stays transparent.
 const SKY_CONE_STEPS=32u;
-fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->vec2<f32> {
+fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->vec3<f32> {
  let grid=g.cascades[c];
  let side=grid.cell*f32(g.n);
  let inside=all(p>=grid.origin) && all(p<grid.origin+vec3(side));
- if !inside { return vec2(0.); }
+ if !inside { return vec3(0.); }
  var share=1.;
  if c+1u<g.count {
   let limit=.5*f32(g.n);
   let r=voxel_radius(g,p)/grid.cell;
   share=1.-smoothstep(limit-2.,limit,r);
-  if share==0. { return vec2(0.); }
+  if share==0. { return vec3(0.); }
  }
  // Keep the sample's normal-axis coordinate clear of the receiver's own
  // mip cell so grazing glossy cones never self-occlude on an opaque floor,
  // while snapping the axial coordinate to its texel centre so one-cell
  // shells never dilute along depth.
- let dims=vec3<f32>(textureDimensions(atlas,level));
- let s=dims.z;
- var coord=((p-grid.origin)/side)*s;
+ let s=f32(g.n>>level);
+ let inv_dims=vec3(1./(s*f32(VOXEL_FACES)),1./(s*f32(g.count)),1./s);
+ let raw_coord=((p-grid.origin)/side)*s;
+ var coord=raw_coord;
  let n=abs(geometry);
  let g_axis=select(select(2u,1u,n.y>=n.z),0u,n.x>=max(n.y,n.z));
  let r_cell=floor(((receiver[g_axis]-grid.origin[g_axis])/side)*s);
@@ -261,15 +276,26 @@ fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u3
  } else {
   coord[g_axis]=min(coord[g_axis],r_cell-.5);
  }
+ if level==0u {
+  let cell=clamp(vec3<i32>(floor(coord)),vec3(0),vec3(i32(g.n)-1));
+  let block=(cell+vec3(0,i32(g.n*c),0))>>vec3(2u);
+  let bits=u32(textureLoad(atlas,block>>vec3(2u),i32(VOXEL_LAST_MIP+1u)).a);
+  let low=vec3<u32>(block>>vec3(1u))&vec3(1u);
+  let bit=low.x+2u*low.y+4u*low.z;
+  if (bits&(1u<<bit))==0u {
+   let unlifted=all(vec3<i32>(floor(raw_coord))==cell);
+   return vec3(0.,share,select(0.,1.,unlifted));
+  }
+ }
  let ax=clamp(floor(coord)+.5,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
  let uvw=select(clamp(coord,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.),ax,level==0u);
  let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
- let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))/dims,f32(level)).a;
- let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))/dims,f32(level)).a;
- let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))/dims,f32(level)).a;
+ let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))*inv_dims,f32(level)).a;
+ let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))*inv_dims,f32(level)).a;
+ let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))*inv_dims,f32(level)).a;
  let projected=vec3(a,b,z)*smoothstep(vec3(0.),vec3(.05),abs(d)+vec3(cone_alpha));
  let alpha=saturate(projected.x+projected.y+projected.z);
- return vec2(share*alpha,share);
+ return vec3(share*alpha,share,0.);
 }
 fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>,alpha:f32)->f32 {
  let base=g.cascades[0].cell;
@@ -280,7 +306,7 @@ fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver
  var dist=0.;
  var opacity=0.;
  for(var i=0u;i<SKY_CONE_STEPS;i++){
-  if opacity>=1. || dist>max_dist { break; }
+  if opacity>=.995 || dist>max_dist { break; }
   let p=start+d*dist;
   let r=voxel_radius(g,p);
   let c_r=u32(r>=limit*base)+u32(r>=2.*limit*base)+u32(r>=4.*limit*base);
@@ -291,8 +317,21 @@ fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver
   let mip=u32(max(0.,round(log2(diameter/min_cell))));
   let level=min(VOXEL_LAST_MIP,mip);
   let a=voxel_sky_cone_tap(atlas,linear,g,c,receiver,p,d,geometry,alpha,level);
+  if a.z>0. && a.y>=1. {
+   let grid=g.cascades[c];
+   let rel=(p-grid.origin)/min_cell;
+   let b0=floor(rel*.25)*4.;
+   let b_edge=select(b0,b0+vec3(4.),d>vec3(0.));
+   let b_t=select(vec3(1e30),(b_edge-rel)*min_cell/d,abs(d)>vec3(1e-6));
+   var skip=min(b_t.x,min(b_t.y,b_t.z))+1e-3*min_cell;
+   if c+1u<g.count {
+    skip=min(skip,max(min_cell,(limit-2.)*min_cell-r));
+   }
+   dist+=max(min_cell,skip);
+   continue;
+  }
   var tap=a.x;
-  if a.y<1. && c+1u<g.count {
+  if a.y<.995 && tap<.995 && c+1u<g.count {
    let b=voxel_sky_cone_tap(atlas,linear,g,c+1u,receiver,p,d,geometry,alpha,max(level,1u)-1u);
    tap+=(1.-a.y)*b.x;
   }

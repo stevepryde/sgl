@@ -51,8 +51,9 @@ use crate::content::lighting::{Backdrop, DirectionalLight, DirectionalShadow, Fr
 
 use crate::shading::uniforms::{
     DIRECTIONAL_LIGHT_SHADOW, DirectionalLightUniform, FRAME_AMBIENT_FLOOR, FRAME_BACKDROP_COLOR,
-    FRAME_BACKDROP_SKY, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER, FRAME_SOFT_SHADOW_FILTER,
-    FrameUniform, PrimarySunUniform, ShadowCascadeUniform, VIEW_PROBE_CAPTURE, ViewUniform,
+    FRAME_BACKDROP_SKY, FRAME_FOG, FRAME_HARDWARE_SHADOW_FILTER, FRAME_SKY_ENVIRONMENT,
+    FRAME_SOFT_SHADOW_FILTER, FrameUniform, PrimarySunUniform, ShadowCascadeUniform,
+    VIEW_PROBE_CAPTURE, ViewUniform,
 };
 use bytemuck::Zeroable;
 use cascades::{Cascades, MAX_SHADOW_CASCADES};
@@ -467,7 +468,12 @@ pub(crate) fn frame_uniform(
                 shadow.filter == ShadowFilter::Hardware,
                 FRAME_HARDWARE_SHADOW_FILTER,
             )
-            | flag(floor.active, FRAME_AMBIENT_FLOOR),
+            | flag(floor.active, FRAME_AMBIENT_FLOOR)
+            | flag(
+                !matches!(input.environment, FrameEnvironment::None)
+                    && input.reflection_environment.intensity > 0.,
+                FRAME_SKY_ENVIRONMENT,
+            ),
         shadow_cascade_count: cascades.len() as u32,
         frame_count: shadow.frame_count,
         animation_phase: crate::shading::material::animation_phase(input.elapsed_seconds),

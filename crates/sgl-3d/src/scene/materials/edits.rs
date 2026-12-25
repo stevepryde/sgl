@@ -160,6 +160,10 @@ impl Scene {
             self.footprint_ink(id, &users);
         }
         if old.transport_changed(&values) {
+            let structural = geometry_changed
+                || old.transmissive() != values.transmissive()
+                || old.ray_alpha_cutoff != values.ray_alpha_cutoff
+                || (values.ray_alpha_cutoff.is_some() && old.base[3] != values.base[3]);
             for &model in &users {
                 let owner = self.models.get(model)?;
                 for i in self.instances.gi_placements(model) {
@@ -167,11 +171,15 @@ impl Scene {
                         if mesh.material == id
                             && let Some(bounds) = i.mesh_bounds(owner, index)
                         {
-                            self.gi_edits
-                                .record(crate::scene::static_edits::posed_bounds(
-                                    i.ray_edit_bounds(bounds),
-                                    i.state.pose,
-                                ));
+                            let bounds = crate::scene::static_edits::posed_bounds(
+                                i.ray_edit_bounds(bounds),
+                                i.state.pose,
+                            );
+                            if structural {
+                                self.gi_edits.record(bounds);
+                            } else {
+                                self.gi_edits.record_surface(bounds);
+                            }
                         }
                     }
                 }
