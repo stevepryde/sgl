@@ -10,7 +10,7 @@ use crate::view::bindings::FogVolume;
 use crate::view::cached_group::CachedGroup;
 use crate::view::compile::{Compiled, Compiler, Creation, Creator, SharedModule};
 use crate::view::reflection_camera;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 pub(crate) use half_gi::RESOLVE_ENTRY;
 
 /// Source completion (`main`) and screen-space composition

@@ -395,6 +395,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sub_brick_camera_motion_keeps_inputs_unchanged() {
         let Some((device, queue)) = crate::test_support::device() else {
@@ -418,6 +419,7 @@ mod tests {
         assert!(!c.unchanged(a));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn surface_only_and_out_of_range_gi_edits_avoid_global_relight() {
         let Some((device, queue)) = crate::test_support::device() else {
