@@ -1763,6 +1763,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
                     extinction: Vec3::splat(0.4),
                     in_scattering: Vec3::ZERO,
                     field: None,
+                    style: Default::default(),
                 }))
                 .map_err(|e| e.to_string())?;
         }

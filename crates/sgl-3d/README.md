@@ -162,6 +162,7 @@ Focus one directional light onto a submerged lit opaque/masked material (`Scene:
 - One square per scene; `field` is a local water handle or registered `Texture2d` (height + negative X/Z slopes in mip 0 RGB). Match water `ior`, `attenuation_color`, and `attenuation_distance`; keep depth interval `[shallow, deep]` tight (positive depths below rest Y).
 - `Low` = 4× 96² planes, `High` = 8× 192² planes; peaks soften above 4× (`< 8×`). Planar reflectors inherit caustics; probe faces/ray hits/GI omit them. Detach with `None` before removing field or material.
 - Example: `cargo run --release -p sgl-3d-examples --example water -- --run caustics-high`.
+- **Stylized water & underwater basins:** configure `WaterMedium::preset` (`Realistic`, `CelShaded`, `UkiyoE`, `Bioluminescent`, `Synthwave`, `Lava`, `Ice`, `Swamp`) or tune `WaterStyle` (`surface_caustics`, `caustic_jitter`, `contour_lines`, `emission`, `floating_cover`) per [Stylized water presets and controls](docs/README.md#stylized-water-presets-and-controls).
 
 ## Sky layers
 

@@ -4,6 +4,7 @@
 use crate::shading::{
     bind::{BindingTier, WATER_SPAN_FORMAT},
     gbuffer::COLOR,
+    water_style::{BASIN_STYLE_CHANGED, BASIN_STYLIZED, WaterStyleUniform},
 };
 use crate::view::{
     FrameViews,
@@ -36,6 +37,7 @@ static WATERLINE: shading::Module = shading::Module {
         &shading::VIEW_DEPTH,
         &shading::GBUFFER,
         &shading::WATER_OPTICS,
+        &shading::WATER_STYLE,
         &shading::TEMPORAL_MASKS,
         &shading::SCENE_COLOR,
         &shading::PROBE_SAMPLING,
@@ -201,9 +203,12 @@ struct Inputs {
     lit_gi: Option<u64>,
     unlit: Option<crate::view::cached_group::CachedGroup>,
     basin: wgpu::Buffer,
+    style: wgpu::Buffer,
     written: Option<Basin>,
+    written_style: Option<WaterStyleUniform>,
     paths: Option<[wgpu::TextureView; 2]>,
     history: Kept<usize>,
+    committed_style: Kept<Option<WaterStyleUniform>>,
     // Depth, waves and path parity advance independently, especially
     // after long pauses, skipped receivers and replays. Keep each live
     // combination until one of its owners releases it.
@@ -252,6 +257,7 @@ impl Waterline {
                 return true;
             }
             live.history.settle(finished);
+            live.committed_style.settle(finished);
         }
         false
     }
@@ -303,9 +309,20 @@ impl Waterline {
                         mapped_at_creation: false,
                     },
                 ),
+                style: crate::counters::buffer(
+                    device,
+                    &wgpu::BufferDescriptor {
+                        label: Some("water style"),
+                        size: size_of::<WaterStyleUniform>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                ),
                 written: None,
+                written_style: None,
                 paths: None,
                 history: Kept::default(),
+                committed_style: Kept::default(),
                 groups: Vec::new(),
             })
         });
@@ -322,6 +339,7 @@ impl Waterline {
         if live.paths.is_none() && masks.is_some() {
             live.groups.clear();
             live.history.forget();
+            live.committed_style.forget();
             live.paths = masks.map(|_| {
                 std::array::from_fn(|_| {
                     target(device, "water path", size, wgpu::TextureFormat::R8Uint)
@@ -330,6 +348,25 @@ impl Waterline {
         }
         let previous = live.history.last().copied().unwrap_or(0);
         let valid = ctx.history.valid && live.history.last().is_some();
+        let stylized = medium.style.is_stylized();
+        let active_style = stylized.then(|| {
+            let uniform = WaterStyleUniform::from_style(medium.style);
+            if live.written_style != Some(uniform) {
+                crate::counters::write_buffer(
+                    ctx.queue,
+                    &live.style,
+                    0,
+                    bytemuck::bytes_of(&uniform),
+                );
+                live.written_style = Some(uniform);
+            }
+            uniform
+        });
+        let style_changed = valid
+            && live
+                .committed_style
+                .last()
+                .is_some_and(|prev| *prev != active_style);
         let field = medium.waves(ctx.scene);
         let wave = field.map(|f| {
             let state = f.trial.as_ref().map_or(&f.current, |t| &t.state);
@@ -361,7 +398,13 @@ impl Waterline {
                 | u32::from(valid) << 1
                 | u32::from(sea.is_some()) << 2
                 | u32::from(shore.is_some()) << 3
-                | ctx.scene.water_open_edges << 4,
+                | ctx.scene.water_open_edges << 4
+                | if stylized { BASIN_STYLIZED } else { 0 }
+                | if style_changed {
+                    BASIN_STYLE_CHANGED
+                } else {
+                    0
+                },
         };
         if live.written != Some(basin) {
             crate::counters::write_buffer(ctx.queue, &live.basin, 0, bytemuck::bytes_of(&basin));
@@ -414,6 +457,7 @@ impl Waterline {
             (11, tex(&ctx.bindings.environment().pmrem)),
             (14, sea.unwrap_or(&live.basin).as_entire_binding()),
             (15, tex(shore.unwrap_or(&live.copy))),
+            (16, live.style.as_entire_binding()),
             (12, tex(&live.copy)),
             (13, tex(&targets.motion)),
         ];
@@ -425,15 +469,16 @@ impl Waterline {
             None,
         ];
         let (num, count) = if let (Some(masks), Some(paths)) = (masks, &live.paths) {
-            entries[14].1 = tex(&paths[previous]);
+            entries[15].1 = tex(&paths[previous]);
             let next = previous ^ 1;
             live.history.leave(next);
+            live.committed_style.leave(active_style);
             attachments[2] = super::loaded(attachment(&masks[0]), cleared);
             attachments[3] = super::loaded(attachment(&masks[1]), cleared);
             attachments[4] = attachment(&paths[next]);
-            (16, 5)
+            (17, 5)
         } else {
-            (14, 2)
+            (15, 2)
         };
         let index = live
             .groups

@@ -19,6 +19,8 @@
 //!
 //! `--run ocean` flies over open water at High. Also ocean-low, ocean-medium.
 //! `--run wake` drives a pair of impulses past the jetty posts for 1.5 s.
+//! `--run cel-shaded`, `ukiyo-e`, `bioluminescent`, `synthwave`, `lava`, `ice`,
+//! and `swamp` render each built-in `WaterPreset` over the same animated basin.
 //! `--run caustics-low` and `--run caustics-high` focus that wake on the bed.
 //! `--run rain` spreads impacts across the same basin. Choose the grid
 //! with `--field-cells 256` or `--field-cells 512`.
@@ -140,6 +142,8 @@ struct Run {
     resize_and_cut: bool,
     /// The glass pane transmits the light behind it.
     transmissive_glass: bool,
+    /// Optional built-in `WaterPreset` for stylized waterline runs.
+    water_preset: Option<sgl_3d::WaterPreset>,
 }
 
 fn runs(morph: bool) -> Vec<Run> {
@@ -160,6 +164,7 @@ fn runs(morph: bool) -> Vec<Run> {
         waves,
         resize_and_cut: false,
         transmissive_glass: false,
+        water_preset: None,
     };
     let with = |change: fn(&mut Settings)| {
         let mut settings = base;
@@ -197,6 +202,41 @@ fn runs(morph: bool) -> Vec<Run> {
         Run {
             waves: Waves::Dry,
             ..run("dry", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::CelShaded),
+            ..run("cel-shaded", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::UkiyoE),
+            ..run("ukiyo-e", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::Bioluminescent),
+            ..run("bioluminescent", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::Synthwave),
+            ..run("synthwave", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::Lava),
+            ..run("lava", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::Ice),
+            ..run("ice", base)
+        },
+        Run {
+            waves: Waves::Wake,
+            water_preset: Some(sgl_3d::WaterPreset::Swamp),
+            ..run("swamp", base)
         },
         Run {
             waves: Waves::Wake,
@@ -1131,20 +1171,20 @@ fn render(
                     )
                 }))?;
             }
-            if !matches!(run.waves, Waves::Wake | Waves::Rain) {
-                scene.set_water_medium(Some(sgl_3d::WaterMedium {
-                    field_origin: Some(sgl_3d::glam::Vec2::new(-32., -56.)),
-                    ocean: sea,
-                    surface,
-                    field: Some(id),
-                    bounds: if sea.is_some() {
-                        [Vec3::new(-48., -4., -72.), Vec3::new(48., 0., 24.)]
-                    } else {
-                        [Vec3::new(-32., -2., -56.), Vec3::new(32., 0., 8.)]
-                    },
-                    extinction: Vec3::new(0.4, 0.16, 0.1),
-                    in_scattering: Vec3::new(0.01, 0.08, 0.11),
-                }))?;
+            if !matches!(run.waves, Waves::Wake | Waves::Rain) || run.water_preset.is_some() {
+                let bounds = if sea.is_some() {
+                    [Vec3::new(-48., -4., -72.), Vec3::new(48., 0., 24.)]
+                } else {
+                    [Vec3::new(-32., -2., -56.), Vec3::new(32., 0., 8.)]
+                };
+                let mut medium = match run.water_preset {
+                    Some(preset) => sgl_3d::WaterMedium::preset(surface, bounds, preset),
+                    None => sgl_3d::WaterMedium::new(surface, bounds),
+                };
+                medium.field = Some(id);
+                medium.field_origin = Some(sgl_3d::glam::Vec2::new(-32., -56.));
+                medium.ocean = sea;
+                scene.set_water_medium(Some(medium))?;
             }
         }
         Waves::Shader | Waves::Still => {

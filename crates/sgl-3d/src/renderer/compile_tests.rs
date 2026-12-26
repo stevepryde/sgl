@@ -1441,6 +1441,7 @@ impl Level {
                     bounds: [Vec3::new(-16., -2., -16.), Vec3::new(16., 0.5, 16.)],
                     extinction: Vec3::ONE,
                     in_scattering: Vec3::ZERO,
+                    style: crate::WaterStyle::default(),
                 }))
                 .unwrap();
         }

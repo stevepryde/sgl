@@ -38,6 +38,7 @@ pub(crate) mod sprite;
 pub(crate) mod srgb;
 pub(crate) mod tangents;
 pub(crate) mod transient;
+pub(crate) mod water_style;
 
 mod meshopt;
 mod zstandard;

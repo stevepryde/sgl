@@ -2450,6 +2450,7 @@ fn distant_water_preserves_a_dry_mirrors_fogged_incident_radiance() {
         extinction: Vec3::ONE,
         in_scattering: Vec3::ZERO,
         field: None,
+        style: Default::default(),
     };
     for method in METHODS {
         f.settings.reflection_method = method;

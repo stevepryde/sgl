@@ -18,6 +18,7 @@
 @group(0) @binding(11) var sky:texture_2d_array<f32>;
 @group(0) @binding(12) var previous_path:texture_2d<u32>;
 @group(0) @binding(13) var motion:texture_2d<f32>;
+@group(0) @binding(16) var<uniform> style:WaterStyle;
 
 fn above(point:vec3f)->f32 {
  return point.y-basin.high.y-wave_at(point).height;
@@ -217,6 +218,7 @@ fn resolve_water(pixel:vec2i)->Beauty {
  var id=path.kind;
  let top=(id&(ENTER|EXIT))!=0u;
  let up=(id&EXIT)!=0u;
+ let stylized=(basin.flags&BASIN_STYLIZED)!=0u;
  var reflected=vec3f(0.);
  var weight=0.;
  var sample_uv=uv;
@@ -230,21 +232,33 @@ fn resolve_water(pixel:vec2i)->Beauty {
  var film=0.;
  var foam=0.;
  var end_depth=path.span.y*cosine;
+ var surface_point=vec3f(0.);
+ var surface_pixel=0.;
  if top {
   let point=start+ray*path.surface;
+  surface_point=point;
   let surface_depth=path.surface*cosine;
   if !up && (basin.flags&12u)!=0u {
    foam=wave_at(point).foam;
   }
+  var surface_normal=path.normal;
+  if stylized && !up {
+   let pixel_world=2.*select(1.,surface_depth,projection_perspective(view.projection))/(view.viewport.y*abs(view.projection[1].y));
+   surface_pixel=pixel_world/max(0.08,abs(dot(ray,path.normal)));
+   if style.cell_plates>0. {
+    surface_normal=water_style_plate_normal(style,point.xz-basin.low.xz,path.normal,frame.elapsed_seconds*style.flow_speed,surface_pixel);
+    if dot(ray,surface_normal)>0. {surface_normal=-surface_normal;}
+   }
+  }
   let eta=select(1./basin.ior,basin.ior,up);
-  let outgoing=refract(ray,path.normal,eta);
-  let bounce=reflect(ray,path.normal);
+  let outgoing=refract(ray,surface_normal,eta);
+  let bounce=reflect(ray,surface_normal);
   let internal=dot(outgoing,outgoing)==0.;
   if internal {
    weight=1.;
    id|=INTERNAL;
   } else {
-   weight=fresnel(saturate(-dot(ray,path.normal)),saturate(-dot(outgoing,path.normal)),eta);
+   weight=fresnel(saturate(-dot(ray,surface_normal)),saturate(-dot(outgoing,surface_normal)),eta);
    let axial=dot(forward,outgoing);
    let project=(basin.flags&1u)!=0u && eta!=1.;
    var reaches_wall=false;
@@ -333,17 +347,41 @@ fn resolve_water(pixel:vec2i)->Beauty {
  let sky_hit=sample_depth==SCENE_DEPTH_FAR;
  var color=fog_composite(background_light,air_segment(sample_uv,end_depth,sample_depth,sky_hit));
  if up {color=mix(color,reflected,weight);}
+ if stylized && top && !up && style.depth_bands>0. {
+  distance=(floor(distance/style.depth_bands)+0.5)*style.depth_bands;
+  miss_distance=(floor(miss_distance/style.depth_bands)+0.5)*style.depth_bands;
+ }
  color=through_water(color,vec3f(1.),distance);
  if !up {
   if bent_confidence<1. {
    color=mix(through_water(vec3f(0.),vec3f(1.),miss_distance),color,bent_confidence);
   }
-  color=mix(color,reflected,weight);
-  if foam>0. {
-   // A diffuse white breaker takes the broad sky lobe instead of
-   // transmitting the bottom or mirroring the sun.
-   let diffuse=pmrem_sample(sky,fog_sampler,vec3f(0.,1.,0.),1.)*frame.reflection_intensity;
-   color=mix(color,diffuse,foam);
+  if stylized && top {
+   let local_xz=surface_point.xz-basin.low.xz;
+   let wave_height=surface_point.y-basin.high.y;
+   let slope=-path.normal.xz/max(path.normal.y,0.05);
+   let clock=frame.elapsed_seconds*style.flow_speed;
+   let base_ref=select(ray,refract(ray,vec3f(0.,1.,0.),1./basin.ior),basin.ior>1.);
+   let sun_len=dot(frame.primary_sun.sun_dir,frame.primary_sun.sun_dir);
+   let sun_dir=select(normalize(vec3f(0.3,1.,0.5)),frame.primary_sun.sun_dir,sun_len>0.);
+   let env_diffuse=pmrem_sample(sky,fog_sampler,vec3f(0.,1.,0.),1.)*frame.reflection_intensity;
+   let styled=water_style_apply(style,local_xz,wave_height,slope,ray,base_ref,sun_dir,clock,surface_pixel,foam,color,reflected,weight,env_diffuse);
+   color=styled.color;
+   if style.cover_sheen>0. && styled.covered>0. {
+    let cover_bounce=reflect(ray,styled.cover_up);
+    let grazing=1.-saturate(-dot(ray,styled.cover_up));
+    let sheen_dir=pmrem_direction(cover_bounce,frame.reflection_yaw);
+    let sheen_env=pmrem_sample(sky,fog_sampler,sheen_dir,0.15)*frame.reflection_intensity;
+    color+=styled.covered*style.cover_sheen*sheen_env*(0.06+0.94*grazing*grazing*grazing)*smoothstep(-0.05,0.2,cover_bounce.y);
+   }
+  } else {
+   color=mix(color,reflected,weight);
+   if foam>0. {
+    // A diffuse white breaker takes the broad sky lobe instead of
+    // transmitting the bottom or mirroring the sun.
+    let diffuse=pmrem_sample(sky,fog_sampler,vec3f(0.,1.,0.),1.)*frame.reflection_intensity;
+    color=mix(color,diffuse,foam);
+   }
   }
   if film>0. {
    // At contact the transmitted ray continues through the wet lens.
@@ -381,6 +419,7 @@ struct TemporalWater {
  if (basin.flags&2u)!=0u && all(old>=vec2f(0.)) && all(old<view.viewport) {
   previous=textureLoad(previous_path,vec2i(old),0).r;
  }
- let change=select(0.,1.,previous!=result.kind);
+ let style_changed=(basin.flags&BASIN_STYLE_CHANGED)!=0u && (result.kind&ENTER)!=0u;
+ let change=select(0.,1.,previous!=result.kind || style_changed);
  return TemporalWater(result.light,result.span,temporal_reactive(change),change,result.kind);
 }

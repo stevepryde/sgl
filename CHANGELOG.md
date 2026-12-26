@@ -15,6 +15,8 @@ docs and specs the entry links.
 
 ## Unreleased
 
+- `sgl-3d` `WaterMedium` gains `style: WaterStyle` (defaulting to neutral/off `WaterPreset::Realistic` so realistic water renders identically) with five stylized surface controls (`surface_caustics`, `caustic_jitter`, `contour_lines`, `emission`, `floating_cover`) and built-in `WaterPreset` constructors (`Realistic`, `CelShaded`, `UkiyoE`, `Bioluminescent`, `Synthwave`, `Lava`, `Ice`, `Swamp`) on both `WaterStyle` and `WaterMedium`. Add `style: WaterStyle::default()` or use `..WaterMedium::new(surface, bounds)` in exhaustive `WaterMedium` literals.
+
 ## 0.23.0 — 2026-12-25
 
 Move every SGL crate to `0.23.0` together and commit the updated `Cargo.lock`.

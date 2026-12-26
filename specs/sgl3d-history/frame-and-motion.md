@@ -815,11 +815,12 @@ deformation and skips exchanging position slots.
 #### M-8d Waterline crossings
 
 - **Rule.** A change of wet coverage, side at the near plane,
-  crossing direction or total internal reflection marks composition 1 and
+  crossing direction, total internal reflection, or committed `WaterStyle` on
+  an air-side water top marks composition 1 and
   maximum reactive weight, even on a surface-owning receiver (exception
-  to M-11). Compare against the last finished classification. Only finish
-  promotes the trial image. Planning and abandoned frames preserve the
-  committed paths and TAA continuity, as does changing the reflection method.
+  to M-11). Compare against the last finished classification and committed style. Only finish
+  promotes the trial image and committed style. Planning and abandoned frames preserve the
+  committed paths, style and TAA continuity, as does changing the reflection method.
   Cuts, target resizes and gaps between finished frames invalidate them.
   Leaving the basin's reach or detaching it restarts accumulation on the
   dry draw since no pass remains to mark departures. Only a finished dry

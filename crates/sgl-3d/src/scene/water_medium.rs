@@ -1,13 +1,17 @@
 //! A finite homogeneous basin. The boundary material owns the IOR and
 //! displaced geometry. Local and ocean waves extend it to the eye.
 use super::{Scene, SceneError, water::Field};
-use crate::{MaterialId, ShaderResourceId, SurfaceMaterial};
+use crate::{MaterialId, ShaderResourceId, SurfaceMaterial, WaterPreset, WaterStyle};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
 /// One bounded body of water, in metres in the scene's render frame.
 /// Use an upward-facing, lit transmitting Blend receiver for the top.
 /// Its IOR, normals, displacement and planar reflector participate.
 /// Water replaces its ordinary thickness, tint and blended shading.
+///
+/// Construct with [`WaterMedium::new`] for realistic water or [`WaterMedium::preset`]
+/// (and its named helpers like [`WaterMedium::cel_shaded`], [`WaterMedium::lava`], etc.)
+/// for stylized presets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaterMedium {
     /// Material used only for the basin's top. Set its IOR to at least one.
@@ -24,9 +28,88 @@ pub struct WaterMedium {
     pub field_origin: Option<Vec2>,
     /// Vertical swell across the whole basin, from Scene::add_ocean.
     pub ocean: Option<ShaderResourceId>,
+    /// Optional stylized surface appearance; defaults to [`WaterStyle::realistic`]
+    /// (all stylized overlays off, identical to realistic water).
+    pub style: WaterStyle,
 }
 
 impl WaterMedium {
+    /// Realistic water basin with default optics and neutral [`WaterStyle::default`].
+    #[must_use]
+    pub fn new(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Realistic)
+    }
+
+    /// Water basin preconfigured with a built-in [`WaterPreset`]'s optics and [`WaterStyle`].
+    #[must_use]
+    pub fn preset(surface: MaterialId, bounds: [Vec3; 2], preset: WaterPreset) -> Self {
+        let (extinction, in_scattering) = preset.optics();
+        Self {
+            surface,
+            bounds,
+            extinction,
+            in_scattering,
+            field: None,
+            field_origin: None,
+            ocean: None,
+            style: preset.style(),
+        }
+    }
+
+    /// Realistic water preset (physical refraction, absorption, reflections, and underwater).
+    #[must_use]
+    pub fn realistic(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Realistic)
+    }
+
+    /// Flat cartoon blue ("Wind Waker") preset with white surface caustics and no reflections.
+    #[must_use]
+    pub fn cel_shaded(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::CelShaded)
+    }
+
+    /// Japanese woodblock print preset with stepped Prussian blues and inked contour lines.
+    #[must_use]
+    pub fn ukiyo_e(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::UkiyoE)
+    }
+
+    /// Night water preset with glowing blue ripples and twinkling bioluminescent sparks.
+    #[must_use]
+    pub fn bioluminescent(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Bioluminescent)
+    }
+
+    /// Retro synthwave preset with a zero-jitter glowing magenta caustic grid and cyan ripples.
+    #[must_use]
+    pub fn synthwave(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Synthwave)
+    }
+
+    /// Volcanic lava preset with floating basalt crust plates split by glowing orange cracks.
+    #[must_use]
+    pub fn lava(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Lava)
+    }
+
+    /// Frozen ice preset with sharp cracks, parallax walls, and windblown snow cover.
+    #[must_use]
+    pub fn ice(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Ice)
+    }
+
+    /// Murky swamp preset with discrete floating duckweed pieces that part around wakes.
+    #[must_use]
+    pub fn swamp(surface: MaterialId, bounds: [Vec3; 2]) -> Self {
+        Self::preset(surface, bounds, WaterPreset::Swamp)
+    }
+
+    /// Override the surface [`WaterStyle`] while keeping this basin's bounds, optics, and waves.
+    #[must_use]
+    pub fn with_style(mut self, style: WaterStyle) -> Self {
+        self.style = style;
+        self
+    }
     pub(crate) fn validate_surface(material: SurfaceMaterial) -> Result<(), SceneError> {
         if material.receives_screen_space_reflections()
             && material.transmissive()
@@ -83,6 +166,7 @@ impl Scene {
                 || m.extinction.min_element() < 0.
                 || !m.in_scattering.is_finite()
                 || m.in_scattering.min_element() < 0.
+                || !m.style.valid()
             {
                 return Err(SceneError::InvalidWaterMedium);
             }
@@ -163,6 +247,7 @@ fn waterline_edits_keep_the_attached_field_and_material_live() {
         bounds: [Vec3::ZERO, Vec3::new(32., 8., 32.)],
         extinction: Vec3::ONE,
         in_scattering: Vec3::ZERO,
+        style: WaterStyle::default(),
     };
     let sea = scene.add_ocean(Default::default()).unwrap();
     for waves in [
@@ -303,6 +388,7 @@ fn editing_optics_after_fractional_origin_shift_preserves_closed_walls() {
             ocean: None,
             extinction: Vec3::ONE,
             in_scattering: Vec3::ZERO,
+            style: WaterStyle::default(),
         };
         scene.set_water_medium(Some(medium)).unwrap();
         assert_eq!(scene.water_open_edges, 0);

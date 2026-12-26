@@ -1526,7 +1526,10 @@ fn rust_mirrors_match_wgsl_layouts() {
     .chain(crate::scene::probes::mirrors())
     .chain(crate::stages::ray_producers::mirrors())
     .chain(crate::stages::reflections::source::mirrors())
-    .chain([crate::stages::transparent::waterline::mirror()])
+    .chain([
+        crate::stages::transparent::waterline::mirror(),
+        crate::shading::water_style::mirror(),
+    ])
     .chain(crate::stages::reflections::probe_culling::mirrors())
     .chain(crate::stages::reflections::world::mirrors())
     .chain(crate::stages::reflections::world::classify::mirrors())

@@ -70,19 +70,55 @@ Add `Scene::add_planar_reflector(PlanarReflector::new(point, normal))` and assig
 Attach a bounded underwater volume to an upward-facing transmitting receiver material (`ior >= 1.0`) via `Scene::set_water_medium`:
 
 ```rust,ignore
+let bounds = [Vec3::new(-8., -2., -8.), Vec3::new(8., 0., 8.)]; // max Y = still water
 scene.set_water_medium(Some(sgl_3d::WaterMedium {
-    surface,
-    bounds: [Vec3::new(-8., -2., -8.), Vec3::new(8., 0., 8.)], // max Y = still water
-    extinction: Vec3::new(0.4, 0.16, 0.1),    // per metre RGB
+    extinction: Vec3::new(0.4, 0.16, 0.1),      // per metre RGB
     in_scattering: Vec3::new(0.01, 0.08, 0.11), // linear RGB asymptotic colour
     field: None,        // optional local WaterField handle
     field_origin: None, // lower XZ corner in render metres (must fit inside bounds)
     ocean: None,        // optional Ocean handle (with Settings::ocean enabled)
+    ..sgl_3d::WaterMedium::new(surface, bounds)
 }))?;
 ```
 
 - **Combined waves:** combine local field + ocean in the vertex shader via `sgl_water_wave(local, vec4f(sea.displacement.y, -sea.slope, sea.foam), edge, shore, spacing)` ([lagoon.wgsl](../../../examples/sgl-3d/examples/support/lagoon.wgsl)); use vertical displacement only, keep combined `displacement_bound` below basin depth, and tune planar reflector `clip_margin` if needed.
 - **Behaviour:** handles continuous air-to-water split (even inside near clip), Snell's window, total internal reflection, and underwater extinction/in-scattering across blended surfaces, particles, and mist (keep basin out of game fog). `Scene::move_origin` shifts placements automatically. Detach with `set_water_medium(None)` before removing surface/wave handles. Run: `cargo run --release -p sgl-3d-examples --example water -- --run dive`.
+
+### Stylized water presets and controls
+
+`WaterMedium` shares one unified water shader for both realistic and stylized looks (`WaterStyle` + `WaterPreset`). Every stylized knob defaults to neutral/off (`WaterStyle::default()` == `WaterPreset::Realistic`), so realistic water renders identically with zero extra cost.
+
+```rust,ignore
+// One-line built-in preset (sets both optics and WaterStyle):
+scene.set_water_medium(Some(sgl_3d::WaterMedium::cel_shaded(surface, bounds)))?;
+
+// Or pick by enum and customize individual knobs:
+let mut medium = sgl_3d::WaterMedium::preset(surface, bounds, sgl_3d::WaterPreset::Synthwave);
+medium.style.caustic_jitter = 0.0; // crisp wave-riding grid
+medium.style.emission = 1.8;       // boost slope-weighted neon ripple glow
+scene.set_water_medium(Some(medium))?;
+```
+
+| Preset (`WaterPreset` / `WaterMedium::*`) | Visual vocabulary & game use |
+| --- | --- |
+| `Realistic` (`realistic`) | Default physical refraction, absorption, reflections, and underwater optics |
+| `CelShaded` (`cel_shaded`) | "Wind Waker" / cartoon sea: flat vibrant blue, no reflections, crisp white surface caustics over a darker parallax layer |
+| `UkiyoE` (`ukiyo_e`) | Woodblock / illustrated waves: stepped Prussian blue depth bands, no reflections, tapered inked contour lines with parchment highlight edges |
+| `Bioluminescent` (`bioluminescent`) | Night cove / glowing surf: dark water where steep ripples and wakes emit electric blue light and twinkling sparks |
+| `Synthwave` (`synthwave`) | Retro neon arena: zero-jitter surface caustics aligned into a glowing magenta grid riding every wave, cyan emissive ripples, boosted reflections |
+| `Lava` (`lava`) | Volcanic magma: dark bumpy basalt floating cover split by glowing jagged orange-gold cracks and slow-flowing emissive ripples |
+| `Ice` (`ice`) | Frozen lake (`flow_speed = 0`): razor-sharp jagged cracks, parallax depth walls, faceted ice plates, and windblown snow cover |
+| `Swamp` (`swamp`) | Murky marsh: heavy olive-dark absorption under discrete floating duckweed pieces that part around wakes and steep ripples |
+
+- **Five primary stylized controls on `WaterStyle`:**
+  - `surface_caustics` (`0..=1`): lifts Voronoi caustics from the bed onto the water surface (cartoon foam, lava cracks, ice cracks, synthwave grid).
+  - `caustic_jitter` (`0..=0.5`, default `0.382`): organic web (`~0.38..0.5`) vs aligned grid (`0.0` for `Synthwave`).
+  - `contour_lines` (`0..=1`): height-stepped inked contour stripes across waves (`contour_step`, `contour_taper`, `contour_highlight`, `contour_color`).
+  - `emission` (`>= 0`): linear HDR emissive glow weighted by steep wave slopes/ripples (`emission_color`, `ripple_paint`, `ripple_reach`, `ripple_softness`, `ripple_sparkle`).
+  - `floating_cover` (`0..=1`): procedural surface crust, windblown snow, or discrete floating duckweed (`cover_color`, `cover_scale`, `cover_roughness`, `cover_stretch`, `cover_pieces`, `cover_split`, `cover_sheen`).
+- **Rule of thumb:** dial realistic cues (`transmission`, `reflection_strength`) down before raising stylized knobs when authoring flat or graphic looks (e.g. `CelShaded`, `UkiyoE`, `Lava` set `reflection_strength = 0.0`, and `CelShaded`/`Synthwave`/`Lava` set `transmission = 0.0` so `surface_color` anchors the palette).
+- **Screen-space effects stay out of the water pass:** pixelation (`pixel_size`), palette dithering, and full-scene ink outlines belong in post-processing / [`HDR effects`](../README.md#hdr-effects), not inside `WaterStyle`.
+- **Examples:** `cargo run --release -p sgl-3d-examples --example water -- --run cel-shaded` (or `ukiyo-e`, `bioluminescent`, `synthwave`, `lava`, `ice`, `swamp`).
 
 ## Offline stills and video
 

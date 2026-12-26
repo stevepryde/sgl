@@ -915,6 +915,7 @@ fn stationary_gi_releases_replaced_light_grid_and_reuses_wet_and_probe_groups_on
             extinction: Vec3::ONE,
             in_scattering: Vec3::Y,
             field: None,
+            style: crate::WaterStyle::default(),
         }))
         .unwrap();
     let probe = scene
@@ -2343,6 +2344,7 @@ fn waterline_retains_live_parities_and_releases_dry_views() {
         extinction: Vec3::ONE,
         in_scattering: Vec3::Y,
         field: Some(field),
+        style: crate::WaterStyle::default(),
     };
     let settings = Settings {
         preset: settings::RenderPreset::Low,
@@ -2870,6 +2872,7 @@ fn glow_bindings(sampled: u32) {
         field: None,
         field_origin: None,
         ocean: None,
+        style: crate::WaterStyle::default(),
     };
     let fields = test_support::field_buffers(&device, &mut scene);
     // Fill every sampled slot left by the unlit frame, depth and exposure.

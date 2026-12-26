@@ -1760,3 +1760,19 @@ its `alpha` `0.01..0.09` smooth-metal fade) for XeGTAO bent normals (`occlusion.
 
   Supersedes the DDGI parts of D-158, D-169, D-177, D-178, D-186,
   D-197 and D-208–210.
+
+- **D-263 — Stylized water controls and presets inside `WaterMedium` (2026-12-26).**
+  Extend SGL3D's unified `WaterMedium` and `waterline` resolve with `WaterStyle`
+  and `WaterPreset` (`Realistic`, `CelShaded`, `UkiyoE`, `Bioluminescent`,
+  `Synthwave`, `Lava`, `Ice`, `Swamp`), adapting the MIT-licensed Wobble FX
+  surface styles (`dxu/wobble-fx` `2b83681`, `surface.mjs` and `looks.mjs`) and
+  David Hoskins' MIT hash into `shading::water_style` (one 256-byte uniform
+  binding, compile-time loop caps per `AR-12`, zero steady-state allocations per
+  `AR-14`). Neutral defaults (`WaterStyle::default()`) clear `BASIN_STYLIZED`
+  so existing realistic water renders identically while skipping stylized shader
+  evaluation, CPU packing, and style uploads (active basins retain one 256-byte
+  uniform buffer). Evaluate procedural antialiasing from the analytical
+  ray-projected pixel footprint in basin-local XZ (uniform-control-flow safe for
+  WebGPU, seam-free at shorelines, and invariant across `Scene::move_origin`).
+  Keep screen-space post effects (`pixel_size`, full-scene outlines) out of the
+  water pass.

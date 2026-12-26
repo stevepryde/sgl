@@ -87,6 +87,8 @@ pub(crate) use surface_modules::{
 };
 pub(crate) mod uniforms;
 pub(crate) mod vertex;
+pub(crate) mod water_style;
+pub(crate) use water_style::WATER_STYLE;
 
 /// One WGSL source file and the modules it uses.
 pub(crate) struct Module {

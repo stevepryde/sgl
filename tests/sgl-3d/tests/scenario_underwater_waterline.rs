@@ -67,6 +67,7 @@ fn basin(gpu: &Gpu, aa: Antialiasing) -> Rig {
             extinction: Vec3::new(0.25, 0.5, 0.),
             in_scattering: Vec3::new(0., 0.25, 0.),
             field: None,
+            style: Default::default(),
         }))
         .unwrap();
     r
@@ -1198,6 +1199,7 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
             ocean: Some(ocean),
             extinction: Vec3::splat(0.25),
             in_scattering: Vec3::ZERO,
+            style: Default::default(),
         }))
         .unwrap();
     let shift = Vec3::new(32., 2., -17.);

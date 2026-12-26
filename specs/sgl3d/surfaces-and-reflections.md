@@ -681,6 +681,21 @@ softens grazing entry reflections over the near interval. Basic uses the
 straight sample and keeps the same optical split. This replaces the participating material's ordinary
 thickness path. Other transmitting and opaque planar receivers keep D-231.
 
+Optional stylized surface controls (`WaterStyle` and `WaterPreset` on
+`WaterMedium`; [D-263](../decisions.md)) extend the same `waterline` top
+resolve with five procedural controls (`surface_caustics`, `caustic_jitter`,
+`contour_lines`, `emission`, `floating_cover`) and realistic-balance overrides
+(`transmission`, `reflection_strength`, `depth_bands`, `flow_speed`, foam
+styling) in a 256-byte uniform buffer owned by `shading::water_style`. All
+stylized controls default to neutral/off (`WaterPreset::Realistic`), gating the
+shader behind a uniform flag so realistic water skips stylized shader work, CPU
+style packing, and style uniform uploads (active basins retain one 256-byte
+uniform buffer). Procedural patterns evaluate in basin-local XZ coordinates so
+`Scene::move_origin` keeps them stationary, use analytical ray-projected pixel
+footprints for uniform control flow across all WebGPU backends, and cap every
+loop at compile-time constants (`AR-12`). Screen-space post-processing effects
+(pixelation, palette dithering, full-scene outlines) stay outside the water pass.
+
 ## Programmable surfaces
 
 A shader may read registered resources through SGL-provided accessors.
